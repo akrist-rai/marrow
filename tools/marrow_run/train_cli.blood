@@ -1,0 +1,1078 @@
+/// Native zero-CPython training CLI: `finetune`, `train`, `merge-lora`, and `eval`.
+namespace marrow_run
+
+struct HfShardEntry {
+    file_path: str
+    data_start: u64
+    entry: marrow_io.SafeTensorEntry
+}
+
+struct HfStreamingStore {
+    entries: Map<str, HfShardEntry>
+}
+
+fn ensure_dir(path: str) needs { DiskFsSys } {
+    let pb = std.bytes.of_str(path)
+    let _rc = DiskFsSys.mkdir_all(pb.view_of(), pb.len())
+}
+
+fn open_hf_store(model_dir: str) -> HfStreamingStore needs { std.sys.Fs, DiskFsSys } fails { marrow_core.MarrowError } {
+    let map = Map.new<str, HfShardEntry>()
+    let idx_path = "${model_dir}/model.safetensors.index.json"
+    let has_idx = std.sys.Fs.exists(idx_path.clone()) catch { _ => false }
+    if has_idx {
+        let idx_bytes = std.sys.Fs.read(idx_path) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "failed reading model.safetensors.index.json" }
+        }
+        let wmap = marrow_io.parse_safetensors_index_json(idx_bytes.view_of())?
+        let seen_files = Map.new<str, bool>()
+        let wkeys = wmap.keys_view()
+        for i in 0u64..wkeys.len() {
+            if wmap.lookup(wkeys[i].clone()) is .Some(fname) {
+                if seen_files.lookup(fname.clone()).is_none() {
+                    seen_files.insert(fname.clone(), true)
+                    let fpath = "${model_dir}/${fname}"
+                    let (ents, dstart) = provide { DiskByteSource } {
+                        marrow_io.inspect_safetensors_streaming(fpath.clone())?
+                    }
+                    for ei in 0u64..ents.len() {
+                        if ents.get_view(ei) is .Some(ent) {
+                            map.insert(ent.name.clone(), HfShardEntry {
+                                file_path: fpath.clone(),
+                                data_start: dstart,
+                                entry: marrow_io.SafeTensorEntry {
+                                    name: ent.name.clone(),
+                                    dtype: ent.dtype,
+                                    shape: ent.shape,
+                                    rank: ent.rank,
+                                    begin: ent.begin,
+                                    end: ent.end,
+                                },
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let fpath = "${model_dir}/model.safetensors"
+        let (ents, dstart) = provide { DiskByteSource } {
+            marrow_io.inspect_safetensors_streaming(fpath.clone())?
+        }
+        for ei in 0u64..ents.len() {
+            if ents.get_view(ei) is .Some(ent) {
+                map.insert(ent.name.clone(), HfShardEntry {
+                    file_path: fpath.clone(),
+                    data_start: dstart,
+                    entry: marrow_io.SafeTensorEntry {
+                        name: ent.name.clone(),
+                        dtype: ent.dtype,
+                        shape: ent.shape,
+                        rank: ent.rank,
+                        begin: ent.begin,
+                        end: ent.end,
+                    },
+                })
+            }
+        }
+    }
+    HfStreamingStore { entries: map }
+}
+
+fn store_load_f32(store: view HfStreamingStore, name: str) -> Vec<f32> needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    let .Some(se) = store.entries.lookup(name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF weight: ${name}" }
+    }
+    provide { DiskByteSource } {
+        marrow_io.stream_safetensors_f32(se.file_path, se.data_start, se.entry)?
+    }
+}
+
+fn store_load_f32_opt(store: view HfStreamingStore, name: str) -> Option<Vec<f32>> needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    if store.entries.lookup(name.clone()) is .Some(se) {
+        let v = provide { DiskByteSource } {
+            marrow_io.stream_safetensors_f32(se.file_path, se.data_start, se.entry)?
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+fn upload_pinned_f32(
+    mut ctx: marrow_core.Context,
+    vals: [f32],
+    dims: [u64],
+    target_dev: marrow_core.Device,
+    dtype: marrow_core.DType,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cpu_t = ctx.from_f32_slice(vals, dims, true)?
+    if !marrow_core.dev_is_gpu(target_dev) {
+        ctx.set_requires_grad(cpu_t, false)?
+        return cpu_t
+    }
+    let dev_t = ctx.to_device_backend(cpu_t, target_dev)?
+    ctx.unpin_and_release(cpu_t)?
+    if dtype != marrow_core.DType.F32 {
+        ctx.move_tensor_inplace_backend(dev_t, target_dev, dtype)?
+    }
+    ctx.set_requires_grad(dev_t, false)?
+    dev_t
+}
+
+fn load_hf_lora_model(
+    mut ctx: marrow_core.Context,
+    mut reg: marrow_nn.ModuleRegistry,
+    model_dir: str,
+    lora_cfg: marrow_nn.LoraConfig,
+    target_dev: marrow_core.Device,
+) -> (marrow_nn.LoraCausalLM, marrow_io.HfConfig) needs { std.sys.Fs, DiskFsSys, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cfg_bytes = std.sys.Fs.read("${model_dir}/config.json") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed reading config.json" }
+    }
+    let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of())?
+    let store = open_hf_store(model_dir)?
+    let lcfg = marrow_nn.CausalLMConfig {
+        vocab: hcfg.vocab,
+        dim: hcfg.dim,
+        hidden: hcfg.hidden,
+        depth: hcfg.depth,
+        heads: hcfg.heads,
+        kv_heads: hcfg.kv_heads,
+        head_dim: hcfg.head_dim,
+        eps: hcfg.eps,
+        theta: hcfg.rope_theta,
+        qkv_bias: hcfg.attention_bias,
+        qk_norm: hcfg.has_qk_norm,
+        use_gelu: hcfg.ffn_act == 1u8,
+        tied_lm_head: hcfg.tie_word_embeddings,
+    }
+    let mod_id = reg.add_module("hf_lora")
+    let emb_v = store_load_f32(store, "model.embed_tokens.weight")?
+    let tok_emb = upload_pinned_f32(mut ctx, emb_v.view_of(), [hcfg.vocab, hcfg.dim], target_dev, marrow_core.DType.F32)?
+
+    let q_dim = hcfg.heads * hcfg.head_dim
+    let kv_dim = hcfg.kv_heads * hcfg.head_dim
+    let blocks = Vec.with_capacity<marrow_nn.LoraTransformerBlock>(hcfg.depth)
+    for i in 0u64..hcfg.depth {
+        let pfx = "model.layers.${i}"
+        let b_id = reg.add_module("layer${i}")
+        reg.register_child(mod_id, "layer${i}", b_id)
+
+        let n1_v = store_load_f32(store, "${pfx}.input_layernorm.weight")?
+        let norm1_w = upload_pinned_f32(mut ctx, n1_v.view_of(), [hcfg.dim], target_dev, marrow_core.DType.F32)?
+        let n2_v = store_load_f32(store, "${pfx}.post_attention_layernorm.weight")?
+        let norm2_w = upload_pinned_f32(mut ctx, n2_v.view_of(), [hcfg.dim], target_dev, marrow_core.DType.F32)?
+
+        let qn_opt: Option<marrow_core.Tensor> = if hcfg.has_qk_norm {
+            match store_load_f32_opt(store, "${pfx}.self_attn.q_norm.weight")? {
+                .Some(v) => .Some(upload_pinned_f32(mut ctx, v.view_of(), [hcfg.head_dim], target_dev, marrow_core.DType.F32)?)
+                .None => .None
+            }
+        } else { .None }
+        let kn_opt: Option<marrow_core.Tensor> = if hcfg.has_qk_norm {
+            match store_load_f32_opt(store, "${pfx}.self_attn.k_norm.weight")? {
+                .Some(v) => .Some(upload_pinned_f32(mut ctx, v.view_of(), [hcfg.head_dim], target_dev, marrow_core.DType.F32)?)
+                .None => .None
+            }
+        } else { .None }
+
+        let qw = store_load_f32(store, "${pfx}.self_attn.q_proj.weight")?
+        let qb = store_load_f32_opt(store, "${pfx}.self_attn.q_proj.bias")?
+        let qp = match qb {
+            .Some(bv) => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "q_proj", qw.view_of(), q_dim, hcfg.dim, .Some(bv.view_of()), lora_cfg, lora_cfg.target_qkv, target_dev)?
+            .None => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "q_proj", qw.view_of(), q_dim, hcfg.dim, .None, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        }
+
+        let kw = store_load_f32(store, "${pfx}.self_attn.k_proj.weight")?
+        let kb = store_load_f32_opt(store, "${pfx}.self_attn.k_proj.bias")?
+        let kp = match kb {
+            .Some(bv) => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "k_proj", kw.view_of(), kv_dim, hcfg.dim, .Some(bv.view_of()), lora_cfg, lora_cfg.target_qkv, target_dev)?
+            .None => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "k_proj", kw.view_of(), kv_dim, hcfg.dim, .None, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        }
+
+        let vw = store_load_f32(store, "${pfx}.self_attn.v_proj.weight")?
+        let vb = store_load_f32_opt(store, "${pfx}.self_attn.v_proj.bias")?
+        let vp = match vb {
+            .Some(bv) => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "v_proj", vw.view_of(), kv_dim, hcfg.dim, .Some(bv.view_of()), lora_cfg, lora_cfg.target_qkv, target_dev)?
+            .None => marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "v_proj", vw.view_of(), kv_dim, hcfg.dim, .None, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        }
+
+        let ow = store_load_f32(store, "${pfx}.self_attn.o_proj.weight")?
+        let op = marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "o_proj", ow.view_of(), hcfg.dim, q_dim, .None, lora_cfg, lora_cfg.target_o, target_dev)?
+
+        let gw = store_load_f32(store, "${pfx}.mlp.gate_proj.weight")?
+        let gp = marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "gate_proj", gw.view_of(), hcfg.hidden, hcfg.dim, .None, lora_cfg, lora_cfg.target_ffn, target_dev)?
+
+        let uw = store_load_f32(store, "${pfx}.mlp.up_proj.weight")?
+        let up = marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "up_proj", uw.view_of(), hcfg.hidden, hcfg.dim, .None, lora_cfg, lora_cfg.target_ffn, target_dev)?
+
+        let dw = store_load_f32(store, "${pfx}.mlp.down_proj.weight")?
+        let dp = marrow_nn.LoraLinear.from_f32_weight(mut ctx, mut reg, "down_proj", dw.view_of(), hcfg.dim, hcfg.hidden, .None, lora_cfg, lora_cfg.target_ffn, target_dev)?
+
+        reg.register_child(b_id, "q_proj", qp.mod_id)
+        reg.register_child(b_id, "k_proj", kp.mod_id)
+        reg.register_child(b_id, "v_proj", vp.mod_id)
+        reg.register_child(b_id, "o_proj", op.mod_id)
+        reg.register_child(b_id, "gate_proj", gp.mod_id)
+        reg.register_child(b_id, "up_proj", up.mod_id)
+        reg.register_child(b_id, "down_proj", dp.mod_id)
+
+        blocks.push(marrow_nn.LoraTransformerBlock {
+            mod_id: b_id,
+            heads: hcfg.heads, kv_heads: hcfg.kv_heads, head_dim: hcfg.head_dim,
+            eps: hcfg.eps, theta: hcfg.rope_theta, use_gelu: hcfg.ffn_act == 1u8,
+            unit_offset_norm: hcfg.rmsnorm_unit_offset,
+            norm1_w: norm1_w, norm2_w: norm2_w, q_norm_w: qn_opt, k_norm_w: kn_opt,
+            q_proj: move qp, k_proj: move kp, v_proj: move vp, o_proj: move op,
+            gate_proj: move gp, up_proj: move up, down_proj: move dp,
+        })
+    }
+
+    let nw_v = store_load_f32(store, "model.norm.weight")?
+    let norm_w = upload_pinned_f32(mut ctx, nw_v.view_of(), [hcfg.dim], target_dev, marrow_core.DType.F32)?
+    let lm_head_w: Option<marrow_core.Tensor> = if hcfg.tie_word_embeddings {
+        .None
+    } else {
+        match store_load_f32_opt(store, "lm_head.weight")? {
+            .Some(lv) => .Some(upload_pinned_f32(mut ctx, lv.view_of(), [hcfg.vocab, hcfg.dim], target_dev, marrow_core.DType.F32)?)
+            .None => .None
+        }
+    }
+
+    (
+        marrow_nn.LoraCausalLM {
+            mod_id: mod_id, cfg: lcfg, lora_cfg: lora_cfg, unit_offset_norm: hcfg.rmsnorm_unit_offset,
+            tok_emb: tok_emb, blocks: move blocks, norm_w: norm_w, lm_head_w: lm_head_w,
+        },
+        hcfg,
+    )
+}
+
+fn select_train_device(device_req: str) -> (bool, marrow_core.Device, str) needs { RunGpuSys } {
+    if device_req == "cpu" {
+        return (false, marrow_core.Device.Cpu, "cpu")
+    }
+    if device_req == "cuda" || (device_req == "auto" && RunGpuSys.has_cuda() != 0i32) {
+        if RunGpuSys.gpu_init(1i32) == 0i32 {
+            return (true, marrow_core.Device.Cuda { index: 0u8 }, "cuda")
+        }
+    }
+    if device_req == "metal" || (device_req == "auto" && RunGpuSys.has_metal() != 0i32) {
+        if RunGpuSys.gpu_init(2i32) == 0i32 {
+            return (true, marrow_core.Device.Metal { index: 0u8 }, "metal")
+        }
+    }
+    (false, marrow_core.Device.Cpu, "cpu")
+}
+
+fn vram_used_now(use_gpu: bool) -> u64 needs { RunGpuSys } {
+    if !use_gpu { return 0u64 }
+    let free_b: u64 = 0u64
+    let total_b: u64 = 0u64
+    if RunGpuSys.gpu_mem_info(mut free_b, mut total_b) == 0i32 && total_b >= free_b {
+        return total_b - free_b
+    }
+    0u64
+}
+
+fn load_sft_batches(
+    data_path: str,
+    tok: marrow_tokenizer.Tokenizer,
+    seq_len: u64,
+    pack: bool,
+    eos_id: i64,
+) -> marrow_data.PackedTokenDataset needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let raw = std.sys.Fs.read(data_path) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed reading training data jsonl" }
+    }
+    let samples = marrow_data.parse_sft_jsonl_samples(raw.view_of(), tok, seq_len, true, eos_id)?
+    if samples.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "no valid SFT samples found in jsonl" }
+    }
+    if pack {
+        return marrow_data.pack_sft_samples(samples.view_of(), seq_len, if eos_id >= 0i64 { eos_id } else { 0i64 }, eos_id)
+    }
+    let chunks_in = Vec.with_capacity<Vec<i64>>(samples.len())
+    let chunks_tgt = Vec.with_capacity<Vec<i64>>(samples.len())
+    let pad_id = if eos_id >= 0i64 { eos_id } else { 0i64 }
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        let ci = Vec.with_capacity<i64>(seq_len)
+        let ct = Vec.with_capacity<i64>(seq_len)
+        let take = if s.input_ids.len() < seq_len { s.input_ids.len() } else { seq_len }
+        for j in 0u64..take { ci.push(s.input_ids[j]); ct.push(s.targets[j]) }
+        for _j in take..seq_len { ci.push(pad_id); ct.push(-100i64) }
+        chunks_in.push(move ci)
+        chunks_tgt.push(move ct)
+    }
+    marrow_data.PackedTokenDataset { seq_len: seq_len, chunks_in: move chunks_in, chunks_tgt: move chunks_tgt }
+}
+
+fn run_finetune_body(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    mut reg: marrow_nn.ModuleRegistry,
+    model_dir: str,
+    data_path: str,
+    out_dir: str,
+    telemetry_path: str,
+    tok: marrow_tokenizer.Tokenizer,
+    lora_cfg: marrow_nn.LoraConfig,
+    amp: marrow_nn.AmpContext,
+    use_gpu: bool,
+    target_dev: marrow_core.Device,
+    dev_name: str,
+    json_mode: bool,
+    use_qlora: bool,
+    lr: f32,
+    min_lr: f32,
+    steps: u64,
+    seq_len: u64,
+    batch: u64,
+    grad_accum: u64,
+    grad_ckpt: bool,
+    chunk_ce: u64,
+    pack: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys, marrow_core.Backend } {
+    let (lm, hcfg) = load_hf_lora_model(mut ctx, mut reg, model_dir.clone(), lora_cfg, target_dev) catch {
+        err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+    }
+    let ds = load_sft_batches(data_path.clone(), tok, seq_len, pack, hcfg.eos_token_id) catch {
+        err => { emit_error(json_mode, 6u8, "failed loading data $data_path: ${std.text.show(err)}"); return 6u8 }
+    }
+    let params = lm.trainable_params(reg)
+    let trainable_elements = 0u64
+    for i in 0u64..params.len() {
+        let n = ctx.sym_numel(params[i]) catch {
+            err => { emit_error(json_mode, 7u8, "counting trainable parameters: ${std.text.show(err)}"); return 7u8 }
+        }
+        trainable_elements += n.to_u64()
+    }
+    let opt = marrow_optim.AdamW.with_lr(ctx, params.view_of(), lr) catch {
+        err => { emit_error(json_mode, 7u8, "optimizer init failed: ${std.text.show(err)}"); return 7u8 }
+    }
+    let tcfg = marrow_nn.TrainConfig {
+        total_steps: steps, warmup_steps: if steps > 4u64 { steps / 5u64 } else { 1u64 },
+        grad_accum_steps: grad_accum, max_grad_norm: 1.0f32,
+        lr: lr, min_lr: min_lr, weight_decay: 0.01f32,
+        grad_checkpoint: grad_ckpt, chunk_ce_size: chunk_ce,
+        eval_every: 0u64, save_every: 0u64,
+    }
+    let sched = marrow_optim.SchedulerKind.WarmupCosine { max_lr: lr, min_lr: min_lr, warmup_steps: tcfg.warmup_steps, total_steps: steps }
+    let trainer = marrow_nn.UnifiedTrainer.new(tcfg, amp, sched)
+
+    let first_loss: f32 = 0.0f32
+    let last_loss: f32 = 0.0f32
+    let peak_vram = if use_gpu { RunGpuSys.training_peak_bytes() } else { 0u64 }
+    let device_max = vram_used_now(use_gpu)
+    let vram_scope = if dev_name == "cuda" { "cuda_training_pool_live_peak" } else if dev_name == "metal" { "metal_process_allocated_sample_max" } else { "cpu" }
+    let total_toks: u64 = 0u64
+    let t_start = std.perf.now_ns()
+    let cur_batch_idx: u64 = 0u64
+
+    while trainer.step < steps {
+        let b_in = Vec.with_capacity<i64>(batch * seq_len)
+        let b_tgt = Vec.with_capacity<i64>(batch * seq_len)
+        for bi in 0u64..batch {
+            let ci = cur_batch_idx % ds.len()
+            cur_batch_idx += 1u64
+            for ti in 0u64..seq_len {
+                b_in.push(ds.chunks_in[ci][ti])
+                b_tgt.push(ds.chunks_tgt[ci][ti])
+            }
+        }
+        let bmark = ctx.begin_scope()
+        let in_cpu = ctx.from_i64_slice(b_in.view_of(), [batch, seq_len], false) catch {
+            err => { emit_error(json_mode, 7u8, "batch input err: ${std.text.show(err)}"); return 7u8 }
+        }
+        let tg_cpu = ctx.from_i64_slice(b_tgt.view_of(), [batch, seq_len], false) catch {
+            err => { emit_error(json_mode, 7u8, "batch target err: ${std.text.show(err)}"); return 7u8 }
+        }
+        let in_t = if use_gpu {
+            ctx.to_device_backend(in_cpu, target_dev) catch { err => { emit_error(json_mode, 7u8, "h2d in: ${std.text.show(err)}"); return 7u8 } }
+        } else { in_cpu }
+        let tg_t = if use_gpu {
+            ctx.to_device_backend(tg_cpu, target_dev) catch { err => { emit_error(json_mode, 7u8, "h2d tgt: ${std.text.show(err)}"); return 7u8 } }
+        } else { tg_cpu }
+        let loss_scale = (if trainer.amp.scaler.enabled { trainer.amp.scaler.scale } else { 1.0f32 }) / grad_accum.to_f32()
+        let lv = lm.forward_backward_step(mut ctx, mut tape, in_t, tg_t, -100i64, 0.0f32, chunk_ce, grad_ckpt, loss_scale) catch {
+            err => { emit_error(json_mode, 7u8, "step failed: ${std.text.show(err)}"); return 7u8 }
+        }
+        total_toks += batch * seq_len
+        let elapsed_s = (std.perf.now_ns() - t_start).to_f64() / 1.0e9f64
+        let tps = if elapsed_s > 0.0f64 { total_toks.to_f64() / elapsed_s } else { 0.0f64 }
+        let observed = vram_used_now(use_gpu)
+        if observed > device_max { device_max = observed }
+        let cur_vram = if use_gpu { RunGpuSys.training_peak_bytes() } else { 0u64 }
+        if cur_vram > peak_vram { peak_vram = cur_vram }
+        let m_opt = trainer.finish_micro_step(mut ctx, mut opt, lv, tps, cur_vram) catch {
+            err => { emit_error(json_mode, 7u8, "optim failed: ${std.text.show(err)}"); return 7u8 }
+        }
+        ctx.end_scope_backend(bmark)
+        if m_opt is .Some(rec) {
+            if rec.step == 0u64 { first_loss = rec.loss }
+            last_loss = rec.loss
+            if !json_mode {
+                let ls = ""; std.text.push_f64(mut ls, rec.loss.to_f64(), 4u8)
+                let ts = ""; std.text.push_f64(mut ts, rec.tokens_per_sec, 1u8)
+                std.sys.Stdio.write_out("step=${rec.step + 1u64}/${steps} loss=${ls} tok_s=${ts} vram_mb=${cur_vram / 1_048_576u64}\n") catch { _ => {} }
+            }
+        }
+    }
+
+    ensure_dir(out_dir.clone())
+    let peft_map = lm.export_peft_tensors(mut ctx) catch {
+        err => { emit_error(json_mode, 8u8, "export peft failed: ${std.text.show(err)}"); return 8u8 }
+    }
+    let peft_bytes = marrow_io.write_safetensors_backend(mut ctx, peft_map) catch {
+        err => { emit_error(json_mode, 8u8, "encode peft failed: ${std.text.show(err)}"); return 8u8 }
+    }
+    std.sys.Fs.write_atomic("${out_dir}/adapter_model.safetensors", peft_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 8u8, "write adapter failed: ${std.text.show(err)}"); return 8u8 }
+    }
+    let cfg_json = lm.encode_peft_config_json(model_dir.clone())
+    std.sys.write_text("${out_dir}/adapter_config.json", cfg_json) catch {
+        err => { emit_error(json_mode, 8u8, "write adapter_config failed: ${std.text.show(err)}"); return 8u8 }
+    }
+    if !telemetry_path.is_empty() {
+        snapshot_write(telemetry_path, std.bytes.of_str(trainer.telemetry_jsonl())) catch {
+            err => { emit_error(json_mode, 8u8, "telemetry: ${std.text.show(err)}"); return 8u8 }
+        }
+    }
+
+    let at_end = if use_gpu { RunGpuSys.training_peak_bytes() } else { 0u64 }
+    if at_end > peak_vram { peak_vram = at_end }
+    let elapsed_s = (std.perf.now_ns() - t_start).to_f64() / 1.0e9f64
+    let avg_tps = if elapsed_s > 0.0f64 { total_toks.to_f64() / elapsed_s } else { 0.0f64 }
+    opt.release_device_state(mut ctx) catch { _ => {} }
+    lm.release_device_tensors(mut ctx) catch { _ => {} }
+
+    let fl_s = ""; std.text.push_f64(mut fl_s, first_loss.to_f64(), 5u8)
+    let ll_s = ""; std.text.push_f64(mut ll_s, last_loss.to_f64(), 5u8)
+    let tp_s = ""; std.text.push_f64(mut tp_s, avg_tps, 2u8)
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"finetune\",\"device\":\"${dev_name}\",\"qlora\":${use_qlora},\"grad_checkpoint\":${grad_ckpt},\"steps\":${steps},\"trainable_params\":$trainable_elements,\"trainable_tensors\":${params.len()},\"first_loss\":${fl_s},\"last_loss\":${ll_s},\"tok_s\":${tp_s},\"peak_vram_bytes\":${peak_vram},\"peak_vram_scope\":\"$vram_scope\",\"device_used_sample_max_bytes\":$device_max,\"adapter_dir\":") catch { _ => {} }
+        let out_b = std.bytes.Bytes.new()
+        json_string(mut out_b, out_dir)
+        out_b.push_str("}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("FINETUNE_OK device=${dev_name} qlora=${use_qlora} loss=${fl_s}->${ll_s} tok_s=${tp_s} peak_vram_mb=${peak_vram / 1_048_576u64} scope=$vram_scope\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+    let model_dir = ""
+    let data_path = ""
+    let out_dir = ""
+    let telemetry_path = ""
+    let device_req = "auto"
+    let json_mode = wants_json_output(args)
+    let use_qlora = false
+    let rank: u64 = 8u64
+    let alpha: f32 = 16.0f32
+    let alpha_set = false
+    let lr: f32 = 2.0e-4f32
+    let min_lr: f32 = 2.0e-5f32
+    let steps: u64 = 20u64
+    let seq_len: u64 = 64u64
+    let batch: u64 = 1u64
+    let grad_accum: u64 = 1u64
+    let grad_ckpt = false
+    let use_bf16 = false
+    let use_fp16 = false
+    let chunk_ce: u64 = 64u64
+    let target_all = true
+    let pack = false
+    let group_size: u64 = 64u64
+
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx].clone()
+        if a == "--json" { idx += 1u64; continue }
+        if a == "--data" && idx + 1u64 < args.len() { data_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--out" && idx + 1u64 < args.len() { out_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
+        if a == "--qlora" { use_qlora = true; idx += 1u64; continue }
+        if a == "--lora" { use_qlora = false; idx += 1u64; continue }
+        if a == "--grad-checkpoint" { grad_ckpt = true; idx += 1u64; continue }
+        if a == "--bf16" { use_bf16 = true; idx += 1u64; continue }
+        if a == "--fp16" { use_fp16 = true; idx += 1u64; continue }
+        if a == "--pack" { pack = true; idx += 1u64; continue }
+        if a == "--rank" && idx + 1u64 < args.len() { rank = parse_u64_strict(args[idx + 1u64].clone()) ?? 8u64; idx += 2u64; continue }
+        if a == "--alpha" && idx + 1u64 < args.len() { alpha = parse_f32_simple(args[idx + 1u64].clone()) ?? 16.0f32; alpha_set = true; idx += 2u64; continue }
+        if a == "--lr" && idx + 1u64 < args.len() { lr = parse_f32_simple(args[idx + 1u64].clone()) ?? 2.0e-4f32; idx += 2u64; continue }
+        if a == "--min-lr" && idx + 1u64 < args.len() { min_lr = parse_f32_simple(args[idx + 1u64].clone()) ?? 2.0e-5f32; idx += 2u64; continue }
+        if a == "--steps" && idx + 1u64 < args.len() { steps = parse_u64_strict(args[idx + 1u64].clone()) ?? 20u64; idx += 2u64; continue }
+        if a == "--seq-len" && idx + 1u64 < args.len() { seq_len = parse_u64_strict(args[idx + 1u64].clone()) ?? 64u64; idx += 2u64; continue }
+        if a == "--batch" && idx + 1u64 < args.len() { batch = parse_u64_strict(args[idx + 1u64].clone()) ?? 1u64; idx += 2u64; continue }
+        if a == "--grad-accum" && idx + 1u64 < args.len() { grad_accum = parse_u64_strict(args[idx + 1u64].clone()) ?? 1u64; idx += 2u64; continue }
+        if a == "--chunk-ce" && idx + 1u64 < args.len() { chunk_ce = parse_u64_strict(args[idx + 1u64].clone()) ?? 64u64; idx += 2u64; continue }
+        if a == "--group-size" && idx + 1u64 < args.len() { group_size = parse_u64_strict(args[idx + 1u64].clone()) ?? 64u64; idx += 2u64; continue }
+        if a == "--target" && idx + 1u64 < args.len() { target_all = args[idx + 1u64] != "qkv"; idx += 2u64; continue }
+        if model_dir.is_empty() { model_dir = a; idx += 1u64; continue }
+        idx += 1u64
+    }
+    if model_dir.is_empty() || data_path.is_empty() || out_dir.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [options]")
+        return 2u8
+    }
+    if !alpha_set { alpha = rank.to_f32() * 2.0f32 }
+    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    if device_req != "auto" && dev_name != device_req {
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        return 4u8
+    }
+    let compute_dt = if use_bf16 { marrow_core.DType.Bf16 } else if use_fp16 { marrow_core.DType.F16 } else { marrow_core.DType.F32 }
+    let lora_cfg = marrow_nn.LoraConfig {
+        rank: rank, alpha: alpha, dropout: 0.0f32,
+        target_qkv: true, target_o: target_all, target_ffn: target_all,
+        use_qlora: use_qlora, qlora_nf4: true, qlora_group_size: group_size,
+        compute_dtype: compute_dt,
+    }
+    let tok_bytes = std.sys.Fs.read("${model_dir}/tokenizer.json") catch {
+        _ => { emit_error(json_mode, 5u8, "failed reading $model_dir/tokenizer.json"); return 5u8 }
+    }
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, "tokenizer parse failed: ${std.text.show(err)}"); return 6u8 }
+    }
+
+    let ctx = marrow_core.Context.default(2026u64)
+    let tape = marrow_autograd.Tape.new()
+    let reg = marrow_nn.ModuleRegistry.new()
+    let amp = if use_bf16 { marrow_nn.AmpContext.bf16() } else if use_fp16 { marrow_nn.AmpContext.fp16() } else { marrow_nn.AmpContext.disabled() }
+
+    if use_gpu {
+        provide { RunGpuBackend } {
+            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, tok, lora_cfg, amp, true, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack)
+        }
+    } else {
+        provide { marrow_core.Backend.CpuSimd } {
+            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack)
+        }
+    }
+}
+
+fn scratch_update(
+    mut m: marrow_nn.ModelCtx, lm: marrow_nn.CausalLM, mut opt: marrow_optim.AdamW,
+    mut trainer: marrow_nn.UnifiedTrainer, stream: TrainingStream, start_step: u64,
+    seq_len: u64, vocab: u64, target_dev: marrow_core.Device, start_ns: u64,
+) -> marrow_nn.TrainStepMetrics needs { marrow_core.Backend, RunGpuSys } fails { marrow_core.MarrowError } {
+    let accum = trainer.cfg.grad_accum_steps
+    let gpu = marrow_core.dev_is_gpu(target_dev)
+    for micro in 0u64..accum {
+        let mark = m.begin_step()
+        defer m.end_step(mark)
+        let index = trainer.step * accum + micro
+        let offset = (index * seq_len) % stream.tokens.len()
+        let (x, y) = train_batch(mut m.ctx, stream, offset, seq_len, vocab, target_dev)?
+        let logits = lm.forward(mut m.ctx, mut m.tape, x)?
+        let loss = marrow_nn.token_cross_entropy(mut m.ctx, mut m.tape, logits, y)?
+        let host = if gpu { m.ctx.to_device_backend(loss, marrow_core.Device.Cpu)? } else { loss }
+        let value = m.ctx.to_f32_vec(host)?[0u64]
+        if !std.f32.is_finite(value) { fail snapshot_error("non-finite train loss") }
+        let mean = if accum == 1u64 { loss } else {
+            marrow_autograd.ag_mul_scalar(mut m.ctx, mut m.tape, loss, 1.0f32 / accum.to_f32())?
+        }
+        let scaled = trainer.amp.scale_loss(mut m.ctx, mut m.tape, mean)?
+        m.tape.backward(mut m.ctx, scaled, .None, false)?
+        let elapsed = (std.perf.now_ns() - start_ns).to_f64() / 1.0e9f64
+        let processed = ((trainer.step - start_step) * accum + micro + 1u64) * seq_len
+        let tps = if elapsed > 0.0f64 { processed.to_f64() / elapsed } else { 0.0f64 }
+        let used = if gpu { RunGpuSys.training_peak_bytes() } else { 0u64 }
+        if trainer.finish_micro_step(mut m.ctx, mut opt, value, tps, used)? is .Some(rec) {
+            if rec.skipped { fail snapshot_error("gradient overflow skipped an update, lower --lr or disable --fp16") }
+            return rec
+        }
+    }
+    fail snapshot_error("incomplete gradient accumulation")
+}
+
+fn run_train_body(
+    arch: str, save_ckpt: str, resume_dir: str, telemetry_path: str, stream: TrainingStream,
+    lcfg: marrow_nn.CausalLMConfig, target_dev: marrow_core.Device, dev_name: str, json_mode: bool,
+    steps: u64, seq_len: u64, requested_lr: f32, grad_accum: u64, use_bf16: bool, use_fp16: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, marrow_core.Backend } {
+    let m = marrow_nn.ModelCtx.new(42u64, "train_lm")
+    let lm = marrow_nn.CausalLM.new(mut m.ctx, mut m.reg, "lm", lcfg) catch {
+        err => { emit_error(json_mode, 6u8, "CausalLM init failed: ${std.text.show(err)}"); return 6u8 }
+    }
+    m.reg.register_child(m.root_id, "lm", lm.mod_id)
+    let precision = if use_fp16 { "fp16" } else if use_bf16 { "bf16" } else { "f32" }
+    let amp = if use_bf16 { marrow_nn.AmpContext.bf16() } else if use_fp16 { marrow_nn.AmpContext.fp16() } else { marrow_nn.AmpContext.disabled() }
+    let names = Vec.new<str>()
+    let named = m.reg.named_parameters(lm.mod_id)
+    for i in 0u64..named.len() { names.push(named[i].name.clone()) }
+    let start = 0u64
+    let lr = if requested_lr > 0.0f32 { requested_lr } else { 0.01f32 }
+    let moments = Map.new<str, marrow_core.Tensor>()
+    if !resume_dir.is_empty() {
+        let saved = snapshot_load(mut m.ctx, resume_dir, arch, stream, seq_len, grad_accum, precision) catch {
+            err => { emit_error(json_mode, 6u8, "cannot resume $resume_dir: ${std.text.show(err)}"); return 6u8 }
+        }
+        validate_moments(m.ctx, m.reg.parameters(lm.mod_id).view_of(), names.view_of(), saved.moments) catch {
+            err => { emit_error(json_mode, 6u8, "invalid AdamW checkpoint: ${std.text.show(err)}"); return 6u8 }
+        }
+        m.reg.load_state_dict(mut m.ctx, lm.mod_id, saved.weights, true) catch {
+            err => { emit_error(json_mode, 6u8, "incompatible weights: ${std.text.show(err)}"); return 6u8 }
+        }
+        if requested_lr > 0.0f32 && requested_lr != saved.meta.lr.to_f32() {
+            emit_error(json_mode, 2u8, "resume requires the original --lr or omit --lr")
+            return 2u8
+        }
+        lr = saved.meta.lr.to_f32()
+        amp.scaler.scale = saved.meta.grad_scaler.to_f32()
+        amp.scaler.growth_tracker = saved.growth_tracker
+        m.ctx.set_rng_state(marrow_core.PhiloxState { seed: saved.meta.philox_seed, offset: saved.meta.philox_offset })
+        start = saved.meta.step
+        moments = move saved.moments
+    }
+    if start > 16_777_216u64 || steps > 16_777_216u64 - start {
+        emit_error(json_mode, 2u8, "step count exceeds exact F32 AdamW checkpoint range")
+        return 2u8
+    }
+    if (start + steps) * grad_accum > std.u64.MAX / seq_len {
+        emit_error(json_mode, 2u8, "training token count exceeds u64")
+        return 2u8
+    }
+    m.to_device(target_dev) catch { err => { emit_error(json_mode, 6u8, "to_device failed: ${std.text.show(err)}"); return 6u8 } }
+    let params = m.reg.parameters(lm.mod_id)
+    let opt = marrow_optim.AdamW.with_lr(m.ctx, params.view_of(), lr) catch {
+        err => { emit_error(json_mode, 7u8, "optim init failed: ${std.text.show(err)}"); return 7u8 }
+    }
+    if start > 0u64 {
+        opt.load_state_dict_backend(mut m.ctx, names.view_of(), moments) catch {
+            err => { emit_error(json_mode, 6u8, "cannot restore AdamW: ${std.text.show(err)}"); return 6u8 }
+        }
+    }
+    let tcfg = marrow_nn.TrainConfig.default(start + steps, lr)
+    tcfg.grad_accum_steps = grad_accum
+    // The schedule depends only on the absolute update, never invocation length.
+    let sched = marrow_optim.SchedulerKind.Constant { base_lr: lr, factor: 0.5f32, total_iters: 1u64 }
+    let trainer = marrow_nn.UnifiedTrainer.new(tcfg, amp, sched)
+    trainer.step = start
+    let t0 = std.perf.now_ns()
+    for _s in 0u64..steps {
+        let _rec = scratch_update(mut m, lm, mut opt, mut trainer, stream, start, seq_len, lcfg.vocab, target_dev, t0) catch {
+            err => { emit_error(json_mode, 7u8, "training failed: ${std.text.show(err)}"); return 7u8 }
+        }
+    }
+    if !telemetry_path.is_empty() {
+        snapshot_write(telemetry_path, std.bytes.of_str(trainer.telemetry_jsonl())) catch {
+            err => { emit_error(json_mode, 8u8, "telemetry: ${std.text.show(err)}"); return 8u8 }
+        }
+    }
+    if !save_ckpt.is_empty() {
+        let o_sd = opt.export_state_dict_backend(mut m.ctx, names.view_of()) catch {
+            err => { emit_error(json_mode, 8u8, "AdamW export: ${std.text.show(err)}"); return 8u8 }
+        }
+        let rng = m.ctx.get_rng_state()
+        let meta = marrow_io.CheckpointMeta {
+            step: trainer.step, epoch: 0u64, lr: lr.to_f64(), grad_scaler: trainer.amp.scaler.scale.to_f64(),
+            philox_seed: rng.seed, philox_offset: rng.offset,
+            scheduler_name: "warmup2_constant", scheduler_last_step: trainer.step,
+        }
+        let bundle = marrow_io.encode_mckpt_v2_backend(mut m.ctx, m.reg.state_dict(lm.mod_id), o_sd, meta, 536_870_912u64) catch {
+            err => { emit_error(json_mode, 8u8, "mckpt v2 encode: ${std.text.show(err)}"); return 8u8 }
+        }
+        snapshot_save(save_ckpt, move bundle, arch, stream, seq_len, grad_accum, precision, trainer.amp.scaler.growth_tracker) catch {
+            err => { emit_error(json_mode, 8u8, "cannot save $save_ckpt: ${std.text.show(err)}"); return 8u8 }
+        }
+    }
+    opt.release_device_state(mut m.ctx) catch { _ => {} }
+    m.reg.to_device_backend(mut m.ctx, lm.mod_id, marrow_core.Device.Cpu) catch { _ => {} }
+    let fl_s = ""
+    let ll_s = ""
+    std.text.push_f64(mut fl_s, trainer.history[0u64].loss.to_f64(), 5u8)
+    std.text.push_f64(mut ll_s, trainer.history[steps - 1u64].loss.to_f64(), 5u8)
+    let data_mode = if stream.demo { "synthetic" } else { "utf8-jsonl" }
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"train\",\"device\":\"$dev_name\",\"arch\":\"$arch\",\"data_mode\":\"$data_mode\",\"step\":${trainer.step},\"updates\":$steps,\"microbatches\":${steps * grad_accum},\"first_loss\":$fl_s,\"last_loss\":$ll_s}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("TRAIN_OK device=$dev_name arch=$arch data=$data_mode step=${trainer.step} loss=$fl_s->$ll_s\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+    let arch = "tiny"
+    let data_path = ""
+    let save_ckpt = ""
+    let resume_dir = ""
+    let telemetry_path = ""
+    let device_req = "auto"
+    let json_mode = wants_json_output(args)
+    let steps: u64 = 12u64
+    let seq_len: u64 = 16u64
+    let lr: f32 = 0.0f32
+    let grad_accum: u64 = 1u64
+    let use_bf16 = false
+    let use_fp16 = false
+
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx].clone()
+        if a == "--json" { idx += 1u64; continue }
+        if a == "--data" && idx + 1u64 < args.len() { data_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--demo" { idx += 1u64; continue }
+        if a == "--arch" && idx + 1u64 < args.len() { arch = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--save-ckpt" && idx + 1u64 < args.len() { save_ckpt = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--resume" && idx + 1u64 < args.len() { resume_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
+        if a == "--steps" && idx + 1u64 < args.len() { steps = parse_u64_strict(args[idx + 1u64].clone()) ?? 12u64; idx += 2u64; continue }
+        if a == "--seq-len" && idx + 1u64 < args.len() { seq_len = parse_u64_strict(args[idx + 1u64].clone()) ?? 16u64; idx += 2u64; continue }
+        if a == "--lr" && idx + 1u64 < args.len() { lr = parse_f32_simple(args[idx + 1u64].clone()) ?? 1.0e-2f32; idx += 2u64; continue }
+        if a == "--grad-accum" && idx + 1u64 < args.len() { grad_accum = parse_u64_strict(args[idx + 1u64].clone()) ?? 1u64; idx += 2u64; continue }
+        if a == "--bf16" { use_bf16 = true; idx += 1u64; continue }
+        if a == "--fp16" { use_fp16 = true; idx += 1u64; continue }
+        idx += 1u64
+    }
+    let stream = training_stream(data_path, seq_len, if arch == "small" { 128u64 } else { 64u64 }) catch {
+        err => { emit_error(json_mode, 5u8, "training data $data_path: ${std.text.show(err)}"); return 5u8 }
+    }
+    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    if device_req != "auto" && dev_name != device_req {
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        return 4u8
+    }
+    let lcfg = if arch == "small" {
+        marrow_nn.CausalLMConfig.llama(128u64, 64u64, 128u64, 2u64, 4u64, 2u64)
+    } else {
+        marrow_nn.CausalLMConfig.qwen3(64u64, 32u64, 64u64, 2u64, 4u64, 2u64, 8u64)
+    }
+    if !stream.demo { lcfg.vocab = 261u64 }
+    if use_gpu {
+        provide { RunGpuBackend } {
+            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16)
+        }
+    } else {
+        provide { marrow_core.Backend.CpuSimd } {
+            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16)
+        }
+    }
+}
+
+fn run_merge_lora_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
+    let base_dir = ""
+    let adapter_dir = ""
+    let out_dir = ""
+    let out_dtype_s = "bf16"
+    let json_mode = wants_json_output(args)
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx].clone()
+        if a == "--json" { idx += 1u64; continue }
+        if a == "--adapter" && idx + 1u64 < args.len() { adapter_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--out" && idx + 1u64 < args.len() { out_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--dtype" && idx + 1u64 < args.len() { out_dtype_s = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
+        if base_dir.is_empty() { base_dir = a; idx += 1u64; continue }
+        idx += 1u64
+    }
+    if base_dir.is_empty() || adapter_dir.is_empty() || out_dir.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run merge-lora <base_hf_dir> --adapter <adapter_dir> --out <merged_dir>")
+        return 2u8
+    }
+    let acfg_bytes = std.sys.Fs.read("${adapter_dir}/adapter_config.json") catch {
+        err => { emit_error(json_mode, 5u8, "missing adapter_config.json: ${std.text.show(err)}"); return 5u8 }
+    }
+    let acfg_doc = std.json.Doc.parse_bytes(acfg_bytes.view_of()) catch {
+        _ => { emit_error(json_mode, 6u8, "invalid adapter_config.json"); return 6u8 }
+    }
+    let rank = match acfg_doc.root().get("r") { .Some(n) => n.as_u64() ?? 8u64, .None => 8u64 }
+    let alpha = match acfg_doc.root().get("lora_alpha") { .Some(n) => (n.as_f64() ?? 16.0f64).to_f32(), .None => 16.0f32 }
+    let scale = if rank > 0u64 { alpha / rank.to_f32() } else { 0.0f32 }
+    let adapt_bytes = std.sys.Fs.read("${adapter_dir}/adapter_model.safetensors") catch {
+        err => { emit_error(json_mode, 5u8, "missing adapter_model.safetensors: ${std.text.show(err)}"); return 5u8 }
+    }
+    let ctx = marrow_core.Context.default(99u64)
+    let adapt_map = marrow_io.read_safetensors(mut ctx, adapt_bytes.view_of(), false) catch {
+        err => { emit_error(json_mode, 6u8, "bad adapter safetensors: ${std.text.show(err)}"); return 6u8 }
+    }
+    let store = open_hf_store(base_dir.clone()) catch {
+        err => { emit_error(json_mode, 6u8, "open base HF store failed: ${std.text.show(err)}"); return 6u8 }
+    }
+    let out_tensors = Map.new<str, marrow_core.Tensor>()
+    let out_dt = if out_dtype_s == "f32" { marrow_core.DType.F32 } else { marrow_core.DType.Bf16 }
+    let keys = store.entries.keys_view()
+    let merged_count: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let name = keys[i].clone()
+        let w_f32 = store_load_f32(store, name.clone()) catch {
+            err => { emit_error(json_mode, 6u8, "load weight ${name}: ${std.text.show(err)}"); return 6u8 }
+        }
+        let .Some(se) = store.entries.lookup(name.clone()) else { continue }
+        // Strip `.weight` suffix if present to match PEFT key `base_model.model.<name_no_weight>.lora_{A,B}.weight`
+        let nb = std.bytes.of_str(name)
+        if nb.len() > 7u64 && se.entry.rank == 2u8 {
+            let prefix_b = std.bytes.Bytes.new()
+            for j in 0u64..(nb.len() - 7u64) { prefix_b.push_byte(nb[j]) }
+            let stem = std.bytes.Bytes.into_str_lossy(move prefix_b)
+            let a_key = "base_model.model.${stem}.lora_A.weight"
+            let b_key = "base_model.model.${stem}.lora_B.weight"
+            if adapt_map.lookup(a_key) is .Some(at) {
+                if adapt_map.lookup(b_key) is .Some(bt) {
+                    let av = ctx.to_f32_vec(at) catch {
+                        err => {
+                            emit_error(json_mode, 6u8, "read LoRA A: ${std.text.show(err)}")
+                            return 6u8
+                        }
+                    }
+                    let bv = ctx.to_f32_vec(bt) catch {
+                        err => {
+                            emit_error(json_mode, 6u8, "read LoRA B: ${std.text.show(err)}")
+                            return 6u8
+                        }
+                    }
+                    let rows = se.entry.shape[0u64]
+                    let cols = se.entry.shape[1u64]
+                    let r = av.len() / cols
+                    for row in 0u64..rows {
+                        for col in 0u64..cols {
+                            let s: f32 = 0.0f32
+                            for ri in 0u64..r { s += bv[row * r + ri] * av[ri * cols + col] }
+                            w_f32[row * cols + col] = w_f32[row * cols + col] + scale * s
+                        }
+                    }
+                    merged_count += 1u64
+                }
+            }
+        }
+        let dims = se.entry.shape[0u64..se.entry.rank.to_u64()]
+        let wt = if out_dt == marrow_core.DType.Bf16 {
+            let bv = Vec.with_capacity<marrow_core.Bf16>(w_f32.len())
+            for wi in 0u64..w_f32.len() { bv.push(marrow_core.Bf16.from_f32_rne(w_f32[wi])) }
+            ctx.from_bf16_slice(bv.view_of(), dims, false) catch {
+                err => {
+                    emit_error(json_mode, 7u8, "build BF16 weights: ${std.text.show(err)}")
+                    return 7u8
+                }
+            }
+        } else {
+            ctx.from_f32_slice(w_f32.view_of(), dims, false) catch {
+                err => {
+                    emit_error(json_mode, 7u8, "build F32 weights: ${std.text.show(err)}")
+                    return 7u8
+                }
+            }
+        }
+        out_tensors.insert(name, wt)
+    }
+    ensure_dir(out_dir.clone())
+    let st_bytes = marrow_io.write_safetensors(ctx, out_tensors) catch {
+        err => { emit_error(json_mode, 8u8, "write merged safetensors failed: ${std.text.show(err)}"); return 8u8 }
+    }
+    std.sys.Fs.write_atomic("${out_dir}/model.safetensors", st_bytes.view_of()) catch {
+        err => {
+            emit_error(json_mode, 8u8, "write $out_dir/model.safetensors: ${std.text.show(err)}")
+            return 8u8
+        }
+    }
+    for file in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+        let src = "$base_dir/$file"
+        let found = snapshot_exists(src) catch {
+            err => { emit_error(json_mode, 5u8, std.text.show(err)); return 5u8 }
+        }
+        if !found && file != "config.json" && file != "tokenizer.json" { continue }
+        let raw = snapshot_read(src) catch {
+            err => { emit_error(json_mode, 5u8, std.text.show(err)); return 5u8 }
+        }
+        snapshot_write("$out_dir/$file", raw.view_of()) catch {
+            err => { emit_error(json_mode, 8u8, std.text.show(err)); return 8u8 }
+        }
+    }
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"merge-lora\",\"merged_layers\":${merged_count},\"out_dir\":") catch { _ => {} }
+        let out_b = std.bytes.Bytes.new()
+        json_string(mut out_b, out_dir)
+        out_b.push_str("}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("MERGE_OK merged_layers=${merged_count} out_dir=${out_dir}\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_eval_body(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    mut reg: marrow_nn.ModuleRegistry,
+    model_dir: str,
+    data_path: str,
+    adapter_dir: str,
+    has_adapter: bool,
+    tok: marrow_tokenizer.Tokenizer,
+    lora_cfg: marrow_nn.LoraConfig,
+    use_gpu: bool,
+    target_dev: marrow_core.Device,
+    dev_name: str,
+    json_mode: bool,
+    seq_len: u64,
+    chunk_ce: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys, marrow_core.Backend } {
+    let (lm, hcfg) = load_hf_lora_model(mut ctx, mut reg, model_dir.clone(), lora_cfg, target_dev) catch {
+        err => {
+            emit_error_with_fix(json_mode, 6u8, "eval load failed for $model_dir: ${std.text.show(err)}", "Check config.json and all required safetensors shards in the local model directory.")
+            return 6u8
+        }
+    }
+    if has_adapter {
+        let raw = std.sys.Fs.read("${adapter_dir}/adapter_model.safetensors") catch {
+            err => {
+                emit_error_with_fix(json_mode, 5u8, "read $adapter_dir/adapter_model.safetensors: ${std.text.show(err)}", "Pass --adapter with the matching adapter_config.json and adapter_model.safetensors, or omit it to evaluate the base model.")
+                return 5u8
+            }
+        }
+        let am = marrow_io.read_safetensors(mut ctx, raw.view_of(), false) catch {
+            err => {
+                emit_error_with_fix(json_mode, 6u8, "parse $adapter_dir/adapter_model.safetensors: ${std.text.show(err)}", "Pass --adapter with the matching adapter_config.json and adapter_model.safetensors, or omit it to evaluate the base model.")
+                return 6u8
+            }
+        }
+        lm.load_peft_tensors(mut ctx, am) catch {
+            err => {
+                emit_error_with_fix(json_mode, 6u8, "load adapter $adapter_dir: ${std.text.show(err)}", "Pass --adapter with the matching adapter_config.json and adapter_model.safetensors, or omit it to evaluate the base model.")
+                return 6u8
+            }
+        }
+    }
+    let ds = load_sft_batches(data_path.clone(), tok, seq_len, false, hcfg.eos_token_id) catch {
+        err => {
+            emit_error_with_fix(json_mode, 6u8, "load eval data $data_path: ${std.text.show(err)}", "Pass --data with a readable JSONL file containing text, prompt/completion pairs or messages.")
+            return 6u8
+        }
+    }
+    let sum_loss: f64 = 0.0f64
+    for i in 0u64..ds.len() {
+        let bmark = ctx.begin_scope()
+        let ic = ctx.from_i64_slice(ds.chunks_in[i].view_of(), [1u64, seq_len], false) catch {
+            err => { emit_error(json_mode, 7u8, "create eval input: ${std.text.show(err)}"); return 7u8 }
+        }
+        let tc = ctx.from_i64_slice(ds.chunks_tgt[i].view_of(), [1u64, seq_len], false) catch {
+            err => { emit_error(json_mode, 7u8, "create eval targets: ${std.text.show(err)}"); return 7u8 }
+        }
+        let it = if use_gpu { ctx.to_device_backend(ic, target_dev) catch {
+            err => { emit_error(json_mode, 7u8, "transfer eval input: ${std.text.show(err)}"); return 7u8 }
+        } } else { ic }
+        let tt = if use_gpu { ctx.to_device_backend(tc, target_dev) catch {
+            err => { emit_error(json_mode, 7u8, "transfer eval targets: ${std.text.show(err)}"); return 7u8 }
+        } } else { tc }
+        let lv = lm.eval_loss(mut ctx, mut tape, it, tt, -100i64, chunk_ce) catch {
+            err => { emit_error(json_mode, 7u8, "evaluate loss: ${std.text.show(err)}"); return 7u8 }
+        }
+        ctx.end_scope_backend(bmark)
+        sum_loss += lv.to_f64()
+    }
+    lm.release_device_tensors(mut ctx) catch { _ => {} }
+    let mean_l = sum_loss / ds.len().to_f64()
+    let ppl = std.f64.exp(mean_l)
+    if !std.f64.is_finite(mean_l) || !std.f64.is_finite(ppl) {
+        emit_error_with_fix(json_mode, 7u8, "non-finite evaluation loss or perplexity", "Check the input labels, adapter and model precision.")
+        return 7u8
+    }
+    let ls = ""; std.text.push_f64(mut ls, mean_l, 5u8)
+    let ps = ""; std.text.push_f64(mut ps, ppl, 3u8)
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"eval\",\"device\":\"${dev_name}\",\"samples\":${ds.len()},\"loss\":${ls},\"perplexity\":${ps}}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("EVAL_OK device=${dev_name} samples=${ds.len()} loss=${ls} ppl=${ps}\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_eval_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+    let model_dir = ""
+    let data_path = ""
+    let adapter_dir = ""
+    let device_req = "auto"
+    let json_mode = wants_json_output(args)
+    let seq_len: u64 = 64u64
+    let chunk_ce: u64 = 64u64
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx].clone()
+        if a == "--json" { idx += 1u64; continue }
+        if a == "--data" && idx + 1u64 < args.len() { data_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--adapter" && idx + 1u64 < args.len() { adapter_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
+        if a == "--seq-len" && idx + 1u64 < args.len() { seq_len = parse_u64_strict(args[idx + 1u64].clone()) ?? 64u64; idx += 2u64; continue }
+        if a == "--chunk-ce" && idx + 1u64 < args.len() { chunk_ce = parse_u64_strict(args[idx + 1u64].clone()) ?? 64u64; idx += 2u64; continue }
+        if model_dir.is_empty() { model_dir = a; idx += 1u64; continue }
+        idx += 1u64
+    }
+    if model_dir.is_empty() || data_path.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run eval <hf_dir> --data <file.jsonl> [--adapter <adapter_dir>]")
+        return 2u8
+    }
+    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    if device_req != "auto" && dev_name != device_req {
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        return 4u8
+    }
+    let tok_bytes = std.sys.Fs.read("${model_dir}/tokenizer.json") catch {
+        err => {
+            emit_error_with_fix(json_mode, 5u8, "read $model_dir/tokenizer.json: ${std.text.show(err)}", "Choose a local Hugging Face model directory containing tokenizer.json.")
+            return 5u8
+        }
+    }
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+        err => {
+            emit_error_with_fix(json_mode, 6u8, "parse $model_dir/tokenizer.json: ${std.text.show(err)}", "Check the JSON and tokenizer type in tokenizer.json.")
+            return 6u8
+        }
+    }
+    let has_adapter = !adapter_dir.is_empty()
+    let lora_cfg = marrow_nn.LoraConfig {
+        rank: 8u64, alpha: 16.0f32, dropout: 0.0f32,
+        target_qkv: has_adapter, target_o: has_adapter, target_ffn: has_adapter,
+        use_qlora: false, qlora_nf4: true, qlora_group_size: 64u64,
+        compute_dtype: if use_gpu { marrow_core.DType.Bf16 } else { marrow_core.DType.F32 },
+    }
+    if has_adapter {
+        let ab = std.sys.Fs.read("${adapter_dir}/adapter_config.json") catch {
+            err => {
+                emit_error_with_fix(json_mode, 5u8, "read $adapter_dir/adapter_config.json: ${std.text.show(err)}", "Pass --adapter with the matching adapter_config.json and adapter_model.safetensors, or omit it to evaluate the base model.")
+                return 5u8
+            }
+        }
+        let doc = std.json.Doc.parse_bytes(ab.view_of()) catch {
+            err => {
+                emit_error_with_fix(json_mode, 6u8, "parse $adapter_dir/adapter_config.json: ${std.text.show(err)}", "Pass --adapter with the matching adapter_config.json and adapter_model.safetensors, or omit it to evaluate the base model.")
+                return 6u8
+            }
+        }
+        lora_cfg.rank = match doc.root().get("r") { .Some(n) => n.as_u64() ?? 8u64, .None => 8u64 }
+        lora_cfg.alpha = match doc.root().get("lora_alpha") { .Some(n) => (n.as_f64() ?? 16.0f64).to_f32(), .None => 16.0f32 }
+    }
+    let ctx = marrow_core.Context.default(77u64)
+    let tape = marrow_autograd.Tape.new()
+    let reg = marrow_nn.ModuleRegistry.new()
+    if use_gpu {
+        provide { RunGpuBackend } {
+            run_eval_body(mut ctx, mut tape, mut reg, model_dir, data_path, adapter_dir, has_adapter, tok, lora_cfg, true, target_dev, dev_name, json_mode, seq_len, chunk_ce)
+        }
+    } else {
+        provide { marrow_core.Backend.CpuSimd } {
+            run_eval_body(mut ctx, mut tape, mut reg, model_dir, data_path, adapter_dir, has_adapter, tok, lora_cfg, false, target_dev, dev_name, json_mode, seq_len, chunk_ce)
+        }
+    }
+}
+
+pub fn run_train_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+    let problem = train_args_error(subcmd, args)
+    if !problem.is_empty() {
+        emit_error_with_fix(wants_json_output(args), 2u8, problem, "Run marrow_run $subcmd --help for accepted options.")
+        return 2u8
+    }
+    if subcmd == "finetune" { return run_finetune_cli(args) }
+    if subcmd == "train" { return run_train_cli(args) }
+    if subcmd == "merge-lora" { return run_merge_lora_cli(args) }
+    if subcmd == "eval" { return run_eval_cli(args) }
+    2u8
+}

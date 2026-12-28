@@ -111,6 +111,7 @@ pub enum Pt2Arg {
     OptTensorList { names: Vec<Option<str>> }
     IntVal { value: i64 }
     IntList { values: Vec<i64> }
+    SymIntList { values: Vec<i64>, names: Vec<str> }
     FloatVal { value: f64 }
     FloatList { values: Vec<f64> }
     BoolVal { value: bool }
@@ -142,6 +143,245 @@ pub struct Pt2InputExpect {
     pub has_shape: bool
 }
 
+pub service ByteSource {
+    fn file_size(path: str) -> u64;
+    fn pread_bytes(path: str, off: u64, mut dst: [u8]) -> bool;
+    fn pread_f32(path: str, off: u64, mut dst: [f32]) -> bool;
+}
+
+fn stream_read_entry_bytes(file_path: str, index: view ZipSpanIndex, target: str) -> Vec<u8> needs { ByteSource } fails { marrow_core.MarrowError } {
+    let .Some(eid) = zip_span_find(index, target.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing zip entry: ${target}" }
+    }
+    let entry = index.entries[eid]
+    if entry.method != 0u16 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "compressed entry unsupported in stream load: ${target}" }
+    }
+    let out = Vec.with_capacity<u8>(entry.comp_size)
+    for _i in 0u64..entry.comp_size { out.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, entry.data_off, mut out.view_of_mut()) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "stream pread failed: ${target}" }
+    }
+    out
+}
+
+fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIndex needs { ByteSource } fails { marrow_core.MarrowError } {
+    let fsize = ByteSource.file_size(file_path)
+    if fsize < 22u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 file too small" }
+    }
+    let tail_len = if fsize > 262_144u64 { 262_144u64 } else { fsize }
+    let tail_off = fsize - tail_len
+    let tail = Vec.with_capacity<u8>(tail_len)
+    for _i in 0u64..tail_len { tail.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, tail_off, mut tail.view_of_mut()) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pread tail failed" }
+    }
+    let .Some(eocd_rel) = find_zip_eocd(tail.view_of()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing zip eocd" }
+    }
+    let cd_entries = std.bytes.load_u16_le(tail.view_of(), eocd_rel + 10u64).to_u64()
+    let cd_size = std.bytes.load_u32_le(tail.view_of(), eocd_rel + 12u64).to_u64()
+    let cd_off = std.bytes.load_u32_le(tail.view_of(), eocd_rel + 16u64).to_u64()
+    if cd_entries > max_entries || cd_off + cd_size > fsize {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "cd out of bounds" }
+    }
+    let cd_buf = Vec.with_capacity<u8>(cd_size)
+    for _i in 0u64..cd_size { cd_buf.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, cd_off, mut cd_buf.view_of_mut()) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pread cd failed" }
+    }
+    let entries = Vec.with_capacity<ZipSpanEntry>(cd_entries)
+    let has_compressed = false
+    let pos: u64 = 0u64
+    let lh_buf = [0u8; 30]
+    for _idx in 0u64..cd_entries {
+        if pos + 46u64 > cd_size {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "truncated zip cd entry" }
+        }
+        let method = std.bytes.load_u16_le(cd_buf.view_of(), pos + 10u64)
+        let crc32 = std.bytes.load_u32_le(cd_buf.view_of(), pos + 16u64)
+        let comp_size = std.bytes.load_u32_le(cd_buf.view_of(), pos + 20u64).to_u64()
+        let uncomp_size = std.bytes.load_u32_le(cd_buf.view_of(), pos + 24u64).to_u64()
+        let name_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 28u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 30u64).to_u64()
+        let comment_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 32u64).to_u64()
+        let local_off = std.bytes.load_u32_le(cd_buf.view_of(), pos + 42u64).to_u64()
+        if method != 0u16 { has_compressed = true }
+        let name_slice = cd_buf.view_of()[(pos + 46u64)..(pos + 46u64 + name_len)]
+        let entry_path = std.text.from_utf8_slice(name_slice) catch {
+            std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad utf8 path" }
+        }
+        if !ByteSource.pread_bytes(file_path, local_off, mut lh_buf) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "pread local header failed" }
+        }
+        let lh_name_len = std.bytes.load_u16_le(lh_buf, 26u64).to_u64()
+        let lh_extra_len = std.bytes.load_u16_le(lh_buf, 28u64).to_u64()
+        let data_off = local_off + 30u64 + lh_name_len + lh_extra_len
+        entries.push(ZipSpanEntry {
+            path: entry_path,
+            method: method,
+            crc32: crc32,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            data_off: data_off,
+        })
+        pos = pos + 46u64 + name_len + extra_len + comment_len
+    }
+    ZipSpanIndex { entries: entries, has_compressed: has_compressed }
+}
+
+fn load_weights_streaming_direct(
+    mut ctx: marrow_core.Context,
+    file_path: str,
+    index: view ZipSpanIndex,
+    config_path: str,
+    blob_dir: str,
+    pinned: bool,
+    mut out_map: Map<str, marrow_core.Tensor>,
+) needs { ByteSource } fails { marrow_core.MarrowError } {
+    let raw_cfg = stream_read_entry_bytes(file_path, index, config_path)?
+    let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
+    }
+    let .Some(cfg_obj) = doc.root().get("config") else { return () }
+    let fields_it = cfg_obj.fields()
+    while fields_it.next(cfg_obj) is .Some(field) {
+        let val = field.value
+        let .Some(pn_node) = val.get("path_name") else { continue }
+        let .Some(path_name) = pn_node.as_str() else { continue }
+        let .Some(tm) = val.get("tensor_meta") else { continue }
+        let .Some(dt_node) = tm.get("dtype") else { continue }
+        let .Some(dt_code) = dt_node.as_u64() else { continue }
+        let .Some(dtype) = marrow_core.DType.from_pt2_enum(dt_code) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported dtype" }
+        }
+        let dims = Vec.new<u64>()
+        if tm.get("sizes") is .Some(sz_arr) {
+            let sit = sz_arr.elems()
+            while sit.next(sz_arr) is .Some(dim_node) {
+                if dim_node.get("as_int") is .Some(ai) {
+                    if ai.as_u64() is .Some(dv) { dims.push(dv) }
+                } else if dim_node.as_u64() is .Some(dv) {
+                    dims.push(dv)
+                }
+            }
+        }
+        let full_entry = "${blob_dir}/${path_name}"
+        let .Some(eid) = zip_span_find(index, full_entry.clone()) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing weight ${path_name}" }
+        }
+        let entry = index.entries[eid]
+        let tensor = if dtype == marrow_core.DType.F32 {
+            let t_f32 = ctx.alloc_pinned_f32_uninit(dims.view_of())?
+            if !pinned { ctx.unpin(t_f32)? }
+            let vec_f32 = ctx.take_f32_vec_for_fill(t_f32)?
+            let numel = vec_f32.len()
+            if numel * 4u64 != entry.comp_size {
+                ctx.put_back_f32_vec(t_f32, move vec_f32)?
+                fail marrow_core.MarrowError.InvalidArchive { detail: "f32 byte size mismatch" }
+            }
+            if !ByteSource.pread_f32(file_path, entry.data_off, mut vec_f32.view_of_mut()) {
+                ctx.put_back_f32_vec(t_f32, move vec_f32)?
+                fail marrow_core.MarrowError.InvalidArchive { detail: "pread_f32 failed" }
+            }
+            ctx.put_back_f32_vec(t_f32, move vec_f32)?
+            t_f32
+        } else {
+            let raw = stream_read_entry_bytes(file_path, index, full_entry)?
+            ctx.from_raw_bytes(raw.view_of(), dims.view_of(), dtype, pinned)?
+        }
+        out_map.insert(field.key_str(), tensor)
+    }
+}
+
+fn compute_slot_liveness(
+    slot_count: u64,
+    weight_slots: [(u64, marrow_core.Tensor)],
+    user_input_slots: [u64],
+    output_slots: [u64],
+    compiled_nodes: view Vec<CompiledPt2Node>,
+) -> (Vec<u64>, Vec<bool>) {
+    let last_use = Vec.with_capacity<u64>(slot_count)
+    let is_keep = Vec.with_capacity<bool>(slot_count)
+    for _s in 0u64..slot_count {
+        last_use.push(PT2_NO_SLOT)
+        is_keep.push(false)
+    }
+    for i in 0u64..weight_slots.len() {
+        let (ws, _wt) = weight_slots[i]
+        if ws < slot_count { is_keep[ws] = true }
+    }
+    for i in 0u64..user_input_slots.len() {
+        let ui = user_input_slots[i]
+        if ui < slot_count { is_keep[ui] = true }
+    }
+    for i in 0u64..output_slots.len() {
+        let os = output_slots[i]
+        if os < slot_count { is_keep[os] = true }
+    }
+    for step in 0u64..compiled_nodes.len() {
+        if compiled_nodes.get_view(step) is .Some(nd) {
+            mark_slot_use(mut last_use, nd.in_slot0, step)
+            mark_slot_use(mut last_use, nd.in_slot1, step)
+            mark_slot_use(mut last_use, nd.in_slot2, step)
+            mark_slot_use(mut last_use, nd.in_slot3, step)
+            mark_slot_use(mut last_use, nd.in_slot4, step)
+            for k in 0u64..nd.extra_slots.len() {
+                mark_slot_use(mut last_use, nd.extra_slots[k], step)
+            }
+            if nd.out_slot0 < slot_count && last_use[nd.out_slot0] == PT2_NO_SLOT { last_use[nd.out_slot0] = step }
+            if nd.out_slot1 < slot_count && last_use[nd.out_slot1] == PT2_NO_SLOT { last_use[nd.out_slot1] = step }
+            if nd.out_slot2 < slot_count && last_use[nd.out_slot2] == PT2_NO_SLOT { last_use[nd.out_slot2] = step }
+        }
+    }
+    (last_use, is_keep)
+}
+
+/// Streams a `.pt2` archive directly from a `ByteSource` without buffering the whole archive in RAM.
+/// Falls back to full-archive `Pt2Program.load` when any ZIP entry is compressed.
+pub fn Pt2Program.load_streaming(mut ctx: marrow_core.Context, file_path: str, pinned: bool) -> Pt2Program needs { ByteSource } fails { marrow_core.MarrowError } {
+    let opts = pt2_zip_options()
+    let index = parse_zip_span_index_streaming(file_path.clone(), opts.max_entries)?
+    if index.has_compressed {
+        let fsize = ByteSource.file_size(file_path.clone())
+        let whole = Vec.with_capacity<u8>(fsize)
+        for _i in 0u64..fsize { whole.push(0u8) }
+        if !ByteSource.pread_bytes(file_path, 0u64, mut whole.view_of_mut()) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "failed to read compressed pt2 archive" }
+        }
+        return Pt2Program.load(mut ctx, whole.view_of(), pinned)?
+    }
+    let model_json_path = ""
+    let weights_cfg_path = ""
+    let constants_cfg_path = ""
+    let prefix = ""
+    for i in 0u64..index.entries.len() {
+        let ep = index.entries[i].path
+        if std.text.contains(ep, "/models/") && std.text.ends_with(ep, ".json") {
+            model_json_path = ep.clone()
+            let parts = std.text.split(ep, "/")
+            if !parts.is_empty() {
+                if parts.get_view(0u64) is .Some(first) { prefix = first.to_owned() }
+            }
+        }
+        if std.text.ends_with(ep, "_weights_config.json") { weights_cfg_path = ep.clone() }
+        if std.text.ends_with(ep, "_constants_config.json") { constants_cfg_path = ep.clone() }
+    }
+    if model_json_path.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing model json in pt2 archive" }
+    }
+    let weights = Map.new<str, marrow_core.Tensor>()
+    if !weights_cfg_path.is_empty() {
+        load_weights_streaming_direct(mut ctx, file_path.clone(), index, weights_cfg_path, "${prefix}/data/weights", pinned, mut weights)?
+    }
+    if !constants_cfg_path.is_empty() {
+        load_weights_streaming_direct(mut ctx, file_path.clone(), index, constants_cfg_path, "${prefix}/data/constants", pinned, mut weights)?
+    }
+    let model_bytes = stream_read_entry_bytes(file_path, index, model_json_path)?
+    build_pt2_from_model_bytes(move prefix, model_bytes.view_of(), move weights)?
+}
+
 pub struct Pt2Program {
     pub archive_prefix: str
     pub input_specs: Vec<Pt2InputSpecKind>
@@ -156,6 +396,8 @@ pub struct Pt2Program {
     pub user_input_expects: Vec<Pt2InputExpect>
     pub output_slots: Vec<u64>
     pub compiled_nodes: Vec<CompiledPt2Node>
+    pub slot_last_use: Vec<u64>
+    pub slot_is_keep: Vec<bool>
 }
 
 pub const PT2_NO_SLOT: u64 = 18_446_744_073_709_551_615u64
@@ -249,14 +491,27 @@ fn decode_pt2_arg(arg_node: std.json.DocNode) -> Pt2Arg {
     }
     if arg_node.get("as_sym_ints") is .Some(arr) {
         let vals = Vec.new<i64>()
+        let names = Vec.new<str>()
+        let dynamic = false
         let it = arr.elems()
         while it.next(arr) is .Some(item) {
-            if item.get("as_int") is .Some(iv) {
-                if iv.as_i64() is .Some(v) { vals.push(v) }
+            if item.get("as_name") is .Some(nm) {
+                let .Some(name) = nm.as_str() else { return Pt2Arg.Other }
+                names.push(name)
+                vals.push(0i64)
+                dynamic = true
+            } else if item.get("as_int") is .Some(iv) {
+                let .Some(v) = iv.as_i64() else { return Pt2Arg.Other }
+                vals.push(v)
+                names.push("")
             } else if item.as_i64() is .Some(v) {
                 vals.push(v)
+                names.push("")
+            } else {
+                return Pt2Arg.Other
             }
         }
+        if dynamic { return Pt2Arg.SymIntList { values: vals, names: names } }
         return Pt2Arg.IntList { values: vals }
     }
     if arg_node.get("as_float") is .Some(fv) {
@@ -337,32 +592,326 @@ fn load_weights_config_into(
                 }
             }
         }
-        let blob = archive.bytes("${blob_dir}/${path_name}", options) catch {
-            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing pt2 weight blob: ${path_name}" }
+        let path = "${blob_dir}/${path_name}"
+        let .Some(entry_id) = archive.find(path) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing pt2 weight blob: ${path_name}" }
         }
-        let tensor = ctx.from_raw_bytes(blob.view_of(), dims.view_of(), dtype, pinned)?
+        let entries = archive.entries()
+        let tensor = if entries[entry_id].method == zip.Method.Stored {
+            // Borrow only while decoding. Apply the same guards as zip.Archive.bytes_at.
+            let raw = entries[entry_id].raw_compressed.view_of()
+            if raw.len() != entries[entry_id].uncompressed_size ||
+               raw.len() > options.max_entry_bytes || raw.len() > options.max_inflate_bytes ||
+               std.hash.crc32(raw) != entries[entry_id].crc32 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt or oversized pt2 weight: ${path_name}" }
+            }
+            ctx.from_raw_bytes(raw, dims.view_of(), dtype, pinned)?
+        } else {
+            let blob = archive.bytes_at(entry_id, options) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid compressed pt2 weight: ${path_name}" }
+            }
+            ctx.from_raw_bytes(blob.view_of(), dims.view_of(), dtype, pinned)?
+        }
         out_map.insert(field.key_str(), tensor)
     }
 }
 
-pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned: bool) -> Pt2Program fails { marrow_core.MarrowError } {
-    let opts = zip.Options {
+pub struct Pt2Summary {
+    pub archive_prefix: str
+    pub user_input_expects: Vec<Pt2InputExpect>
+    pub output_names: Vec<str>
+    pub weight_count: u64
+    pub node_count: u64
+}
+
+struct ZipSpanEntry {
+    path: str
+    method: u16
+    crc32: u32
+    comp_size: u64
+    uncomp_size: u64
+    data_off: u64
+}
+
+struct ZipSpanIndex {
+    entries: Vec<ZipSpanEntry>
+    has_compressed: bool
+}
+
+fn find_zip_eocd(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 22u64 { return .None }
+    let min_pos = if bytes.len() > 65_557u64 { bytes.len() - 65_557u64 } else { 0u64 }
+    let pos = bytes.len() - 22u64
+    while true {
+        if std.bytes.load_u32_le(bytes, pos) == 0x06054b50u32 {
+            let comment_len = std.bytes.load_u16_le(bytes, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == bytes.len() {
+                return .Some(pos)
+            }
+        }
+        if pos == min_pos { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+fn parse_zip_span_index(bytes: [u8], max_entries: u64) -> ZipSpanIndex fails { marrow_core.MarrowError } {
+    let .Some(eocd) = find_zip_eocd(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing zip end-of-central-directory" }
+    }
+    let cd_entries = std.bytes.load_u16_le(bytes, eocd + 10u64).to_u64()
+    let cd_size = std.bytes.load_u32_le(bytes, eocd + 12u64).to_u64()
+    let cd_off = std.bytes.load_u32_le(bytes, eocd + 16u64).to_u64()
+    if (cd_entries == 0xFFFFu64 || cd_size == 0xFFFFFFFFu64 || cd_off == 0xFFFFFFFFu64) && eocd >= 20u64 {
+        let loc = eocd - 20u64
+        if std.bytes.load_u32_le(bytes, loc) == 0x07064b50u32 {
+            let z64_off = std.bytes.load_u64_le(bytes, loc + 8u64)
+            if z64_off + 56u64 <= bytes.len() && std.bytes.load_u32_le(bytes, z64_off) == 0x06064b50u32 {
+                cd_entries = std.bytes.load_u64_le(bytes, z64_off + 32u64)
+                cd_size = std.bytes.load_u64_le(bytes, z64_off + 40u64)
+                cd_off = std.bytes.load_u64_le(bytes, z64_off + 48u64)
+            }
+        }
+    }
+    if cd_entries > max_entries || cd_off > bytes.len() || cd_size > bytes.len() - cd_off {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "zip central directory out of bounds" }
+    }
+    let entries = Vec.with_capacity<ZipSpanEntry>(cd_entries)
+    let has_compressed = false
+    let pos = cd_off
+    let cd_end = cd_off + cd_size
+    for _idx in 0u64..cd_entries {
+        if pos + 46u64 > cd_end || std.bytes.load_u32_le(bytes, pos) != 0x02014b50u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt zip central directory header" }
+        }
+        let method = std.bytes.load_u16_le(bytes, pos + 10u64)
+        let crc32 = std.bytes.load_u32_le(bytes, pos + 16u64)
+        let comp_size = std.bytes.load_u32_le(bytes, pos + 20u64).to_u64()
+        let uncomp_size = std.bytes.load_u32_le(bytes, pos + 24u64).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, pos + 28u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, pos + 30u64).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, pos + 32u64).to_u64()
+        let local_off = std.bytes.load_u32_le(bytes, pos + 42u64).to_u64()
+        let next_pos = pos + 46u64 + name_len + extra_len + comment_len
+        if next_pos > cd_end {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "truncated zip central directory entry" }
+        }
+        let name_slice = bytes[(pos + 46u64)..(pos + 46u64 + name_len)]
+        let path = std.text.from_utf8_slice(name_slice) catch {
+            std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "non-utf8 zip entry path" }
+        }
+        if uncomp_size == 0xFFFFFFFFu64 || comp_size == 0xFFFFFFFFu64 || local_off == 0xFFFFFFFFu64 {
+            let ep = pos + 46u64 + name_len
+            let ep_end = ep + extra_len
+            while ep + 4u64 <= ep_end {
+                let hdr_id = std.bytes.load_u16_le(bytes, ep)
+                let blk_sz = std.bytes.load_u16_le(bytes, ep + 2u64).to_u64()
+                ep += 4u64
+                if ep + blk_sz > ep_end { break }
+                if hdr_id == 0x0001u16 {
+                    let cur = ep
+                    if uncomp_size == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        uncomp_size = std.bytes.load_u64_le(bytes, cur)
+                        cur += 8u64
+                    }
+                    if comp_size == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        comp_size = std.bytes.load_u64_le(bytes, cur)
+                        cur += 8u64
+                    }
+                    if local_off == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        local_off = std.bytes.load_u64_le(bytes, cur)
+                    }
+                    break
+                }
+                ep += blk_sz
+            }
+        }
+        if local_off + 30u64 > bytes.len() || std.bytes.load_u32_le(bytes, local_off) != 0x04034b50u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt zip local header for ${path}" }
+        }
+        let lh_name_len = std.bytes.load_u16_le(bytes, local_off + 26u64).to_u64()
+        let lh_extra_len = std.bytes.load_u16_le(bytes, local_off + 28u64).to_u64()
+        let data_off = local_off + 30u64 + lh_name_len + lh_extra_len
+        if data_off > bytes.len() || comp_size > bytes.len() - data_off {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip entry payload out of bounds: ${path}" }
+        }
+        if method != 0u16 { has_compressed = true }
+        entries.push(ZipSpanEntry {
+            path: path,
+            method: method,
+            crc32: crc32,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            data_off: data_off,
+        })
+        pos = next_pos
+    }
+    ZipSpanIndex { entries: entries, has_compressed: has_compressed }
+}
+
+fn zip_span_find(index: view ZipSpanIndex, target: str) -> Option<u64> {
+    for i in 0u64..index.entries.len() {
+        if index.entries[i].path == target { return .Some(i) }
+    }
+    .None
+}
+
+fn zip_span_read_bytes(
+    archive_bytes: [u8],
+    index: view ZipSpanIndex,
+    mut fallback: Option<zip.Archive>,
+    options: zip.Options,
+    path: str,
+) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let .Some(entry_id) = zip_span_find(index, path.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing zip entry: ${path}" }
+    }
+    let entry = index.entries[entry_id]
+    if entry.method == 0u16 {
+        if entry.comp_size != entry.uncomp_size ||
+           entry.uncomp_size > options.max_entry_bytes || entry.uncomp_size > options.max_inflate_bytes {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "oversized or corrupt stored zip entry: ${path}" }
+        }
+        let raw = archive_bytes[entry.data_off..(entry.data_off + entry.comp_size)]
+        if std.hash.crc32(raw) != entry.crc32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip crc32 mismatch: ${path}" }
+        }
+        let out = Vec.with_capacity<u8>(raw.len())
+        for i in 0u64..raw.len() { out.push(raw[i]) }
+        return out
+    }
+    if fallback is .None {
+        let parsed = zip.Archive.from_bytes_with(archive_bytes, options) catch {
+            err => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to open compressed pt2 zip: ${std.text.show(err)}" }
+        }
+        fallback = .Some(parsed)
+    }
+    let .Some(arc) = fallback else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing compressed zip fallback" }
+    }
+    arc.bytes(path, options) catch {
+        err => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to inflate zip entry: ${std.text.show(err)}" }
+    }
+}
+
+fn load_weights_config_span(
+    mut ctx: marrow_core.Context,
+    archive_bytes: [u8],
+    index: view ZipSpanIndex,
+    mut fallback: Option<zip.Archive>,
+    options: zip.Options,
+    config_path: str,
+    blob_dir: str,
+    pinned: bool,
+    mut out_map: Map<str, marrow_core.Tensor>,
+) fails { marrow_core.MarrowError } {
+    let raw_cfg = zip_span_read_bytes(archive_bytes, index, mut fallback, options, config_path)?
+    let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
+    }
+    let .Some(cfg_obj) = doc.root().get("config") else { return () }
+    let fields_it = cfg_obj.fields()
+    while fields_it.next(cfg_obj) is .Some(field) {
+        let val = field.value
+        if val.get("use_pickle") is .Some(up) {
+            if up.as_bool() is .Some(is_pickle) {
+                if is_pickle {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "pickle weights rejected in pt2 archive" }
+                }
+            }
+        }
+        let .Some(pn_node) = val.get("path_name") else { continue }
+        let .Some(path_name) = pn_node.as_str() else { continue }
+        let .Some(tm) = val.get("tensor_meta") else { continue }
+        let .Some(dt_node) = tm.get("dtype") else { continue }
+        let .Some(dt_code) = dt_node.as_u64() else { continue }
+        let .Some(dtype) = marrow_core.DType.from_pt2_enum(dt_code) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported pt2 tensor dtype enum" }
+        }
+        let dims = Vec.new<u64>()
+        if tm.get("sizes") is .Some(sz_arr) {
+            let sit = sz_arr.elems()
+            while sit.next(sz_arr) is .Some(dim_node) {
+                if dim_node.get("as_int") is .Some(ai) {
+                    if ai.as_u64() is .Some(dv) { dims.push(dv) }
+                } else if dim_node.as_u64() is .Some(dv) {
+                    dims.push(dv)
+                }
+            }
+        }
+        let path = "${blob_dir}/${path_name}"
+        let .Some(entry_id) = zip_span_find(index, path.clone()) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing pt2 weight blob: ${path_name}" }
+        }
+        let entry = index.entries[entry_id]
+        let tensor = if entry.method == 0u16 {
+            let raw = archive_bytes[entry.data_off..(entry.data_off + entry.comp_size)]
+            if raw.len() != entry.uncomp_size ||
+               raw.len() > options.max_entry_bytes || raw.len() > options.max_inflate_bytes ||
+               std.hash.crc32(raw) != entry.crc32 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt or oversized pt2 weight: ${path_name}" }
+            }
+            ctx.from_raw_bytes(raw, dims.view_of(), dtype, pinned)?
+        } else {
+            let blob = zip_span_read_bytes(archive_bytes, index, mut fallback, options, path)?
+            ctx.from_raw_bytes(blob.view_of(), dims.view_of(), dtype, pinned)?
+        }
+        out_map.insert(field.key_str(), tensor)
+    }
+}
+
+fn count_weights_config_span(
+    archive_bytes: [u8],
+    index: view ZipSpanIndex,
+    mut fallback: Option<zip.Archive>,
+    options: zip.Options,
+    config_path: str,
+) -> u64 fails { marrow_core.MarrowError } {
+    let raw_cfg = zip_span_read_bytes(archive_bytes, index, mut fallback, options, config_path)?
+    let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
+    }
+    let .Some(cfg_obj) = doc.root().get("config") else { return 0u64 }
+    let count: u64 = 0u64
+    let fields_it = cfg_obj.fields()
+    while fields_it.next(cfg_obj) is .Some(field) {
+        let val = field.value
+        if val.get("use_pickle") is .Some(up) {
+            if up.as_bool() is .Some(is_pickle) {
+                if is_pickle {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "pickle weights rejected in pt2 archive" }
+                }
+            }
+        }
+        if val.get("path_name") is .Some(_) && val.get("tensor_meta") is .Some(_) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn pt2_zip_options() -> zip.Options {
+    zip.Options {
         max_entries: 65_536u64,
         max_archive_bytes: 4_294_967_295u64,
         max_entry_bytes: 1_073_741_824u64,
         max_inflated_bytes: 4_294_967_295u64,
         max_inflate_bytes: 1_073_741_824u64,
     }
-    let archive = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
-        err => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to open pt2 zip archive: ${std.text.show(err)}" }
-    }
+}
+
+fn pt2_locate_and_validate(
+    archive_bytes: [u8],
+    index: view ZipSpanIndex,
+    mut fallback: Option<zip.Archive>,
+    opts: zip.Options,
+) -> (str, str, str, str) fails { marrow_core.MarrowError } {
     let model_json_path = ""
     let weights_cfg_path = ""
     let constants_cfg_path = ""
     let prefix = ""
-    let entries = archive.entries()
-    for i in 0u64..entries.len() {
-        let entry_path = entries[i].path
+    for i in 0u64..index.entries.len() {
+        let entry_path = index.entries[i].path
         if std.text.contains(entry_path, "/models/") && std.text.ends_with(entry_path, ".json") {
             model_json_path = entry_path.clone()
             let parts = std.text.split(entry_path, "/")
@@ -380,46 +929,163 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
     if model_json_path.is_empty() || prefix.is_empty() {
         fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing models/*.json" }
     }
-    let fmt_bytes = archive.bytes("${prefix}/archive_format", opts) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing archive_format" }
-    }
+    let fmt_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, "${prefix}/archive_format")?
     let fmt_text = std.text.trim(std.text.from_utf8_slice(fmt_bytes.view_of()) catch {
         std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad archive_format utf-8" }
     })
     if fmt_text != "pt2" {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected archive_format (expected pt2)" }
     }
-    let ver_bytes = archive.bytes("${prefix}/archive_version", opts) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing archive_version" }
-    }
+    let ver_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, "${prefix}/archive_version")?
     let ver_text = std.text.trim(std.text.from_utf8_slice(ver_bytes.view_of()) catch {
         std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad archive_version utf-8" }
     })
     if ver_text != "0" {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported pt2 archive_version" }
     }
-    let bo_bytes = archive.bytes("${prefix}/byteorder", opts) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing byteorder" }
-    }
+    let bo_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, "${prefix}/byteorder")?
     let bo_text = std.text.trim(std.text.from_utf8_slice(bo_bytes.view_of()) catch {
         std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad byteorder utf-8" }
     })
     if bo_text != "little" {
         fail marrow_core.MarrowError.InvalidArchive { detail: "only little-endian pt2 archives are supported" }
     }
+    (prefix, model_json_path, weights_cfg_path, constants_cfg_path)
+}
+
+/// Fast metadata-only `.pt2` inspection without decoding weight tensors or compiling the graph.
+pub fn Pt2Program.inspect_only(archive_bytes: [u8]) -> Pt2Summary fails { marrow_core.MarrowError } {
+    let opts = pt2_zip_options()
+    let index = parse_zip_span_index(archive_bytes, opts.max_entries)?
+    let fallback: Option<zip.Archive> = .None
+    let (prefix, model_json_path, weights_cfg_path, constants_cfg_path) =
+        pt2_locate_and_validate(archive_bytes, index, mut fallback, opts)?
+    let weight_count: u64 = 0u64
+    if !weights_cfg_path.is_empty() {
+        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, weights_cfg_path)?
+    }
+    if !constants_cfg_path.is_empty() {
+        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, constants_cfg_path)?
+    }
+    let model_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, model_json_path)?
+    let doc = std.json.Doc.parse_bytes(model_bytes.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model.json" }
+    }
+    let .Some(gm) = doc.root().get("graph_module") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "model.json missing graph_module" }
+    }
+    let .Some(sig) = gm.get("signature") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "model.json missing signature" }
+    }
+    let .Some(graph) = gm.get("graph") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "graph_module missing graph" }
+    }
+    let user_input_expects = Vec.new<Pt2InputExpect>()
+    if sig.get("input_specs") is .Some(in_arr) {
+        let it = in_arr.elems()
+        while it.next(in_arr) is .Some(item) {
+            if item.get("user_input") is .Some(ui) {
+                let aname = match ui.get("arg") {
+                    .Some(a) => match a.get("as_tensor") {
+                        .Some(tn) => match tn.get("name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+                        .None => ""
+                    }
+                    .None => ""
+                }
+                let exp_dtype: Option<marrow_core.DType> = .None
+                let exp_shape = Vec.new<Option<u64>>()
+                let has_shape = false
+                if graph.get("tensor_values") is .Some(tv_node) {
+                    if tv_node.get(aname.clone()) is .Some(meta_node) {
+                        if meta_node.get("dtype") is .Some(dt_node) {
+                            if dt_node.as_u64() is .Some(dt_code) {
+                                exp_dtype = marrow_core.DType.from_pt2_enum(dt_code)
+                            }
+                        }
+                        if meta_node.get("sizes") is .Some(sz_arr) {
+                            if sz_arr.is_array() {
+                                has_shape = true
+                                let sit = sz_arr.elems()
+                                while sit.next(sz_arr) is .Some(dim_node) {
+                                    if dim_node.get("as_int") is .Some(ai) {
+                                        if ai.as_u64() is .Some(dv) { exp_shape.push(.Some(dv)) }
+                                        else { exp_shape.push(.None) }
+                                    } else if dim_node.get("as_sym_int") is .Some(si) {
+                                        if si.get("as_int") is .Some(ai2) {
+                                            if ai2.as_u64() is .Some(dv2) { exp_shape.push(.Some(dv2)) }
+                                            else { exp_shape.push(.None) }
+                                        } else {
+                                            exp_shape.push(.None)
+                                        }
+                                    } else if dim_node.as_u64() is .Some(dv) {
+                                        exp_shape.push(.Some(dv))
+                                    } else {
+                                        exp_shape.push(.None)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                user_input_expects.push(Pt2InputExpect {
+                    arg_name: aname,
+                    dtype: exp_dtype,
+                    shape: exp_shape,
+                    has_shape: has_shape,
+                })
+            }
+        }
+    }
+    let output_names = Vec.new<str>()
+    if sig.get("output_specs") is .Some(out_arr) {
+        let it = out_arr.elems()
+        while it.next(out_arr) is .Some(item) {
+            if item.get("user_output") is .Some(uo) {
+                if uo.get("arg") is .Some(a) {
+                    if a.get("as_tensor") is .Some(tn) {
+                        if tn.get("name") is .Some(n) {
+                            if n.as_str() is .Some(s) { output_names.push(s) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let node_count: u64 = 0u64
+    if graph.get("nodes") is .Some(nodes_arr) {
+        let nit = nodes_arr.elems()
+        while nit.next(nodes_arr) is .Some(_n) { node_count += 1u64 }
+    }
+    Pt2Summary {
+        archive_prefix: prefix,
+        user_input_expects: user_input_expects,
+        output_names: output_names,
+        weight_count: weight_count,
+        node_count: node_count,
+    }
+}
+
+pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned: bool) -> Pt2Program fails { marrow_core.MarrowError } {
+    let opts = pt2_zip_options()
+    let index = parse_zip_span_index(archive_bytes, opts.max_entries)?
+    let fallback: Option<zip.Archive> = .None
+    let (prefix, model_json_path, weights_cfg_path, constants_cfg_path) =
+        pt2_locate_and_validate(archive_bytes, index, mut fallback, opts)?
 
     let weights = Map.new<str, marrow_core.Tensor>()
     if !weights_cfg_path.is_empty() {
-        load_weights_config_into(mut ctx, archive, opts, weights_cfg_path, "${prefix}/data/weights", pinned, mut weights)?
+        load_weights_config_span(mut ctx, archive_bytes, index, mut fallback, opts, weights_cfg_path, "${prefix}/data/weights", pinned, mut weights)?
     }
     if !constants_cfg_path.is_empty() {
-        load_weights_config_into(mut ctx, archive, opts, constants_cfg_path, "${prefix}/data/constants", pinned, mut weights)?
+        load_weights_config_span(mut ctx, archive_bytes, index, mut fallback, opts, constants_cfg_path, "${prefix}/data/constants", pinned, mut weights)?
     }
 
-    let model_bytes = archive.bytes(model_json_path, opts) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing model json bytes" }
-    }
-    let doc = std.json.Doc.parse_bytes(model_bytes.view_of()) catch {
+    let model_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, model_json_path)?
+    build_pt2_from_model_bytes(move prefix, model_bytes.view_of(), move weights)?
+}
+
+fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights: Map<str, marrow_core.Tensor>) -> Pt2Program fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(model_bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model.json" }
     }
     let .Some(gm) = doc.root().get("graph_module") else {
@@ -529,6 +1195,10 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
                     if tn.get("name") is .Some(nm) {
                         if nm.as_str() is .Some(s) { outs.push(s) }
                     }
+                } else if out_item.get("as_sym_int") is .Some(sym) {
+                    if sym.get("as_name") is .Some(nm) {
+                        if nm.as_str() is .Some(s) { outs.push(s) }
+                    }
                 } else if out_item.get("as_tensors") is .Some(ts) {
                     let tit = ts.elems()
                     while tit.next(ts) is .Some(ti) {
@@ -609,6 +1279,13 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
         output_names.view_of(),
         weights,
         nodes,
+    )?
+    let (slot_last_use, slot_is_keep) = compute_slot_liveness(
+        slot_count,
+        weight_slots.view_of(),
+        user_input_slots.view_of(),
+        output_slots.view_of(),
+        compiled_nodes,
     )
 
     Pt2Program {
@@ -625,6 +1302,8 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
         user_input_expects: user_input_expects,
         output_slots: output_slots,
         compiled_nodes: compiled_nodes,
+        slot_last_use: slot_last_use,
+        slot_is_keep: slot_is_keep,
     }
 }
 
@@ -1103,7 +1782,9 @@ fn dispatch_pt2_node(mut ctx: marrow_core.Context, node: Pt2Node, mut env: Map<s
     } else if op == "transpose.int" || op == "transpose" {
         set_out(mut env, node, 0u64, ctx.transpose(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim0", 0i64), opt_i64(node, "dim1", 1i64))?)
     } else if op == "expand" {
-        set_out(mut env, node, 0u64, ctx.expand(req_tensor(node, env, "self", 0u64)?, opt_u64s(node, "size").view_of())?)
+        let x = req_tensor(node, env, "self", 0u64)?
+        let dims = expand_dimensions(ctx, x, opt_ints(node, "size").view_of())?
+        set_out(mut env, node, 0u64, ctx.expand(x, dims.view_of())?)
     } else if op == "repeat" {
         set_out(mut env, node, 0u64, ctx.repeat_tensor(req_tensor(node, env, "self", 0u64)?, opt_u64s(node, "repeats").view_of())?)
     } else if op == "squeeze.dim" || op == "squeeze" {
@@ -1144,7 +1825,7 @@ fn dispatch_pt2_node(mut ctx: marrow_core.Context, node: Pt2Node, mut env: Map<s
         set_out(mut env, node, 0u64, ctx.cat(tensors.view_of(), opt_i64(node, "dim", 0i64))?)
     } else if op == "alias" {
         set_out(mut env, node, 0u64, ctx.alias_tensor(req_tensor(node, env, "self", 0u64)?)?)
-    } else if op == "clone" {
+    } else if op == "clone" || op == "contiguous" || op == "contiguous.default" {
         set_out(mut env, node, 0u64, ctx.clone_tensor(req_tensor(node, env, "self", 0u64)?)?)
     } else if op == "_to_copy" {
         let input = req_tensor(node, env, "self", 0u64)?
@@ -1376,6 +2057,9 @@ fn find_first_list_slot(node: view Pt2Node, mut name_to_slot: Map<str, u64>, mut
 
 fn ensure_f32_cpu(mut ctx: marrow_core.Context, tensor: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(tensor)?
+    if marrow_core.dev_is_gpu(meta.device) {
+        return tensor
+    }
     if meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16 {
         return ctx.upcast_lowp_to_f32(tensor)?
     }
@@ -1473,7 +2157,7 @@ fn op_name_to_id_core(op: str) -> u8 {
     if op == "slice.Tensor" || op == "slice" { return 59u8 }
     if op == "cat" { return 60u8 }
     if op == "alias" { return 61u8 }
-    if op == "clone" { return 62u8 }
+    if op == "clone" || op == "contiguous" || op == "contiguous.default" { return 62u8 }
     if op == "_to_copy" { return 63u8 }
     if op == "mean" { return 64u8 }
     if op == "mean.dim" { return 65u8 }
@@ -1636,6 +2320,7 @@ fn op_name_to_id_shape_vision(op: str) -> u8 {
     if op == "logsumexp" { return 207u8 }
     if op == "rsub.Tensor" || op == "rsub" { return 208u8 }
     if op == "rsub.Scalar" { return 209u8 }
+    if op == "_assert_tensor_metadata" { return 210u8 }
     0u8
 }
 
@@ -1644,7 +2329,7 @@ fn compile_pt2_program(
     output_names: [str],
     weights: Map<str, marrow_core.Tensor>,
     nodes: Vec<Pt2Node>,
-) -> (u64, Vec<(u64, marrow_core.Tensor)>, Vec<u64>, Vec<u64>, Vec<CompiledPt2Node>) {
+) -> (u64, Vec<(u64, marrow_core.Tensor)>, Vec<u64>, Vec<u64>, Vec<CompiledPt2Node>) fails { marrow_core.MarrowError } {
     let name_to_slot = Map.new<str, u64>()
     let next_slot: u64 = 0u64
     let weight_slots = Vec.new<(u64, marrow_core.Tensor)>()
@@ -1670,6 +2355,9 @@ fn compile_pt2_program(
     for i in 0u64..nodes.len() {
         if nodes.get_view(i) is .Some(nv) {
             let op_id = op_name_to_id(marrow_core.normalize_aten_op_name(nv.target))
+            if op_id == 0u8 {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 node ${i}: ${nv.target}. Export with run_decompositions() or tools/marrow_export.py" }
+            }
             let s0 = PT2_NO_SLOT
             let s1 = PT2_NO_SLOT
             let s2 = PT2_NO_SLOT
@@ -1837,9 +2525,10 @@ fn compile_pt2_program(
                 let oh = if !sz.is_empty() { sz[0u64] } else { 1u64 }
                 let ow = if sz.len() > 1u64 { sz[1u64] } else { oh }
                 i0 = oh.to_i64(); i1 = ow.to_i64()
-            } else if op_id == 50u8 {
+            } else if op_id == 50u8 || op_id == 53u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 ints0 = view_opt_ints(nv, "size")
+                if ints0.is_empty() { ints0 = view_opt_ints(nv, "shape") }
             } else if op_id == 51u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 ints0 = view_opt_ints(nv, "dims")
@@ -1847,9 +2536,6 @@ fn compile_pt2_program(
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 i0 = view_opt_i64(nv, "dim0", 0i64)
                 i1 = view_opt_i64(nv, "dim1", 1i64)
-            } else if op_id == 53u8 {
-                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
-                u64s0 = view_opt_u64s(nv, "size")
             } else if op_id == 54u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 u64s0 = view_opt_u64s(nv, "repeats")
@@ -2015,6 +2701,15 @@ fn compile_pt2_program(
             } else if op_id == 146u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 s1 = find_first_list_slot(nv, mut name_to_slot, mut next_slot, "indices")
+                for k in 0u64..nv.inputs.len() {
+                    if nv.inputs.get_view(k) is .Some(arg) {
+                        if arg.name == "indices" && arg.arg is Pt2Arg.TensorList { names } {
+                            for j in 0u64..names.len() {
+                                extras.push(intern_slot(mut name_to_slot, mut next_slot, names[j].clone()))
+                            }
+                        }
+                    }
+                }
             } else if op_id == 147u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 s1 = find_first_list_slot(nv, mut name_to_slot, mut next_slot, "indices")
@@ -2056,6 +2751,8 @@ fn compile_pt2_program(
             } else if op_id == 163u8 {
                 u64s0 = view_opt_u64s(nv, "size")
                 f0 = view_opt_f64(nv, "fill_value", 0.0f64).to_f32()
+                i0 = view_opt_i64(nv, "dtype", 7i64)
+                if view_opt_bool(nv, "fill_value", false) { f0 = 1.0f32 }
             } else if op_id == 164u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 f0 = view_opt_f64(nv, "fill_value", 0.0f64).to_f32()
@@ -2066,6 +2763,17 @@ fn compile_pt2_program(
                 f0 = view_opt_f64(nv, "start", 0.0f64).to_f32()
                 f1 = view_opt_f64(nv, "end", 0.0f64).to_f32()
                 i0 = (view_opt_f64(nv, "step", 1.0f64) * 1000000.0f64).to_i64()
+                let inferred = 5i64
+                for k in 0u64..nv.inputs.len() {
+                    if nv.inputs.get_view(k) is .Some(arg) {
+                        if arg.arg is Pt2Arg.FloatVal { .. } { inferred = 7i64 }
+                    }
+                }
+                i1 = view_opt_i64(nv, "dtype", inferred)
+                i2 = view_opt_i64(nv, "start", 0i64)
+                i3 = view_opt_i64(nv, "end", 0i64)
+                i4 = view_opt_i64(nv, "step", 1i64)
+                b0 = inferred == 5i64 && i1 == 5i64
             } else if op_id == 167u8 || op_id == 168u8 {
                 u64s0 = view_opt_u64s(nv, "size")
             } else if op_id == 169u8 {
@@ -2251,6 +2959,43 @@ fn compile_pt2_program(
                     f0 = rhs_sc
                 }
             }
+            if op_id == 210u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "a", 0u64, true)
+                i0 = view_opt_i64(nv, "dtype", -1i64)
+                ints0 = view_opt_ints(nv, "size")
+                ints1 = view_opt_ints(nv, "stride")
+            }
+            if (op_id == 23u8 || op_id == 24u8) && s0 != PT2_NO_SLOT && s1 == PT2_NO_SLOT {
+                for k in 0u64..nv.inputs.len() {
+                    if nv.inputs.get_view(k) is .Some(arg) {
+                        if arg.name == "other" && arg.arg is Pt2Arg.IntVal { value } {
+                            b1 = true
+                            i0 = value
+                            i1 = view_opt_i64(nv, "alpha", 1i64)
+                        }
+                    }
+                }
+            }
+            // A symbolic extent keeps its producing slot live until this node.
+            for arg_i in 0u64..nv.inputs.len() {
+                if nv.inputs.get_view(arg_i) is .Some(arg) {
+                    if arg.arg is Pt2Arg.SymIntList { values, names } {
+                        if (op_id != 50u8 && op_id != 53u8) || (arg.name != "size" && arg.name != "shape") {
+                            fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 node ${i} ${nv.target}: dynamic ${arg.name}" }
+                        }
+                        for k in 0u64..values.len() {
+                            ints0.push(values[k])
+                            let name = names[k]
+                            let slot = if name.is_empty() { PT2_NO_SLOT } else {
+                                name_to_slot.get(name.clone()) catch {
+                                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "unknown symbolic extent ${name} at node ${i}" }
+                                }
+                            }
+                            extras.push(slot)
+                        }
+                    }
+                }
+            }
             compiled.push(CompiledPt2Node {
                 op_id: op_id,
                 in_slot0: s0, in_slot1: s1, in_slot2: s2, in_slot3: s3, in_slot4: s4,
@@ -2278,6 +3023,38 @@ fn set_slot_out(mut slots: Vec<marrow_core.Tensor>, slot: u64, tensor: marrow_co
     if slot != PT2_NO_SLOT { slots[slot] = tensor }
 }
 
+fn resolve_dimensions(ctx: marrow_core.Context, node: view CompiledPt2Node, slots: [marrow_core.Tensor]) -> Vec<i64> fails { marrow_core.MarrowError } {
+    let dims = Vec.with_capacity<i64>(node.ints0.len())
+    for i in 0u64..node.ints0.len() {
+        if !node.extra_slots.is_empty() && node.extra_slots[i] != PT2_NO_SLOT {
+            let scalar = ctx.to_i64_vec(slots[node.extra_slots[i]])?
+            if scalar.len() != 1u64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "expected scalar symbolic extent" }
+            }
+            dims.push(scalar[0u64])
+        } else {
+            dims.push(node.ints0[i])
+        }
+    }
+    dims
+}
+
+fn expand_dimensions(ctx: marrow_core.Context, input: marrow_core.Tensor, sizes: [i64]) -> Vec<u64> fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(input)?
+    let rank = meta.rank.to_u64()
+    let dims = Vec.with_capacity<u64>(sizes.len())
+    for i in 0u64..sizes.len() {
+        if sizes[i] >= 0i64 {
+            dims.push(sizes[i].to_u64())
+        } else if sizes[i] == -1i64 && i + rank >= sizes.len() {
+            dims.push(meta.shape[i + rank - sizes.len()])
+        } else {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "expand only accepts -1 on an existing dimension" }
+        }
+    }
+    dims
+}
+
 fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_id
     if op <= 67u8 {
@@ -2291,6 +3068,18 @@ fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2No
 
 fn dispatch_compiled_core(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_id
+    if (op == 23u8 || op == 24u8) && node.b_arg1 {
+        let lhs = slots[node.in_slot0]
+        let meta = ctx.resolve_meta(lhs)?
+        if meta.dtype == marrow_core.DType.I64 && meta.device == marrow_core.Device.Cpu {
+            let values = ctx.to_i64_vec(lhs)?
+            let dims = Vec.new<u64>()
+            for axis in 0u64..meta.rank.to_u64() { dims.push(meta.shape[axis]) }
+            for k in 0u64..values.len() { values[k] += node.i_arg0 * node.i_arg1 }
+            set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice(values.view_of(), dims.view_of(), false)?)
+            return
+        }
+    }
     if op == 1u8 {
         let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
         let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
@@ -2520,13 +3309,21 @@ fn dispatch_compiled_core(mut ctx: marrow_core.Context, node: view CompiledPt2No
         set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool2d(inp, node.i_arg0.to_u64(), node.i_arg1.to_u64())?)
     } else if op == 50u8 {
         let contig = ctx.contiguous(slots[node.in_slot0])?
-        set_slot_out(mut slots, node.out_slot0, ctx.view_i64(contig, node.ints0.view_of())?)
+        if node.extra_slots.is_empty() {
+            set_slot_out(mut slots, node.out_slot0, ctx.view_i64(contig, node.ints0.view_of())?)
+        } else {
+            let dims = resolve_dimensions(ctx, node, slots.view_of())?
+            set_slot_out(mut slots, node.out_slot0, ctx.view_i64(contig, dims.view_of())?)
+        }
     } else if op == 51u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.permute(slots[node.in_slot0], node.ints0.view_of())?)
     } else if op == 52u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.transpose(slots[node.in_slot0], node.i_arg0, node.i_arg1)?)
     } else if op == 53u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.expand(slots[node.in_slot0], node.u64s0.view_of())?)
+        let x = slots[node.in_slot0]
+        let sizes = resolve_dimensions(ctx, node, slots.view_of())?
+        let dims = expand_dimensions(ctx, x, sizes.view_of())?
+        set_slot_out(mut slots, node.out_slot0, ctx.expand(x, dims.view_of())?)
     } else if op == 54u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.repeat_tensor(slots[node.in_slot0], node.u64s0.view_of())?)
     } else if op == 55u8 {
@@ -2578,7 +3375,7 @@ fn dispatch_compiled_core(mut ctx: marrow_core.Context, node: view CompiledPt2No
     }
 }
 
-fn dispatch_compiled_math_reduce(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+fn dispatch_compiled_math_reduce(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_id
     if op == 68u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.acos(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
@@ -2796,7 +3593,13 @@ fn dispatch_compiled_shape_vision(mut ctx: marrow_core.Context, node: view Compi
     } else if op == 145u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.masked_scatter(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2])?)
     } else if op == 146u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.index_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+        if node.extra_slots.len() > 1u64 {
+            let indices = Vec.new<marrow_core.Tensor>()
+            for k in 0u64..node.extra_slots.len() { indices.push(slots[node.extra_slots[k]]) }
+            set_slot_out(mut slots, node.out_slot0, ctx.index_leading(slots[node.in_slot0], indices.view_of())?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.index_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+        }
     } else if op == 147u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.index_put(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2], node.b_arg0)?)
     } else if op == 148u8 {
@@ -2837,14 +3640,33 @@ fn dispatch_compiled_shape_vision(mut ctx: marrow_core.Context, node: view Compi
         let dtype = match marrow_core.DType.from_pt2_enum(node.i_arg0.to_u64()) { .Some(d) => d, .None => marrow_core.DType.F32 }
         set_slot_out(mut slots, node.out_slot0, ctx.empty_strided(node.u64s0.view_of(), node.ints0.view_of(), dtype, false)?)
     } else if op == 163u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.full_f32(node.u64s0.view_of(), node.f_arg0, false)?)
+        let filled = ctx.full_f32(node.u64s0.view_of(), node.f_arg0, false)?
+        let dtype = marrow_core.DType.from_pt2_enum(node.i_arg0.to_u64())
+        if dtype is .Some(dt) && (dt == marrow_core.DType.Bool || dt == marrow_core.DType.I64) {
+            set_slot_out(mut slots, node.out_slot0, ctx.to_dtype(filled, dt)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, filled)
+        }
     } else if op == 164u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.full_like(slots[node.in_slot0], node.f_arg0, false)?)
     } else if op == 165u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.fill_scalar(slots[node.in_slot0], node.f_arg0)?)
     } else if op == 166u8 {
-        let step_f = node.i_arg0.to_f64() / 1000000.0f64
-        set_slot_out(mut slots, node.out_slot0, ctx.arange_f32(node.f_arg0, node.f_arg1, step_f.to_f32(), false)?)
+        if node.b_arg0 {
+            let step = node.i_arg4
+            if step == 0i64 { fail marrow_core.MarrowError.InvalidStride { detail: "arange step cannot be zero" } }
+            let values = Vec.new<i64>()
+            let x = node.i_arg2
+            while (step > 0i64 && x < node.i_arg3) || (step < 0i64 && x > node.i_arg3) {
+                values.push(x)
+                if (step > 0i64 && x > 9_223_372_036_854_775_807i64 - step) || (step < 0i64 && x < -9_223_372_036_854_775_807i64 - 1i64 - step) { break }
+                x += step
+            }
+            set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice(values.view_of(), [values.len()], false)?)
+        } else {
+            let step_f = node.i_arg0.to_f64() / 1000000.0f64
+            set_slot_out(mut slots, node.out_slot0, ctx.arange_f32(node.f_arg0, node.f_arg1, step_f.to_f32(), false)?)
+        }
     } else if op == 167u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.rand_f32(node.u64s0.view_of(), false)?)
     } else if op == 168u8 {
@@ -3027,6 +3849,27 @@ fn dispatch_compiled_shape_vision(mut ctx: marrow_core.Context, node: view Compi
             let scaled = if node.f_arg1 == 1.0f32 { lhs } else { ctx.mul_scalar(lhs, node.f_arg1)? }
             set_slot_out(mut slots, node.out_slot0, ctx.sub(rhs, scaled)?)
         }
+    } else if op == 210u8 {
+        let meta = ctx.resolve_meta(slots[node.in_slot0])?
+        if node.i_arg0 >= 0i64 {
+            if marrow_core.DType.from_pt2_enum(node.i_arg0.to_u64()) is .Some(dtype) {
+                if meta.dtype != dtype {
+                    fail marrow_core.MarrowError.DTypeMismatch { expected: dtype, got: meta.dtype }
+                }
+            }
+        }
+        if !node.ints0.is_empty() && node.ints0.len() != meta.rank.to_u64() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "assert_tensor_metadata rank" }
+        }
+        if !node.ints1.is_empty() && node.ints1.len() != meta.rank.to_u64() {
+            fail marrow_core.MarrowError.InvalidStride { detail: "assert_tensor_metadata rank" }
+        }
+        for k in 0u64..node.ints0.len() {
+            if node.ints0[k] != meta.shape[k].to_i64() { fail marrow_core.MarrowError.ShapeMismatch { detail: "assert_tensor_metadata size" } }
+        }
+        for k in 0u64..node.ints1.len() {
+            if node.ints1[k] != meta.strides[k] { fail marrow_core.MarrowError.InvalidStride { detail: "assert_tensor_metadata stride" } }
+        }
     } else if op == 209u8 {
         if node.b_arg0 {
             set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
@@ -3063,8 +3906,8 @@ pub fn Pt2Program.trace_slot_shapes(prog: Pt2Program, mut ctx: marrow_core.Conte
     for i in 0u64..prog.user_input_slots.len() {
         slots[prog.user_input_slots[i]] = user_inputs[i]
     }
-    for i in 0u64..prog.compiled_nodes.len() {
-        if prog.compiled_nodes.get_view(i) is .Some(node_view) {
+    for step in 0u64..prog.compiled_nodes.len() {
+        if prog.compiled_nodes.get_view(step) is .Some(node_view) {
             dispatch_compiled_node(mut ctx, node_view, mut slots)?
         }
     }
@@ -3248,9 +4091,37 @@ pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_input
     for i in 0u64..prog.user_input_slots.len() {
         slots[prog.user_input_slots[i]] = user_inputs[i]
     }
-    for i in 0u64..prog.compiled_nodes.len() {
-        if prog.compiled_nodes.get_view(i) is .Some(node_view) {
-            dispatch_compiled_node(mut ctx, node_view, mut slots)?
+    let n_slots = prog.slot_count
+    let has_liveness = prog.slot_last_use.len() == n_slots && prog.slot_is_keep.len() == n_slots
+    for step in 0u64..prog.compiled_nodes.len() {
+        if prog.compiled_nodes.get_view(step) is .Some(node_view) {
+            dispatch_compiled_node(mut ctx, node_view, mut slots) catch {
+                marrow_core.MarrowError.DTypeMismatch { expected, got } => {
+                    let target = if prog.nodes.get_view(step) is .Some(src) { src.target.clone() } else { "op_id=${node_view.op_id}" }
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 node ${step} ${target}: expected ${std.text.show(expected)}, got ${std.text.show(got)}" }
+                }
+                err => fail err
+            }
+        }
+        if has_liveness {
+            for slot_idx in 0u64..n_slots {
+                if !prog.slot_is_keep[slot_idx] && prog.slot_last_use[slot_idx] == step && slots[slot_idx].key_raw != 0u64 {
+                    let cand = slots[slot_idx]
+                    let aliased = false
+                    for other_idx in 0u64..n_slots {
+                        if other_idx != slot_idx && slots[other_idx].key_raw == cand.key_raw {
+                            if prog.slot_is_keep[other_idx] || (prog.slot_last_use[other_idx] != PT2_NO_SLOT && prog.slot_last_use[other_idx] > step) {
+                                aliased = true
+                            }
+                        }
+                    }
+                    slots[slot_idx] = marrow_core.Tensor { key_raw: 0u64 }
+                    if !aliased {
+                        ctx.unpin_and_release(cand)?
+                        ctx.drain_external_frees_backend()
+                    }
+                }
+            }
         }
     }
     let outputs = Vec.with_capacity<marrow_core.Tensor>(prog.output_slots.len())
@@ -3280,6 +4151,15 @@ fn clone_pt2_arg(arg: view Pt2Arg) -> Pt2Arg {
             Pt2Arg.OptTensorList { names: out }
         }
         Pt2Arg.IntVal { value } => Pt2Arg.IntVal { value: value }
+        Pt2Arg.SymIntList { values, names } => {
+            let vals = Vec.with_capacity<i64>(values.len())
+            let refs = Vec.with_capacity<str>(names.len())
+            for i in 0u64..values.len() {
+                vals.push(values[i])
+                refs.push(names[i].clone())
+            }
+            Pt2Arg.SymIntList { values: vals, names: refs }
+        }
         Pt2Arg.IntList { values } => {
             let out = Vec.with_capacity<i64>(values.len())
             for i in 0u64..values.len() { out.push(values[i]) }

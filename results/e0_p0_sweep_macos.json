@@ -1,0 +1,25 @@
+{
+  "platform": "darwin",
+  "gpu_probe": {
+    "passed": true,
+    "output": "GPU_E0_OK leak=0"
+  },
+  "mcp": {
+    "interactive_init_ok": true,
+    "ping_ok": true,
+    "unknown_method_code": -32601,
+    "quantized_tensors": 1,
+    "quant_ratio": 0.29
+  },
+  "hub_json_ok": true,
+  "speculative": {
+    "exact_tokens": 24,
+    "proposed": null,
+    "accepted": null
+  },
+  "chat_system_auto": {
+    "ok": true,
+    "tokens": 12
+  },
+  "status": "pass"
+}

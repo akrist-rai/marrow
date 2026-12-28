@@ -1,0 +1,282 @@
+/// Live GPU quantized GEMM (INT8 per-channel & INT4 group-wise) + end-to-end decode parity & benchmark.
+namespace gpu_quant_verify
+
+fn build_eval_decoder(
+    mut ctx: marrow_core.Context,
+    mut reg: marrow_nn.ModuleRegistry,
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+    let model = marrow_nn.Sequential.build(mut ctx, mut reg, "qdec", dim, [
+        .Embedding { vocab: vocab },
+        .CausalStack { depth: depth, hidden: hidden, heads: heads, kv_heads: kv_heads },
+        .RMSNorm,
+        .Projection { width: vocab },
+    ])?
+    reg.eval(model.mod_id)
+    model
+}
+
+fn cosine_sim(a: [f32], b: [f32]) -> f64 {
+    let dot = 0.0f64
+    let na = 0.0f64
+    let nb = 0.0f64
+    for i in 0u64..a.len() {
+        let va = a[i].to_f64()
+        let vb = b[i].to_f64()
+        dot += va * vb
+        na += va * va
+        nb += vb * vb
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom > 0.0f64 { dot / denom } else { 0.0f64 }
+}
+
+fn rel_l2(a: [f32], b: [f32]) -> f64 {
+    let diff = 0.0f64
+    let norm = 0.0f64
+    for i in 0u64..a.len() {
+        let d = (a[i] - b[i]).to_f64()
+        let v = b[i].to_f64()
+        diff += d * d
+        norm += v * v
+    }
+    if norm > 0.0f64 { std.f64.sqrt(diff) / std.f64.sqrt(norm) } else { 0.0f64 }
+}
+
+fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let m = 0.0f32
+    for i in 0u64..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+fn check_ids_eq(a: [i64], b: [i64], label: str) fails { marrow_core.MarrowError } {
+    if a.len() != b.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "${label}: length mismatch" }
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            fail marrow_core.MarrowError.Io { detail: "${label}: mismatch at ${i} (${a[i]} vs ${b[i]})" }
+        }
+    }
+}
+
+fn verify_end_to_end_quant_decode() needs { std.sys.Stdio, marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(314u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_eval_decoder(mut ctx, mut reg, 2u64, 128u64, 256u64, 4u64, 2u64, 128u64)?
+    let prompt = [2i64, 11i64, 7i64, 19i64, 31i64, 5i64, 43i64, 13i64]
+    let gen_len = 12u64
+    let max_seq = prompt.len() + gen_len
+    let cfg = marrow_nn.GenerateConfig.greedy(gen_len)
+
+    // Reference F32 logits and memory baseline
+    let g_f32 = model.generator(ctx, reg, max_seq, false)?
+    let f32_logits = g_f32.step_logits(prompt)?
+    let f32_bytes = g_f32.weight_bytes()
+    g_f32.close()?
+
+    let g_f16 = model.generator(ctx, reg, max_seq, true)?
+    let f16_bytes = g_f16.weight_bytes()
+    g_f16.close()?
+
+    // 1. End-to-end INT8 GPU decode vs exact CPU dequantized reference
+    let ref8_ctx = marrow_core.Context.default(314u64)
+    let ref8_reg = marrow_nn.ModuleRegistry.new()
+    let ref8_model = model.dequantized_reference(mut ref8_ctx, mut ref8_reg, ctx, reg, marrow_nn.DecodeMode.Int8, 0u64)?
+    let cpu_i8_tokens = ref8_model.generate(mut ref8_ctx, ref8_reg, prompt, cfg)?
+
+    let g_i8 = model.generator_int8(ctx, reg, max_seq)?
+    let i8_bytes = g_i8.weight_bytes()
+    let gpu_i8_logits = g_i8.step_logits(prompt)?
+    let gpu_i8_tokens = g_i8.generate(prompt, cfg)?
+    g_i8.close()?
+    check_ids_eq(cpu_i8_tokens.view_of(), gpu_i8_tokens.view_of(), "gpu_i8_vs_cpu_deq")?
+
+    let ref8_g = ref8_model.generator(ref8_ctx, ref8_reg, max_seq, false)?
+    let ref8_logits = ref8_g.step_logits(prompt)?
+    ref8_g.close()?
+    let i8_exact_diff = max_abs_diff(gpu_i8_logits.view_of(), ref8_logits.view_of())
+    let i8_vs_f32_cos = cosine_sim(gpu_i8_logits.view_of(), f32_logits.view_of())
+    let i8_vs_f32_rel = rel_l2(gpu_i8_logits.view_of(), f32_logits.view_of())
+    if !(i8_exact_diff < 5e-4f32) || !(i8_vs_f32_cos > 0.999f64) {
+        fail marrow_core.MarrowError.Io { detail: "INT8 decode parity failed: diff=${i8_exact_diff}, cos=${i8_vs_f32_cos}" }
+    }
+
+    // 2. End-to-end INT4 (group_size=32 and 64) GPU decode vs exact CPU dequantized reference
+    let ref4_ctx = marrow_core.Context.default(314u64)
+    let ref4_reg = marrow_nn.ModuleRegistry.new()
+    let ref4_model = model.dequantized_reference(mut ref4_ctx, mut ref4_reg, ctx, reg, marrow_nn.DecodeMode.Int4, 64u64)?
+    let cpu_i4_tokens = ref4_model.generate(mut ref4_ctx, ref4_reg, prompt, cfg)?
+
+    let g_i4 = model.generator_int4(ctx, reg, max_seq, 64u64)?
+    let i4_bytes = g_i4.weight_bytes()
+    let gpu_i4_logits = g_i4.step_logits(prompt)?
+    let gpu_i4_tokens = g_i4.generate(prompt, cfg)?
+    g_i4.close()?
+    check_ids_eq(cpu_i4_tokens.view_of(), gpu_i4_tokens.view_of(), "gpu_i4_g64_vs_cpu_deq")?
+
+    let ref4_g = ref4_model.generator(ref4_ctx, ref4_reg, max_seq, false)?
+    let ref4_logits = ref4_g.step_logits(prompt)?
+    ref4_g.close()?
+    let i4_exact_diff = max_abs_diff(gpu_i4_logits.view_of(), ref4_logits.view_of())
+    let i4_vs_f32_cos = cosine_sim(gpu_i4_logits.view_of(), f32_logits.view_of())
+    let i4_vs_f32_rel = rel_l2(gpu_i4_logits.view_of(), f32_logits.view_of())
+    if !(i4_exact_diff < 5e-4f32) || !(i4_vs_f32_cos > 0.98f64) {
+        fail marrow_core.MarrowError.Io { detail: "INT4 decode parity failed: diff=${i4_exact_diff}, cos=${i4_vs_f32_cos}" }
+    }
+
+    // Also check INT4 group_size=32 matches exact CPU reference
+    let ref4_32_ctx = marrow_core.Context.default(314u64)
+    let ref4_32_reg = marrow_nn.ModuleRegistry.new()
+    let ref4_32_model = model.dequantized_reference(mut ref4_32_ctx, mut ref4_32_reg, ctx, reg, marrow_nn.DecodeMode.Int4, 32u64)?
+    let cpu_i4_32 = ref4_32_model.generate(mut ref4_32_ctx, ref4_32_reg, prompt, cfg)?
+    let g_i4_32 = model.generator_int4(ctx, reg, max_seq, 32u64)?
+    let gpu_i4_32 = g_i4_32.generate(prompt, cfg)?
+    g_i4_32.close()?
+    check_ids_eq(cpu_i4_32.view_of(), gpu_i4_32.view_of(), "gpu_i4_g32_vs_cpu_deq")?
+
+    // Check monotonic memory reduction: INT4 < INT8 < FP16 < F32
+    if !(i4_bytes < i8_bytes && i8_bytes < f16_bytes && f16_bytes < f32_bytes) {
+        fail marrow_core.MarrowError.Io { detail: "expected monotonic weight bytes: i4=${i4_bytes} < i8=${i8_bytes} < f16=${f16_bytes} < f32=${f32_bytes}" }
+    }
+
+    // 3. Direct quantized safetensors round-trip (zero F32 projection materialization on load)
+    let plan = model.decoder_infer_plan(ctx, reg, max_seq)?
+    let st8_ctx = marrow_core.Context.default(0u64)
+    let st8 = model.pack_quantized_state(mut st8_ctx, ctx, reg, marrow_nn.DecodeMode.Int8, 0u64)?
+    let st8_bytes = marrow_io.write_safetensors(st8_ctx, st8)?
+    let rd8_ctx = marrow_core.Context.default(0u64)
+    let rd8 = marrow_io.read_safetensors(mut rd8_ctx, st8_bytes.view_of(), true)?
+    let g_st8 = marrow_nn.DecoderGenerator.from_quantized_state(rd8_ctx, rd8, plan.shape, max_seq, marrow_nn.DecodeMode.Int8, 0u64)?
+    let st8_tokens = g_st8.generate(prompt, cfg)?
+    g_st8.close()?
+    check_ids_eq(gpu_i8_tokens.view_of(), st8_tokens.view_of(), "safetensors_i8_direct_load")?
+
+    let st4_ctx = marrow_core.Context.default(0u64)
+    let st4 = model.pack_quantized_state(mut st4_ctx, ctx, reg, marrow_nn.DecodeMode.Int4, 64u64)?
+    let st4_bytes = marrow_io.write_safetensors(st4_ctx, st4)?
+    let rd4_ctx = marrow_core.Context.default(0u64)
+    let rd4 = marrow_io.read_safetensors(mut rd4_ctx, st4_bytes.view_of(), true)?
+    let g_st4 = marrow_nn.DecoderGenerator.from_quantized_state(rd4_ctx, rd4, plan.shape, max_seq, marrow_nn.DecodeMode.Int4, 64u64)?
+    let st4_tokens = g_st4.generate(prompt, cfg)?
+    g_st4.close()?
+    check_ids_eq(gpu_i4_tokens.view_of(), st4_tokens.view_of(), "safetensors_i4_direct_load")?
+    if !(st4_bytes.len() < st8_bytes.len()) {
+        fail marrow_core.MarrowError.Io { detail: "expected quantized safetensors i4 < i8 bytes" }
+    }
+
+    let line = "DECODE_PARITY_OK i8_exact_diff="
+    std.text.push_f64(mut line, i8_exact_diff.to_f64(), 7u8)
+    line.push(" i8_cos_vs_f32=")
+    std.text.push_f64(mut line, i8_vs_f32_cos, 6u8)
+    line.push(" i8_rel_l2=")
+    std.text.push_f64(mut line, i8_vs_f32_rel, 6u8)
+    line.push(" i4_exact_diff=")
+    std.text.push_f64(mut line, i4_exact_diff.to_f64(), 7u8)
+    line.push(" i4_cos_vs_f32=")
+    std.text.push_f64(mut line, i4_vs_f32_cos, 6u8)
+    line.push(" i4_rel_l2=")
+    std.text.push_f64(mut line, i4_vs_f32_rel, 6u8)
+    line.push(" bytes_f32=${f32_bytes} bytes_fp16=${f16_bytes} bytes_i8=${i8_bytes} bytes_i4=${i4_bytes}\n")
+    std.sys.Stdio.write_out(line) catch { _ => {} }
+}
+
+fn sort_f64_vec(mut vals: Vec<f64>) {
+    for i in 1u64..vals.len() {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+}
+
+fn bench_quant_mode(
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+    prompt_len: u64,
+    gen_len: u64,
+    mode_name: str,
+    group_size: u64,
+    warmup: u64,
+    iters: u64,
+) needs { std.sys.Stdio, marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(99u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_eval_decoder(mut ctx, mut reg, depth, dim, hidden, heads, kv_heads, vocab)?
+    let prompt = Vec.with_capacity<i64>(prompt_len)
+    for i in 0u64..prompt_len { prompt.push(((i * 7u64 + 3u64) % vocab).to_i64()) }
+    let max_seq = prompt_len + gen_len
+    let cfg = marrow_nn.GenerateConfig.greedy(gen_len)
+
+    let g = if mode_name == "f32" {
+        model.generator(ctx, reg, max_seq, false)?
+    } else if mode_name == "fp16" {
+        model.generator(ctx, reg, max_seq, true)?
+    } else if mode_name == "int8" {
+        model.generator_int8(ctx, reg, max_seq)?
+    } else {
+        model.generator_int4(ctx, reg, max_seq, group_size)?
+    }
+    let wb = g.weight_bytes()
+    let kvb = g.kv_bytes()
+
+    for _w in 0u64..warmup {
+        let _ids = g.generate(prompt.view_of(), cfg)?
+    }
+
+    let last_hash = 0u64
+    let prefill_samples = Vec.with_capacity<f64>(iters)
+    let decode_samples = Vec.with_capacity<f64>(iters)
+    let one = [0i64]
+    for it in 0u64..iters {
+        g.reset()?
+        let t0 = std.perf.now_ns()
+        let next = g.step_greedy(prompt.view_of())?
+        let t1 = std.perf.now_ns()
+        let h = next.to_u64() % 1000000007u64
+        for _s in 1u64..gen_len {
+            one[0u64] = next
+            next = g.step_greedy(one)?
+            h = (h * 131u64 + next.to_u64()) % 1000000007u64
+        }
+        let t2 = std.perf.now_ns()
+        prefill_samples.push((t1 - t0).to_f64() / 1000000.0f64)
+        decode_samples.push((t2 - t1).to_f64() / 1000000.0f64)
+        if it == 0u64 { last_hash = h } else {
+            if h != last_hash {
+                g.close()?
+                fail marrow_core.MarrowError.Io { detail: "non-deterministic quantized decode" }
+            }
+        }
+    }
+    g.close()?
+    sort_f64_vec(mut prefill_samples)
+    sort_f64_vec(mut decode_samples)
+    let mid = iters / 2u64
+    let pre_ms = prefill_samples[mid]
+    let dec_ms = decode_samples[mid]
+    let tok_s = (gen_len - 1u64).to_f64() * 1000.0f64 / dec_ms
+    let line = "QBENCH mode=${mode_name} weight_bytes=${wb} kv_bytes=${kvb} prefill_ms="
+    std.text.push_f64(mut line, pre_ms, 4u8)
+    line.push(" decode_ms=")
+    std.text.push_f64(mut line, dec_ms, 4u8)
+    line.push(" decode_tok_s=")
+    std.text.push_f64(mut line, tok_s, 2u8)
+    line.push(" hash=${last_hash}\n")
+    std.sys.Stdio.write_out(line) catch { _ => {} }
+}

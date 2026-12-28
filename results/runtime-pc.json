@@ -1,0 +1,821 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "methodology": "docs/benchmark-methodology.md",
+  "warmup": 10,
+  "iters": 30,
+  "torch_version": "2.11.0+cu128",
+  "cuda_device": "NVIDIA GeForce RTX 3060",
+  "mps_available": false,
+  "ort_version": "1.32.0",
+  "ort_providers": [
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "track1_inference": {
+    "bge_small_en_v1_5": {
+      "marrow_cuda_graph_f32": {
+        "tier": "static_graph",
+        "precision": "f32",
+        "host_med_ms": 2.4753,
+        "host_p95_ms": 3.0416,
+        "host_cv_pct": 9.53,
+        "dev_med_ms": 2.3675,
+        "dev_min_ms": 2.3499,
+        "used_static_graph": true,
+        "arena_mb": 1.69,
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_tf32": {
+        "tier": "static_graph",
+        "precision": "tf32",
+        "host_med_ms": 1.6568,
+        "host_p95_ms": 2.0529,
+        "host_cv_pct": 9.1,
+        "dev_med_ms": 1.6397,
+        "dev_min_ms": 1.6353,
+        "used_static_graph": true,
+        "arena_mb": 1.69,
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_fp16": {
+        "tier": "static_graph",
+        "precision": "fp16",
+        "host_med_ms": 1.1685,
+        "host_p95_ms": 1.4377,
+        "host_cv_pct": 6.73,
+        "dev_med_ms": 1.152,
+        "dev_min_ms": 1.1488,
+        "used_static_graph": true,
+        "arena_mb": 1.69,
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_f32": {
+        "host_med_ms": 3.1879,
+        "host_min_ms": 2.8012,
+        "host_p95_ms": 5.8522,
+        "host_cv_pct": 26.38,
+        "dev_med_ms": 3.1534,
+        "dev_min_ms": 2.5999,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_tf32": {
+        "host_med_ms": 3.6933,
+        "host_min_ms": 3.1331,
+        "host_p95_ms": 4.439,
+        "host_cv_pct": 12.25,
+        "dev_med_ms": 3.6342,
+        "dev_min_ms": 2.9676,
+        "tier": "eager",
+        "precision": "tf32",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_fp16": {
+        "host_med_ms": 3.6266,
+        "host_min_ms": 3.3605,
+        "host_p95_ms": 5.0969,
+        "host_cv_pct": 14.4,
+        "dev_med_ms": 3.6094,
+        "dev_min_ms": 3.1826,
+        "tier": "eager",
+        "precision": "fp16",
+        "cosine_sim": 0.9999994,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_f32": {
+        "host_med_ms": 2.1829,
+        "host_min_ms": 2.1443,
+        "host_p95_ms": 2.826,
+        "host_cv_pct": 11.14,
+        "dev_med_ms": 2.1406,
+        "dev_min_ms": 2.1279,
+        "tier": "static_graph",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_tf32": {
+        "host_med_ms": 1.5635,
+        "host_min_ms": 1.3961,
+        "host_p95_ms": 1.7967,
+        "host_cv_pct": 10.13,
+        "dev_med_ms": 1.387,
+        "dev_min_ms": 1.3814,
+        "tier": "static_graph",
+        "precision": "tf32",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_fp16": {
+        "host_med_ms": 0.7417,
+        "host_min_ms": 0.7306,
+        "host_p95_ms": 1.0719,
+        "host_cv_pct": 17.19,
+        "dev_med_ms": 0.7229,
+        "dev_min_ms": 0.7199,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "cosine_sim": 0.9999994,
+        "parity_pass": true
+      },
+      "pytorch_cuda_compile_tf32": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "pytorch_cuda_compile_fp16": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "ort_cuda_graph_f32": {
+        "host_med_ms": 1.8986,
+        "host_min_ms": 1.8894,
+        "host_p95_ms": 14.4758,
+        "host_cv_pct": 103.05,
+        "tier": "static_graph",
+        "precision": "f32",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 0.9999998,
+        "parity_pass": true
+      },
+      "ort_cuda_graph_fp16": {
+        "host_med_ms": 1.1933,
+        "host_min_ms": 1.1759,
+        "host_p95_ms": 1.809,
+        "host_cv_pct": 18.13,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 0.999999,
+        "parity_pass": true
+      },
+      "pytorch_cpu_f32": {
+        "host_med_ms": 16.7275,
+        "host_min_ms": 14.3422,
+        "host_p95_ms": 19.7343,
+        "host_cv_pct": 10.46,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "ort_cpu_f32": {
+        "host_med_ms": 11.4498,
+        "host_min_ms": 10.9297,
+        "host_p95_ms": 13.145,
+        "host_cv_pct": 7.31,
+        "tier": "compiled",
+        "precision": "f32",
+        "active_providers": [
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      }
+    },
+    "llama_85m_prefill": {
+      "marrow_cuda_graph_f32": {
+        "tier": "static_graph",
+        "precision": "f32",
+        "host_med_ms": 6.6749,
+        "host_p95_ms": 7.277,
+        "host_cv_pct": 4.74,
+        "dev_med_ms": 6.6529,
+        "dev_min_ms": 6.2679,
+        "used_static_graph": true,
+        "arena_mb": 16.0,
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_tf32": {
+        "tier": "static_graph",
+        "precision": "tf32",
+        "host_med_ms": 4.7659,
+        "host_p95_ms": 5.4375,
+        "host_cv_pct": 7.83,
+        "dev_med_ms": 4.7242,
+        "dev_min_ms": 4.3659,
+        "used_static_graph": true,
+        "arena_mb": 16.0,
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_fp16": {
+        "tier": "static_graph",
+        "precision": "fp16",
+        "host_med_ms": 3.8701,
+        "host_p95_ms": 4.2913,
+        "host_cv_pct": 6.93,
+        "dev_med_ms": 3.6634,
+        "dev_min_ms": 3.413,
+        "used_static_graph": true,
+        "arena_mb": 16.0,
+        "cosine_sim": 0.9999998,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_f32": {
+        "host_med_ms": 7.7229,
+        "host_min_ms": 6.9899,
+        "host_p95_ms": 9.4407,
+        "host_cv_pct": 9.9,
+        "dev_med_ms": 7.6867,
+        "dev_min_ms": 6.8065,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_tf32": {
+        "host_med_ms": 5.8942,
+        "host_min_ms": 5.4172,
+        "host_p95_ms": 7.1588,
+        "host_cv_pct": 8.82,
+        "dev_med_ms": 5.8284,
+        "dev_min_ms": 5.1928,
+        "tier": "eager",
+        "precision": "tf32",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_fp16": {
+        "host_med_ms": 5.4821,
+        "host_min_ms": 5.0591,
+        "host_p95_ms": 6.0499,
+        "host_cv_pct": 11.74,
+        "dev_med_ms": 5.4625,
+        "dev_min_ms": 4.866,
+        "tier": "eager",
+        "precision": "fp16",
+        "cosine_sim": 0.9999993,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_f32": {
+        "host_med_ms": 6.5081,
+        "host_min_ms": 5.9515,
+        "host_p95_ms": 6.9029,
+        "host_cv_pct": 3.89,
+        "dev_med_ms": 6.2838,
+        "dev_min_ms": 5.7713,
+        "tier": "static_graph",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_tf32": {
+        "host_med_ms": 4.1939,
+        "host_min_ms": 4.1521,
+        "host_p95_ms": 4.7815,
+        "host_cv_pct": 5.31,
+        "dev_med_ms": 4.1513,
+        "dev_min_ms": 4.1318,
+        "tier": "static_graph",
+        "precision": "tf32",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_fp16": {
+        "host_med_ms": 2.534,
+        "host_min_ms": 2.3493,
+        "host_p95_ms": 3.0382,
+        "host_cv_pct": 10.0,
+        "dev_med_ms": 2.3391,
+        "dev_min_ms": 2.3316,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "cosine_sim": 0.9999993,
+        "parity_pass": true
+      },
+      "pytorch_cuda_compile_tf32": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "pytorch_cuda_compile_fp16": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "ort_cuda_graph_f32": {
+        "host_med_ms": 4.9731,
+        "host_min_ms": 4.2706,
+        "host_p95_ms": 5.4502,
+        "host_cv_pct": 6.11,
+        "tier": "static_graph",
+        "precision": "f32",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "ort_cuda_graph_fp16": {
+        "host_med_ms": 2.8916,
+        "host_min_ms": 2.8776,
+        "host_p95_ms": 3.5405,
+        "host_cv_pct": 8.49,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cpu_f32": {
+        "host_med_ms": 63.0407,
+        "host_min_ms": 59.7734,
+        "host_p95_ms": 67.4648,
+        "host_cv_pct": 4.34,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "ort_cpu_f32": {
+        "host_med_ms": 28.4162,
+        "host_min_ms": 27.0555,
+        "host_p95_ms": 29.2299,
+        "host_cv_pct": 2.31,
+        "tier": "compiled",
+        "precision": "f32",
+        "active_providers": [
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      }
+    },
+    "resnet18_224": {
+      "marrow_cuda_graph_f32": {
+        "tier": "static_graph",
+        "precision": "f32",
+        "host_med_ms": 1.6217,
+        "host_p95_ms": 2.2645,
+        "host_cv_pct": 13.74,
+        "dev_med_ms": 1.6148,
+        "dev_min_ms": 1.5739,
+        "used_static_graph": true,
+        "arena_mb": 6.13,
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_tf32": {
+        "tier": "static_graph",
+        "precision": "tf32",
+        "host_med_ms": 1.2705,
+        "host_p95_ms": 1.9157,
+        "host_cv_pct": 17.3,
+        "dev_med_ms": 1.2554,
+        "dev_min_ms": 1.2503,
+        "used_static_graph": true,
+        "arena_mb": 6.13,
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "marrow_cuda_graph_fp16": {
+        "tier": "static_graph",
+        "precision": "fp16",
+        "host_med_ms": 1.3587,
+        "host_p95_ms": 1.9834,
+        "host_cv_pct": 15.71,
+        "dev_med_ms": 1.341,
+        "dev_min_ms": 1.3381,
+        "used_static_graph": true,
+        "arena_mb": 6.13,
+        "cosine_sim": 0.9999994,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_f32": {
+        "host_med_ms": 1.7616,
+        "host_min_ms": 1.7287,
+        "host_p95_ms": 2.2579,
+        "host_cv_pct": 9.92,
+        "dev_med_ms": 1.7417,
+        "dev_min_ms": 1.6876,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_tf32": {
+        "host_med_ms": 1.5005,
+        "host_min_ms": 1.3797,
+        "host_p95_ms": 1.8308,
+        "host_cv_pct": 11.15,
+        "dev_med_ms": 1.4077,
+        "dev_min_ms": 1.3363,
+        "tier": "eager",
+        "precision": "tf32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_eager_fp16": {
+        "host_med_ms": 2.1967,
+        "host_min_ms": 1.8808,
+        "host_p95_ms": 3.6099,
+        "host_cv_pct": 23.76,
+        "dev_med_ms": 2.1382,
+        "dev_min_ms": 1.7891,
+        "tier": "eager",
+        "precision": "fp16",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_f32": {
+        "host_med_ms": 1.6068,
+        "host_min_ms": 1.5719,
+        "host_p95_ms": 2.3383,
+        "host_cv_pct": 16.79,
+        "dev_med_ms": 1.5611,
+        "dev_min_ms": 1.5555,
+        "tier": "static_graph",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_tf32": {
+        "host_med_ms": 1.2345,
+        "host_min_ms": 1.2122,
+        "host_p95_ms": 1.7304,
+        "host_cv_pct": 14.01,
+        "dev_med_ms": 1.2066,
+        "dev_min_ms": 1.2001,
+        "tier": "static_graph",
+        "precision": "tf32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "pytorch_cuda_graph_fp16": {
+        "host_med_ms": 1.0264,
+        "host_min_ms": 1.0156,
+        "host_p95_ms": 1.2858,
+        "host_cv_pct": 8.43,
+        "dev_med_ms": 1.0066,
+        "dev_min_ms": 1.0004,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cuda_compile_tf32": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "pytorch_cuda_compile_fp16": {
+        "error": "Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack "
+      },
+      "ort_cuda_graph_f32": {
+        "host_med_ms": 4.9979,
+        "host_min_ms": 1.1929,
+        "host_p95_ms": 12.3608,
+        "host_cv_pct": 81.0,
+        "tier": "static_graph",
+        "precision": "f32",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "ort_cuda_graph_fp16": {
+        "host_med_ms": 0.9359,
+        "host_min_ms": 0.93,
+        "host_p95_ms": 1.2369,
+        "host_cv_pct": 11.64,
+        "tier": "static_graph",
+        "precision": "fp16",
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 0.9999999,
+        "parity_pass": true
+      },
+      "pytorch_cpu_f32": {
+        "host_med_ms": 12.9729,
+        "host_min_ms": 12.6195,
+        "host_p95_ms": 14.2433,
+        "host_cv_pct": 5.1,
+        "tier": "eager",
+        "precision": "f32",
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      },
+      "ort_cpu_f32": {
+        "host_med_ms": 3.8604,
+        "host_min_ms": 3.3594,
+        "host_p95_ms": 4.2772,
+        "host_cv_pct": 7.64,
+        "tier": "compiled",
+        "precision": "f32",
+        "active_providers": [
+          "CPUExecutionProvider"
+        ],
+        "cosine_sim": 1.0,
+        "parity_pass": true
+      }
+    }
+  },
+  "track2_training": {
+    "llama_4l": {
+      "marrow_cuda_train_f32": {
+        "host_med_ms": 6.2369,
+        "host_min_ms": 5.4737,
+        "host_p95_ms": 6.6711,
+        "host_cv_pct": 8.39,
+        "dev_med_ms": 6.1076,
+        "dev_min_ms": 5.4292,
+        "tier": "native_binary",
+        "loss0": 7.307083,
+        "f16_hits": 0,
+        "f32_hits": 87,
+        "effective_precision": "f32",
+        "precision": "f32"
+      },
+      "marrow_cuda_train_tf32": {
+        "host_med_ms": 5.2775,
+        "host_min_ms": 4.8155,
+        "host_p95_ms": 5.6923,
+        "host_cv_pct": 5.64,
+        "dev_med_ms": 5.2166,
+        "dev_min_ms": 4.7421,
+        "tier": "native_binary",
+        "loss0": 7.307086,
+        "f16_hits": 0,
+        "f32_hits": 87,
+        "effective_precision": "tf32",
+        "precision": "tf32"
+      },
+      "marrow_cuda_train_fp16": {
+        "host_med_ms": 5.083,
+        "host_min_ms": 4.9408,
+        "host_p95_ms": 5.787,
+        "host_cv_pct": 5.7,
+        "dev_med_ms": 5.0435,
+        "dev_min_ms": 4.9069,
+        "tier": "native_binary",
+        "loss0": 7.307044,
+        "f16_hits": 87,
+        "f32_hits": 0,
+        "effective_precision": "fp16",
+        "precision": "fp16"
+      },
+      "marrow_cuda_train_amp_fp16": {
+        "host_med_ms": 6.2969,
+        "host_min_ms": 5.6166,
+        "host_p95_ms": 6.5834,
+        "host_cv_pct": 5.0,
+        "dev_med_ms": 6.1977,
+        "dev_min_ms": 5.5337,
+        "tier": "native_binary",
+        "loss0": 7.307046,
+        "f16_hits": 87,
+        "f32_hits": 0,
+        "effective_precision": "fp16",
+        "precision": "amp_fp16"
+      },
+      "pytorch_cuda_train_f32": {
+        "host_med_ms": 10.4084,
+        "host_min_ms": 9.7316,
+        "host_p95_ms": 13.022,
+        "host_cv_pct": 9.53,
+        "dev_med_ms": 10.3213,
+        "dev_min_ms": 9.6686,
+        "tier": "eager",
+        "precision": "f32",
+        "loss0": 7.307084,
+        "retried": true,
+        "first_cv_pct": 13.13
+      },
+      "pytorch_cuda_train_tf32": {
+        "host_med_ms": 10.3334,
+        "host_min_ms": 9.2344,
+        "host_p95_ms": 11.728,
+        "host_cv_pct": 7.86,
+        "dev_med_ms": 10.2454,
+        "dev_min_ms": 9.2166,
+        "tier": "eager",
+        "precision": "tf32",
+        "loss0": 7.307072
+      },
+      "pytorch_cuda_train_amp_fp16": {
+        "host_med_ms": 12.5525,
+        "host_min_ms": 11.8106,
+        "host_p95_ms": 14.5043,
+        "host_cv_pct": 6.98,
+        "dev_med_ms": 12.5358,
+        "dev_min_ms": 11.52,
+        "tier": "eager",
+        "precision": "amp_fp16",
+        "loss0": 7.307022
+      }
+    },
+    "resnet_mini": {
+      "marrow_cuda_train_f32": {
+        "host_med_ms": 2.9825,
+        "host_min_ms": 2.804,
+        "host_p95_ms": 3.7647,
+        "host_cv_pct": 11.11,
+        "dev_med_ms": 2.8477,
+        "dev_min_ms": 2.7692,
+        "tier": "native_binary",
+        "loss0": 2.650772,
+        "f16_hits": 0,
+        "f32_hits": 17,
+        "effective_precision": "f32",
+        "retried": true,
+        "first_cv_pct": 11.11,
+        "precision": "f32",
+        "convolution": "im2col"
+      },
+      "marrow_cuda_train_tf32": {
+        "host_med_ms": 2.2828,
+        "host_min_ms": 2.2571,
+        "host_p95_ms": 2.9094,
+        "host_cv_pct": 8.77,
+        "dev_med_ms": 2.2538,
+        "dev_min_ms": 2.2241,
+        "tier": "native_binary",
+        "loss0": 2.650769,
+        "f16_hits": 0,
+        "f32_hits": 3,
+        "effective_precision": "tf32",
+        "precision": "tf32",
+        "convolution": "cudnn9"
+      },
+      "marrow_cuda_train_fp16": {
+        "host_med_ms": 2.7129,
+        "host_min_ms": 2.6641,
+        "host_p95_ms": 3.2276,
+        "host_cv_pct": 6.94,
+        "dev_med_ms": 2.6665,
+        "dev_min_ms": 2.6143,
+        "tier": "native_binary",
+        "loss0": 2.65077,
+        "f16_hits": 0,
+        "f32_hits": 17,
+        "effective_precision": "f32_routed",
+        "precision": "fp16",
+        "convolution": "im2col"
+      },
+      "pytorch_cuda_train_f32": {
+        "host_med_ms": 1.9244,
+        "host_min_ms": 1.7675,
+        "host_p95_ms": 2.5081,
+        "host_cv_pct": 13.79,
+        "dev_med_ms": 1.8662,
+        "dev_min_ms": 1.5125,
+        "tier": "eager",
+        "precision": "f32",
+        "loss0": 2.650772,
+        "retried": true,
+        "first_cv_pct": 13.79
+      },
+      "pytorch_cuda_train_tf32": {
+        "host_med_ms": 1.8772,
+        "host_min_ms": 1.8015,
+        "host_p95_ms": 2.6174,
+        "host_cv_pct": 13.53,
+        "dev_med_ms": 1.8609,
+        "dev_min_ms": 1.7858,
+        "tier": "eager",
+        "precision": "tf32",
+        "loss0": 2.65077,
+        "retried": true,
+        "first_cv_pct": 13.53
+      },
+      "pytorch_cuda_train_amp_fp16": {
+        "host_med_ms": 2.6692,
+        "host_min_ms": 2.2294,
+        "host_p95_ms": 3.8467,
+        "host_cv_pct": 20.3,
+        "dev_med_ms": 2.581,
+        "dev_min_ms": 2.1688,
+        "tier": "eager",
+        "precision": "amp_fp16",
+        "loss0": 2.650635,
+        "retried": true,
+        "first_cv_pct": 20.3
+      }
+    }
+  },
+  "track3_cold_start": {
+    "cold_runs": 5,
+    "footprint_mb": {
+      "marrow_run": 1.4,
+      "torch": 4198.11,
+      "onnxruntime": 226.49
+    },
+    "cases": {
+      "resnet18_224": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999999797,
+          "parity_pass": true,
+          "samples_ms": [
+            192.65330000052927,
+            170.2063000011549,
+            169.73110000071756,
+            166.6138000000501,
+            168.5728000011295
+          ],
+          "host_cv_pct": 6.2,
+          "cold_med_ms": 169.73,
+          "cold_min_ms": 166.61,
+          "cold_p95_ms": 188.16,
+          "peak_rss_mb_med": 141.29
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.999999999999948,
+          "parity_pass": true,
+          "samples_ms": [
+            235.95639999984996,
+            234.34119999910763,
+            231.82549999910407,
+            230.23570000077598,
+            236.79850000007718
+          ],
+          "host_cv_pct": 1.18,
+          "cold_med_ms": 234.34,
+          "cold_min_ms": 230.24,
+          "cold_p95_ms": 236.63,
+          "peak_rss_mb_med": 171.88
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 1.0000000000000002,
+          "parity_pass": true,
+          "samples_ms": [
+            1307.3371999998926,
+            1335.011499999382,
+            1281.9202999999106,
+            1287.2944000009738,
+            1273.1196000004275
+          ],
+          "host_cv_pct": 1.91,
+          "cold_med_ms": 1287.29,
+          "cold_min_ms": 1273.12,
+          "cold_p95_ms": 1329.48,
+          "peak_rss_mb_med": 568.01
+        }
+      },
+      "bge_small_en_v1_5": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999995473,
+          "parity_pass": true,
+          "samples_ms": [
+            249.1862000006222,
+            248.40609999955632,
+            246.5939999983675,
+            248.54159999995318,
+            249.4392999997217
+          ],
+          "host_cv_pct": 0.45,
+          "cold_med_ms": 248.54,
+          "cold_min_ms": 246.59,
+          "cold_p95_ms": 249.39,
+          "peak_rss_mb_med": 389.74
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.9999999999993526,
+          "parity_pass": true,
+          "samples_ms": [
+            337.2211999994761,
+            336.00119999937306,
+            352.8471999998146,
+            331.3699999998789,
+            319.42479999997886
+          ],
+          "host_cv_pct": 3.59,
+          "cold_med_ms": 336.0,
+          "cold_min_ms": 319.42,
+          "cold_p95_ms": 349.72,
+          "peak_rss_mb_med": 228.91
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 0.9999999999998187,
+          "parity_pass": true,
+          "samples_ms": [
+            1379.569700000502,
+            1350.7456000006641,
+            1426.333400000658,
+            1373.830700000326,
+            1367.4141999999847
+          ],
+          "host_cv_pct": 2.05,
+          "cold_med_ms": 1373.83,
+          "cold_min_ms": 1350.75,
+          "cold_p95_ms": 1416.98,
+          "peak_rss_mb_med": 732.54
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,58 @@
+/// Unit tests for Qwen3.5 / hybrid GGUF name mapping, transforms, geometry, and overflow/NaN guards (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+test "qwen35_gguf_mapping_and_transforms" {
+    assert(gguf_to_hf_name_for_arch("qwen35", "token_embd.weight") == "model.language_model.embed_tokens.weight")
+    assert(gguf_to_hf_name_for_arch("qwen35", "output_norm.weight") == "model.language_model.norm.weight")
+    assert(gguf_to_hf_name_for_arch("qwen35", "blk.3.attn_qkv.weight") == "model.language_model.layers.3.linear_attn.in_proj_qkv.weight")
+    assert(gguf_to_hf_name_for_arch("qwen35", "blk.3.ssm_a") == "model.language_model.layers.3.linear_attn.A_log")
+    assert(gguf_to_hf_name_for_arch("qwen35", "blk.999999999999999999999.attn_q.weight") == "")
+    assert(gguf_to_hf_name_for_arch("qwen35", "nextn.eh_proj.weight") == "mtp.eh_proj.weight")
+    assert(gguf_to_hf_name_for_arch("qwen35", "mtp.pre_fc_norm_embedding.weight") == "mtp.enorm.weight")
+    assert(gguf_to_hf_name_for_arch("qwen35", "mtp.shared_head.norm.weight") == "mtp.norm.weight")
+    assert(is_supported_q35_ggml_name("mtp.eh_proj.weight", true, true))
+    assert(gguf_to_hf_name_for_arch("gemma4", "blk.0.ffn_norm.weight") == "model.layers.0.pre_feedforward_layernorm.weight")
+    assert(gguf_to_hf_name_for_arch("llama", "blk.0.attn_q.weight") == "")
+
+    let norm_vals = [1.5f32, 0.25f32]
+    transform_qwen35_gguf_f32("qwen35", "model.language_model.layers.0.input_layernorm.weight", mut norm_vals) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(norm_vals[0u64] - 0.5f32) < 1.0e-6f32)
+    assert(std.f32.abs(norm_vals[1u64] - (-0.75f32)) < 1.0e-6f32)
+
+    let a_vals = [-2.0f32]
+    transform_qwen35_gguf_f32("qwen35", "model.language_model.layers.0.linear_attn.A_log", mut a_vals) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(a_vals[0u64] - 2.0f32.ln()) < 1.0e-5f32)
+
+    let (be4k, bb4k) = ggml_type_geometry(GGML_TYPE_Q4_K) catch { _ => { assert(false); return } }
+    assert(be4k == 256u64 && bb4k == 144u64)
+    let (be8, bb8) = ggml_type_geometry(GGML_TYPE_Q8_0) catch { _ => { assert(false); return } }
+    assert(be8 == 32u64 && bb8 == 34u64)
+
+    let layout = Qwen35HeadLayout {
+        num_k_heads: 2u64,
+        num_v_heads: 4u64,
+        key_head_dim: 2u64,
+        val_head_dim: 2u64,
+        conv_kernel: 4u64,
+    }
+    assert(layout.group_ratio() == 2u64)
+    let a_vec = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    unpermute_qwen35_v_heads_f32("model.language_model.layers.0.linear_attn.A_log", mut a_vec, 4u64, 1u64, layout) catch { _ => { assert(false); return } }
+    // gg 0 -> 0, gg 1 -> 2, gg 2 -> 1, gg 3 -> 3
+    assert(a_vec[0u64] == 0.0f32 && a_vec[1u64] == 2.0f32 && a_vec[2u64] == 1.0f32 && a_vec[3u64] == 3.0f32)
+
+    let bad_zero = Qwen35HeadLayout { num_k_heads: 0u64, num_v_heads: 4u64, key_head_dim: 2u64, val_head_dim: 2u64, conv_kernel: 4u64 }
+    assert(bad_zero.map_gguf_to_hf_head(3u64, 2u64) == 3u64)
+
+    // BF16 NaN safety (previously trapped on -NaN 0xFFFFFFFF and turned +NaN into -0.0)
+    let neg_nan = f32.from_bits(0xFFFFFFFFu32)
+    let pos_nan = f32.from_bits(0x7FFFFFFFu32)
+    let bf_bytes = f32_slice_to_bf16_le_bytes([neg_nan, pos_nan, 1.0f32])
+    assert(bf_bytes.len() == 6u64)
+    let b0 = bf_bytes[0u64].to_u16() | (bf_bytes[1u64].to_u16() << 8u16)
+    let b1 = bf_bytes[2u64].to_u16() | (bf_bytes[3u64].to_u16() << 8u16)
+    let b2 = bf_bytes[4u64].to_u16() | (bf_bytes[5u64].to_u16() << 8u16)
+    assert((b0 & 0x7F80u16) == 0x7F80u16 && (b0 & 0x007Fu16) != 0u16)
+    assert((b1 & 0x7F80u16) == 0x7F80u16 && (b1 & 0x007Fu16) != 0u16)
+    assert(b2 == 0x3F80u16)
+}

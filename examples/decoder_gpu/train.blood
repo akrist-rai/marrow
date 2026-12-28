@@ -1,0 +1,49 @@
+/// The model and training loop are identical on CUDA and Metal.
+namespace decoder_gpu
+
+fn build_lm(mut ctx: marrow_core.Context, mut reg: marrow_nn.ModuleRegistry) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+    marrow_nn.Sequential.build(mut ctx, mut reg, "lm", 128u64, [
+        .Embedding { vocab: 32u64 },
+        .CausalStack { depth: 2u64, hidden: 256u64, heads: 4u64, kv_heads: 2u64 },
+        .RMSNorm,
+        .Projection { width: 32u64 },
+    ])?
+}
+
+fn run(fp16: bool) -> (f32, f32, u64) needs { marrow_core.Backend, marrow_nn.DecoderBackend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_lm(mut ctx, mut reg)?
+    let opt = marrow_nn.DecoderAdamW.with_lr(0.001f32)
+    opt.fp16 = fp16
+    if fp16 { opt.loss_scale = 128.0f32 }
+    let ids = Vec.new<i64>()
+    for i in 0i64..513i64 { ids.push(i % 32i64) }
+    let fit = model.fit_tokens(mut ctx, reg, ids.view_of(), 4u64, 32u64, 2u64, opt)?
+    reg.eval(model.mod_id)
+    let cfg = marrow_nn.GenerateConfig.greedy(4u64)
+    let cpu_out = model.generate(mut ctx, reg, [1i64, 2i64], cfg)?
+    let gpu_out = model.generate_gpu(ctx, reg, [1i64, 2i64], cfg, fp16)?
+    if !fp16 {
+        if gpu_out.len() != cpu_out.len() {
+            fail marrow_core.MarrowError.Io { detail: "GPU decode length mismatch" }
+        }
+        for i in 0u64..cpu_out.len() {
+            if gpu_out[i] != cpu_out[i] {
+                fail marrow_core.MarrowError.Io { detail: "GPU F32 decode token mismatch at ${i}" }
+            }
+        }
+    }
+    let g_i8 = model.generator_int8(ctx, reg, 16u64)?
+    let q8_out = g_i8.generate([1i64, 2i64], cfg)?
+    let bytes_i8 = g_i8.weight_bytes()
+    g_i8.close()?
+    let g_i4 = model.generator_int4(ctx, reg, 16u64, 32u64)?
+    let q4_out = g_i4.generate([1i64, 2i64], cfg)?
+    let bytes_i4 = g_i4.weight_bytes()
+    g_i4.close()?
+    if q8_out.len() != 6u64 || q4_out.len() != 6u64 || !(bytes_i4 < bytes_i8) {
+        fail marrow_core.MarrowError.Io { detail: "quantized GPU decode check failed" }
+    }
+    (fit.first_loss, fit.last_loss, gpu_out.len())
+}

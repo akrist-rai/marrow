@@ -1,0 +1,240 @@
+/// Architecture extensions (GeGLU, unit-offset RMSNorm, softcap, SWA, MoE routing), LoRA, and chunked CE (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct DecoderLoraConfig {
+    pub rank: u64
+    pub alpha: f32
+    pub target_qkv: bool
+    pub target_ffn: bool
+}
+
+pub fn DecoderLoraConfig.default(rank: u64) -> DecoderLoraConfig {
+    DecoderLoraConfig {
+        rank: rank,
+        alpha: rank.to_f32() * 2.0f32,
+        target_qkv: true,
+        target_ffn: false,
+    }
+}
+
+pub struct LoraAdapter {
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub scale: f32
+    pub a_data: Vec<f32>
+    pub b_data: Vec<f32>
+}
+
+pub fn LoraAdapter.new(in_features: u64, out_features: u64, cfg: DecoderLoraConfig, seed: u64) -> LoraAdapter {
+    let rng = marrow_core.PhiloxState { seed: seed, offset: 0u64 }
+    let a_data = Vec.with_capacity<f32>(cfg.rank * in_features)
+    let bound = 1.0f32 / std.f32.sqrt(in_features.to_f32())
+    for _i in 0u64..(cfg.rank * in_features) {
+        let p4 = marrow_core.philox_next_4(mut rng)
+        let u = marrow_core.philox_u32_to_uniform_f32(p4.c0)
+        a_data.push((u * 2.0f32 - 1.0f32) * bound)
+    }
+    let b_data = Vec.with_capacity<f32>(out_features * cfg.rank)
+    for _i in 0u64..(out_features * cfg.rank) { b_data.push(0.0f32) }
+    let scale = if cfg.rank > 0u64 { cfg.alpha / cfg.rank.to_f32() } else { 0.0f32 }
+    LoraAdapter {
+        in_features: in_features,
+        out_features: out_features,
+        rank: cfg.rank,
+        scale: scale,
+        a_data: move a_data,
+        b_data: move b_data,
+    }
+}
+
+/// Forward pass `y = (x @ W_frozen^T) + scale * ((x @ A^T) @ B^T)` keeping `W_frozen` immutable.
+pub fn LoraAdapter.forward(adapter: view LoraAdapter, x: [f32], w_frozen: [f32], rows: u64, mut y: [f32]) {
+    let k = adapter.in_features
+    let n = adapter.out_features
+    let r = adapter.rank
+    for m in 0u64..rows {
+        let mid = Vec.with_capacity<f32>(r)
+        for ri in 0u64..r {
+            let acc: f32 = 0.0f32
+            for ki in 0u64..k { acc += x[m * k + ki] * adapter.a_data[ri * k + ki] }
+            mid.push(acc)
+        }
+        for ni in 0u64..n {
+            let base: f32 = 0.0f32
+            for ki in 0u64..k { base += x[m * k + ki] * w_frozen[ni * k + ki] }
+            let delta: f32 = 0.0f32
+            for ri in 0u64..r { delta += mid[ri] * adapter.b_data[ni * r + ri] }
+            y[m * n + ni] = base + adapter.scale * delta
+        }
+    }
+}
+
+/// Single SGD update on LoRA `A`/`B` only (`w_frozen` never touched).
+pub fn LoraAdapter.sgd_step(mut adapter: LoraAdapter, x: [f32], dy: [f32], rows: u64, lr: f32) {
+    let k = adapter.in_features
+    let n = adapter.out_features
+    let r = adapter.rank
+    let da = Vec.with_capacity<f32>(r * k)
+    for _i in 0u64..(r * k) { da.push(0.0f32) }
+    let db = Vec.with_capacity<f32>(n * r)
+    for _i in 0u64..(n * r) { db.push(0.0f32) }
+    for m in 0u64..rows {
+        let mid = Vec.with_capacity<f32>(r)
+        for ri in 0u64..r {
+            let acc: f32 = 0.0f32
+            for ki in 0u64..k { acc += x[m * k + ki] * adapter.a_data[ri * k + ki] }
+            mid.push(acc)
+        }
+        for ri in 0u64..r {
+            let dmid: f32 = 0.0f32
+            for ni in 0u64..n {
+                let g = dy[m * n + ni] * adapter.scale
+                db[ni * r + ri] += g * mid[ri]
+                dmid += g * adapter.b_data[ni * r + ri]
+            }
+            for ki in 0u64..k {
+                da[ri * k + ki] += dmid * x[m * k + ki]
+            }
+        }
+    }
+    for i in 0u64..adapter.a_data.len() { adapter.a_data[i] -= lr * da[i] }
+    for i in 0u64..adapter.b_data.len() { adapter.b_data[i] -= lr * db[i] }
+}
+
+/// GeGLU activation: `0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u`.
+pub fn geglu_f32(gate: [f32], up: [f32], mut out: [f32]) {
+    let c0: f32 = 0.7978845608f32
+    let c1: f32 = 0.044715f32
+    let n = gate.len()
+    for i in 0u64..n {
+        let g = gate[i]
+        let inner = c0 * (g + c1 * g * g * g)
+        let gelu = 0.5f32 * g * (1.0f32 + std.f32.tanh(inner))
+        out[i] = gelu * up[i]
+    }
+}
+
+/// Gemma-style unit-offset RMSNorm: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
+pub fn rmsnorm_unit_offset_f32(x: [f32], w: [f32], eps: f32, mut out: [f32]) {
+    let n = w.len()
+    let rows = x.len() / n
+    for r in 0u64..rows {
+        let base = r * n
+        let sq: f32 = 0.0f32
+        for c in 0u64..n {
+            let v = x[base + c]
+            sq += v * v
+        }
+        let inv = 1.0f32 / std.f32.sqrt(sq / n.to_f32() + eps)
+        for c in 0u64..n {
+            out[base + c] = x[base + c] * inv * (1.0f32 + w[c])
+        }
+    }
+}
+
+/// Logit softcapping: `cap * tanh(x / cap)` when `cap > 0`.
+pub fn softcap_f32(mut data: [f32], cap: f32) {
+    if cap <= 0.0f32 { return () }
+    let inv = 1.0f32 / cap
+    for i in 0u64..data.len() {
+        data[i] = cap * std.f32.tanh(data[i] * inv)
+    }
+}
+
+/// Compute sliding-window attention lower KV bound for a query at absolute position `pos`.
+pub fn sliding_window_start(pos: u64, window: u64) -> u64 {
+    if window == 0u64 || pos + 1u64 <= window { return 0u64 }
+    pos + 1u64 - window
+}
+
+/// Return true if layer `layer_idx` uses sliding window under `swa_pattern` (`0` = all layers when `window > 0`).
+pub fn layer_uses_swa(layer_idx: u64, window: u64, swa_pattern: u64) -> bool {
+    if window == 0u64 { return false }
+    if swa_pattern == 0u64 { return true }
+    ((layer_idx + 1u64) % swa_pattern) != 0u64
+}
+
+/// Top-k MoE router selecting `top_k` experts per token and returning normalized softmax weights.
+pub fn moe_topk_route_f32(logits: [f32], top_k: u64) -> (Vec<u64>, Vec<f32>) {
+    let ne = logits.len()
+    let k = if top_k < ne { top_k } else { ne }
+    let idxs = Vec.with_capacity<u64>(k)
+    let vals = Vec.with_capacity<f32>(k)
+    let used = Vec.with_capacity<u8>(ne)
+    for _i in 0u64..ne { used.push(0u8) }
+    for _step in 0u64..k {
+        let best_i: u64 = 0u64
+        let best_v: f32 = -1.0e38f32
+        for e in 0u64..ne {
+            if used[e] == 0u8 && logits[e] > best_v {
+                best_v = logits[e]
+                best_i = e
+            }
+        }
+        used[best_i] = 1u8
+        idxs.push(best_i)
+        vals.push(best_v)
+    }
+    let mval: f32 = -1.0e38f32
+    for i in 0u64..k { if vals[i] > mval { mval = vals[i] } }
+    let sum: f32 = 0.0f32
+    for i in 0u64..k {
+        let ex = std.f32.exp(vals[i] - mval)
+        vals[i] = ex
+        sum += ex
+    }
+    let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+    for i in 0u64..k { vals[i] *= inv }
+    (move idxs, move vals)
+}
+
+/// Chunked fused cross-entropy matching exact `[rows, dim] @ [vocab, dim]^T` loss and `d_hidden`
+/// while materializing only `[chunk_size, vocab]` logits at a time.
+pub fn chunked_cross_entropy_f32(
+    hidden: [f32],
+    lm_head: [f32],
+    targets: [u32],
+    rows: u64,
+    dim: u64,
+    vocab: u64,
+    chunk_size: u64,
+    mut d_hidden: [f32],
+) -> f32 {
+    let cs = if chunk_size == 0u64 { rows } else { chunk_size }
+    let total_loss: f32 = 0.0f32
+    let inv_rows = if rows > 0u64 { 1.0f32 / rows.to_f32() } else { 0.0f32 }
+    let logits = Vec.with_capacity<f32>(cs * vocab)
+    for _i in 0u64..(cs * vocab) { logits.push(0.0f32) }
+    for r0 in 0u64..((rows + cs - 1u64) / cs) {
+        let start = r0 * cs
+        let cnt = if start + cs <= rows { cs } else { rows - start }
+        for rr in 0u64..cnt {
+            let r = start + rr
+            let mval: f32 = -1.0e38f32
+            for v in 0u64..vocab {
+                let acc: f32 = 0.0f32
+                for d in 0u64..dim { acc += hidden[r * dim + d] * lm_head[v * dim + d] }
+                logits[rr * vocab + v] = acc
+                if acc > mval { mval = acc }
+            }
+            let sum: f32 = 0.0f32
+            for v in 0u64..vocab {
+                let ex = std.f32.exp(logits[rr * vocab + v] - mval)
+                logits[rr * vocab + v] = ex
+                sum += ex
+            }
+            let tgt = targets[r].to_u64()
+            let p_tgt = logits[rr * vocab + tgt] / sum
+            total_loss += -std.f32.ln(if p_tgt > 1.0e-12f32 { p_tgt } else { 1.0e-12f32 })
+            for d in 0u64..dim { d_hidden[r * dim + d] = 0.0f32 }
+            for v in 0u64..vocab {
+                let prob = logits[rr * vocab + v] / sum
+                let g = (prob - (if v == tgt { 1.0f32 } else { 0.0f32 })) * inv_rows
+                for d in 0u64..dim { d_hidden[r * dim + d] += g * lm_head[v * dim + d] }
+            }
+        }
+    }
+    total_loss * inv_rows
+}

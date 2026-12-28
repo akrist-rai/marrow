@@ -1,0 +1,30 @@
+/// Separate OpenAI-compatible HTTP/SSE server binary keeping `.Net` out of `marrow_run`.
+Package {
+    name: "marrow_serve_bin"
+    version: "0.3.0"
+    entry: "marrow_serve_bin.main"
+    caps: [.Net, .Stdio, .Fs, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: ["marrow_fs_*", "marrow_run_*"]
+        windows: Link {
+            c_sources: ["serve_shim.c"]
+        }
+        linux: Link {
+            c_sources: ["serve_shim.c"]
+            libs: ["dl", "m"]
+        }
+        macos: Link {
+            c_sources: ["serve_metal_shim.m"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: ["Foundation", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph", "Accelerate"]
+        }
+    }
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_io" }
+        Dep { name: "marrow_tokenizer" }
+        Dep { name: "marrow_grammar" }
+        Dep { name: "marrow_serve", caps: [.Net, .Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

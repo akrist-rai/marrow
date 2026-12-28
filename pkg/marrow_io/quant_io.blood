@@ -1,0 +1,273 @@
+/// Safetensors and GGUF (Q8_0, Q4_0, Q4_K) quantized weight pack/unpack adapters (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+/// Store a per-channel INT8 weight as `<name>.qweight` (`I8`, `[N, K]`) and `<name>.scales` (`F32`, `[N]`).
+pub fn pack_quant_i8_safetensors(
+    mut ctx: marrow_core.Context,
+    name: str,
+    qw: marrow_core.QuantInt8Weight,
+    mut out: Map<str, marrow_core.Tensor>,
+) fails { marrow_core.MarrowError } {
+    let qt = ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, true)?
+    let st = ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], true)?
+    out.insert("${name}.qweight", qt)
+    out.insert("${name}.scales", st)
+}
+
+/// Load a per-channel INT8 weight from `<name>.qweight` (`I8`) and `<name>.scales` (`F32`).
+pub fn unpack_quant_i8_safetensors(
+    ctx: marrow_core.Context,
+    tensors: Map<str, marrow_core.Tensor>,
+    name: str,
+) -> marrow_core.QuantInt8Weight fails { marrow_core.MarrowError } {
+    let qt = tensors.get("${name}.qweight") catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.qweight in safetensors" }
+    }
+    let st = tensors.get("${name}.scales") catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.scales in safetensors" }
+    }
+    let qm = ctx.resolve_meta(qt)?
+    let sm = ctx.resolve_meta(st)?
+    if qm.rank != 2u8 || qm.dtype != marrow_core.DType.I8 || sm.rank != 1u8 || sm.shape[0u64] != qm.shape[0u64] {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid INT8 safetensors layout for ${name}" }
+    }
+    let qbytes = ctx.to_raw_bytes(qt)?
+    let scales = ctx.to_f32_vec(st)?
+    marrow_core.QuantInt8Weight {
+        rows: qm.shape[0u64],
+        cols: qm.shape[1u64],
+        qdata: move qbytes,
+        scales: move scales,
+    }
+}
+
+/// Store a group-wise INT4 weight as `<name>.qweight` (`U8`, `[N, K/2]`), `<name>.scales` (`F32`, `[N, G]`), and `<name>.zeros` (`F32`, `[N, G]`).
+pub fn pack_quant_i4_safetensors(
+    mut ctx: marrow_core.Context,
+    name: str,
+    qw: marrow_core.QuantInt4Weight,
+    mut out: Map<str, marrow_core.Tensor>,
+) fails { marrow_core.MarrowError } {
+    let groups = qw.cols / qw.group_size
+    let qt = ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, true)?
+    let st = ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], true)?
+    let zt = ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], true)?
+    out.insert("${name}.qweight", qt)
+    out.insert("${name}.scales", st)
+    out.insert("${name}.zeros", zt)
+}
+
+/// Load a group-wise INT4 weight from `<name>.qweight` (`U8`), `<name>.scales` (`F32`), and `<name>.zeros` (`F32`).
+pub fn unpack_quant_i4_safetensors(
+    ctx: marrow_core.Context,
+    tensors: Map<str, marrow_core.Tensor>,
+    name: str,
+) -> marrow_core.QuantInt4Weight fails { marrow_core.MarrowError } {
+    let qt = tensors.get("${name}.qweight") catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.qweight in safetensors" }
+    }
+    let st = tensors.get("${name}.scales") catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.scales in safetensors" }
+    }
+    let zt = tensors.get("${name}.zeros") catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.zeros in safetensors" }
+    }
+    let qm = ctx.resolve_meta(qt)?
+    let sm = ctx.resolve_meta(st)?
+    let zm = ctx.resolve_meta(zt)?
+    if qm.rank != 2u8 || qm.dtype != marrow_core.DType.U8 || sm.rank != 2u8 || zm.rank != 2u8 ||
+        sm.shape[0u64] != qm.shape[0u64] || zm.shape[0u64] != qm.shape[0u64] ||
+        sm.shape[1u64] != zm.shape[1u64] || sm.shape[1u64] == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid INT4 safetensors layout for ${name}" }
+    }
+    let rows = qm.shape[0u64]
+    let cols = qm.shape[1u64] * 2u64
+    let groups = sm.shape[1u64]
+    if cols % groups != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "INT4 cols ${cols} not divisible by groups ${groups}" }
+    }
+    let group_size = cols / groups
+    let packed = ctx.to_raw_bytes(qt)?
+    let scales = ctx.to_f32_vec(st)?
+    let zeros = ctx.to_f32_vec(zt)?
+    marrow_core.QuantInt4Weight {
+        rows: rows,
+        cols: cols,
+        group_size: group_size,
+        packed: move packed,
+        scales: move scales,
+        zeros: move zeros,
+    }
+}
+
+/// Lossless repack of raw GGUF `Q4_0` tensor bytes into `QuantInt4Weight` (`group_size = 32`, `zero = -8 * scale`).
+pub fn gguf_q4_0_to_quant_i4(raw: [u8], rows: u64, cols: u64) -> marrow_core.QuantInt4Weight fails { marrow_core.MarrowError } {
+    if rows == 0u64 || cols == 0u64 || cols % Q4_0_BLOCK_ELEMS != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "Q4_0 cols ${cols} must be positive multiple of 32" }
+    }
+    let blocks_per_row = cols / Q4_0_BLOCK_ELEMS
+    let total_blocks = rows * blocks_per_row
+    if raw.len() < total_blocks * Q4_0_BLOCK_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated Q4_0 buffer" }
+    }
+    let packed = Vec.with_capacity<u8>(rows * (cols / 2u64))
+    let scales = Vec.with_capacity<f32>(total_blocks)
+    let zeros = Vec.with_capacity<f32>(total_blocks)
+    let nibs = [0u8; 32]
+    for b in 0u64..total_blocks {
+        let boff = b * Q4_0_BLOCK_BYTES
+        let scale = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, boff)))
+        scales.push(scale)
+        zeros.push(-8.0f32 * scale)
+        for j in 0u64..16u64 {
+            let bv = raw[boff + 2u64 + j]
+            nibs[j] = bv & 0x0Fu8
+            nibs[j + 16u64] = bv >> 4u8
+        }
+        let pair = 0u64
+        while pair < 32u64 {
+            packed.push((nibs[pair] & 0x0Fu8) | ((nibs[pair + 1u64] & 0x0Fu8) << 4u8))
+            pair += 2u64
+        }
+    }
+    marrow_core.QuantInt4Weight {
+        rows: rows,
+        cols: cols,
+        group_size: Q4_0_BLOCK_ELEMS,
+        packed: move packed,
+        scales: move scales,
+        zeros: move zeros,
+    }
+}
+
+/// Lossless repack of raw GGUF `Q4_K` tensor bytes into `QuantInt4Weight` (`group_size = 32`, `scale = d*sc`, `zero = -dmin*m`).
+pub fn gguf_q4_k_to_quant_i4(raw: [u8], rows: u64, cols: u64) -> marrow_core.QuantInt4Weight fails { marrow_core.MarrowError } {
+    if rows == 0u64 || cols == 0u64 || cols % QK_K != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "Q4_K cols ${cols} must be positive multiple of 256" }
+    }
+    let super_blocks = rows * (cols / QK_K)
+    if raw.len() < super_blocks * Q4_K_BLOCK_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated Q4_K buffer" }
+    }
+    let packed = Vec.with_capacity<u8>(rows * (cols / 2u64))
+    let scales = Vec.with_capacity<f32>(super_blocks * 8u64)
+    let zeros = Vec.with_capacity<f32>(super_blocks * 8u64)
+    for sb in 0u64..super_blocks {
+        let boff = sb * Q4_K_BLOCK_BYTES
+        let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, boff)))
+        let dmin = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, boff + 2u64)))
+        let scales_off = boff + 4u64
+        let qs_off = boff + 16u64
+        let is_idx = 0u64
+        for g in 0u64..4u64 {
+            let (sc1, m1) = get_scale_min_k4(is_idx, raw, scales_off)
+            let (sc2, m2) = get_scale_min_k4(is_idx + 1u64, raw, scales_off)
+            scales.push(d * sc1.to_f32())
+            zeros.push(-(dmin * m1.to_f32()))
+            scales.push(d * sc2.to_f32())
+            zeros.push(-(dmin * m2.to_f32()))
+            let q_base = qs_off + g * 32u64
+            let j = 0u64
+            while j < 32u64 {
+                let n0 = raw[q_base + j] & 0x0Fu8
+                let n1 = raw[q_base + j + 1u64] & 0x0Fu8
+                packed.push(n0 | (n1 << 4u8))
+                j += 2u64
+            }
+            let k = 0u64
+            while k < 32u64 {
+                let n0 = raw[q_base + k] >> 4u8
+                let n1 = raw[q_base + k + 1u64] >> 4u8
+                packed.push(n0 | (n1 << 4u8))
+                k += 2u64
+            }
+            is_idx += 2u64
+        }
+    }
+    marrow_core.QuantInt4Weight {
+        rows: rows,
+        cols: cols,
+        group_size: 32u64,
+        packed: move packed,
+        scales: move scales,
+        zeros: move zeros,
+    }
+}
+
+/// Convert raw GGUF `Q8_0` blocks into per-channel `QuantInt8Weight`.
+pub fn gguf_q8_0_to_quant_i8(raw: [u8], rows: u64, cols: u64) -> marrow_core.QuantInt8Weight fails { marrow_core.MarrowError } {
+    if rows == 0u64 || cols == 0u64 || cols % Q8_0_BLOCK_ELEMS != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "Q8_0 cols ${cols} must be positive multiple of 32" }
+    }
+    let total_blocks = rows * (cols / Q8_0_BLOCK_ELEMS)
+    if raw.len() < total_blocks * Q8_0_BLOCK_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated Q8_0 buffer" }
+    }
+    let tmp = Vec.with_capacity<f32>(rows * cols)
+    for _i in 0u64..(rows * cols) { tmp.push(0.0f32) }
+    for b in 0u64..total_blocks {
+        dequant_q8_0_block(raw, b * Q8_0_BLOCK_BYTES, mut tmp, b * Q8_0_BLOCK_ELEMS)
+    }
+    marrow_core.quantize_int8_per_channel(tmp.view_of(), rows, cols)?
+}
+
+/// Load a 2D weight from a GGUF buffer directly into `QuantInt4Weight` (`Q4_0` and `Q4_K` are lossless).
+pub fn read_gguf_quant_i4(bytes: [u8], tensor_name: str, group_size: u64) -> marrow_core.QuantInt4Weight fails { marrow_core.MarrowError } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid GGUF file" }
+    }
+    let .Some(t_info) = gguf.find_tensor(bytes, info, tensor_name) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor not found: ${tensor_name}" }
+    }
+    if t_info.n_dims != 2u32 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "read_gguf_quant_i4 expects 2D weight tensor" }
+    }
+    let cols = t_info.dims[0u64]
+    let rows = t_info.dims[1u64]
+    let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor span overflow" }
+    }
+    let .Some(raw) = span.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor slice out of bounds" }
+    }
+    if t_info.elem_type == GGML_TYPE_Q4_0 {
+        return gguf_q4_0_to_quant_i4(raw, rows, cols)?
+    }
+    if t_info.elem_type == GGML_TYPE_Q4_K {
+        return gguf_q4_k_to_quant_i4(raw, rows, cols)?
+    }
+    let ctx = marrow_core.Context.default(0u64)
+    let t = decode_gguf_tensor(mut ctx, bytes, info, t_info, false)?
+    let f32s = ctx.to_f32_vec(t)?
+    marrow_core.quantize_int4_groupwise(f32s.view_of(), rows, cols, group_size)?
+}
+
+/// Load a 2D weight from a GGUF buffer directly into per-channel `QuantInt8Weight`.
+pub fn read_gguf_quant_i8(bytes: [u8], tensor_name: str) -> marrow_core.QuantInt8Weight fails { marrow_core.MarrowError } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid GGUF file" }
+    }
+    let .Some(t_info) = gguf.find_tensor(bytes, info, tensor_name) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor not found: ${tensor_name}" }
+    }
+    if t_info.n_dims != 2u32 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "read_gguf_quant_i8 expects 2D weight tensor" }
+    }
+    let cols = t_info.dims[0u64]
+    let rows = t_info.dims[1u64]
+    let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor span overflow" }
+    }
+    let .Some(raw) = span.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor slice out of bounds" }
+    }
+    if t_info.elem_type == GGML_TYPE_Q8_0 {
+        return gguf_q8_0_to_quant_i8(raw, rows, cols)?
+    }
+    let ctx = marrow_core.Context.default(0u64)
+    let t = decode_gguf_tensor(mut ctx, bytes, info, t_info, false)?
+    let f32s = ctx.to_f32_vec(t)?
+    marrow_core.quantize_int8_per_channel(f32s.view_of(), rows, cols)?
+}

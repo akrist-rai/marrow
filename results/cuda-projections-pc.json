@@ -1,0 +1,211 @@
+{
+  "device": "RTX 3060",
+  "dtype": "fp16",
+  "warmup": 10,
+  "iters": 30,
+  "paired_order": "AB BA AB BA",
+  "comparison": "same cubin, pre-change binary versus activation cast reuse and direct projection writes",
+  "validation": "All output elements equal in float32 for both variants in every pair. Check cosine against separately saved reference.",
+  "profiling": "BGE in separate Nsight Systems sessions, CUDA graph replay. Kernel names refer to the captured pass.",
+  "cubin_sha256": "81d3ec11e2a76db5b506a63db15328354310946844fdf0b01f3a24a59bd18850",
+  "before": {
+    "sha256": "975533c4c08252fa2a3be171c26f29fe3c3c64358ba04c87608199445af19852",
+    "kernel_counts": {
+      "k_f32_to_f16": 72,
+      "k_copy_f32": 48,
+      "k_permute_4d_f32": 48
+    },
+    "bge_small_en_v1_5": {
+      "runs": [
+        {
+          "dev_med_ms": 1.249,
+          "dev_min_ms": 1.2452,
+          "host_med_ms": 1.2604,
+          "host_p95_ms": 1.8066,
+          "host_cv_pct": 14.7999,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.2457,
+          "dev_min_ms": 1.2401,
+          "host_med_ms": 1.2555,
+          "host_p95_ms": 1.7803,
+          "host_cv_pct": 12.5288,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.2462,
+          "dev_min_ms": 1.2442,
+          "host_med_ms": 1.2525,
+          "host_p95_ms": 1.6195,
+          "host_cv_pct": 10.7059,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.2462,
+          "dev_min_ms": 1.2421,
+          "host_med_ms": 1.2559,
+          "host_p95_ms": 1.8069,
+          "host_cv_pct": 11.8802,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        }
+      ],
+      "host_median_ms": 1.2557,
+      "noisy": true
+    },
+    "llama_85m_prefill": {
+      "runs": [
+        {
+          "dev_med_ms": 3.7693,
+          "dev_min_ms": 3.4028,
+          "host_med_ms": 3.8157,
+          "host_p95_ms": 4.4359,
+          "host_cv_pct": 8.5159,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.668,
+          "dev_min_ms": 3.4137,
+          "host_med_ms": 3.7166,
+          "host_p95_ms": 4.4499,
+          "host_cv_pct": 9.7151,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.714,
+          "dev_min_ms": 3.4099,
+          "host_med_ms": 3.8059,
+          "host_p95_ms": 4.2957,
+          "host_cv_pct": 8.8851,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.5998,
+          "dev_min_ms": 3.415,
+          "host_med_ms": 3.6462,
+          "host_p95_ms": 4.535,
+          "host_cv_pct": 10.3544,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        }
+      ],
+      "host_median_ms": 3.76125,
+      "noisy": true
+    }
+  },
+  "after": {
+    "sha256": "be0900446be9f3f8a32f46a5d5195c1c160e8de690fbd02af0bd71503aae483a",
+    "kernel_counts": {
+      "k_f32_to_f16": 48,
+      "k_permute_4d_f32": 48,
+      "k_copy_f32": 12
+    },
+    "bge_small_en_v1_5": {
+      "runs": [
+        {
+          "dev_med_ms": 1.1738,
+          "dev_min_ms": 1.1684,
+          "host_med_ms": 1.1883,
+          "host_p95_ms": 1.8404,
+          "host_cv_pct": 20.1932,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.1692,
+          "dev_min_ms": 1.1653,
+          "host_med_ms": 1.1792,
+          "host_p95_ms": 1.6111,
+          "host_cv_pct": 15.1566,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.1694,
+          "dev_min_ms": 1.1653,
+          "host_med_ms": 1.1781,
+          "host_p95_ms": 1.5862,
+          "host_cv_pct": 9.6739,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        },
+        {
+          "dev_med_ms": 1.1756,
+          "dev_min_ms": 1.1674,
+          "host_med_ms": 1.1944,
+          "host_p95_ms": 1.6509,
+          "host_cv_pct": 14.5953,
+          "used_cuda_graph": 1,
+          "arena_bytes": 1769472,
+          "cos": 0.9999998612146559
+        }
+      ],
+      "host_median_ms": 1.1837499999999999,
+      "noisy": true
+    },
+    "llama_85m_prefill": {
+      "runs": [
+        {
+          "dev_med_ms": 3.0954,
+          "dev_min_ms": 3.0792,
+          "host_med_ms": 3.1305,
+          "host_p95_ms": 3.87,
+          "host_cv_pct": 8.777,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.0709,
+          "dev_min_ms": 3.0525,
+          "host_med_ms": 3.3246,
+          "host_p95_ms": 4.1636,
+          "host_cv_pct": 11.5729,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.3162,
+          "dev_min_ms": 3.0597,
+          "host_med_ms": 3.3624,
+          "host_p95_ms": 4.5046,
+          "host_cv_pct": 13.7575,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        },
+        {
+          "dev_med_ms": 3.3134,
+          "dev_min_ms": 3.2942,
+          "host_med_ms": 3.3591,
+          "host_p95_ms": 4.3067,
+          "host_cv_pct": 10.2293,
+          "used_cuda_graph": 1,
+          "arena_bytes": 16777216,
+          "cos": 0.9999997830941193
+        }
+      ],
+      "host_median_ms": 3.34185,
+      "noisy": true
+    }
+  }
+}

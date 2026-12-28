@@ -1,6 +1,20 @@
 /// Unit tests for safetensors round-trip/validation and GGUF v3 F32 + Q8_0 loading.
 namespace marrow_io
 
+test "local model lookup prefers exact names and flags ambiguous fragments" {
+    let raw = std.bytes.of_str("smol-gguf\tgguf\t100\tpath with spaces/smol.gguf\nsmol\thf\t200\tcache/smol\nincomplete\n")
+    let models = parse_model_listing(raw.view_of())
+    assert(models.len() == 2u64 && models[1u64].bytes == 200u64)
+    let exact = resolve_cached_model("SMOL", models.view_of())
+    let fragment = resolve_cached_model("GGUF", models.view_of())
+    let ambiguous = resolve_cached_model("smo", models.view_of())
+    let absent = resolve_cached_model("other", models.view_of())
+    assert(exact is .Ok(p) && p == "cache/smol")
+    assert(fragment is .Ok(f) && f == "path with spaces/smol.gguf")
+    assert(ambiguous is .Err(e) && e.contains("ambiguous"))
+    assert(absent is .Err(a) && a.contains("not found"))
+}
+
 fn build_synthetic_gguf_v3(q8_bytes: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     // Magic "GGUF", version 3, tensor_count 1, kv_count 0
@@ -118,6 +132,32 @@ test "gguf adapter reads and dequantizes Q8_0 tensor" {
     assert(vals[0u64] == -8.0f32)
     assert(vals[16u64] == 0.0f32)
     assert(vals[31u64] == 7.5f32)
+}
+
+test "parse_hf_config_json keeps scalar and array eos_token_ids" {
+    let scalar_json = "{\"model_type\":\"qwen3\",\"hidden_size\":1024,\"intermediate_size\":3072,\"num_hidden_layers\":28,\"num_attention_heads\":16,\"num_key_value_heads\":8,\"vocab_size\":151936,\"eos_token_id\":151645}"
+    let cs = parse_hf_config_json(std.bytes.of_str(scalar_json).view_of()) catch { _ => { assert(false); return } }
+    assert(cs.eos_token_id == 151645i64)
+    assert(cs.eos_token_ids.len() == 1u64 && cs.eos_token_ids[0u64] == 151645i64)
+
+    let arr_json = "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":8192,\"num_hidden_layers\":16,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"vocab_size\":128256,\"eos_token_id\":[128001,128008,128009]}"
+    let ca = parse_hf_config_json(std.bytes.of_str(arr_json).view_of()) catch { _ => { assert(false); return } }
+    assert(ca.eos_token_id == 128001i64)
+    assert(ca.eos_token_ids.len() == 3u64 && ca.eos_token_ids[2u64] == 128009i64)
+}
+
+test "fit_plan estimates KV scaling and picks valid plan within budget" {
+    let sh = FitShape {
+        depth: 28u64, dim: 1024u64, hidden: 3072u64, heads: 16u64, kv_heads: 8u64,
+        head_dim: 128u64, vocab: 151936u64, tied_lm_head: true, has_qk_norm: true, has_qkv_bias: false,
+    }
+    let r32 = estimate_decoder_memory(sh, 2048u64, 1u8, 0u8, 64u64)
+    let r16 = estimate_decoder_memory(sh, 2048u64, 1u8, 1u8, 64u64)
+    let r8 = estimate_decoder_memory(sh, 2048u64, 1u8, 2u8, 64u64)
+    assert(r16.kv_bytes * 2u64 == r32.kv_bytes)
+    assert(r8.kv_bytes < r16.kv_bytes)
+    let rec = recommend_fit_plan(sh, 12u64 * 1024u64 * 1024u64 * 1024u64, 4096u64)
+    assert(rec.fits && rec.weight_mode == 1u8 && rec.kv_dtype == 1u8 && rec.max_seq == 4096u64)
 }
 
 test "mckpt zip bundle round-trips weights optim state and metadata" {
@@ -261,4 +301,205 @@ test "gguf dequantizers handle BF16 Q4_0 Q4_K Q6_K and read_gguf_all_tensors_f32
     let w = all.get("w") catch { _ => { assert(false); return } }
     let wv = ctx.to_f32_vec(w) catch { _ => { assert(false); return } }
     assert(wv[0u64] == 1.0f32 && wv[31u64] == 32.0f32)
+}
+
+test "wave_c4_gguf_extra_dequant_and_hf_config_arch" {
+    // Q5_0: d=1.0 (0x3C00), qh=1 (sets bit 4 for elem 0), qs[0]=0x00 -> elem 0 = 16-16=0, elem 16 = 0-16=-16
+    let q5 = std.bytes.Bytes.new()
+    q5.push_u16_le(0x3C00u16)
+    q5.push_u32_le(1u32)
+    for _i in 0u64..16u64 { q5.push_byte(0x00u8) }
+    let o32 = Vec.with_capacity<f32>(32u64)
+    for _i in 0u64..32u64 { o32.push(0.0f32) }
+    dequant_q5_0_block(q5.view_of(), 0u64, mut o32, 0u64)
+    assert(std.f32.abs(o32[0u64] - 0.0f32) < 1e-5f32)
+    assert(std.f32.abs(o32[16u64] - (-16.0f32)) < 1e-5f32)
+
+    // IQ4_NL: d=1.0, qs[0]=0xF0 -> lo=0 (-127), hi=15 (+113)
+    let iq = std.bytes.Bytes.new()
+    iq.push_u16_le(0x3C00u16)
+    iq.push_byte(0xF0u8)
+    for _i in 1u64..16u64 { iq.push_byte(0x88u8) }
+    dequant_iq4_nl_block(iq.view_of(), 0u64, mut o32, 0u64)
+    assert(std.f32.abs(o32[0u64] - (-127.0f32)) < 1e-5f32)
+    assert(std.f32.abs(o32[16u64] - 113.0f32) < 1e-5f32)
+
+    // MXFP4: e=127 (scale=1.0), qs[0]=0xE2 -> lo=2 (1.0), hi=14 (-4.0)
+    let mx = std.bytes.Bytes.new()
+    mx.push_byte(127u8)
+    mx.push_byte(0xE2u8)
+    for _i in 1u64..16u64 { mx.push_byte(0x00u8) }
+    dequant_mxfp4_block(mx.view_of(), 0u64, mut o32, 0u64)
+    assert(std.f32.abs(o32[0u64] - 1.0f32) < 1e-5f32)
+    assert(std.f32.abs(o32[16u64] - (-4.0f32)) < 1e-5f32)
+
+    // Q2_K & Q3_K smoke decode (finite output)
+    let q2 = std.bytes.Bytes.new()
+    for _i in 0u64..16u64 { q2.push_byte(0x01u8) }
+    for _i in 0u64..64u64 { q2.push_byte(0x55u8) }
+    q2.push_u16_le(0x3C00u16)
+    q2.push_u16_le(0x0000u16)
+    let o256 = Vec.with_capacity<f32>(256u64)
+    for _i in 0u64..256u64 { o256.push(0.0f32) }
+    dequant_q2_k_block(q2.view_of(), 0u64, mut o256, 0u64)
+    assert(std.f32.abs(o256[0u64] - 1.0f32) < 1e-5f32)
+
+    let q3 = std.bytes.Bytes.new()
+    for _i in 0u64..32u64 { q3.push_byte(0xFFu8) }
+    for _i in 0u64..64u64 { q3.push_byte(0x55u8) }
+    for _i in 0u64..12u64 { q3.push_byte(0x21u8) }
+    q3.push_u16_le(0x3C00u16)
+    dequant_q3_k_block(q3.view_of(), 0u64, mut o256, 0u64)
+    assert(!std.f32.is_nan(o256[0u64]))
+
+    // HF config parsing: Gemma2 (geglu, unit offset, softcap, SWA) + Mixtral MoE
+    let gemma_cfg = "{\"model_type\":\"gemma2\",\"hidden_size\":2304,\"intermediate_size\":9216,\"num_hidden_layers\":26,\"num_attention_heads\":8,\"num_key_value_heads\":4,\"vocab_size\":256000,\"hidden_activation\":\"gelu_pytorch_tanh\",\"attn_logit_softcapping\":50.0,\"final_logit_softcapping\":30.0,\"sliding_window\":4096,\"sliding_window_pattern\":2}"
+    let gc = parse_hf_config_json(std.bytes.of_str(gemma_cfg)) catch { _ => { assert(false); return } }
+    assert(gc.ffn_act == 1u8 && gc.rmsnorm_unit_offset)
+    assert(std.f32.abs(gc.attn_logit_softcap - 50.0f32) < 1e-4f32)
+    assert(std.f32.abs(gc.final_logit_softcap - 30.0f32) < 1e-4f32)
+    assert(gc.sliding_window == 4096u64 && gc.swa_pattern == 2u64)
+
+    let moe_cfg = "{\"model_type\":\"mixtral\",\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":32,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"vocab_size\":32000,\"num_local_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":14336,\"sliding_window\":4096}"
+    let mc = parse_hf_config_json(std.bytes.of_str(moe_cfg)) catch { _ => { assert(false); return } }
+    assert(mc.num_experts == 8u64 && mc.num_experts_per_tok == 2u64 && mc.moe_intermediate == 14336u64)
+}
+
+priv fn pb_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80u64 {
+        b.push_byte(((x & 0x7Fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    b.push_byte(x.to_u8())
+}
+
+priv fn pb_bytes(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    pb_varint(mut b, (field << 3u64) | 2u64)
+    pb_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn pb_str(mut b: std.bytes.Bytes, field: u64, s: str) {
+    pb_bytes(mut b, field, std.bytes.of_str(s))
+}
+
+priv fn pb_tensor_f32(name: str, dims: [u64], vals: [f32]) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    for i in 0u64..dims.len() { pb_varint(mut t, (1u64 << 3u64) | 0u64); pb_varint(mut t, dims[i]) }
+    pb_varint(mut t, (2u64 << 3u64) | 0u64); pb_varint(mut t, 1u64)
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..vals.len() { raw.push_u32_le(std.f32.to_bits(vals[i])) }
+    pb_str(mut t, 8u64, name)
+    pb_bytes(mut t, 9u64, raw.view_of())
+    t
+}
+
+test "wave_c5_onnx_gemm_relu_forward" {
+    // Build minimal ONNX ModelProto: y = Relu(Gemm(x, W, b)) with x=[1,2], W=[2,2], b=[2]
+    let g = std.bytes.Bytes.new()
+    // input value_info name="x"
+    let vi_x = std.bytes.Bytes.new(); pb_str(mut vi_x, 1u64, "x")
+    pb_bytes(mut g, 11u64, vi_x.view_of())
+    // output value_info name="y"
+    let vi_y = std.bytes.Bytes.new(); pb_str(mut vi_y, 1u64, "y")
+    pb_bytes(mut g, 12u64, vi_y.view_of())
+    // initializers W, b
+    let wt = pb_tensor_f32("W", [2u64, 2u64], [1.0f32, -2.0f32, 3.0f32, 4.0f32])
+    let bt = pb_tensor_f32("b", [2u64], [0.5f32, -1.0f32])
+    pb_bytes(mut g, 5u64, wt.view_of())
+    pb_bytes(mut g, 5u64, bt.view_of())
+    // node 0: Gemm(x, W, b) -> h
+    let n0 = std.bytes.Bytes.new()
+    pb_str(mut n0, 1u64, "x"); pb_str(mut n0, 1u64, "W"); pb_str(mut n0, 1u64, "b")
+    pb_str(mut n0, 2u64, "h"); pb_str(mut n0, 4u64, "Gemm")
+    pb_bytes(mut g, 1u64, n0.view_of())
+    // node 1: Relu(h) -> y
+    let n1 = std.bytes.Bytes.new()
+    pb_str(mut n1, 1u64, "h"); pb_str(mut n1, 2u64, "y"); pb_str(mut n1, 4u64, "Relu")
+    pb_bytes(mut g, 1u64, n1.view_of())
+
+    let model = std.bytes.Bytes.new()
+    pb_varint(mut model, (1u64 << 3u64) | 0u64); pb_varint(mut model, 9u64)
+    pb_bytes(mut model, 7u64, g.view_of())
+    let ops = std.bytes.Bytes.new(); pb_varint(mut ops, (2u64 << 3u64) | 0u64); pb_varint(mut ops, 21u64)
+    pb_bytes(mut model, 8u64, ops.view_of())
+
+    let prog = load_onnx_bytes(model.view_of()) catch { _ => { assert(false); return } }
+    assert(prog.opset == 21i64 && prog.nodes.len() == 2u64)
+    let xdims = Vec.new<u64>(); xdims.push(1u64); xdims.push(2u64)
+    let xdata = Vec.new<f32>(); xdata.push(1.0f32); xdata.push(-1.0f32)
+    let outs = provide { marrow_core.Backend.CpuSimd } {
+        run_onnx_f32(prog, [OnnxTensor { name: "x", dims: move xdims, data: move xdata }]) catch { _ => { assert(false); return } }
+    }
+    // [1, -1] @ [[1, -2], [3, 4]] + [0.5, -1] = [-2, -6] + [0.5, -1] = [-1.5, -7] -> Relu = [0, 0]
+    assert(outs.len() == 1u64 && outs[0u64].data.len() == 2u64)
+    assert(outs[0u64].data[0u64] == 0.0f32 && outs[0u64].data[1u64] == 0.0f32)
+}
+
+test "wave_e0 onnx reshape broadcast add transpose and gguf raw extra types" {
+    let g = std.bytes.Bytes.new()
+    // I64 shape initializer [-1, 2] for Reshape (field 7 = int64_data, data_type = 7)
+    let sh_t = std.bytes.Bytes.new()
+    pb_varint(mut sh_t, (1u64 << 3u64) | 0u64); pb_varint(mut sh_t, 2u64)
+    pb_varint(mut sh_t, (2u64 << 3u64) | 0u64); pb_varint(mut sh_t, 7u64)
+    pb_str(mut sh_t, 8u64, "sh")
+    let raw_sh = std.bytes.Bytes.new()
+    let neg1: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let two: u64 = 2u64
+    for bi in 0u64..8u64 { raw_sh.push_byte(((neg1 >> (bi * 8u64)) & 0xFFu64).to_u8()) }
+    for bi in 0u64..8u64 { raw_sh.push_byte(((two >> (bi * 8u64)) & 0xFFu64).to_u8()) }
+    pb_bytes(mut sh_t, 9u64, raw_sh.view_of())
+    pb_bytes(mut g, 5u64, sh_t.view_of())
+    // [3, 1] bias for Add broadcast on [3, 2]
+    let bias_t = pb_tensor_f32("b", [3u64, 1u64], [10.0f32, 20.0f32, 30.0f32])
+    pb_bytes(mut g, 5u64, bias_t.view_of())
+    // node 0: Reshape(x, sh) -> r ([3, 2])
+    let n0 = std.bytes.Bytes.new()
+    pb_str(mut n0, 1u64, "x"); pb_str(mut n0, 1u64, "sh")
+    pb_str(mut n0, 2u64, "r"); pb_str(mut n0, 4u64, "Reshape")
+    pb_bytes(mut g, 1u64, n0.view_of())
+    // node 1: Add(r, b) -> a ([3, 2])
+    let n1 = std.bytes.Bytes.new()
+    pb_str(mut n1, 1u64, "r"); pb_str(mut n1, 1u64, "b")
+    pb_str(mut n1, 2u64, "a"); pb_str(mut n1, 4u64, "Add")
+    pb_bytes(mut g, 1u64, n1.view_of())
+    // node 2: Transpose(a) perm=[1, 0] -> y ([2, 3])
+    let n2 = std.bytes.Bytes.new()
+    pb_str(mut n2, 1u64, "a"); pb_str(mut n2, 2u64, "y"); pb_str(mut n2, 4u64, "Transpose")
+    let pa = std.bytes.Bytes.new()
+    pb_str(mut pa, 1u64, "perm")
+    pb_varint(mut pa, (8u64 << 3u64) | 0u64); pb_varint(mut pa, 1u64)
+    pb_varint(mut pa, (8u64 << 3u64) | 0u64); pb_varint(mut pa, 0u64)
+    pb_bytes(mut n2, 5u64, pa.view_of())
+    pb_bytes(mut g, 1u64, n2.view_of())
+    let out_vi = std.bytes.Bytes.new()
+    pb_str(mut out_vi, 1u64, "y")
+    pb_bytes(mut g, 12u64, out_vi.view_of())
+
+    let model = std.bytes.Bytes.new()
+    pb_varint(mut model, (1u64 << 3u64) | 0u64); pb_varint(mut model, 9u64)
+    pb_bytes(mut model, 7u64, g.view_of())
+    let prog = load_onnx_bytes(model.view_of()) catch { _ => { assert(false); return } }
+    let xdims = Vec.new<u64>(); xdims.push(6u64)
+    let xdata = Vec.new<f32>()
+    for i in 0u64..6u64 { xdata.push((i + 1u64).to_f32()) }
+    let outs = provide { marrow_core.Backend.CpuSimd } {
+        run_onnx_f32(prog, [OnnxTensor { name: "x", dims: move xdims, data: move xdata }]) catch { _ => { assert(false); return } }
+    }
+    assert(outs.len() == 1u64)
+    assert(outs[0u64].dims.len() == 2u64 && outs[0u64].dims[0u64] == 2u64 && outs[0u64].dims[1u64] == 3u64)
+    // r=[[1,2],[3,4],[5,6]], +b=[[10],[20],[30]] -> [[11,12],[23,24],[35,36]], T -> [[11,23,35],[12,24,36]]
+    assert(std.f32.abs(outs[0u64].data[0u64] - 11.0f32) < 1e-4f32)
+    assert(std.f32.abs(outs[0u64].data[1u64] - 23.0f32) < 1e-4f32)
+    assert(std.f32.abs(outs[0u64].data[5u64] - 36.0f32) < 1e-4f32)
+
+    // Verify decode_gguf_raw_to_f32 accepts Q5_0, Q2_K, Q3_K, IQ4_NL, MXFP4 zero blocks.
+    let z = Vec.new<u8>()
+    for _i in 0u64..256u64 { z.push(0u8) }
+    assert((decode_gguf_raw_to_f32(z.view_of(), GGML_TYPE_Q5_0, 32u64) catch { _ => { assert(false); return } }).len() == 32u64)
+    assert((decode_gguf_raw_to_f32(z.view_of(), GGML_TYPE_Q2_K, 256u64) catch { _ => { assert(false); return } }).len() == 256u64)
+    assert((decode_gguf_raw_to_f32(z.view_of(), GGML_TYPE_Q3_K, 256u64) catch { _ => { assert(false); return } }).len() == 256u64)
+    assert((decode_gguf_raw_to_f32(z.view_of(), GGML_TYPE_IQ4_NL, 32u64) catch { _ => { assert(false); return } }).len() == 32u64)
+    assert((decode_gguf_raw_to_f32(z.view_of(), GGML_TYPE_MXFP4, 32u64) catch { _ => { assert(false); return } }).len() == 32u64)
 }

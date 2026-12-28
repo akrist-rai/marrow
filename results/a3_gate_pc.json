@@ -1,0 +1,93 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu_mt": {
+    "rc": 0,
+    "lines": [
+      "GEMM dim=512 ref_ms=6.744 mt_ms=1.348 speedup=5.00x diff=0.00000000 ok=true",
+      "GEMM dim=1024 ref_ms=52.359 mt_ms=6.776 speedup=7.73x diff=0.00000000 ok=true",
+      "DWCONV ref_ms=4.297 mt_ms=0.273 speedup=15.72x diff=0.00000048 ok=true",
+      "SDPA_DIFF=0.00000000 QUANT_Q8_DIFF=0.00000000 ok=true"
+    ]
+  },
+  "swage": {
+    "fallback_rc": 0,
+    "fallback_out": "BACKEND=marrow_cuda LOADED=false ABI=0 QKNORM=false IDENT= REASON=explicit swage library path not found",
+    "load_rc": 0,
+    "load_out": "BACKEND=swage_native LOADED=true ABI=86 QKNORM=true IDENT=sm_86_sms_28_drv_13050_rt_13050_lt_131000 REASON=ok"
+  },
+  "marrow_run": {
+    "info": {
+      "tool": "marrow_run",
+      "version": "0.2.1",
+      "backend": "auto",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "core_caps": [],
+      "core_unsafe": 0,
+      "formats": [
+        ".pt2",
+        ".safetensors",
+        ".gguf",
+        ".mckpt",
+        ".npy"
+      ],
+      "flags": [
+        "--device",
+        "--threads",
+        "--in",
+        "--out",
+        "--trace",
+        "--warmup",
+        "--iters",
+        "--bench",
+        "--inspect",
+        "--info",
+        "--format"
+      ]
+    },
+    "runs": {
+      "cuda": {
+        "rc": 0,
+        "stdout": "{\"status\":\"ok\",\"device\":\"cuda\",\"backend\":\"marrow_cuda\",\"threads\":0,\"cuda_graph\":true,\"load_ms\":110.483,\"warmup\":2,\"iters\":20,\"median_ms\":8.219,\"mean_ms\":8.135,\"min_ms\":7.554,\"nodes\":252,\"outputs\":1}",
+        "bench": {
+          "status": "ok",
+          "device": "cuda",
+          "backend": "marrow_cuda",
+          "threads": 0,
+          "cuda_graph": true,
+          "load_ms": 110.483,
+          "warmup": 2,
+          "iters": 20,
+          "median_ms": 8.219,
+          "mean_ms": 8.135,
+          "min_ms": 7.554,
+          "nodes": 252,
+          "outputs": 1
+        },
+        "max_diff": 1.9883736968040466e-07
+      },
+      "cpu": {
+        "rc": 0,
+        "stdout": "{\"status\":\"ok\",\"device\":\"cpu\",\"backend\":\"CpuSimd\",\"threads\":8,\"cuda_graph\":false,\"load_ms\":50.867,\"warmup\":2,\"iters\":20,\"median_ms\":169.536,\"mean_ms\":168.762,\"min_ms\":141.570,\"nodes\":252,\"outputs\":1}",
+        "bench": {
+          "status": "ok",
+          "device": "cpu",
+          "backend": "CpuSimd",
+          "threads": 8,
+          "cuda_graph": false,
+          "load_ms": 50.867,
+          "warmup": 2,
+          "iters": 20,
+          "median_ms": 169.536,
+          "mean_ms": 168.762,
+          "min_ms": 141.57,
+          "nodes": 252,
+          "outputs": 1
+        },
+        "max_diff": 1.4156103134155273e-07
+      }
+    }
+  }
+}

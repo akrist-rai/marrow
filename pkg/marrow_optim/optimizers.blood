@@ -31,8 +31,10 @@ priv fn flatten_groups(groups: [ParamGroup]) -> (Vec<marrow_core.Tensor>, Vec<f3
 pub struct SGD {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub velocities: Vec<Option<Vec<f32>>>
+    pub dev_v: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub momentum: f32
     pub dampening: f32
@@ -44,29 +46,41 @@ pub struct SGD {
 pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: f32, weight_decay: f32, nesterov: bool) -> SGD {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let v_vec = Vec.with_capacity<Option<Vec<f32>>>(params.len())
+    let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(weight_decay)
         v_vec.push(.None)
+        dv_vec.push(.None)
     }
-    SGD { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, velocities: v_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
 }
 
 pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32, nesterov: bool) -> SGD {
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
     let v_vec = Vec.with_capacity<Option<Vec<f32>>>(p_vec.len())
-    for _i in 0u64..p_vec.len() { v_vec.push(.None) }
+    let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let sc_vec = Vec.with_capacity<f32>(p_vec.len())
     let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    for i in 0u64..p_vec.len() {
+        v_vec.push(.None)
+        dv_vec.push(.None)
+        sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
+    }
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
-    SGD { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, velocities: v_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
 pub fn SGD.set_lr(mut opt: SGD, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -80,55 +94,89 @@ pub fn SGD.set_group_lrs(mut opt: SGD, lrs: [f32]) fails { marrow_core.MarrowErr
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
-pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
-            let pv = ctx.to_f32_vec(p)?
-            let gv = ctx.to_f32_vec(g_t)?
-            let numel = pv.len()
-            let d_p = Vec.with_capacity<f32>(numel)
-            for j in 0u64..numel {
-                d_p.push(gv[j] + p_wd * pv[j])
+            let meta = ctx.resolve_meta(p)?
+            let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+            if marrow_core.dev_is_gpu(meta.device) {
+                let (p_ptr, dev, _pm) = ctx.dev_tensor_ptr(p)?
+                let (g_ptr, _gd, _gm) = ctx.dev_ptr_contig(g_t)?
+                let had_vel: i64 = 0i64
+                let v_ptr: u64 = 0u64
+                if opt.momentum != 0.0f32 {
+                    match opt.dev_v[i] {
+                        .Some(vt) => {
+                            had_vel = 1i64
+                            v_ptr = (ctx.dev_tensor_ptr(vt)?).0
+                        }
+                        .None => {
+                            let vt = ctx.full_on_device(meta.shape[0u64..meta.rank.to_u64()], 0.0f32, marrow_core.DType.F32, dev, true)?
+                            v_ptr = (ctx.dev_tensor_ptr(vt)?).0
+                            opt.dev_v[i] = .Some(vt)
+                        }
+                    }
+                }
+                let nest_i = if opt.nesterov { 1i64 } else { 0i64 }
+                match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, meta.dtype, [p_ptr, g_ptr, v_ptr], [numel.to_i64(), had_vel, nest_i], [p_lr, opt.momentum, opt.dampening, p_wd]) {
+                    .Ok(_) => {}
+                    .Err(err) => fail err
+                }
+                ctx.bump_version(p)?
+                continue
             }
             if opt.momentum != 0.0f32 {
-                let buf = match opt.velocities.get_view(i) {
-                    .Some(.Some(prev_v)) => {
-                        let next_v = Vec.with_capacity<f32>(numel)
-                        for j in 0u64..numel {
-                            next_v.push(opt.momentum * prev_v[j] + (1.0f32 - opt.dampening) * d_p[j])
-                        }
-                        next_v
-                    }
-                    _ => {
-                        let init_v = Vec.with_capacity<f32>(numel)
-                        for j in 0u64..numel { init_v.push(d_p[j]) }
-                        init_v
-                    }
+                let had_vel = match opt.velocities.get_view(i) {
+                    .Some(.Some(_v)) => true
+                    _ => false
                 }
-                if opt.nesterov {
-                    for j in 0u64..numel { d_p[j] = d_p[j] + opt.momentum * buf[j] }
-                } else {
-                    for j in 0u64..numel { d_p[j] = buf[j] }
+                if !had_vel {
+                    let init_v = Vec.with_capacity<f32>(numel)
+                    for _j in 0u64..numel { init_v.push(0.0f32) }
+                    opt.velocities[i] = .Some(move init_v)
                 }
-                opt.velocities[i] = .Some(move buf)
+                let vel_buf = match std.mem.replace(mut opt.velocities[i], .None) {
+                    .Some(vb) => vb
+                    .None => Vec.new<f32>()
+                }
+                ctx.sgd_update_f32(p, g_t, mut vel_buf, had_vel, p_lr, opt.momentum, opt.dampening, p_wd, opt.nesterov)?
+                opt.velocities[i] = .Some(move vel_buf)
+            } else {
+                let empty_vel = Vec.new<f32>()
+                ctx.sgd_update_f32(p, g_t, mut empty_vel, false, p_lr, 0.0f32, 0.0f32, p_wd, false)?
             }
-            for j in 0u64..numel {
-                pv[j] = pv[j] - p_lr * d_p[j]
-            }
-            ctx.replace_f32_data(p, move pv)?
         }
     }
 }
 
 pub fn SGD.zero_grad(opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn SGD.zero_grad_backend(opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn SGD.release_device_state(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_v.len() {
+        if opt.dev_v[i] is .Some(vt) {
+            ctx.unpin_and_release(vt)?
+            opt.dev_v[i] = .None
+        }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn SGD.export_state_dict(opt: SGD, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -155,12 +203,51 @@ pub fn SGD.load_state_dict(mut opt: SGD, ctx: marrow_core.Context, param_names: 
     }
 }
 
+pub fn SGD.export_state_dict_backend(opt: SGD, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if opt.dev_v[i] is .Some(dv) {
+            let cpu_t = ctx.to_device_backend(dv, marrow_core.Device.Cpu)?
+            out.insert("${name}.v", cpu_t)
+        } else if opt.velocities.get_view(i) is .Some(.Some(vel)) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+            for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+            let t = ctx.from_f32_slice(vel.view_of(), dims.view_of(), false)?
+            out.insert("${name}.v", t)
+        }
+    }
+    out
+}
+
+pub fn SGD.load_state_dict_backend(mut opt: SGD, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.v") is .Some(vt) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dt = ctx.to_device_backend(vt, meta.device)?
+                ctx.pin(dt)?
+                if opt.dev_v[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_v[i] = .Some(dt)
+            } else {
+                opt.velocities[i] = .Some(ctx.to_f32_vec(vt)?)
+            }
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
 pub struct AdamW {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub m_states: Vec<Vec<f32>>
     pub v_states: Vec<Vec<f32>>
+    pub dev_m: Vec<Option<marrow_core.Tensor>>
+    pub dev_v: Vec<Option<marrow_core.Tensor>>
     pub step_count: u64
     pub lr: f32
     pub beta1: f32
@@ -170,30 +257,48 @@ pub struct AdamW {
     pub decoupled: bool
 }
 
+/// Standard AdamW defaults with an explicit learning rate.
+pub fn AdamW.with_lr(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32) -> AdamW fails { marrow_core.MarrowError } {
+    AdamW.new(ctx, params, lr, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true)?
+}
+
 pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, decoupled: bool) -> AdamW fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let m_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let v_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let m = Vec.with_capacity<f32>(numel)
-        let v = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
+        let m = Vec.new<f32>()
+        let v = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            m = Vec.with_capacity<f32>(numel)
+            v = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
+        }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(weight_decay)
         m_vec.push(move m)
         v_vec.push(move v)
+        dm_vec.push(.None)
+        dv_vec.push(.None)
     }
     AdamW {
         params: p_vec,
         param_lrs: lr_vec,
+        param_lr_scales: sc_vec,
         param_wds: wd_vec,
         m_states: m_vec,
         v_states: v_vec,
+        dev_m: dm_vec,
+        dev_v: dv_vec,
         step_count: 0u64,
         lr: lr,
         beta1: beta1,
@@ -208,23 +313,36 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
     let m_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
     let v_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     for i in 0u64..p_vec.len() {
         let meta = ctx.resolve_meta(p_vec[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let m = Vec.with_capacity<f32>(numel)
-        let v = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
+        let m = Vec.new<f32>()
+        let v = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            m = Vec.with_capacity<f32>(numel)
+            v = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
+        }
         m_vec.push(move m)
         v_vec.push(move v)
+        dm_vec.push(.None)
+        dv_vec.push(.None)
     }
     let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
+    let sc_vec = Vec.with_capacity<f32>(lr_vec.len())
+    for i in 0u64..lr_vec.len() { sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 }) }
     AdamW {
         params: p_vec,
         param_lrs: lr_vec,
+        param_lr_scales: sc_vec,
         param_wds: wd_vec,
         m_states: m_vec,
         v_states: v_vec,
+        dev_m: dm_vec,
+        dev_v: dv_vec,
         step_count: 0u64,
         lr: base_lr,
         beta1: beta1,
@@ -235,9 +353,11 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
     }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
 pub fn AdamW.set_lr(mut opt: AdamW, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -251,8 +371,13 @@ pub fn AdamW.set_group_lrs(mut opt: AdamW, lrs: [f32]) fails { marrow_core.Marro
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
 /// Convenience wrapper returning coupled L2 `Adam` (`decoupled = false`).
@@ -260,7 +385,7 @@ pub fn Adam.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
     AdamW.new(ctx, params, lr, beta1, beta2, eps, weight_decay, false)?
 }
 
-pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     opt.step_count += 1u64
     let t = opt.step_count.to_f64()
     let bc1 = (1.0f64 - std.f64.pow(opt.beta1.to_f64(), t)).to_f32()
@@ -270,6 +395,37 @@ pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_c
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
+            let meta = ctx.resolve_meta(p)?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+                let (p_ptr, dev, _pm) = ctx.dev_tensor_ptr(p)?
+                let (g_ptr, _gd, _gm) = ctx.dev_ptr_contig(g_t)?
+                let m_ptr = match opt.dev_m[i] {
+                    .Some(mt) => (ctx.dev_tensor_ptr(mt)?).0
+                    .None => {
+                        let mt = ctx.full_on_device(meta.shape[0u64..meta.rank.to_u64()], 0.0f32, marrow_core.DType.F32, dev, true)?
+                        let mp = (ctx.dev_tensor_ptr(mt)?).0
+                        opt.dev_m[i] = .Some(mt)
+                        mp
+                    }
+                }
+                let v_ptr = match opt.dev_v[i] {
+                    .Some(vt) => (ctx.dev_tensor_ptr(vt)?).0
+                    .None => {
+                        let vt = ctx.full_on_device(meta.shape[0u64..meta.rank.to_u64()], 0.0f32, marrow_core.DType.F32, dev, true)?
+                        let vp = (ctx.dev_tensor_ptr(vt)?).0
+                        opt.dev_v[i] = .Some(vt)
+                        vp
+                    }
+                }
+                let dec_i = if opt.decoupled { 1i64 } else { 0i64 }
+                match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_ADAMW_STEP, meta.dtype, [p_ptr, g_ptr, m_ptr, v_ptr], [numel.to_i64(), dec_i], [p_lr, opt.beta1, opt.beta2, opt.eps, p_wd, bc1, bc2]) {
+                    .Ok(_) => {}
+                    .Err(err) => fail err
+                }
+                ctx.bump_version(p)?
+                continue
+            }
             ctx.adamw_update_f32(
                 p, g_t,
                 mut opt.m_states[i], mut opt.v_states[i],
@@ -282,6 +438,26 @@ pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_c
 
 pub fn AdamW.zero_grad(opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn AdamW.zero_grad_backend(opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn AdamW.release_device_state(mut opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_m.len() {
+        if opt.dev_m[i] is .Some(mt) {
+            ctx.unpin_and_release(mt)?
+            opt.dev_m[i] = .None
+        }
+    }
+    for i in 0u64..opt.dev_v.len() {
+        if opt.dev_v[i] is .Some(vt) {
+            ctx.unpin_and_release(vt)?
+            opt.dev_v[i] = .None
+        }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn AdamW.export_state_dict(opt: AdamW, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -323,13 +499,72 @@ pub fn AdamW.load_state_dict(mut opt: AdamW, ctx: marrow_core.Context, param_nam
     }
 }
 
+pub fn AdamW.export_state_dict_backend(opt: AdamW, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    let step_t = ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?
+    out.insert("__step__", step_t)
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+        if opt.dev_m[i] is .Some(dm) {
+            out.insert("${name}.m", ctx.to_device_backend(dm, marrow_core.Device.Cpu)?)
+        } else if opt.m_states.get_view(i) is .Some(mv) {
+            if !mv.is_empty() { out.insert("${name}.m", ctx.from_f32_slice(mv.view_of(), dims.view_of(), false)?) }
+        }
+        if opt.dev_v[i] is .Some(dv) {
+            out.insert("${name}.v", ctx.to_device_backend(dv, marrow_core.Device.Cpu)?)
+        } else if opt.v_states.get_view(i) is .Some(vv) {
+            if !vv.is_empty() { out.insert("${name}.v", ctx.from_f32_slice(vv.view_of(), dims.view_of(), false)?) }
+        }
+    }
+    out
+}
+
+pub fn AdamW.load_state_dict_backend(mut opt: AdamW, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if state.lookup("__step__") is .Some(st) {
+        let sv = ctx.to_f32_vec(st)?
+        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
+    }
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        if state.lookup("${name}.m") is .Some(mt) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dm = ctx.to_device_backend(mt, meta.device)?
+                ctx.pin(dm)?
+                if opt.dev_m[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_m[i] = .Some(dm)
+            } else {
+                opt.m_states[i] = ctx.to_f32_vec(mt)?
+            }
+        }
+        if state.lookup("${name}.v") is .Some(vt) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dv = ctx.to_device_backend(vt, meta.device)?
+                ctx.pin(dv)?
+                if opt.dev_v[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_v[i] = .Some(dv)
+            } else {
+                opt.v_states[i] = ctx.to_f32_vec(vt)?
+            }
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
 pub struct RMSprop {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub square_avg: Vec<Vec<f32>>
     pub grad_avg: Vec<Vec<f32>>
     pub momentum_buf: Vec<Vec<f32>>
+    pub dev_sq: Vec<Option<marrow_core.Tensor>>
+    pub dev_ga: Vec<Option<marrow_core.Tensor>>
+    pub dev_mb: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub alpha: f32
     pub eps: f32
@@ -341,31 +576,48 @@ pub struct RMSprop {
 pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, alpha: f32, eps: f32, weight_decay: f32, momentum: f32, centered: bool) -> RMSprop fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let sq_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let ga_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let mb_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let dsq_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dga_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dmb_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let sq = Vec.with_capacity<f32>(numel)
-        let ga = Vec.with_capacity<f32>(numel)
-        let mb = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { sq.push(0.0f32); ga.push(0.0f32); mb.push(0.0f32) }
+        let sq = Vec.new<f32>()
+        let ga = Vec.new<f32>()
+        let mb = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            sq = Vec.with_capacity<f32>(numel)
+            ga = Vec.with_capacity<f32>(numel)
+            mb = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { sq.push(0.0f32); ga.push(0.0f32); mb.push(0.0f32) }
+        }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(weight_decay)
         sq_vec.push(move sq)
         ga_vec.push(move ga)
         mb_vec.push(move mb)
+        dsq_vec.push(.None)
+        dga_vec.push(.None)
+        dmb_vec.push(.None)
     }
     RMSprop {
         params: p_vec,
         param_lrs: lr_vec,
+        param_lr_scales: sc_vec,
         param_wds: wd_vec,
         square_avg: sq_vec,
         grad_avg: ga_vec,
         momentum_buf: mb_vec,
+        dev_sq: dsq_vec,
+        dev_ga: dga_vec,
+        dev_mb: dmb_vec,
         lr: lr,
         alpha: alpha,
         eps: eps,
@@ -375,9 +627,11 @@ pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
     }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn RMSprop.set_lr(mut opt: RMSprop, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -391,48 +645,95 @@ pub fn RMSprop.set_group_lrs(mut opt: RMSprop, lrs: [f32]) fails { marrow_core.M
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
-pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
-            let pv = ctx.to_f32_vec(p)?
-            let gv = ctx.to_f32_vec(g_t)?
-            let n = pv.len()
-            let a = opt.alpha.to_f64()
-            let one_m_a = 1.0f64 - a
-            for j in 0u64..n {
-                let g = gv[j].to_f64() + p_wd.to_f64() * pv[j].to_f64()
-                let sq = a * opt.square_avg[i][j].to_f64() + one_m_a * g * g
-                opt.square_avg[i][j] = sq.to_f32()
+            let meta = ctx.resolve_meta(p)?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let smark = ctx.begin_scope()
+                defer ctx.end_scope_backend(smark)
+                let dims = meta.shape[0u64..meta.rank.to_u64()]
+                let g = if p_wd != 0.0f32 { ctx.add(g_t, ctx.mul_scalar(p, p_wd)?)? } else { g_t }
+                let sq = match opt.dev_sq[i] {
+                    .Some(t) => t
+                    .None => {
+                        let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                        opt.dev_sq[i] = .Some(t)
+                        t
+                    }
+                }
+                let next_sq = ctx.add(ctx.mul_scalar(sq, opt.alpha)?, ctx.mul_scalar(ctx.mul(g, g)?, 1.0f32 - opt.alpha)?)?
+                ctx.dev_copy_into_inplace(sq, next_sq)?
                 let avg = if opt.centered {
-                    let ga = a * opt.grad_avg[i][j].to_f64() + one_m_a * g
-                    opt.grad_avg[i][j] = ga.to_f32()
-                    let centered_var = if sq > ga * ga { sq - ga * ga } else { 0.0f64 }
-                    std.f64.sqrt(centered_var) + opt.eps.to_f64()
+                    let ga = match opt.dev_ga[i] {
+                        .Some(t) => t
+                        .None => {
+                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            opt.dev_ga[i] = .Some(t)
+                            t
+                        }
+                    }
+                    let next_ga = ctx.add(ctx.mul_scalar(ga, opt.alpha)?, ctx.mul_scalar(g, 1.0f32 - opt.alpha)?)?
+                    ctx.dev_copy_into_inplace(ga, next_ga)?
+                    ctx.add_scalar(ctx.sqrt(ctx.add_scalar(ctx.sub(sq, ctx.mul(ga, ga)?)?, 0.0f32)?)?, opt.eps)?
                 } else {
-                    std.f64.sqrt(sq) + opt.eps.to_f64()
+                    ctx.add_scalar(ctx.sqrt(sq)?, opt.eps)?
                 }
-                if opt.momentum > 0.0f32 {
-                    let buf = opt.momentum.to_f64() * opt.momentum_buf[i][j].to_f64() + g / avg
-                    opt.momentum_buf[i][j] = buf.to_f32()
-                    pv[j] = (pv[j].to_f64() - p_lr.to_f64() * buf).to_f32()
+                let upd = if opt.momentum > 0.0f32 {
+                    let mb = match opt.dev_mb[i] {
+                        .Some(t) => t
+                        .None => {
+                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            opt.dev_mb[i] = .Some(t)
+                            t
+                        }
+                    }
+                    let next_mb = ctx.add(ctx.mul_scalar(mb, opt.momentum)?, ctx.div(g, avg)?)?
+                    ctx.dev_copy_into_inplace(mb, next_mb)?
+                    mb
                 } else {
-                    pv[j] = (pv[j].to_f64() - p_lr.to_f64() * g / avg).to_f32()
+                    ctx.div(g, avg)?
                 }
+                let next_p = ctx.sub(p, ctx.mul_scalar(upd, p_lr)?)?
+                ctx.dev_copy_into_inplace(p, next_p)?
+                continue
             }
-            ctx.replace_f32_data(p, move pv)?
+            ctx.rmsprop_update_f32(
+                p, g_t,
+                mut opt.square_avg[i], mut opt.grad_avg[i], mut opt.momentum_buf[i],
+                p_lr, opt.alpha, opt.eps, p_wd, opt.momentum, opt.centered,
+            )?
         }
     }
 }
 
 pub fn RMSprop.zero_grad(opt: RMSprop, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn RMSprop.zero_grad_backend(opt: RMSprop, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn RMSprop.release_device_state(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_sq.len() {
+        if opt.dev_sq[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_sq[i] = .None }
+        if opt.dev_ga[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_ga[i] = .None }
+        if opt.dev_mb[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_mb[i] = .None }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn RMSprop.export_state_dict(opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -462,11 +763,58 @@ pub fn RMSprop.load_state_dict(mut opt: RMSprop, ctx: marrow_core.Context, param
     }
 }
 
+pub fn RMSprop.export_state_dict_backend(opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = meta.shape[0u64..meta.rank.to_u64()]
+        if opt.dev_sq[i] is .Some(t) { out.insert("${name}.sq", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if !opt.square_avg[i].is_empty() { out.insert("${name}.sq", ctx.from_f32_slice(opt.square_avg[i].view_of(), dims, false)?) }
+        if opt.dev_ga[i] is .Some(t) { out.insert("${name}.ga", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if opt.centered && !opt.grad_avg[i].is_empty() { out.insert("${name}.ga", ctx.from_f32_slice(opt.grad_avg[i].view_of(), dims, false)?) }
+        if opt.dev_mb[i] is .Some(t) { out.insert("${name}.mb", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if opt.momentum > 0.0f32 && !opt.momentum_buf[i].is_empty() { out.insert("${name}.mb", ctx.from_f32_slice(opt.momentum_buf[i].view_of(), dims, false)?) }
+    }
+    out
+}
+
+pub fn RMSprop.load_state_dict_backend(mut opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        if state.lookup("${name}.sq") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_sq[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_sq[i] = .Some(d)
+            } else { opt.square_avg[i] = ctx.to_f32_vec(t)? }
+        }
+        if state.lookup("${name}.ga") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_ga[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_ga[i] = .Some(d)
+            } else { opt.grad_avg[i] = ctx.to_f32_vec(t)? }
+        }
+        if state.lookup("${name}.mb") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_mb[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_mb[i] = .Some(d)
+            } else { opt.momentum_buf[i] = ctx.to_f32_vec(t)? }
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
 pub struct Adagrad {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub sums: Vec<Vec<f32>>
+    pub dev_sums: Vec<Option<marrow_core.Tensor>>
     pub step_count: u64
     pub lr: f32
     pub lr_decay: f32
@@ -477,24 +825,33 @@ pub struct Adagrad {
 pub fn Adagrad.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, lr_decay: f32, weight_decay: f32, eps: f32) -> Adagrad fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let s_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let ds_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let s = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { s.push(0.0f32) }
+        let s = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            s = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { s.push(0.0f32) }
+        }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(weight_decay)
         s_vec.push(move s)
+        ds_vec.push(.None)
     }
-    Adagrad { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, sums: s_vec, step_count: 0u64, lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
+    Adagrad { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, sums: s_vec, dev_sums: ds_vec, step_count: 0u64, lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn Adagrad.set_lr(mut opt: Adagrad, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -508,11 +865,16 @@ pub fn Adagrad.set_group_lrs(mut opt: Adagrad, lrs: [f32]) fails { marrow_core.M
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
-pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let step_prev = opt.step_count.to_f64()
     opt.step_count += 1u64
     for i in 0u64..opt.params.len() {
@@ -521,21 +883,45 @@ pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) fails { marr
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         let clr = base_lr.to_f64() / (1.0f64 + step_prev * opt.lr_decay.to_f64())
         if ctx.get_grad(p)? is .Some(g_t) {
-            let pv = ctx.to_f32_vec(p)?
-            let gv = ctx.to_f32_vec(g_t)?
-            for j in 0u64..pv.len() {
-                let g = gv[j].to_f64() + p_wd.to_f64() * pv[j].to_f64()
-                let s = opt.sums[i][j].to_f64() + g * g
-                opt.sums[i][j] = s.to_f32()
-                pv[j] = (pv[j].to_f64() - clr * g / (std.f64.sqrt(s) + opt.eps.to_f64())).to_f32()
+            let meta = ctx.resolve_meta(p)?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let smark = ctx.begin_scope()
+                defer ctx.end_scope_backend(smark)
+                let dims = meta.shape[0u64..meta.rank.to_u64()]
+                let g = if p_wd != 0.0f32 { ctx.add(g_t, ctx.mul_scalar(p, p_wd)?)? } else { g_t }
+                let sm = match opt.dev_sums[i] {
+                    .Some(t) => t
+                    .None => {
+                        let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                        opt.dev_sums[i] = .Some(t)
+                        t
+                    }
+                }
+                let next_s = ctx.add(sm, ctx.mul(g, g)?)?
+                ctx.dev_copy_into_inplace(sm, next_s)?
+                let denom = ctx.add_scalar(ctx.sqrt(sm)?, opt.eps)?
+                let next_p = ctx.sub(p, ctx.mul_scalar(ctx.div(g, denom)?, clr.to_f32())?)?
+                ctx.dev_copy_into_inplace(p, next_p)?
+                continue
             }
-            ctx.replace_f32_data(p, move pv)?
+            ctx.adagrad_update_f32(p, g_t, mut opt.sums[i], clr, p_wd.to_f64(), opt.eps.to_f64())?
         }
     }
 }
 
 pub fn Adagrad.zero_grad(opt: Adagrad, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Adagrad.zero_grad_backend(opt: Adagrad, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn Adagrad.release_device_state(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_sums.len() {
+        if opt.dev_sums[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_sums[i] = .None }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn Adagrad.export_state_dict(opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -560,6 +946,38 @@ pub fn Adagrad.load_state_dict(mut opt: Adagrad, ctx: marrow_core.Context, param
         let name = param_names[i].clone()
         if state.lookup("${name}.sum") is .Some(t) { opt.sums[i] = ctx.to_f32_vec(t)? }
     }
+}
+
+pub fn Adagrad.export_state_dict_backend(opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    out.insert("__step__", ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?)
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = meta.shape[0u64..meta.rank.to_u64()]
+        if opt.dev_sums[i] is .Some(t) { out.insert("${name}.sum", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if !opt.sums[i].is_empty() { out.insert("${name}.sum", ctx.from_f32_slice(opt.sums[i].view_of(), dims, false)?) }
+    }
+    out
+}
+
+pub fn Adagrad.load_state_dict_backend(mut opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if state.lookup("__step__") is .Some(st) {
+        let sv = ctx.to_f32_vec(st)?
+        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
+    }
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        if state.lookup("${name}.sum") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_sums[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_sums[i] = .Some(d)
+            } else { opt.sums[i] = ctx.to_f32_vec(t)? }
+        }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 /// 5-step Newton-Schulz orthogonalization (`polar(G)`) matching Spec 03 §3.1 verbatim.
@@ -621,8 +1039,10 @@ pub fn newton_schulz_polar_f32(g: [f32], rows: u64, cols: u64, steps: u64) -> Ve
 pub struct Muon {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub momentum_bufs: Vec<Vec<f32>>
+    pub dev_m: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub momentum: f32
     pub ns_steps: u64
@@ -631,38 +1051,54 @@ pub struct Muon {
 pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, momentum: f32) -> Muon fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let m_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let buf = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { buf.push(0.0f32) }
+        let buf = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            buf = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { buf.push(0.0f32) }
+        }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(0.0f32)
         m_vec.push(move buf)
+        dm_vec.push(.None)
     }
-    Muon { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, momentum_bufs: m_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
 }
 
 pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], momentum: f32) -> Muon fails { marrow_core.MarrowError } {
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
     let m_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let sc_vec = Vec.with_capacity<f32>(p_vec.len())
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
     for i in 0u64..p_vec.len() {
         let meta = ctx.resolve_meta(p_vec[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-        let buf = Vec.with_capacity<f32>(numel)
-        for _j in 0u64..numel { buf.push(0.0f32) }
+        let buf = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            buf = Vec.with_capacity<f32>(numel)
+            for _j in 0u64..numel { buf.push(0.0f32) }
+        }
         m_vec.push(move buf)
+        dm_vec.push(.None)
+        sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
     }
-    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
-    Muon { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, momentum_bufs: m_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
 pub fn Muon.set_lr(mut opt: Muon, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -676,8 +1112,13 @@ pub fn Muon.set_group_lrs(mut opt: Muon, lrs: [f32]) fails { marrow_core.MarrowE
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
 pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -687,17 +1128,49 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { 0.0f32 }
         if ctx.get_grad(p)? is .Some(g_t) {
             let meta = ctx.resolve_meta(p)?
-            let pv = ctx.to_f32_vec(p)?
+            let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+            if marrow_core.dev_is_gpu(meta.device) {
+                let (p_ptr, dev, _pm) = ctx.dev_tensor_ptr(p)?
+                let (g_ptr, _gd, _gm) = ctx.dev_ptr_contig(g_t)?
+                let m_ptr = match opt.dev_m[i] {
+                    .Some(mt) => (ctx.dev_tensor_ptr(mt)?).0
+                    .None => {
+                        let mt = ctx.full_on_device(meta.shape[0u64..meta.rank.to_u64()], 0.0f32, marrow_core.DType.F32, dev, true)?
+                        let mp = (ctx.dev_tensor_ptr(mt)?).0
+                        opt.dev_m[i] = .Some(mt)
+                        mp
+                    }
+                }
+                if meta.rank == 2u8 {
+                    let rows = meta.shape[0u64]
+                    let cols = meta.shape[1u64]
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_MUON_STEP, meta.dtype, [p_ptr, g_ptr, m_ptr], [rows.to_i64(), cols.to_i64(), opt.ns_steps.to_i64()], [p_lr, opt.momentum, p_wd]) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                } else {
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, meta.dtype, [p_ptr, g_ptr, m_ptr], [numel.to_i64(), 1i64, 1i64], [p_lr, opt.momentum, 0.0f32, p_wd]) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                }
+                ctx.bump_version(p)?
+                continue
+            }
             let gv = ctx.to_f32_vec(g_t)?
-            let numel = pv.len()
-            let m_next = Vec.with_capacity<f32>(numel)
+            let p_idx = ctx.storage_index(meta.storage_key_raw)?
+            let in_place = meta.device == marrow_core.Device.Cpu
+                && meta.dtype == marrow_core.DType.F32
+                && meta.storage_offset == 0i64
+                && marrow_core.is_contiguous(meta.shape, meta.strides, meta.rank)
+                && ctx.storages.values_view()[p_idx].ref_count == 1u32
+            let pv = if in_place { ctx.take_f32_vec_for_fill(p)? } else { ctx.to_f32_vec(p)? }
             let u = Vec.with_capacity<f32>(numel)
             for j in 0u64..numel {
                 let mj = opt.momentum * opt.momentum_bufs[i][j] + gv[j]
-                m_next.push(mj)
+                opt.momentum_bufs[i][j] = mj
                 u.push(gv[j] + opt.momentum * mj)
             }
-            opt.momentum_bufs[i] = move m_next
             if p_wd > 0.0f32 {
                 let decay = 1.0f32 - p_lr * p_wd
                 for j in 0u64..numel { pv[j] = pv[j] * decay }
@@ -716,13 +1189,27 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
                     pv[j] = pv[j] - p_lr * u[j]
                 }
             }
-            ctx.replace_f32_data(p, move pv)?
+            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.replace_f32_data(p, move pv)? }
         }
     }
 }
 
 pub fn Muon.zero_grad(opt: Muon, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Muon.zero_grad_backend(opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn Muon.release_device_state(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_m.len() {
+        if opt.dev_m[i] is .Some(mt) {
+            ctx.unpin_and_release(mt)?
+            opt.dev_m[i] = .None
+        }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn Muon.export_state_dict(opt: Muon, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -749,13 +1236,52 @@ pub fn Muon.load_state_dict(mut opt: Muon, ctx: marrow_core.Context, param_names
     }
 }
 
+pub fn Muon.export_state_dict_backend(opt: Muon, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if opt.dev_m[i] is .Some(dm) {
+            out.insert("${name}.m", ctx.to_device_backend(dm, marrow_core.Device.Cpu)?)
+        } else if opt.momentum_bufs.get_view(i) is .Some(mv) {
+            if !mv.is_empty() {
+                let meta = ctx.resolve_meta(opt.params[i])?
+                let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+                for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+                out.insert("${name}.m", ctx.from_f32_slice(mv.view_of(), dims.view_of(), false)?)
+            }
+        }
+    }
+    out
+}
+
+pub fn Muon.load_state_dict_backend(mut opt: Muon, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.m") is .Some(mt) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dm = ctx.to_device_backend(mt, meta.device)?
+                ctx.pin(dm)?
+                if opt.dev_m[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_m[i] = .Some(dm)
+            } else {
+                opt.momentum_bufs[i] = ctx.to_f32_vec(mt)?
+            }
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
 /// Memory-efficient Adafactor optimizer (row/col factored second moments for 2D params).
 pub struct Adafactor {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub row_factors: Vec<Vec<f32>>
     pub col_factors: Vec<Vec<f32>>
+    pub dev_rf: Vec<Option<marrow_core.Tensor>>
+    pub dev_cf: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub beta2: f32
     pub eps: f32
@@ -764,50 +1290,72 @@ pub struct Adafactor {
 pub fn Adafactor.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32) -> Adafactor fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let r_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let c_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let dr_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dc_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
         let r_len = if meta.rank == 2u8 { meta.shape[0u64] } else { numel }
         let c_len = if meta.rank == 2u8 { meta.shape[1u64] } else { 1u64 }
-        let rf = Vec.with_capacity<f32>(r_len)
-        let cf = Vec.with_capacity<f32>(c_len)
-        for _j in 0u64..r_len { rf.push(0.0f32) }
-        for _j in 0u64..c_len { cf.push(0.0f32) }
+        let rf = Vec.new<f32>()
+        let cf = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            rf = Vec.with_capacity<f32>(r_len)
+            cf = Vec.with_capacity<f32>(c_len)
+            for _j in 0u64..r_len { rf.push(0.0f32) }
+            for _j in 0u64..c_len { cf.push(0.0f32) }
+        }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(0.0f32)
         r_vec.push(move rf)
         c_vec.push(move cf)
+        dr_vec.push(.None)
+        dc_vec.push(.None)
     }
-    Adafactor { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
 }
 
 pub fn Adafactor.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup]) -> Adafactor fails { marrow_core.MarrowError } {
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    let sc_vec = Vec.with_capacity<f32>(lr_vec.len())
     let r_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
     let c_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    let dr_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let dc_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     for i in 0u64..p_vec.len() {
         let meta = ctx.resolve_meta(p_vec[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
         let r_len = if meta.rank == 2u8 { meta.shape[0u64] } else { numel }
         let c_len = if meta.rank == 2u8 { meta.shape[1u64] } else { 1u64 }
-        let rf = Vec.with_capacity<f32>(r_len)
-        let cf = Vec.with_capacity<f32>(c_len)
-        for _j in 0u64..r_len { rf.push(0.0f32) }
-        for _j in 0u64..c_len { cf.push(0.0f32) }
+        let rf = Vec.new<f32>()
+        let cf = Vec.new<f32>()
+        if !marrow_core.dev_is_gpu(meta.device) {
+            rf = Vec.with_capacity<f32>(r_len)
+            cf = Vec.with_capacity<f32>(c_len)
+            for _j in 0u64..r_len { rf.push(0.0f32) }
+            for _j in 0u64..c_len { cf.push(0.0f32) }
+        }
+        sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
         r_vec.push(move rf)
         c_vec.push(move cf)
+        dr_vec.push(.None)
+        dc_vec.push(.None)
     }
-    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
-    Adafactor { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
 }
 
-/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
+/// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn Adafactor.set_lr(mut opt: Adafactor, lr: f32) {
-    if opt.lr > 0.0f32 {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.lr > 0.0f32 {
         let ratio = lr / opt.lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
@@ -821,19 +1369,85 @@ pub fn Adafactor.set_group_lrs(mut opt: Adafactor, lrs: [f32]) fails { marrow_co
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
-    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
-    if !lrs.is_empty() { opt.lr = lrs[0u64] }
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() { opt.lr = base }
 }
 
-pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { 0.0f32 }
         if ctx.get_grad(p)? is .Some(g_t) {
             let meta = ctx.resolve_meta(p)?
-            let pv = ctx.to_f32_vec(p)?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let smark = ctx.begin_scope()
+                defer ctx.end_scope_backend(smark)
+                let p_cur = if p_wd > 0.0f32 { ctx.mul_scalar(p, 1.0f32 - p_lr * p_wd)? } else { p }
+                let g2 = ctx.mul(g_t, g_t)?
+                let b2 = opt.beta2
+                let omb2 = 1.0f32 - b2
+                if meta.rank == 2u8 {
+                    let rows = meta.shape[0u64]
+                    let cols = meta.shape[1u64]
+                    let rf = match opt.dev_rf[i] {
+                        .Some(t) => t
+                        .None => {
+                            let t = ctx.full_on_device([rows], 0.0f32, meta.dtype, meta.device, true)?
+                            opt.dev_rf[i] = .Some(t)
+                            t
+                        }
+                    }
+                    let cf = match opt.dev_cf[i] {
+                        .Some(t) => t
+                        .None => {
+                            let t = ctx.full_on_device([cols], 0.0f32, meta.dtype, meta.device, true)?
+                            opt.dev_cf[i] = .Some(t)
+                            t
+                        }
+                    }
+                    let r_mean_g2 = ctx.add_scalar(ctx.mean_dim(g2, 1i64, false)?, opt.eps)?
+                    let c_mean_g2 = ctx.add_scalar(ctx.mean_dim(g2, 0i64, false)?, opt.eps)?
+                    ctx.dev_copy_into_inplace(rf, ctx.add(ctx.mul_scalar(rf, b2)?, ctx.mul_scalar(r_mean_g2, omb2)?)?)?
+                    ctx.dev_copy_into_inplace(cf, ctx.add(ctx.mul_scalar(cf, b2)?, ctx.mul_scalar(c_mean_g2, omb2)?)?)?
+                    let rf_mean = ctx.add_scalar(ctx.mean_all(rf)?, 1.0e-12f32)?
+                    let r_col = ctx.view(rf, [rows, 1u64])?
+                    let c_row = ctx.view(cf, [1u64, cols])?
+                    let v_approx = ctx.div(ctx.mul(r_col, c_row)?, rf_mean)?
+                    let denom = ctx.add_scalar(ctx.sqrt(v_approx)?, opt.eps)?
+                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_t, denom)?, p_lr)?)?
+                    ctx.dev_copy_into_inplace(p, next_p)?
+                } else {
+                    let dims = meta.shape[0u64..meta.rank.to_u64()]
+                    let rf = match opt.dev_rf[i] {
+                        .Some(t) => t
+                        .None => {
+                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            opt.dev_rf[i] = .Some(t)
+                            t
+                        }
+                    }
+                    let next_rf = ctx.add(ctx.mul_scalar(rf, b2)?, ctx.mul_scalar(ctx.add_scalar(g2, opt.eps)?, omb2)?)?
+                    ctx.dev_copy_into_inplace(rf, next_rf)?
+                    let denom = ctx.add_scalar(ctx.sqrt(rf)?, opt.eps)?
+                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_t, denom)?, p_lr)?)?
+                    ctx.dev_copy_into_inplace(p, next_p)?
+                }
+                continue
+            }
             let gv = ctx.to_f32_vec(g_t)?
+            let p_idx = ctx.storage_index(meta.storage_key_raw)?
+            let in_place = meta.device == marrow_core.Device.Cpu
+                && meta.dtype == marrow_core.DType.F32
+                && meta.storage_offset == 0i64
+                && marrow_core.is_contiguous(meta.shape, meta.strides, meta.rank)
+                && ctx.storages.values_view()[p_idx].ref_count == 1u32
+            let pv = if in_place { ctx.take_f32_vec_for_fill(p)? } else { ctx.to_f32_vec(p)? }
             if p_wd > 0.0f32 {
                 let decay = 1.0f32 - p_lr * p_wd
                 for j in 0u64..pv.len() { pv[j] = pv[j] * decay }
@@ -841,8 +1455,6 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { 
             if meta.rank == 2u8 {
                 let rows = meta.shape[0u64]
                 let cols = meta.shape[1u64]
-                let rf = Vec.with_capacity<f32>(rows)
-                let cf = Vec.with_capacity<f32>(cols)
                 let r_mean: f64 = 0.0f64
                 for r in 0u64..rows {
                     let s: f64 = 0.0f64
@@ -851,7 +1463,7 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { 
                         s += g * g
                     }
                     let val = (opt.beta2.to_f64() * opt.row_factors[i][r].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / cols.to_f64() + opt.eps.to_f64())).to_f32()
-                    rf.push(val)
+                    opt.row_factors[i][r] = val
                     r_mean += val.to_f64()
                 }
                 r_mean = r_mean / rows.to_f64()
@@ -862,34 +1474,42 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { 
                         s += g * g
                     }
                     let val = (opt.beta2.to_f64() * opt.col_factors[i][c].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / rows.to_f64() + opt.eps.to_f64())).to_f32()
-                    cf.push(val)
+                    opt.col_factors[i][c] = val
                 }
                 for r in 0u64..rows {
                     for c in 0u64..cols {
-                        let denom = std.f64.sqrt((rf[r].to_f64() * cf[c].to_f64()) / (r_mean + 1e-12f64)) + opt.eps.to_f64()
+                        let denom = std.f64.sqrt((opt.row_factors[i][r].to_f64() * opt.col_factors[i][c].to_f64()) / (r_mean + 1e-12f64)) + opt.eps.to_f64()
                         let idx = r * cols + c
                         pv[idx] = (pv[idx].to_f64() - p_lr.to_f64() * gv[idx].to_f64() / denom).to_f32()
                     }
                 }
-                opt.row_factors[i] = move rf
-                opt.col_factors[i] = move cf
             } else {
-                let rf = Vec.with_capacity<f32>(pv.len())
                 for j in 0u64..pv.len() {
                     let g = gv[j].to_f64()
                     let val = (opt.beta2.to_f64() * opt.row_factors[i][j].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (g * g + opt.eps.to_f64())).to_f32()
-                    rf.push(val)
+                    opt.row_factors[i][j] = val
                     pv[j] = (pv[j].to_f64() - p_lr.to_f64() * g / (std.f64.sqrt(val.to_f64()) + opt.eps.to_f64())).to_f32()
                 }
-                opt.row_factors[i] = move rf
             }
-            ctx.replace_f32_data(p, move pv)?
+            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.replace_f32_data(p, move pv)? }
         }
     }
 }
 
 pub fn Adafactor.zero_grad(opt: Adafactor, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Adafactor.zero_grad_backend(opt: Adafactor, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn Adafactor.release_device_state(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_rf.len() {
+        if opt.dev_rf[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_rf[i] = .None }
+        if opt.dev_cf[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_cf[i] = .None }
+    }
+    ctx.drain_external_frees_backend()
 }
 
 pub fn Adafactor.export_state_dict(opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -910,4 +1530,38 @@ pub fn Adafactor.load_state_dict(mut opt: Adafactor, ctx: marrow_core.Context, p
         if state.lookup("${name}.rf") is .Some(t) { opt.row_factors[i] = ctx.to_f32_vec(t)? }
         if state.lookup("${name}.cf") is .Some(t) { opt.col_factors[i] = ctx.to_f32_vec(t)? }
     }
+}
+
+pub fn Adafactor.export_state_dict_backend(opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if opt.dev_rf[i] is .Some(t) { out.insert("${name}.rf", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if !opt.row_factors[i].is_empty() { out.insert("${name}.rf", ctx.from_f32_slice(opt.row_factors[i].view_of(), [opt.row_factors[i].len()], false)?) }
+        if opt.dev_cf[i] is .Some(t) { out.insert("${name}.cf", ctx.to_device_backend(t, marrow_core.Device.Cpu)?) }
+        else if !opt.col_factors[i].is_empty() { out.insert("${name}.cf", ctx.from_f32_slice(opt.col_factors[i].view_of(), [opt.col_factors[i].len()], false)?) }
+    }
+    out
+}
+
+pub fn Adafactor.load_state_dict_backend(mut opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        if state.lookup("${name}.rf") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_rf[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_rf[i] = .Some(d)
+            } else { opt.row_factors[i] = ctx.to_f32_vec(t)? }
+        }
+        if state.lookup("${name}.cf") is .Some(t) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let d = ctx.to_device_backend(t, meta.device)?; ctx.pin(d)?
+                if opt.dev_cf[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_cf[i] = .Some(d)
+            } else { opt.col_factors[i] = ctx.to_f32_vec(t)? }
+        }
+    }
+    ctx.drain_external_frees_backend()
 }

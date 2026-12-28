@@ -1,0 +1,505 @@
+/// Zero-Python native JSON-RPC 2.0 MCP stdio server (`build/marrow_mcp.exe`): no `.Net`, no `.Process`, `0 unsafe`.
+namespace marrow_mcp
+
+extern service McpDiskFs {
+    fn file_size(@ptr path_ptr: [u8], path_len: u64) -> u64 = "marrow_fs_file_size"
+    fn pread_bytes(@ptr path_ptr: [u8], path_len: u64, offset: u64, @ptr mut dst: [u8], count: u64) -> i32 = "marrow_fs_pread_bytes"
+    fn pread_f32(@ptr path_ptr: [u8], path_len: u64, offset: u64, @ptr mut dst: [f32], numel: u64) -> i32 = "marrow_fs_pread_f32"
+}
+
+extern service McpGpuSys {
+    fn gpu_init(kind: i32) -> i32 = "marrow_run_gpu_init"
+    fn has_cuda() -> i32 = "marrow_run_has_cuda"
+    fn has_metal() -> i32 = "marrow_run_has_metal"
+    fn has_accel() -> i32 = "marrow_run_has_accel"
+    fn gpu_mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "marrow_run_gpu_mem_info"
+    fn kv_create(
+        depth: u64, dim: u64, hidden: u64,
+        heads: u64, kv_heads: u64, vocab: u64,
+        eps: f32, theta: f32, max_seq: u64,
+        mode: i32, group_size: u64, mut out_handle: u64,
+    ) -> i32 = "marrow_run_kv_create"
+    fn kv_set_head_dim(handle: u64, head_dim: u64) -> i32 = "marrow_run_kv_set_head_dim"
+    fn kv_set_tied_lm_head(handle: u64, tied: i32) -> i32 = "marrow_run_kv_set_tied_lm_head"
+    fn kv_set_kv_dtype(handle: u64, kv_dtype: i32) -> i32 = "marrow_run_kv_set_kv_dtype"
+    fn kv_set_arch_flags(handle: u64, ffn_act: i32, rmsnorm_unit_offset: i32, attn_logit_softcap: f32, final_logit_softcap: f32, sliding_window: u64, swa_pattern: u64) -> i32 = "marrow_run_kv_set_arch_flags"
+    fn kv_set_rope_scaling(handle: u64, scale_type: i32, factor: f32, low_freq: f32, high_freq: f32, orig_ctx: u64) -> i32 = "marrow_run_kv_set_rope_scaling"
+    fn kv_set_weight_f32(handle: u64, index: u64, @ptr data: [f32], numel: u64) -> i32 = "marrow_run_kv_set_weight_f32"
+    fn kv_set_weight_bf16(handle: u64, index: u64, @ptr raw_bf16: [u8], rows: u64, cols: u64) -> i32 = "marrow_run_kv_set_weight_bf16"
+    fn kv_set_weight_i8(handle: u64, index: u64, @ptr qdata: [u8], qlen: u64, @ptr scales: [f32], slen: u64, rows: u64, cols: u64) -> i32 = "marrow_run_kv_set_weight_i8"
+    fn kv_set_weight_i4(handle: u64, index: u64, @ptr packed: [u8], plen: u64, @ptr scales: [f32], slen: u64, @ptr zeros: [f32], zlen: u64, rows: u64, cols: u64, group_size: u64) -> i32 = "marrow_run_kv_set_weight_i4"
+    fn kv_set_layer_aux(handle: u64, layer: u64, aux_kind: i32, @ptr data: [f32], numel: u64) -> i32 = "marrow_run_kv_set_layer_aux"
+    fn kv_finalize(handle: u64) -> i32 = "marrow_run_kv_finalize"
+    fn kv_reset(handle: u64) -> i32 = "marrow_run_kv_reset"
+    fn kv_truncate(handle: u64, new_pos: u64) -> i32 = "marrow_run_kv_truncate"
+    fn kv_forward_logits(handle: u64, @ptr tokens: [u32], seq_q: u64, @ptr mut logits_out: [f32]) -> i32 = "marrow_run_kv_forward_logits"
+    fn kv_forward_greedy(handle: u64, @ptr tokens: [u32], seq_q: u64, mut out_token: u32) -> i32 = "marrow_run_kv_forward_greedy"
+    fn kv_decode_greedy_steps(handle: u64, first_token: u32, n_steps: u64, @ptr mut out_tokens: [u32]) -> i32 = "marrow_run_kv_decode_greedy_steps"
+    fn kv_verify_greedy(handle: u64, @ptr tokens: [u32], seq_q: u64, @ptr mut out_tokens: [u32]) -> i32 = "marrow_run_kv_verify_greedy"
+    fn kv_pos(handle: u64) -> u64 = "marrow_run_kv_pos"
+    fn kv_weight_bytes(handle: u64) -> u64 = "marrow_run_kv_weight_bytes"
+    fn kv_kv_bytes(handle: u64) -> u64 = "marrow_run_kv_kv_bytes"
+    fn kv_close(handle: u64) = "marrow_run_kv_close"
+}
+
+layer McpByteSource: marrow_io.ByteSource needs { McpDiskFs } {
+    fn file_size(path: str) -> u64 {
+        let pb = std.bytes.of_str(path)
+        McpDiskFs.file_size(pb.view_of(), pb.len())
+    }
+    fn pread_bytes(path: str, off: u64, mut dst: [u8]) -> bool {
+        let pb = std.bytes.of_str(path)
+        McpDiskFs.pread_bytes(pb.view_of(), pb.len(), off, mut dst, dst.len()) == 0i32
+    }
+    fn pread_f32(path: str, off: u64, mut dst: [f32]) -> bool {
+        let pb = std.bytes.of_str(path)
+        McpDiskFs.pread_f32(pb.view_of(), pb.len(), off, mut dst, dst.len()) == 0i32
+    }
+}
+
+layer McpKvBackend: marrow_nn.DecoderInferBackend needs { McpGpuSys } {
+    fn device() -> marrow_core.Device {
+        if McpGpuSys.has_metal() != 0i32 && McpGpuSys.has_cuda() == 0i32 {
+            return marrow_core.Device.Metal { index: 0u8 }
+        }
+        marrow_core.Device.Cuda { index: 0u8 }
+    }
+    fn session_create(shape: marrow_nn.DecoderShape, max_seq: u64, mode: marrow_nn.DecodeMode, group_size: u64) -> Result<u64, marrow_core.MarrowError> {
+        let handle = 0u64
+        let rc = McpGpuSys.kv_create(
+            shape.depth, shape.dim, shape.hidden, shape.heads, shape.kv_heads, shape.vocab,
+            shape.eps, shape.theta, max_seq, marrow_nn.decode_mode_code(mode), group_size, mut handle,
+        )
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_create failed: ${rc}" }) }
+        let eff_hd = marrow_nn.DecoderShape.eff_head_dim(shape)
+        if eff_hd > 0u64 && eff_hd * shape.heads != shape.dim {
+            let hrc = McpGpuSys.kv_set_head_dim(handle, eff_hd)
+            if hrc != 0i32 { McpGpuSys.kv_close(handle); return .Err(marrow_core.MarrowError.Io { detail: "kv_set_head_dim failed: ${hrc}" }) }
+        }
+        if shape.ffn_act != 0u8 || shape.rmsnorm_unit_offset || shape.attn_logit_softcap > 0.0f32 ||
+            shape.final_logit_softcap > 0.0f32 || shape.sliding_window > 0u64 || shape.swa_pattern > 0u64 {
+            let arc = McpGpuSys.kv_set_arch_flags(
+                handle, shape.ffn_act.to_i32(), if shape.rmsnorm_unit_offset { 1i32 } else { 0i32 },
+                shape.attn_logit_softcap, shape.final_logit_softcap, shape.sliding_window, shape.swa_pattern,
+            )
+            if arc != 0i32 { McpGpuSys.kv_close(handle); return .Err(marrow_core.MarrowError.Io { detail: "kv_set_arch_flags failed: ${arc}" }) }
+        }
+        .Ok(handle)
+    }
+    fn session_set_weight_f32(s: u64, i: u64, d: [f32]) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_weight_f32(s, i, d, d.len()) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_f32 failed" }) }
+        .Ok(())
+    }
+    fn session_set_weight_bf16(s: u64, i: u64, r: [u8], ro: u64, co: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_weight_bf16(s, i, r, ro, co) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_bf16 failed" }) }
+        .Ok(())
+    }
+    fn session_set_weight_i8(s: u64, i: u64, q: [u8], sc: [f32], ro: u64, co: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_weight_i8(s, i, q, q.len(), sc, sc.len(), ro, co) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_i8 failed" }) }
+        .Ok(())
+    }
+    fn session_set_weight_i4(s: u64, i: u64, p: [u8], sc: [f32], z: [f32], ro: u64, co: u64, g: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_weight_i4(s, i, p, p.len(), sc, sc.len(), z, z.len(), ro, co, g) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_i4 failed" }) }
+        .Ok(())
+    }
+    fn session_set_layer_aux(s: u64, l: u64, k: u32, d: [f32]) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_layer_aux(s, l, k.to_i32(), d, d.len()) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_layer_aux failed" }) }
+        .Ok(())
+    }
+    fn session_set_rope_scaling(s: u64, t: u32, f: f32, lo: f32, hi: f32, o: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_rope_scaling(s, t.to_i32(), f, lo, hi, o) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_rope_scaling failed" }) }
+        .Ok(())
+    }
+    fn session_set_tied_lm_head(s: u64, t: bool) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_tied_lm_head(s, if t { 1i32 } else { 0i32 }) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_tied_lm_head failed" }) }
+        .Ok(())
+    }
+    fn session_set_kv_dtype(s: u64, dt: marrow_nn.KvDType) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_set_kv_dtype(s, marrow_nn.kv_dtype_code(dt)) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_kv_dtype failed" }) }
+        .Ok(())
+    }
+    fn session_finalize(s: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_finalize(s) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_finalize failed" }) }
+        .Ok(())
+    }
+    fn session_reset(s: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_reset(s) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_reset failed" }) }
+        .Ok(())
+    }
+    fn session_truncate_kv(s: u64, np: u64) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_truncate(s, np) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_truncate failed" }) }
+        .Ok(())
+    }
+    fn session_forward_logits(s: u64, tok: [u32], mut out: [f32]) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_forward_logits(s, tok, tok.len(), mut out) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_forward_logits failed" }) }
+        .Ok(())
+    }
+    fn session_forward_greedy(s: u64, tok: [u32]) -> Result<u32, marrow_core.MarrowError> {
+        let out = 0u32
+        if McpGpuSys.kv_forward_greedy(s, tok, tok.len(), mut out) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_forward_greedy failed" }) }
+        .Ok(out)
+    }
+    fn session_decode_greedy_steps(s: u64, first: u32, n: u64, mut out: [u32]) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_decode_greedy_steps(s, first, n, mut out) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_decode_greedy_steps failed" }) }
+        .Ok(())
+    }
+    fn session_verify_greedy(s: u64, tokens: [u32], mut out: [u32]) -> Result<(), marrow_core.MarrowError> {
+        if McpGpuSys.kv_verify_greedy(s, tokens, tokens.len(), mut out) != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_verify_greedy failed" }) }
+        .Ok(())
+    }
+    fn session_pos(s: u64) -> u64 { McpGpuSys.kv_pos(s) }
+    fn session_weight_bytes(s: u64) -> u64 { McpGpuSys.kv_weight_bytes(s) }
+    fn session_kv_bytes(s: u64) -> u64 { McpGpuSys.kv_kv_bytes(s) }
+    fn session_close(s: u64) { McpGpuSys.kv_close(s) }
+}
+
+fn ends_with_ci(text: str, suffix: str) -> bool {
+    let tb = std.bytes.of_str(text)
+    let sb = std.bytes.of_str(suffix)
+    if tb.len() < sb.len() { return false }
+    let off = tb.len() - sb.len()
+    for i in 0u64..sb.len() {
+        let c1 = tb[off + i]
+        let c2 = sb[i]
+        let l1 = if c1 >= 65u8 && c1 <= 90u8 { c1 + 32u8 } else { c1 }
+        let l2 = if c2 >= 65u8 && c2 <= 90u8 { c2 + 32u8 } else { c2 }
+        if l1 != l2 { return false }
+    }
+    true
+}
+
+fn mcp_reply_text(id_raw: str, text: str, is_error: bool) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_byte(34u8)
+    marrow_core.push_json_escaped(mut out, text)
+    out.push_byte(34u8)
+    out.push_str("}],\"isError\":${is_error}}}\n")
+    std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
+}
+
+fn tool_marrow_info() -> str needs { McpGpuSys } {
+    let hc = McpGpuSys.has_cuda() != 0i32
+    let hm = McpGpuSys.has_metal() != 0i32
+    let ha = McpGpuSys.has_accel() != 0i32
+    let free_b: u64 = 0u64
+    let tot_b: u64 = 0u64
+    let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
+    "{\"version\":\"0.3.0\",\"blood\":\"0.0.24\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+}
+
+fn tool_marrow_fit(model_path: str, max_seq: u64) -> str needs { std.sys.Fs, McpGpuSys } {
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    let fshape: marrow_io.FitShape = if is_gguf {
+        let gb = std.sys.Fs.read(model_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading GGUF\"}" }
+        let gm = marrow_io.read_gguf_metadata(gb.view_of()) catch { _ => return "{\"status\":\"error\",\"error\":\"failed parsing GGUF\"}" }
+        marrow_io.FitShape {
+            depth: gm.depth, dim: gm.dim, hidden: gm.hidden, heads: gm.heads,
+            kv_heads: gm.kv_heads, head_dim: gm.head_dim, vocab: gm.vocab,
+            tied_lm_head: gm.tied_lm_head, has_qk_norm: gm.has_qk_norm, has_qkv_bias: gm.has_qkv_bias,
+        }
+    } else {
+        let cb = std.sys.Fs.read("${model_path}/config.json") catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading config.json\"}" }
+        let hc = marrow_io.parse_hf_config_json(cb.view_of()) catch { _ => return "{\"status\":\"error\",\"error\":\"failed parsing config.json\"}" }
+        marrow_io.FitShape {
+            depth: hc.depth, dim: hc.dim, hidden: hc.hidden, heads: hc.heads,
+            kv_heads: hc.kv_heads, head_dim: hc.head_dim, vocab: hc.vocab,
+            tied_lm_head: hc.tie_word_embeddings, has_qk_norm: hc.has_qk_norm, has_qkv_bias: hc.attention_bias,
+        }
+    }
+    let free_b: u64 = 0u64
+    let tot_b: u64 = 0u64
+    let _ = McpGpuSys.gpu_init(1i32)
+    let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
+    if free_b == 0u64 { free_b = 8192u64 * 1024u64 * 1024u64 }
+    let rec = marrow_io.recommend_fit_plan(fshape, free_b, max_seq)
+    let wm = if rec.weight_mode == 0u8 { "f32" } else if rec.weight_mode == 1u8 { "fp16" } else if rec.weight_mode == 2u8 { "int8" } else { "int4" }
+    let kv = if rec.kv_dtype == 0u8 { "f32" } else if rec.kv_dtype == 1u8 { "fp16" } else { "int8" }
+    "{\"status\":\"ok\",\"fits\":${rec.fits},\"weight_mode\":\"${wm}\",\"kv_dtype\":\"${kv}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"total_bytes\":${rec.report.total_bytes}}"
+}
+
+fn tool_marrow_inspect(model_path: str) -> str needs { std.sys.Fs } {
+    if ends_with_ci(model_path.clone(), ".gguf") {
+        let gb = std.sys.Fs.read(model_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading GGUF\"}" }
+        let gm = marrow_io.read_gguf_metadata(gb.view_of()) catch { _ => return "{\"status\":\"error\",\"error\":\"failed parsing GGUF\"}" }
+        return "{\"status\":\"ok\",\"format\":\"gguf\",\"arch\":\"${gm.arch}\",\"depth\":${gm.depth},\"dim\":${gm.dim},\"vocab\":${gm.vocab}}"
+    }
+    if ends_with_ci(model_path.clone(), ".onnx") {
+        let ob = std.sys.Fs.read(model_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading ONNX\"}" }
+        let prog = marrow_io.load_onnx_bytes(ob.view_of()) catch { _ => return "{\"status\":\"error\",\"error\":\"failed parsing ONNX\"}" }
+        return "{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"nodes\":${prog.nodes.len()}}"
+    }
+    let pb = std.sys.Fs.read(model_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading file\"}" }
+    "{\"status\":\"ok\",\"bytes\":${pb.len()}}"
+}
+
+fn tool_marrow_generate(model_path: str, tok_path: str, prompt: str, max_tokens: u64, json_schema: str) -> str needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
+    let has_cuda = McpGpuSys.gpu_init(1i32) == 0i32
+    if !has_cuda && McpGpuSys.gpu_init(2i32) != 0i32 {
+        return "{\"status\":\"error\",\"error\":\"no GPU backend available\"}"
+    }
+    let tb = std.sys.Fs.read(tok_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading tokenizer\"}" }
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch { _ => return "{\"status\":\"error\",\"error\":\"failed parsing tokenizer\"}" }
+    let load_res = provide { McpByteSource, McpKvBackend } {
+        if ends_with_ci(model_path.clone(), ".gguf") {
+            let gb = std.sys.Fs.read(model_path) catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading GGUF\"}" }
+            marrow_nn.load_gguf_generator_bytes(gb.view_of(), 512u64, marrow_nn.DecodeMode.Fp16, has_cuda, marrow_nn.KvDType.Fp16) catch { _ => return "{\"status\":\"error\",\"error\":\"failed loading GGUF\"}" }
+        } else {
+            let cb = std.sys.Fs.read("${model_path}/config.json") catch { _ => return "{\"status\":\"error\",\"error\":\"failed reading config.json\"}" }
+            let idx_buf = Vec.new<u8>()
+            if (std.sys.Fs.exists("${model_path}/model.safetensors.index.json") catch { _ => false }) {
+                idx_buf = std.sys.Fs.read("${model_path}/model.safetensors.index.json") catch { _ => Vec.new<u8>() }
+            }
+            let idx_opt: Option<[u8]> = if !idx_buf.is_empty() { .Some(idx_buf.view_of()) } else { .None }
+            marrow_nn.load_hf_generator(model_path, cb.view_of(), idx_opt, 512u64, marrow_nn.DecodeMode.Fp16, 64u64, marrow_nn.KvDType.Fp16) catch { _ => return "{\"status\":\"error\",\"error\":\"failed loading HF model\"}" }
+        }
+    }
+    let g = load_res.0
+    let meta = load_res.1
+    let pu = tok.encode(prompt, false)
+    let pids = Vec.with_capacity<i64>(pu.len())
+    for i in 0u64..pu.len() { pids.push(pu[i].to_i64()) }
+    let gen_u = Vec.new<u32>()
+    let use_schema = !json_schema.is_empty()
+    let schema = if use_schema {
+        marrow_grammar.compile_json_schema_str(json_schema) catch { _ => marrow_grammar.GrammarSchema.any_json() }
+    } else {
+        marrow_grammar.GrammarSchema.any_json()
+    }
+    let gs = marrow_grammar.GrammarState.new(schema)
+    let vocab_pieces = Vec.new<str>()
+    let vocab = g.plan.shape.vocab
+    if use_schema {
+        for tid in 0u64..vocab {
+            if tid < tok.vocab_size() { vocab_pieces.push(tok.decode([tid.to_u32()], false)) }
+            else { vocab_pieces.push("") }
+        }
+    }
+    provide { McpKvBackend } {
+        let hist = Vec.new<i64>()
+        for i in 0u64..pids.len() { hist.push(pids[i]) }
+        for step in 0u64..max_tokens {
+            let nxt: i64 = if !use_schema {
+                if step == 0u64 { g.step_greedy(pids.view_of()) catch { _ => break } }
+                else { g.step_greedy([hist[hist.len() - 1u64]]) catch { _ => break } }
+            } else {
+                let lv = if step == 0u64 { g.step_logits(pids.view_of()) catch { _ => break } }
+                else { g.step_logits([hist[hist.len() - 1u64]]) catch { _ => break } }
+                let _ = marrow_grammar.mask_logits(schema, gs, vocab_pieces.view_of(), mut lv.view_of_mut())
+                let bi: u64 = 0u64
+                let bv: f32 = -1.0e38f32
+                for vi in 0u64..vocab { if lv[vi] > bv { bv = lv[vi]; bi = vi } }
+                bi.to_i64()
+            }
+            let is_eos = false
+            for ei in 0u64..meta.eos_token_ids.len() {
+                if nxt == meta.eos_token_ids[ei] { is_eos = true; break }
+            }
+            if is_eos { break }
+            hist.push(nxt)
+            gen_u.push(nxt.to_u32())
+            if use_schema {
+                let d = tok.decode([nxt.to_u32()], false)
+                let _ = gs.accept_bytes(schema, std.bytes.of_str(d))
+                if gs.is_complete(schema) { break }
+            }
+        }
+        g.close() catch { _ => {} }
+    }
+    let text_out = tok.decode(gen_u.view_of(), false)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"generated_tokens\":${gen_u.len()},\"text\":")
+    out.push_byte(34u8)
+    marrow_core.push_json_escaped(mut out, text_out)
+    out.push_byte(34u8)
+    out.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn contains_ci(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 || nb.len() > hb.len() { return false }
+    for i in 0u64..(hb.len() - nb.len() + 1u64) {
+        let ok = true
+        for j in 0u64..nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_size: u64) -> str needs { std.sys.Fs } {
+    if model_path.is_empty() {
+        return "{\"status\":\"error\",\"error\":\"missing model_path\"}"
+    }
+    if out_path.is_empty() {
+        return "{\"status\":\"error\",\"error\":\"missing out_path for real quantization\"}"
+    }
+    let in_bytes = std.sys.Fs.read(model_path.clone()) catch {
+        _ => return "{\"status\":\"error\",\"error\":\"failed reading model\"}"
+    }
+    let in_len = in_bytes.len()
+    let src_ctx = marrow_core.Context.default(1u64)
+    let out_ctx = marrow_core.Context.default(2u64)
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    let loaded = if is_gguf {
+        marrow_io.read_gguf_all_tensors_f32(mut src_ctx, in_bytes.view_of(), false) catch {
+            _ => return "{\"status\":\"error\",\"error\":\"failed reading GGUF tensors\"}"
+        }
+    } else {
+        marrow_io.read_safetensors(mut src_ctx, in_bytes.view_of(), false) catch {
+            _ => return "{\"status\":\"error\",\"error\":\"failed reading safetensors\"}"
+        }
+    }
+    let out_map = Map.new<str, marrow_core.Tensor>()
+    let quantized_count: u64 = 0u64
+    let is_i4 = mode_req == "i4" || mode_req == "int4"
+    let ents = loaded.entries()
+    for ei in 0u64..ents.len() {
+        let name = ents[ei].0.clone()
+        let t = ents[ei].1
+        let meta = src_ctx.resolve_meta(t) catch { _ => continue }
+        let fdata = src_ctx.to_f32_vec(t) catch { _ => continue }
+        let is_skip = meta.rank != 2u8 || contains_ci(name.clone(), "norm") || contains_ci(name.clone(), "emb")
+        if is_skip {
+            let sh = Vec.with_capacity<u64>(meta.rank.to_u64())
+            for ri in 0u64..meta.rank.to_u64() { sh.push(meta.shape[ri]) }
+            let nt = out_ctx.from_f32_slice(fdata.view_of(), sh.view_of(), false) catch { _ => continue }
+            out_map.insert(name, nt)
+        } else if is_i4 && group_size > 0u64 && (meta.shape[1u64] % group_size == 0u64) && (meta.shape[1u64] % 2u64 == 0u64) {
+            let qw = marrow_core.quantize_int4_groupwise(fdata.view_of(), meta.shape[0u64], meta.shape[1u64], group_size) catch { _ => continue }
+            let groups = qw.cols / qw.group_size
+            let qt = out_ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, false) catch { _ => continue }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], false) catch { _ => continue }
+            let zt = out_ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], false) catch { _ => continue }
+            out_map.insert("${name}.qweight", qt)
+            out_map.insert("${name}.scales", st)
+            out_map.insert("${name}.zeros", zt)
+            quantized_count += 1u64
+        } else {
+            let qw = marrow_core.quantize_int8_per_channel(fdata.view_of(), meta.shape[0u64], meta.shape[1u64]) catch { _ => continue }
+            let qt = out_ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, false) catch { _ => continue }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], false) catch { _ => continue }
+            out_map.insert("${name}.qweight", qt)
+            out_map.insert("${name}.scales", st)
+            quantized_count += 1u64
+        }
+    }
+    let st_bytes = marrow_io.write_safetensors(out_ctx, out_map) catch {
+        _ => return "{\"status\":\"error\",\"error\":\"failed serializing safetensors\"}"
+    }
+    let out_len = st_bytes.len()
+    std.sys.Fs.write(out_path.clone(), st_bytes) catch {
+        _ => return "{\"status\":\"error\",\"error\":\"failed writing output file\"}"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"mode\":\"")
+    marrow_core.push_json_escaped(mut out, if is_i4 { "i4" } else { "i8" })
+    out.push_str("\",\"out_path\":\"")
+    marrow_core.push_json_escaped(mut out, out_path)
+    out.push_str("\",\"quantized_tensors\":${quantized_count},\"input_bytes\":${in_len},\"output_bytes\":${out_len}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn dispatch_mcp_line(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, McpDiskFs, McpGpuSys } {
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(line)) catch { _ => return () }
+    let root = doc.root()
+    let method = if root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let id_raw = if root.get("id") is .Some(iv) {
+        if iv.as_i64() is .Some(ni) {
+            "${ni}"
+        } else if iv.as_str() is .Some(si) {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(34u8)
+            marrow_core.push_json_escaped(mut b, si)
+            b.push_byte(34u8)
+            std.bytes.Bytes.into_str_lossy(move b)
+        } else {
+            "null"
+        }
+    } else {
+        ""
+    }
+    if method == "initialize" {
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.0\"}}}\n") catch { _ => {} }
+    } else if method == "notifications/initialized" {
+        return ()
+    } else if method == "ping" {
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}\n") catch { _ => {} }
+    } else if method == "tools/list" {
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${tools_list_json()}}\n") catch { _ => {} }
+    } else if method == "tools/call" {
+        let params = root.get("params") ?? root
+        let tname = if params.get("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        let args = params.get("arguments") ?? params
+        if tname == "marrow_info" {
+            mcp_reply_text(id_raw, tool_marrow_info(), false)
+        } else if tname == "marrow_fit" {
+            let mp = if args.get("model_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let ms = if args.get("max_seq") is .Some(v) { v.as_u64() ?? 4096u64 } else { 4096u64 }
+            mcp_reply_text(id_raw, tool_marrow_fit(mp, ms), false)
+        } else if tname == "marrow_inspect" {
+            let mp = if args.get("model_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            mcp_reply_text(id_raw, tool_marrow_inspect(mp), false)
+        } else if tname == "marrow_generate" {
+            let mp = if args.get("model_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let tp = if args.get("tokenizer_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let pr = if args.get("prompt") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let mt = if args.get("max_tokens") is .Some(v) { v.as_u64() ?? 24u64 } else { 24u64 }
+            let js = if args.get("json_schema") is .Some(v) { v.as_str() ?? "" } else { "" }
+            mcp_reply_text(id_raw, tool_marrow_generate(mp, tp, pr, mt, js), false)
+        } else if tname == "marrow_quantize" {
+            let mp = if args.get("model_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let op = if args.get("out_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let md = if args.get("mode") is .Some(v) { v.as_str() ?? "i8" } else { "i8" }
+            let gs = if args.get("group_size") is .Some(v) { v.as_u64() ?? 64u64 } else { 64u64 }
+            mcp_reply_text(id_raw, tool_marrow_quantize(mp, op, md, gs), false)
+        } else {
+            mcp_reply_text(id_raw, "{\"error\":\"unknown tool ${tname}\"}", true)
+        }
+    } else if !id_raw.is_empty() {
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n") catch { _ => {} }
+    }
+}
+
+fn tools_list_json() -> str {
+    "{\"tools\":[{\"name\":\"marrow_info\",\"description\":\"Report marrow version, GPU backends, VRAM, and sandbox caps\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_fit\",\"description\":\"Recommend weight quant, KV dtype, and max_seq for a model\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\"},\"max_seq\":{\"type\":\"integer\"}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_inspect\",\"description\":\"Inspect GGUF, ONNX, or binary model metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\"}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_generate\",\"description\":\"Generate text or schema-constrained JSON natively on GPU\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\"},\"tokenizer_path\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\"},\"json_schema\":{\"type\":\"string\"}},\"required\":[\"model_path\",\"tokenizer_path\",\"prompt\"]}},{\"name\":\"marrow_quantize\",\"description\":\"Quantize a GGUF or safetensors model to INT8 or INT4 safetensors\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\"},\"out_path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"group_size\":{\"type\":\"integer\"}},\"required\":[\"model_path\",\"out_path\"]}}]}"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    provide { McpDiskFs, McpGpuSys } {
+        let cur = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        while true {
+            chunk.clear()
+            let got = std.sys.Stdio.read_in_max(mut chunk, 4096u64) catch { _ => 0u64 }
+            if got == 0u64 {
+                if cur.len() > 0u64 {
+                    let tail = std.bytes.Bytes.into_str_lossy(move cur)
+                    dispatch_mcp_line(tail)
+                }
+                break
+            }
+            let cv = chunk.view_of()
+            for i in 0u64..got {
+                let b = cv[i]
+                if b == 10u8 {
+                    if cur.len() > 0u64 {
+                        let line = std.bytes.Bytes.into_str_lossy(move cur)
+                        cur = std.bytes.Bytes.new()
+                        dispatch_mcp_line(line)
+                    }
+                } else if b != 13u8 {
+                    cur.push_byte(b)
+                }
+            }
+        }
+    }
+    0u8
+}

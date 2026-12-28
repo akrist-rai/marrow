@@ -35,23 +35,28 @@ fn fan_in_fan_out(meta: marrow_core.TensorMeta) -> (u64, u64) fails { marrow_cor
     (num_input * receptive, num_output * receptive)
 }
 
-pub fn constant_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, val: f32) fails { marrow_core.MarrowError } {
+pub fn constant_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, val: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
+    if marrow_core.dev_is_gpu(meta.device) {
+        ctx.dev_fill_scalar(t, val)?
+        ctx.bump_version(t)?
+        return ()
+    }
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)
     let buf = Vec.with_capacity<f32>(numel)
     for _i in 0u64..numel { buf.push(val) }
     ctx.write_f32_inplace(t, buf)?
 }
 
-pub fn zeros_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+pub fn zeros_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     constant_(mut ctx, t, 0.0f32)?
 }
 
-pub fn ones_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+pub fn ones_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     constant_(mut ctx, t, 1.0f32)?
 }
 
-pub fn uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, low: f32, high: f32) fails { marrow_core.MarrowError } {
+pub fn uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, low: f32, high: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)
     let r = ctx.rand_f32(meta.shape[0u64..meta.rank.to_u64()], false)?
@@ -59,20 +64,20 @@ pub fn uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, low: f32, h
     let span = high - low
     let buf = Vec.with_capacity<f32>(numel)
     for i in 0u64..numel { buf.push(low + rv[i] * span) }
-    ctx.write_f32_inplace(t, buf)?
+    ctx.write_f32_inplace_backend(t, buf)?
 }
 
-pub fn normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32) fails { marrow_core.MarrowError } {
+pub fn normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)
     let r = ctx.randn_f32(meta.shape[0u64..meta.rank.to_u64()], false)?
     let rv = ctx.to_f32_vec(r)?
     let buf = Vec.with_capacity<f32>(numel)
     for i in 0u64..numel { buf.push(mean + rv[i] * std_dev) }
-    ctx.write_f32_inplace(t, buf)?
+    ctx.write_f32_inplace_backend(t, buf)?
 }
 
-pub fn trunc_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32, low: f32, high: f32) fails { marrow_core.MarrowError } {
+pub fn trunc_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32, low: f32, high: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)
     let buf = Vec.with_capacity<f32>(numel)
@@ -92,10 +97,10 @@ pub fn trunc_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: 
         }
     }
     ctx.set_rng_state(rng)
-    ctx.write_f32_inplace(t, buf)?
+    ctx.write_f32_inplace_backend(t, buf)?
 }
 
-pub fn eye_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+pub fn eye_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     if meta.rank != 2u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "eye_ expects 2D tensor" }
@@ -108,10 +113,10 @@ pub fn eye_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_
             buf.push(if r == c { 1.0f32 } else { 0.0f32 })
         }
     }
-    ctx.write_f32_inplace(t, buf)?
+    ctx.write_f32_inplace_backend(t, buf)?
 }
 
-pub fn dirac_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+pub fn dirac_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     if meta.rank != 4u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "dirac_ expects 4D conv weight" }
@@ -129,10 +134,10 @@ pub fn dirac_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marro
         let idx = ((d * c_in + d) * kh + cy) * kw + cx
         buf[idx] = 1.0f32
     }
-    ctx.write_f32_inplace(t, buf)?
+    ctx.write_f32_inplace_backend(t, buf)?
 }
 
-pub fn xavier_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+pub fn xavier_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let (fan_in, fan_out) = fan_in_fan_out(meta)?
     let std_v = gain * std.f32.sqrt(2.0f32 / (fan_in + fan_out).to_f32())
@@ -140,14 +145,14 @@ pub fn xavier_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain
     uniform_(mut ctx, t, -bound, bound)?
 }
 
-pub fn xavier_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+pub fn xavier_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let (fan_in, fan_out) = fan_in_fan_out(meta)?
     let std_v = gain * std.f32.sqrt(2.0f32 / (fan_in + fan_out).to_f32())
     normal_(mut ctx, t, 0.0f32, std_v)?
 }
 
-pub fn kaiming_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) fails { marrow_core.MarrowError } {
+pub fn kaiming_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let (fan_in, fan_out) = fan_in_fan_out(meta)?
     let fan = if fan_mode_out { fan_out } else { fan_in }
@@ -157,7 +162,7 @@ pub fn kaiming_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, non
     uniform_(mut ctx, t, -bound, bound)?
 }
 
-pub fn kaiming_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) fails { marrow_core.MarrowError } {
+pub fn kaiming_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let (fan_in, fan_out) = fan_in_fan_out(meta)?
     let fan = if fan_mode_out { fan_out } else { fan_in }
@@ -167,7 +172,7 @@ pub fn kaiming_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonl
 }
 
 /// Gram-Schmidt orthogonal initialization for 2D matrices (`W @ W^T ≈ gain^2 * I`).
-pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     if meta.rank != 2u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "orthogonal_ expects 2D tensor" }
@@ -203,7 +208,7 @@ pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f3
         }
     }
     if !transpose_work {
-        ctx.write_f32_inplace(t, v)?
+        ctx.write_f32_inplace_backend(t, v)?
     } else {
         let out = Vec.with_capacity<f32>(rows * cols)
         for _i in 0u64..(rows * cols) { out.push(0.0f32) }
@@ -212,19 +217,20 @@ pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f3
                 out[c * cols + r] = v[r * c_eff + c]
             }
         }
-        ctx.write_f32_inplace(t, out)?
+        ctx.write_f32_inplace_backend(t, out)?
     }
 }
 
-pub fn sparse_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, sparsity: f32, std_dev: f32) fails { marrow_core.MarrowError } {
+pub fn sparse_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, sparsity: f32, std_dev: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     if meta.rank != 2u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "sparse_ expects 2D tensor" }
     }
     let rows = meta.shape[0u64]
     let cols = meta.shape[1u64]
-    normal_(mut ctx, t, 0.0f32, std_dev)?
-    let v = ctx.to_f32_vec(t)?
+    let r = ctx.randn_f32([rows, cols], false)?
+    let v = ctx.to_f32_vec(r)?
+    for i in 0u64..v.len() { v[i] = v[i] * std_dev }
     let num_zeros = (sparsity * rows.to_f32()).to_u64()
     for c in 0u64..cols {
         for z in 0u64..num_zeros {
@@ -234,5 +240,5 @@ pub fn sparse_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, sparsity: f3
             }
         }
     }
-    ctx.write_f32_inplace(t, v)?
+    ctx.write_f32_inplace_backend(t, v)?
 }

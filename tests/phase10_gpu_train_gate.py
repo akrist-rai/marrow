@@ -33,11 +33,11 @@ def find_blood_bin() -> str:
     if env_bin and Path(env_bin).exists():
         return env_bin
     if sys.platform == "win32":
-        cand = Path(r"D:\tools\blood-0.0.22\bin\blood.exe")
+        cand = Path(r"D:\tools\blood-0.0.24\bin\blood.exe")
         if cand.exists():
             return str(cand)
     else:
-        for cand in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.22" / "blood"):
+        for cand in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.24" / "blood"):
             if cand.exists():
                 return str(cand)
     found = shutil.which("blood")
@@ -50,7 +50,7 @@ def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform == "win32":
         llvm_bin = r"D:\tools\llvm-21.1.8\bin"
-        env["PATH"] = f"D:\\tools\\blood-0.0.22\\bin;{llvm_bin};{env.get('PATH', '')}"
+        env["PATH"] = f"D:\\tools\\blood-0.0.24\\bin;{llvm_bin};{env.get('PATH', '')}"
         env["BLOOD_CC"] = os.path.join(llvm_bin, "clang.exe")
     else:
         hb_bin = os.path.join(os.sep, "opt", "homebrew", "bin")
@@ -168,13 +168,22 @@ class RefMiniResNet(torch.nn.Module):
         self.b2_bn2 = torch.nn.BatchNorm2d(ch, eps=eps, momentum=mom)
         self.fc = torch.nn.Linear(ch, k, bias=True)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        stem_out = F.relu(self.stem_bn(self.stem_c(x)))
-        r1 = F.relu(self.b1_bn1(self.b1_c1(stem_out)))
-        b1 = F.relu(self.b1_bn2(self.b1_c2(r1)) + stem_out)
-        r2 = F.relu(self.b2_bn1(self.b2_c1(b1)))
-        b2 = F.relu(self.b2_bn2(self.b2_c2(r2)) + b1)
+    def forward(self, x: torch.Tensor, mixed: bool = False, half_head: bool = False) -> torch.Tensor:
+        def conv(layer, inputs):
+            if not mixed:
+                return layer(inputs)
+            # Metal casts the convolution inputs and filters, then restores F32
+            # for normalization, residuals, activation and running statistics.
+            return F.conv2d(inputs.half(), layer.weight.half(), padding=1).float()
+
+        stem_out = F.relu(self.stem_bn(conv(self.stem_c, x)))
+        r1 = F.relu(self.b1_bn1(conv(self.b1_c1, stem_out)))
+        b1 = F.relu(self.b1_bn2(conv(self.b1_c2, r1)) + stem_out)
+        r2 = F.relu(self.b2_bn1(conv(self.b2_c1, b1)))
+        b2 = F.relu(self.b2_bn2(conv(self.b2_c2, r2)) + b1)
         gap = b2.mean(dim=(2, 3))
+        if mixed and half_head:
+            return F.linear(gap.half(), self.fc.weight.half()).float() + self.fc.bias
         return self.fc(gap)
 
     def flat_params(self) -> list[tuple[str, torch.nn.Parameter]]:
@@ -263,6 +272,7 @@ def build_blood_driver(blood_bin: str, backend: str) -> Path:
     )
 
     sys_mod = "marrow_cuda.CudaTrainSys" if backend == "cuda" else "marrow_metal.MetalTrainSys"
+    report_mpp = 'say("MPP_HITS=${marrow_metal.MetalTrainSys.get_mpp_hits()}")' if backend == "metal" else ""
     xfer = "marrow_cuda.CudaTransfer" if backend == "cuda" else "marrow_metal.MetalTransfer"
     dev_expr = "marrow_core.Device.Cuda { index: 0u8 }" if backend == "cuda" else "marrow_core.Device.Metal { index: 0u8 }"
     init_block = (
@@ -344,6 +354,7 @@ fn save_dev_f32(path: str, dptr: u64, n: u64) needs {{ std.sys.Fs, {sys_mod} }} 
 
 fn run_leak_test(mut ctx: marrow_core.Context) -> u8 needs {{ {sys_mod}, marrow_core.DeviceTransfer, std.sys.Stdio }} {{
     let base = {sys_mod}.live_allocs()
+    let outer = ctx.begin_scope()
     let vals = [1.25f32, -2.5f32, 3.75f32, 4.0f32, 5.5f32, -6.25f32, 7.0f32, 8.125f32]
     let cpu_t = ctx.from_f32_slice(vals, [2u64, 4u64], false) catch {{ _ => return 1u8 }}
     let gpu_t = ctx.to_device(cpu_t, {dev_expr}) catch {{ _ => return 2u8 }}
@@ -358,11 +369,9 @@ fn run_leak_test(mut ctx: marrow_core.Context) -> u8 needs {{ {sys_mod}, marrow_
         let _g1 = ctx.to_device(t1, {dev_expr}) catch {{ _ => return 7u8 }}
         ctx.end_scope_device(mark)
     }}
-    let mark_done = ctx.begin_scope()
-    ctx.end_scope_device(mark_done)
+    ctx.end_scope_device(outer)
     let after = {sys_mod}.live_allocs()
-    // Allow at most the 1 un-scoped gpu_t above (which lives in outer scope).
-    if after > base + 1u64 {{
+    if after != base {{
         say("LEAK base=${{base}} after=${{after}}")
         return 8u8
     }}
@@ -424,7 +433,7 @@ fn run_llama_mode(mut ctx: marrow_core.Context, data_dir: str, out_dir: str, mod
     let _h2 = {sys_mod}.h2d_u32(d_tgt, tgts.view_of(), tgts.len())
 
     if mode == "llama_parity" {{
-        let (loss0, norm0, inf0, _ms0) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, 0i32, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, false) catch {{ _ => return 24u8 }}
+        let (loss0, norm0, inf0, _ms0) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, false) catch {{ _ => return 24u8 }}
         say("LOSS0=${{fmt_f(loss0.to_f64())}} NORM0=${{fmt_f(norm0.to_f64())}} INF0=${{inf0}}")
         let ps = model.collect_params()
         save_dev_f32("${{out_dir}}/grad_tok_emb.bin", ps[0u64].g, ps[0u64].n) catch {{ _ => return 25u8 }}
@@ -440,9 +449,10 @@ fn run_llama_mode(mut ctx: marrow_core.Context, data_dir: str, out_dir: str, mod
         save_dev_f32("${{out_dir}}/grad_lm_head.bin", ps[idx + 1u64].g, ps[idx + 1u64].n) catch {{ _ => return 25u8 }}
 
         for st in 0u64..3u64 {{
-            let (ls, _nm, _inf, _ms) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, 0i32, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, true) catch {{ _ => return 26u8 }}
+            let (ls, _nm, _inf, _ms) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, true) catch {{ _ => return 26u8 }}
             say("STEP_${{st}}=${{fmt_f(ls.to_f64())}}")
         }}
+        {report_mpp}
         let idx2: u64 = 1u64
         save_dev_f32("${{out_dir}}/w_tok_emb.bin", ps[0u64].p, ps[0u64].n) catch {{ _ => return 27u8 }}
         for li in 0u64..cfg.n_layers {{
@@ -466,6 +476,7 @@ fn run_llama_mode(mut ctx: marrow_core.Context, data_dir: str, out_dir: str, mod
             scale = scale * 0.5f32
         }}
         say("AMP_SKIP=${{inf_hit}} STEP_BEFORE=${{prev_step}} STEP_AFTER=${{model.step}} SCALE_AFTER=${{fmt_f(scale.to_f64())}}")
+        {report_mpp}
     }} else if mode == "llama_bench" {{
         for _w in 0u64..warmup {{
             let _r = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, true) catch {{ _ => return 30u8 }}
@@ -557,7 +568,7 @@ fn run_resnet_mode(mut ctx: marrow_core.Context, data_dir: str, out_dir: str, mo
     let _h2 = {sys_mod}.h2d_u32(d_tgt, tgts.view_of(), tgts.len())
 
     if mode == "resnet_parity" {{
-        let (loss0, _ms0) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, 0i32, lr, 0.9f32, 0.999f32, 1e-8f32, wd, false) catch {{ _ => return 44u8 }}
+        let (loss0, _ms0) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, false) catch {{ _ => return 44u8 }}
         say("LOSS0=${{fmt_f(loss0.to_f64())}}")
         let pnames = ["stem_w", "stem_bn_w", "stem_bn_b", "b1_c1_w", "b1_bn1_w", "b1_bn1_b", "b1_c2_w", "b1_bn2_w", "b1_bn2_b", "b2_c1_w", "b2_bn1_w", "b2_bn1_b", "b2_c2_w", "b2_bn2_w", "b2_bn2_b", "fc_w", "fc_b"]
         let ps = model.collect_params()
@@ -575,7 +586,7 @@ fn run_resnet_mode(mut ctx: marrow_core.Context, data_dir: str, out_dir: str, mo
         save_dev_f32("${{out_dir}}/buf_b2_rm2.bin", model.b2_rm2, cfg.c_hid) catch {{ _ => return 45u8 }}
         save_dev_f32("${{out_dir}}/buf_b2_rv2.bin", model.b2_rv2, cfg.c_hid) catch {{ _ => return 45u8 }}
         for st in 0u64..3u64 {{
-            let (ls, _ms) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, 0i32, lr, 0.9f32, 0.999f32, 1e-8f32, wd, true) catch {{ _ => return 46u8 }}
+            let (ls, _ms) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, true) catch {{ _ => return 46u8 }}
             say("STEP_${{st}}=${{fmt_f(ls.to_f64())}}")
         }}
         for i in 0u64..17u64 {{
@@ -734,6 +745,51 @@ def bench_torch_resnet(config: dict, device: str, warmup: int = 5, iters: int = 
     return float(np.median(times))
 
 
+def audit_resnet_batch(driver, data, net, config):
+    """Compare full-size F32 gradients, running stats and three-step weight drift."""
+    out = WORK_DIR / "full_resnet_out"
+    inputs = torch.from_numpy(np.fromfile(data / "x.bin", dtype=np.float32))
+    inputs = inputs.reshape(config["batch"], config["c_in"], config["h"], config["w"])
+    targets = torch.from_numpy(np.fromfile(data / "targets.bin", dtype=np.uint32).astype(np.int64))
+    optimizer = torch.optim.AdamW(net.parameters(), lr=0.001, weight_decay=0.01)
+    loss = F.cross_entropy(net(inputs), targets)
+    loss.backward()
+    grads = {name: parameter.grad.detach().numpy().flatten() for name, parameter in net.flat_params()}
+    buffers = {name: buffer.detach().numpy().flatten() for name, buffer in net.flat_buffers()}
+    losses = []
+    for _ in range(3):
+        optimizer.zero_grad(set_to_none=True)
+        value = F.cross_entropy(net(inputs), targets)
+        value.backward()
+        optimizer.step()
+        losses.append(value.item())
+    weights = {name: parameter.detach().numpy().flatten() for name, parameter in net.flat_params()}
+    fields = ("batch", "c_in", "c_hid", "h", "w", "num_classes", "eps", "momentum")
+    meta = [config[key] for key in fields] + [0.001, 0.01, 0, 0, 0]
+    save_f32_raw(data / "cfg.bin", np.array(meta, dtype=np.float32))
+    stats = parse_kv(run_driver(driver, "resnet_parity", Path("none"), data, out))
+    measured = [float(stats[f"STEP_{i}"]) for i in range(3)]
+    result = {"torch": losses, "metal": measured, "loss0_diff": abs(float(stats["LOSS0"]) - loss.item())}
+    for prefix, reference in (("grad", grads), ("w", weights), ("buf", buffers)):
+        errors = {}
+        differences = []
+        for name, expected in reference.items():
+            actual = np.fromfile(out / f"{prefix}_{name}.bin", dtype=np.float32)
+            if actual.shape != expected.shape or not np.isfinite(actual).all():
+                raise AssertionError((prefix, name, "nonfinite or incomplete"))
+            differences.append(actual - expected)
+            errors[name] = float(np.max(np.abs(actual - expected)))
+        result[prefix] = errors
+        result[prefix + "_relative_l2"] = float(np.linalg.norm(np.concatenate(differences))
+                                               / np.linalg.norm(np.concatenate(list(reference.values()))))
+    if not (result["loss0_diff"] <= 1e-4 and max(result["grad"].values()) <= 1e-4
+            and max(result["buf"].values()) <= 1e-4 and np.allclose(measured, losses, atol=1e-4, rtol=0)):
+        raise AssertionError(f"Full-size MiniResNet F32 mismatch: {result}")
+    # The small fixture still gates every updated weight at 1e-4. Preserve
+    # both absolute and relative weight drift on this independent, larger batch.
+    return result
+
+
 def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -848,6 +904,9 @@ def main() -> None:
     ], dtype=np.float32)
     save_f32_raw(rdir / "cfg.bin", rcfg_arr)
 
+    if backend == "metal" or os.environ.get("MARROW_CUDNN") == "1":
+        import copy
+        mixed_model = copy.deepcopy(ref_res)
     ref_rloss0 = F.cross_entropy(ref_res(rx), rt)
     ref_rloss0.backward()
     ref_rgrads = {n: param.grad.detach().numpy().copy().reshape(-1) for n, param in ref_res.flat_params()}
@@ -884,6 +943,55 @@ def main() -> None:
     print(f"[Part C:resnet] loss_diff={rloss0_diff:.3e} max_grad_diff={max_rgdiff:.3e}({worst_rg}) max_buf_diff={max_rbdiff:.3e}({worst_rb}) max_w3_diff={max_rwdiff:.3e}({worst_rw}) {'PASS' if ok_res else 'FAIL'}")
     if not ok_res:
         raise AssertionError(f"ResNet parity failed: {rloss0_diff}, {max_rgdiff} ({worst_rg}), {max_rbdiff} ({worst_rb}), {max_rwdiff} ({worst_rw})")
+
+    mixed_results = {}
+    compiled_metal = backend == "metal" and os.environ.get("MARROW_METAL_COMPILE") != "0"
+    modes = ["metal_fp16"] if compiled_metal else []
+    if backend == "cuda" and os.environ.get("MARROW_CUDNN") == "1":
+        modes = ["cudnn_tf32", "cudnn_fp16"]
+    for mode in modes:
+        # Exercise reduced precision separately from the strict F32 tests.
+        use_half = mode.endswith("fp16")
+        cfg_mixed = rcfg_arr.copy()
+        cfg_mixed[10] = 2 if use_half else 1
+        dest = WORK_DIR / f"resnet_{mode}_out"
+        save_f32_raw(rdir / "cfg.bin", cfg_mixed)
+        try:
+            stats = parse_kv(run_driver(bin_path, "resnet_parity", cubin_path, rdir, dest))
+        finally:
+            save_f32_raw(rdir / "cfg.bin", rcfg_arr)
+        mixed_loss, grads, buffers, weights = ref_rloss0, ref_rgrads, ref_rbufs, ref_rweights
+        if use_half:
+            mixed_loss = F.cross_entropy(mixed_model(rx, mixed=True, half_head=compiled_metal), rt)
+            mixed_loss.backward()
+            grads = {n: parameter.grad.detach().numpy().copy().reshape(-1) for n, parameter in mixed_model.flat_params()}
+            buffers = {n: b.detach().numpy().copy().reshape(-1) for n, b in mixed_model.flat_buffers()}
+            optimizer = torch.optim.AdamW(mixed_model.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=wd)
+            for _ in range(3):
+                optimizer.zero_grad(set_to_none=True)
+                F.cross_entropy(mixed_model(rx, mixed=True, half_head=compiled_metal), rt).backward()
+                optimizer.step()
+            weights = {n: parameter.detach().numpy().copy().reshape(-1) for n, parameter in mixed_model.flat_params()}
+        loss_error = abs(float(stats["LOSS0"]) - mixed_loss.item())
+        assert loss_error < 1e-3, loss_error
+        mixed_parity = {"loss0_diff": loss_error}
+        mixed_results[mode] = mixed_parity
+        for prefix, expected in (("grad", grads), ("buf", buffers), ("w", weights)):
+            actual = [np.fromfile(dest / f"{prefix}_{name}.bin", dtype=np.float32) for name in expected]
+            for array, ref in zip(actual, expected.values()):
+                assert array.shape == ref.shape and np.isfinite(array).all()
+            joined = np.concatenate(actual).astype(np.float64)
+            reference = np.concatenate(list(expected.values())).astype(np.float64)
+            rel = np.linalg.norm(joined - reference) / np.linalg.norm(reference)
+            if prefix == "grad" and use_half:
+                # ReLU can change its mask at FP16. Keep both distances to the
+                # F32 gradient in the receipt alongside the matched dtype gate.
+                f32 = np.concatenate(list(ref_rgrads.values())).astype(np.float64)
+                mixed_parity["torch_grad_vs_f32"] = float(np.linalg.norm(reference - f32) / np.linalg.norm(f32))
+                mixed_parity["marrow_grad_vs_f32"] = float(np.linalg.norm(joined - f32) / np.linalg.norm(f32))
+            mixed_parity[f"{prefix}_relative_l2"] = float(rel)
+            print(f"[{mode}] {prefix} relative L2={rel:.6g}")
+            assert rel < 0.01, (prefix, rel)
 
     # Warm Benchmarks
     lbcfg = {
@@ -948,6 +1056,7 @@ def main() -> None:
     save_f32_raw(rbdir / "x.bin", torch.randn(rbcfg["batch"], rbcfg["c_in"], rbcfg["h"], rbcfg["w"]).numpy())
     save_u32_raw(rbdir / "targets.bin", torch.randint(0, rbcfg["num_classes"], (rbcfg["batch"],)).numpy())
 
+    full_resnet = audit_resnet_batch(bin_path, rbdir, br, rbcfg) if backend == "metal" else None
     resnet_bench = {}
     for pname, pcode in precs:
         ca = np.array([
@@ -996,6 +1105,8 @@ def main() -> None:
             "max_w3_diff": max_rwdiff,
             "worst_w3": worst_rw,
         },
+        "resnet_mixed_parity": mixed_results,
+        **({"full_resnet_f32": full_resnet} if full_resnet else {}),
         "bench_llama_4l_ms": llama_bench,
         "bench_resnet_ms": resnet_bench,
     }

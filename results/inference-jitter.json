@@ -1,0 +1,1168 @@
+{
+  "cuda-steady-f32-pc.json": {
+    "bge_small_en_v1_5": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 0.7038048900926342,
+        "request_cv_pct": [
+          12.5435,
+          9.2642,
+          8.9529,
+          10.9938
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 3.3576421457929273,
+            "host_device_correlation": 0.8526130780772393,
+            "peak_hz": 120,
+            "peak_concentration": 0.663135090019875
+          },
+          {
+            "window_mean_cv_pct": 1.343605880685347,
+            "host_device_correlation": 0.8581278150708322,
+            "peak_hz": 120,
+            "peak_concentration": 0.5928461832268777
+          },
+          {
+            "window_mean_cv_pct": 0.7552333213428287,
+            "host_device_correlation": 0.8130653187934237,
+            "peak_hz": 120,
+            "peak_concentration": 0.704475372511806
+          },
+          {
+            "window_mean_cv_pct": 2.44247820131184,
+            "host_device_correlation": 0.8430247400460363,
+            "peak_hz": 120,
+            "peak_concentration": 0.7046352531133369
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 0.43979141843945063,
+        "request_cv_pct": [
+          7.166953774826947,
+          12.390182160875547,
+          7.3568079682072005,
+          9.392682626550913
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.8622887616278266,
+            "host_device_correlation": 0.8933806879865248,
+            "peak_hz": 120,
+            "peak_concentration": 0.5987231636800945
+          },
+          {
+            "window_mean_cv_pct": 2.5886783385937133,
+            "host_device_correlation": 0.9534566669288097,
+            "peak_hz": 120,
+            "peak_concentration": 0.6870622015924451
+          },
+          {
+            "window_mean_cv_pct": 0.8802614217040596,
+            "host_device_correlation": 0.8995852255206565,
+            "peak_hz": 120,
+            "peak_concentration": 0.6246460501151876
+          },
+          {
+            "window_mean_cv_pct": 1.9772350728899417,
+            "host_device_correlation": 0.771043477898544,
+            "peak_hz": 120,
+            "peak_concentration": 0.7494115201431211
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 0.14697766204162133,
+        "request_cv_pct": [
+          8.016384213252575,
+          7.83350210063922,
+          7.502699033558994,
+          7.501284580997239
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 2.888640161806566
+          },
+          {
+            "window_mean_cv_pct": 0.9233963790624349
+          },
+          {
+            "window_mean_cv_pct": 1.0328035132474436
+          },
+          {
+            "window_mean_cv_pct": 1.3232937347517466
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 0.7692611749269952,
+        "request_cv_pct": [
+          8.7872,
+          8.9613,
+          7.8108,
+          7.7536
+        ]
+      }
+    },
+    "llama_85m_prefill": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 5.376378671037105,
+        "request_cv_pct": [
+          5.5278,
+          6.0078,
+          7.2721,
+          7.429
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.737867592722549,
+            "host_device_correlation": 0.97477948865116,
+            "peak_hz": 181,
+            "peak_concentration": 0.5801955392566652
+          },
+          {
+            "window_mean_cv_pct": 2.2315078048460304,
+            "host_device_correlation": 0.9657903942987301,
+            "peak_hz": 172,
+            "peak_concentration": 0.45323776321670606
+          },
+          {
+            "window_mean_cv_pct": 2.015744468022812,
+            "host_device_correlation": 0.9733257974263707,
+            "peak_hz": 120,
+            "peak_concentration": 0.38604732375029666
+          },
+          {
+            "window_mean_cv_pct": 2.309556977801271,
+            "host_device_correlation": 0.9901342649033666,
+            "peak_hz": 30,
+            "peak_concentration": 0.39276857876322846
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 3.78460639098222,
+        "request_cv_pct": [
+          4.78821695403886,
+          4.991552904840802,
+          5.603399869711897,
+          7.536125798920504
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.5339109212193829,
+            "host_device_correlation": 0.944848862216829,
+            "peak_hz": 156,
+            "peak_concentration": 0.5718938926138212
+          },
+          {
+            "window_mean_cv_pct": 1.3905216839184658,
+            "host_device_correlation": 0.9537377826530355,
+            "peak_hz": 120,
+            "peak_concentration": 0.414538025085549
+          },
+          {
+            "window_mean_cv_pct": 0.9699961664866248,
+            "host_device_correlation": 0.9681826463377537,
+            "peak_hz": 152,
+            "peak_concentration": 0.3974337629005009
+          },
+          {
+            "window_mean_cv_pct": 2.0820019120086126,
+            "host_device_correlation": 0.9899082047275971,
+            "peak_hz": 30,
+            "peak_concentration": 0.3728519686966113
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 3.8447503656390785,
+        "request_cv_pct": [
+          5.236438028984114,
+          4.820187015210128,
+          5.528731081683654,
+          6.366061471688192
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.1645770510233737
+          },
+          {
+            "window_mean_cv_pct": 0.9402156980830807
+          },
+          {
+            "window_mean_cv_pct": 1.10910075184493
+          },
+          {
+            "window_mean_cv_pct": 0.7572265559377988
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 4.29530715493218,
+        "request_cv_pct": [
+          5.6566,
+          6.9857,
+          6.2149,
+          8.4603
+        ]
+      }
+    }
+  },
+  "cuda-steady-tf32-pc.json": {
+    "bge_small_en_v1_5": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 0.2615544745326942,
+        "request_cv_pct": [
+          20.3549,
+          18.9374,
+          11.3649,
+          12.4101
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 3.55644455022885,
+            "host_device_correlation": 0.926060626322862,
+            "peak_hz": 36,
+            "peak_concentration": 0.31963243840975836
+          },
+          {
+            "window_mean_cv_pct": 2.871628110008807,
+            "host_device_correlation": 0.8998519582043722,
+            "peak_hz": 120,
+            "peak_concentration": 0.7201194949911657
+          },
+          {
+            "window_mean_cv_pct": 1.3723434667901124,
+            "host_device_correlation": 0.9198121896560416,
+            "peak_hz": 120,
+            "peak_concentration": 0.6973715859604789
+          },
+          {
+            "window_mean_cv_pct": 1.382536964586006,
+            "host_device_correlation": 0.916349075517882,
+            "peak_hz": 120,
+            "peak_concentration": 0.603868262289106
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 0.6067128513227231,
+        "request_cv_pct": [
+          20.091894809380985,
+          15.592367545545175,
+          13.755821420824295,
+          25.20997201014474
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 3.9335699529108625,
+            "host_device_correlation": 0.9567645864019015,
+            "peak_hz": 121,
+            "peak_concentration": 0.554751932630237
+          },
+          {
+            "window_mean_cv_pct": 2.351136706341223,
+            "host_device_correlation": 0.9703207167952427,
+            "peak_hz": 121,
+            "peak_concentration": 0.4754022663351628
+          },
+          {
+            "window_mean_cv_pct": 1.4147176838974316,
+            "host_device_correlation": 0.9619695874761471,
+            "peak_hz": 120,
+            "peak_concentration": 0.7442901684070204
+          },
+          {
+            "window_mean_cv_pct": 4.228723192501597,
+            "host_device_correlation": 0.956612448252202,
+            "peak_hz": 120,
+            "peak_concentration": 0.6402802385609713
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 0.18924311645173578,
+        "request_cv_pct": [
+          15.451644250601937,
+          15.289689087591007,
+          11.354464301688342,
+          11.345285426426512
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 2.9505792889765803
+          },
+          {
+            "window_mean_cv_pct": 1.9697919030354267
+          },
+          {
+            "window_mean_cv_pct": 0.9659762499594953
+          },
+          {
+            "window_mean_cv_pct": 1.08357113321222
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 1.364058193077872,
+        "request_cv_pct": [
+          17.308,
+          16.7424,
+          12.0854,
+          13.6539
+        ]
+      }
+    },
+    "llama_85m_prefill": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 2.0675592208569005,
+        "request_cv_pct": [
+          11.9752,
+          8.6046,
+          9.5206,
+          13.4748
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 4.491841628675168,
+            "host_device_correlation": 0.9660564396710253,
+            "peak_hz": 120,
+            "peak_concentration": 0.5328041683023683
+          },
+          {
+            "window_mean_cv_pct": 1.6280780803366266,
+            "host_device_correlation": 0.98547656239314,
+            "peak_hz": 120,
+            "peak_concentration": 0.6813917172178455
+          },
+          {
+            "window_mean_cv_pct": 1.5627420363892708,
+            "host_device_correlation": 0.988455960905596,
+            "peak_hz": 120,
+            "peak_concentration": 0.5068289728833938
+          },
+          {
+            "window_mean_cv_pct": 4.6211282795310655,
+            "host_device_correlation": 0.9736669292430019,
+            "peak_hz": 120,
+            "peak_concentration": 0.6056953041285671
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 3.1846822716790766,
+        "request_cv_pct": [
+          8.806283094110634,
+          9.40512460255596,
+          7.486323460818052,
+          8.115649183692206
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 2.3621808758086447,
+            "host_device_correlation": 0.9832680340379306,
+            "peak_hz": 120,
+            "peak_concentration": 0.28795540300246214
+          },
+          {
+            "window_mean_cv_pct": 2.7060200100676295,
+            "host_device_correlation": 0.988631846054257,
+            "peak_hz": 30,
+            "peak_concentration": 0.3411521293900375
+          },
+          {
+            "window_mean_cv_pct": 0.619398480235126,
+            "host_device_correlation": 0.9893887271840822,
+            "peak_hz": 30,
+            "peak_concentration": 0.48458729524110544
+          },
+          {
+            "window_mean_cv_pct": 1.9978818858134362,
+            "host_device_correlation": 0.9805046973229514,
+            "peak_hz": 120,
+            "peak_concentration": 0.5077585530414628
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 3.157002392005363,
+        "request_cv_pct": [
+          9.649996281841272,
+          8.460088257395531,
+          11.280751223922355,
+          9.193208654031425
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 4.134738654815025
+          },
+          {
+            "window_mean_cv_pct": 2.3956463810874276
+          },
+          {
+            "window_mean_cv_pct": 4.816222965392474
+          },
+          {
+            "window_mean_cv_pct": 3.3296175863066027
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 2.1623772378618527,
+        "request_cv_pct": [
+          9.7206,
+          11.5526,
+          11.8152,
+          8.7915
+        ]
+      }
+    }
+  },
+  "cuda-steady-fp16-pc.json": {
+    "bge_small_en_v1_5": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 3.191219972659742,
+        "request_cv_pct": [
+          19.7313,
+          15.9553,
+          13.5084,
+          14.9881
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 4.506614590110962,
+            "host_device_correlation": 0.8272048824905867,
+            "peak_hz": 120,
+            "peak_concentration": 0.6158415177797907
+          },
+          {
+            "window_mean_cv_pct": 4.07740783352309,
+            "host_device_correlation": 0.8301531117745795,
+            "peak_hz": 120,
+            "peak_concentration": 0.4216267285929327
+          },
+          {
+            "window_mean_cv_pct": 2.2135029075033095,
+            "host_device_correlation": 0.8775567431827654,
+            "peak_hz": 120,
+            "peak_concentration": 0.8328469346318481
+          },
+          {
+            "window_mean_cv_pct": 2.1157885878352602,
+            "host_device_correlation": 0.8857918080864561,
+            "peak_hz": 120,
+            "peak_concentration": 0.6226904712830986
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 0.1517337446437319,
+        "request_cv_pct": [
+          12.807120149641598,
+          12.41439798267543,
+          14.04700647779472,
+          12.628923836141897
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 3.325647977338148,
+            "host_device_correlation": 0.8854368145804273,
+            "peak_hz": 121,
+            "peak_concentration": 0.7140879646290632
+          },
+          {
+            "window_mean_cv_pct": 1.5556521919486817,
+            "host_device_correlation": 0.7814147647984823,
+            "peak_hz": 121,
+            "peak_concentration": 0.6082232446131354
+          },
+          {
+            "window_mean_cv_pct": 3.7218440162539497,
+            "host_device_correlation": 0.9003364499121365,
+            "peak_hz": 121,
+            "peak_concentration": 0.6384831912085532
+          },
+          {
+            "window_mean_cv_pct": 2.0886924279359587,
+            "host_device_correlation": 0.8494197789596524,
+            "peak_hz": 120,
+            "peak_concentration": 0.6290970834696823
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 0.5891361530560009,
+        "request_cv_pct": [
+          11.854093318285182,
+          14.926478033408113,
+          12.45070920134749,
+          15.34217294923789
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.3267487444928756
+          },
+          {
+            "window_mean_cv_pct": 2.4101147698677003
+          },
+          {
+            "window_mean_cv_pct": 1.6286630342835293
+          },
+          {
+            "window_mean_cv_pct": 3.326850330196974
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 2.8049316469617303,
+        "request_cv_pct": [
+          13.1018,
+          15.0727,
+          13.3774,
+          13.3828
+        ]
+      }
+    },
+    "llama_85m_prefill": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 0.7624118289407964,
+        "request_cv_pct": [
+          11.1685,
+          11.4712,
+          13.0392,
+          10.6923
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.4097571524468029,
+            "host_device_correlation": 0.9682969603438117,
+            "peak_hz": 120,
+            "peak_concentration": 0.6411439805663096
+          },
+          {
+            "window_mean_cv_pct": 1.9744027327069955,
+            "host_device_correlation": 0.9656694074520804,
+            "peak_hz": 120,
+            "peak_concentration": 0.6807682777571169
+          },
+          {
+            "window_mean_cv_pct": 1.5533644154735835,
+            "host_device_correlation": 0.9611704638540552,
+            "peak_hz": 120,
+            "peak_concentration": 0.5911219636052862
+          },
+          {
+            "window_mean_cv_pct": 1.394590958734889,
+            "host_device_correlation": 0.9488939848867233,
+            "peak_hz": 120,
+            "peak_concentration": 0.6868429458705924
+          }
+        ]
+      },
+      "pytorch_cuda_graph": {
+        "launch_median_cv_pct": 0.6325478673187869,
+        "request_cv_pct": [
+          9.110623694670247,
+          9.511195001955668,
+          13.36918359842122,
+          9.918527389528467
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.5699626584736831,
+            "host_device_correlation": 0.9754556110573382,
+            "peak_hz": 120,
+            "peak_concentration": 0.6206012286276078
+          },
+          {
+            "window_mean_cv_pct": 1.2486013258079465,
+            "host_device_correlation": 0.9503119109944617,
+            "peak_hz": 120,
+            "peak_concentration": 0.6190655907464375
+          },
+          {
+            "window_mean_cv_pct": 3.6450602792148024,
+            "host_device_correlation": 0.9715409521748286,
+            "peak_hz": 120,
+            "peak_concentration": 0.4802961734688714
+          },
+          {
+            "window_mean_cv_pct": 3.243592489940464,
+            "host_device_correlation": 0.9511061076581755,
+            "peak_hz": 120,
+            "peak_concentration": 0.43559833579334795
+          }
+        ]
+      },
+      "ort_cuda_graph": {
+        "launch_median_cv_pct": 2.1205250763130774,
+        "request_cv_pct": [
+          8.308987561051836,
+          8.212079032908767,
+          9.116595984319062,
+          9.603390842045014
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.748998774537778
+          },
+          {
+            "window_mean_cv_pct": 0.7814091151062288
+          },
+          {
+            "window_mean_cv_pct": 2.9408104629523635
+          },
+          {
+            "window_mean_cv_pct": 2.512034282451046
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 0.6352623883404372,
+        "request_cv_pct": [
+          11.3172,
+          14.0456,
+          12.5063,
+          17.2515
+        ]
+      }
+    }
+  },
+  "cuda-pair-tf32-pc.json": {
+    "llama_85m_prefill": {
+      "marrow_cuda_graph": {
+        "launch_median_cv_pct": 0.6721024012757767,
+        "request_cv_pct": [
+          9.8136,
+          9.5771,
+          9.6362,
+          10.7732,
+          10.0886,
+          9.2835
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 2.673654193585047,
+            "host_device_correlation": 0.9722064488790316,
+            "peak_hz": 120,
+            "peak_concentration": 0.6077552876839856
+          },
+          {
+            "window_mean_cv_pct": 1.5027755660267046,
+            "host_device_correlation": 0.9960033067866909,
+            "peak_hz": 120,
+            "peak_concentration": 0.5935535307098188
+          },
+          {
+            "window_mean_cv_pct": 2.6193555129623496,
+            "host_device_correlation": 0.9656122526334188,
+            "peak_hz": 120,
+            "peak_concentration": 0.5792132599890081
+          },
+          {
+            "window_mean_cv_pct": 2.458804951081304,
+            "host_device_correlation": 0.9834382543930957,
+            "peak_hz": 120,
+            "peak_concentration": 0.7022468256625803
+          },
+          {
+            "window_mean_cv_pct": 2.2919863601525594,
+            "host_device_correlation": 0.9879994477127066,
+            "peak_hz": 120,
+            "peak_concentration": 0.5820127688598963
+          },
+          {
+            "window_mean_cv_pct": 1.8989307507720095,
+            "host_device_correlation": 0.9789776917818055,
+            "peak_hz": 120,
+            "peak_concentration": 0.6079557620402929
+          }
+        ]
+      },
+      "previous_cuda_graph": {
+        "launch_median_cv_pct": 3.229627646115765,
+        "request_cv_pct": [
+          9.1956,
+          8.8235,
+          10.1194,
+          10.1881,
+          9.9101,
+          8.0914
+        ]
+      }
+    }
+  },
+  "metal-steady-prefill-macos.json": {
+    "llama_85m_prefill_f32": {
+      "marrow_metal_graph": {
+        "launch_median_cv_pct": 2.585511303968864,
+        "request_cv_pct": [
+          0.418,
+          0.3033,
+          0.7237,
+          0.3059,
+          0.5745,
+          7.6009
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.13024816118337756
+          },
+          {
+            "window_mean_cv_pct": 0.05435761444437442
+          },
+          {
+            "window_mean_cv_pct": 0.18532450348881535
+          },
+          {
+            "window_mean_cv_pct": 0.23138256574149058
+          },
+          {
+            "window_mean_cv_pct": 0.4132900266279657
+          },
+          {
+            "window_mean_cv_pct": 7.654050173321307
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "launch_median_cv_pct": 2.3801617048551496,
+        "request_cv_pct": [
+          0.40652944563683324,
+          0.3452118514648327,
+          0.39424176465180716,
+          0.9146194603784675,
+          0.5952864418940503,
+          0.591954520285998
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.09165193673407286
+          },
+          {
+            "window_mean_cv_pct": 0.06941789446715547
+          },
+          {
+            "window_mean_cv_pct": 0.06354362278128942
+          },
+          {
+            "window_mean_cv_pct": 0.8575143055868837
+          },
+          {
+            "window_mean_cv_pct": 0.49677682613890145
+          },
+          {
+            "window_mean_cv_pct": 0.5129975843617336
+          }
+        ]
+      }
+    }
+  },
+  "metal-steady-encoder-macos.json": {
+    "bge_small_en_v1_5_fp16": {
+      "marrow_metal_graph": {
+        "launch_median_cv_pct": 13.087538962158993,
+        "request_cv_pct": [
+          2.6948,
+          9.0906,
+          4.8856,
+          7.3813,
+          4.4436,
+          14.0157
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.411829029236835
+          },
+          {
+            "window_mean_cv_pct": 8.384376509591728
+          },
+          {
+            "window_mean_cv_pct": 2.864188214117672
+          },
+          {
+            "window_mean_cv_pct": 5.753040717825503
+          },
+          {
+            "window_mean_cv_pct": 2.8759997026386457
+          },
+          {
+            "window_mean_cv_pct": 13.10167888596951
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "launch_median_cv_pct": 24.839110736540498,
+        "request_cv_pct": [
+          1.8058906537376254,
+          2.9987096914604847,
+          6.838489692987393,
+          11.87126059435084,
+          9.78093715319006,
+          7.2737648824546435
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.1331044217604505
+          },
+          {
+            "window_mean_cv_pct": 1.9393610732031927
+          },
+          {
+            "window_mean_cv_pct": 6.679631960869081
+          },
+          {
+            "window_mean_cv_pct": 12.015421725608526
+          },
+          {
+            "window_mean_cv_pct": 9.64891588808292
+          },
+          {
+            "window_mean_cv_pct": 2.2039461241930525
+          }
+        ]
+      },
+      "mlx_eager": {
+        "launch_median_cv_pct": 13.837705560360243,
+        "request_cv_pct": [
+          0.9085376651045325,
+          0.8129804607281641,
+          5.566915403468756,
+          6.849616569922986,
+          2.6682613285185264,
+          4.077068494696627
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.14704072093969034
+          },
+          {
+            "window_mean_cv_pct": 0.45001811091924737
+          },
+          {
+            "window_mean_cv_pct": 4.911682290074044
+          },
+          {
+            "window_mean_cv_pct": 6.639808977631724
+          },
+          {
+            "window_mean_cv_pct": 1.3861124579315935
+          },
+          {
+            "window_mean_cv_pct": 3.056497966370008
+          }
+        ]
+      },
+      "mlx_compile": {
+        "launch_median_cv_pct": 24.254142454291504,
+        "request_cv_pct": [
+          1.4891937454500765,
+          4.528080055503254,
+          2.5885634810077875,
+          13.917951440371784,
+          18.143890450085646,
+          9.737813190711783
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.3270845947254648
+          },
+          {
+            "window_mean_cv_pct": 3.9368880099395094
+          },
+          {
+            "window_mean_cv_pct": 1.6515023452523738
+          },
+          {
+            "window_mean_cv_pct": 13.869959877749254
+          },
+          {
+            "window_mean_cv_pct": 18.195385389166805
+          },
+          {
+            "window_mean_cv_pct": 9.422605795838026
+          }
+        ]
+      },
+      "candle_metal": {
+        "launch_median_cv_pct": 12.727327579162212,
+        "request_cv_pct": [
+          3.0007,
+          3.0038,
+          2.4997,
+          2.2063,
+          2.4723,
+          2.9842
+        ]
+      },
+      "ort_coreml": {
+        "launch_median_cv_pct": 0.24272142632000415,
+        "request_cv_pct": [
+          1.6814067711127583,
+          1.9303377339395387,
+          1.6756529960105557,
+          2.571342531456448,
+          2.009910841518142,
+          1.7480031005059484
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.7175494618659165
+          },
+          {
+            "window_mean_cv_pct": 0.8748679855370147
+          },
+          {
+            "window_mean_cv_pct": 0.6739325732862358
+          },
+          {
+            "window_mean_cv_pct": 1.202318698036652
+          },
+          {
+            "window_mean_cv_pct": 0.7491137411195936
+          },
+          {
+            "window_mean_cv_pct": 0.6276745334182838
+          }
+        ]
+      }
+    }
+  },
+  "metal-steady-open-encoder-macos.json": {
+    "bge_small_en_v1_5_fp16": {
+      "marrow_metal_graph": {
+        "launch_median_cv_pct": 20.07603079142252,
+        "request_cv_pct": [
+          3.5178,
+          4.7304,
+          9.8963,
+          12.5016,
+          4.1407,
+          13.9384
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.39374524802013
+          },
+          {
+            "window_mean_cv_pct": 3.4146246490474006
+          },
+          {
+            "window_mean_cv_pct": 8.83737204388766
+          },
+          {
+            "window_mean_cv_pct": 9.130299915557417
+          },
+          {
+            "window_mean_cv_pct": 1.7225065280857004
+          },
+          {
+            "window_mean_cv_pct": 12.450417121469268
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "launch_median_cv_pct": 17.758825453035833,
+        "request_cv_pct": [
+          1.6902451950094814,
+          7.081165495182186,
+          9.909021670723812,
+          12.340498389569081,
+          9.352888405361146,
+          14.311691968112553
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 1.1721158436431645
+          },
+          {
+            "window_mean_cv_pct": 7.065816158792838
+          },
+          {
+            "window_mean_cv_pct": 9.874898199801372
+          },
+          {
+            "window_mean_cv_pct": 12.365000203995722
+          },
+          {
+            "window_mean_cv_pct": 8.991205080296126
+          },
+          {
+            "window_mean_cv_pct": 14.36572153811333
+          }
+        ]
+      },
+      "mlx_eager": {
+        "launch_median_cv_pct": 20.647159625769557,
+        "request_cv_pct": [
+          4.010465073591121,
+          3.654134969175386,
+          1.4429570541986099,
+          13.606939470693359,
+          5.473297455178196,
+          5.587762141236287
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 2.7495870707110166
+          },
+          {
+            "window_mean_cv_pct": 1.6210575909281484
+          },
+          {
+            "window_mean_cv_pct": 0.34224521899995153
+          },
+          {
+            "window_mean_cv_pct": 13.347233098384766
+          },
+          {
+            "window_mean_cv_pct": 4.448444294722809
+          },
+          {
+            "window_mean_cv_pct": 4.95761191400445
+          }
+        ]
+      },
+      "mlx_compile": {
+        "launch_median_cv_pct": 22.73623047302944,
+        "request_cv_pct": [
+          4.450584338677194,
+          5.055187912503896,
+          13.497331069469196,
+          15.862012587960464,
+          17.012633364525612,
+          7.156696603867224
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 3.955225277779324
+          },
+          {
+            "window_mean_cv_pct": 3.2659242188399027
+          },
+          {
+            "window_mean_cv_pct": 13.36579817710076
+          },
+          {
+            "window_mean_cv_pct": 15.578528677765586
+          },
+          {
+            "window_mean_cv_pct": 16.61588913896684
+          },
+          {
+            "window_mean_cv_pct": 6.59489598190872
+          }
+        ]
+      },
+      "candle_metal": {
+        "launch_median_cv_pct": 16.408128395662747,
+        "request_cv_pct": [
+          4.2242,
+          1.9762,
+          3.4648,
+          2.1295,
+          3.9778,
+          4.4296
+        ]
+      },
+      "ort_coreml": {
+        "launch_median_cv_pct": 0.03762843580594903,
+        "request_cv_pct": [
+          1.348499933991574,
+          1.390419587687103,
+          1.8115524325931838,
+          2.1055345691308918,
+          2.2601042775358535,
+          1.6116482421099847
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 0.3984467413167426
+          },
+          {
+            "window_mean_cv_pct": 0.7810492817922817
+          },
+          {
+            "window_mean_cv_pct": 1.474080647161163
+          },
+          {
+            "window_mean_cv_pct": 1.1205058212055412
+          },
+          {
+            "window_mean_cv_pct": 0.49789991653579385
+          },
+          {
+            "window_mean_cv_pct": 0.748988327460826
+          }
+        ]
+      }
+    }
+  },
+  "metal-steady-paired-encoder-macos.json": {
+    "bge_small_en_v1_5_fp16": {
+      "marrow_metal_graph": {
+        "launch_median_cv_pct": 6.953334422532864,
+        "request_cv_pct": [
+          12.6363,
+          7.4631,
+          7.2647,
+          3.7567,
+          5.0485,
+          6.8828
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 12.14067493824869
+          },
+          {
+            "window_mean_cv_pct": 6.417965423194734
+          },
+          {
+            "window_mean_cv_pct": 6.204424724877438
+          },
+          {
+            "window_mean_cv_pct": 1.1107620844032382
+          },
+          {
+            "window_mean_cv_pct": 2.9863773103584976
+          },
+          {
+            "window_mean_cv_pct": 5.513024346516148
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "launch_median_cv_pct": 5.868989263900573,
+        "request_cv_pct": [
+          6.042919760128141,
+          3.6401570566647967,
+          7.839506504471662,
+          4.738004112963068,
+          18.32817095361137,
+          4.797228061639507
+        ],
+        "traces": [
+          {
+            "window_mean_cv_pct": 5.783775684668588
+          },
+          {
+            "window_mean_cv_pct": 3.036983310354149
+          },
+          {
+            "window_mean_cv_pct": 7.340600388621237
+          },
+          {
+            "window_mean_cv_pct": 4.6198621293774575
+          },
+          {
+            "window_mean_cv_pct": 12.992114868482833
+          },
+          {
+            "window_mean_cv_pct": 3.2662768110392744
+          }
+        ]
+      }
+    }
+  }
+}

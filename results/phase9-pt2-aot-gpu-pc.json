@@ -72,7 +72,7 @@
       "passed": true
     },
     "vit": {
-      "max_abs_diff": 5.960464477539063e-08,
+      "max_abs_diff": 6.705522537231445e-08,
       "bn_folded": 0,
       "arena_savings_pct": 71.81,
       "passed": true
@@ -91,7 +91,7 @@
       "max_abs_diff_b": 4.470348358154297e-08,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.2099,
+      "ms_a": 0.2109,
       "ms_b": 0.1546,
       "passed": true
     },
@@ -101,8 +101,8 @@
       "max_abs_diff_b": 7.748603820800781e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.0932,
-      "ms_b": 0.0624,
+      "ms_a": 0.0848,
+      "ms_b": 0.0584,
       "passed": true
     },
     "padded_bert": {
@@ -111,18 +111,18 @@
       "max_abs_diff_b": 2.384185791015625e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.103,
-      "ms_b": 0.0704,
+      "ms_a": 0.0922,
+      "ms_b": 0.0664,
       "passed": true
     },
     "gqa_sdpa": {
       "backend": "cuda",
-      "max_abs_diff_a": 5.364418029785156e-07,
+      "max_abs_diff_a": 8.344650268554688e-07,
       "max_abs_diff_b": 6.556510925292969e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.0727,
-      "ms_b": 0.049,
+      "ms_a": 0.0543,
+      "ms_b": 0.0532,
       "passed": true
     },
     "resnet_s1_fold": {
@@ -131,8 +131,8 @@
       "max_abs_diff_b": 4.76837158203125e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.0614,
-      "ms_b": 0.0379,
+      "ms_a": 0.0449,
+      "ms_b": 0.0287,
       "passed": true
     }
   }

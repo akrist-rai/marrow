@@ -1,0 +1,450 @@
+/// Pure-Blood Qwen3.5 / Hybrid Gated DeltaNet / MoE GGUF mapping and unpermutation helpers (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+pub struct Qwen35HeadLayout {
+    pub num_k_heads: u64
+    pub num_v_heads: u64
+    pub key_head_dim: u64
+    pub val_head_dim: u64
+    pub conv_kernel: u64
+}
+
+pub fn Qwen35HeadLayout.group_ratio(layout: Qwen35HeadLayout) -> u64 {
+    if layout.num_k_heads > 0u64 && layout.num_v_heads > layout.num_k_heads && (layout.num_v_heads % layout.num_k_heads) == 0u64 {
+        layout.num_v_heads / layout.num_k_heads
+    } else {
+        0u64
+    }
+}
+
+pub fn Qwen35HeadLayout.map_gguf_to_hf_head(layout: Qwen35HeadLayout, gg_head: u64, ratio: u64) -> u64 {
+    if layout.num_k_heads == 0u64 { return gg_head }
+    (gg_head % layout.num_k_heads) * ratio + (gg_head / layout.num_k_heads)
+}
+
+fn str_ends_with(s: str, suffix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let fb = std.bytes.of_str(suffix)
+    if fb.len() > sb.len() { return false }
+    let start = sb.len() - fb.len()
+    for i in 0u64..fb.len() {
+        if sb[start + i] != fb[i] { return false }
+    }
+    true
+}
+
+fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+fn str_slice(s: str, start: u64, end: u64) -> str {
+    let sb = std.bytes.of_str(s)
+    let lo = if start < sb.len() { start } else { sb.len() }
+    let hi = if end < sb.len() { end } else { sb.len() }
+    if hi <= lo { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi { out.push_byte(sb[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn find_first_dot(s: str) -> i64 {
+    let sb = std.bytes.of_str(s)
+    for i in 0u64..sb.len() {
+        if sb[i] == 46u8 { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn parse_u64_ascii(s: str) -> i64 {
+    let sb = std.bytes.of_str(s)
+    if sb.len() == 0u64 { return -1i64 }
+    let acc: i64 = 0i64
+    for i in 0u64..sb.len() {
+        let ch = sb[i]
+        if ch < 48u8 || ch > 57u8 { return -1i64 }
+        let digit = (ch - 48u8).to_i64()
+        if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && digit > 7i64) { return -1i64 }
+        acc = acc * 10i64 + digit
+    }
+    acc
+}
+
+fn is_qwen35_like_arch(arch: str) -> bool {
+    arch == "qwen35" || arch == "qwen35moe" || arch == "qwen3moe" || arch == "gptoss"
+}
+
+fn is_gemma_arch(arch: str) -> bool {
+    arch == "gemma3" || arch == "gemma4"
+}
+
+/// Maps llama.cpp GGUF tensor names to HuggingFace / native hybrid tensor names.
+/// Returns `""` when the tensor name is not mapped for the given architecture.
+pub fn gguf_to_hf_name_for_arch(arch: str, gguf_name: str) -> str {
+    if is_qwen35_like_arch(arch) {
+        if gguf_name == "token_embd.weight" { return "model.language_model.embed_tokens.weight" }
+        if gguf_name == "output_norm.weight" { return "model.language_model.norm.weight" }
+        if gguf_name == "output.weight" { return "lm_head.weight" }
+        if gguf_name == "mtp.enorm.weight" || gguf_name == "nextn.enorm.weight" || gguf_name == "mtp.pre_fc_norm_embedding.weight" { return "mtp.enorm.weight" }
+        if gguf_name == "mtp.hnorm.weight" || gguf_name == "nextn.hnorm.weight" || gguf_name == "mtp.pre_fc_norm_hidden.weight" { return "mtp.hnorm.weight" }
+        if gguf_name == "mtp.eh_proj.weight" || gguf_name == "nextn.eh_proj.weight" || gguf_name == "mtp.fc.weight" { return "mtp.eh_proj.weight" }
+        if gguf_name == "mtp.norm.weight" || gguf_name == "nextn.norm.weight" || gguf_name == "mtp.shared_head.norm.weight" { return "mtp.norm.weight" }
+        if gguf_name == "mtp.lm_head.weight" || gguf_name == "nextn.lm_head.weight" { return "mtp.lm_head.weight" }
+        if !str_starts_with(gguf_name, "blk.") { return "" }
+        let rest = str_slice(gguf_name, 4u64, std.bytes.of_str(gguf_name).len())
+        let dot = find_first_dot(rest)
+        if dot <= 0i64 { return "" }
+        let layer_s = str_slice(rest, 0u64, dot.to_u64())
+        let layer = parse_u64_ascii(layer_s)
+        if layer < 0i64 { return "" }
+        let suffix = str_slice(rest, (dot + 1i64).to_u64(), std.bytes.of_str(rest).len())
+        let mapped = if suffix == "attn_norm.weight" { "input_layernorm.weight" }
+            else if suffix == "post_attention_norm.weight" || suffix == "ffn_norm.weight" { "post_attention_layernorm.weight" }
+            else if suffix == "attn_q.weight" { "self_attn.q_proj.weight" }
+            else if suffix == "attn_q.bias" { "self_attn.q_proj.bias" }
+            else if suffix == "attn_k.weight" { "self_attn.k_proj.weight" }
+            else if suffix == "attn_k.bias" { "self_attn.k_proj.bias" }
+            else if suffix == "attn_v.weight" { "self_attn.v_proj.weight" }
+            else if suffix == "attn_v.bias" { "self_attn.v_proj.bias" }
+            else if suffix == "attn_output.weight" { "self_attn.o_proj.weight" }
+            else if suffix == "attn_output.bias" { "self_attn.o_proj.bias" }
+            else if suffix == "attn_q_norm.weight" { "self_attn.q_norm.weight" }
+            else if suffix == "attn_k_norm.weight" { "self_attn.k_norm.weight" }
+            else if suffix == "attn_sinks.weight" || suffix == "attn_sinks" { "self_attn.sinks" }
+            else if suffix == "attn_qkv.weight" { "linear_attn.in_proj_qkv.weight" }
+            else if suffix == "attn_gate.weight" { "linear_attn.in_proj_z.weight" }
+            else if suffix == "ssm_alpha.weight" { "linear_attn.in_proj_a.weight" }
+            else if suffix == "ssm_beta.weight" { "linear_attn.in_proj_b.weight" }
+            else if suffix == "ssm_conv1d.weight" { "linear_attn.conv1d.weight" }
+            else if suffix == "ssm_a" { "linear_attn.A_log" }
+            else if suffix == "ssm_dt.bias" { "linear_attn.dt_bias" }
+            else if suffix == "ssm_norm.weight" { "linear_attn.norm.weight" }
+            else if suffix == "ssm_out.weight" { "linear_attn.out_proj.weight" }
+            else if suffix == "ffn_gate.weight" { "mlp.gate_proj.weight" }
+            else if suffix == "ffn_up.weight" { "mlp.up_proj.weight" }
+            else if suffix == "ffn_down.weight" { "mlp.down_proj.weight" }
+            else if suffix == "ffn_gate_inp.weight" { "mlp.gate.weight" }
+            else if suffix == "ffn_gate_inp.bias" { "mlp.gate.bias" }
+            else if suffix == "ffn_gate_inp_shexp.weight" { "mlp.shared_expert_gate.weight" }
+            else if suffix == "ffn_gate_shexp.weight" { "mlp.shared_expert.gate_proj.weight" }
+            else if suffix == "ffn_up_shexp.weight" { "mlp.shared_expert.up_proj.weight" }
+            else if suffix == "ffn_down_shexp.weight" { "mlp.shared_expert.down_proj.weight" }
+            else if suffix == "ffn_gate_exps.weight" { "mlp.experts.gate_proj" }
+            else if suffix == "ffn_up_exps.weight" { "mlp.experts.up_proj" }
+            else if suffix == "ffn_down_exps.weight" { "mlp.experts.down_proj" }
+            else if suffix == "ffn_gate_up_exps.weight" { "mlp.experts.gate_up_proj" }
+            else if suffix == "ffn_gate_exps.bias" { "mlp.experts.gate_proj.bias" }
+            else if suffix == "ffn_up_exps.bias" { "mlp.experts.up_proj.bias" }
+            else if suffix == "ffn_down_exps.bias" { "mlp.experts.down_proj.bias" }
+            else { "" }
+        if mapped == "" { return "" }
+        return "model.language_model.layers.${layer}.${mapped}"
+    }
+    if is_gemma_arch(arch) {
+        if gguf_name == "token_embd.weight" { return "model.embed_tokens.weight" }
+        if gguf_name == "output_norm.weight" { return "model.norm.weight" }
+        if gguf_name == "output.weight" { return "lm_head.weight" }
+        if !str_starts_with(gguf_name, "blk.") { return "" }
+        let rest = str_slice(gguf_name, 4u64, std.bytes.of_str(gguf_name).len())
+        let dot = find_first_dot(rest)
+        if dot <= 0i64 { return "" }
+        let layer_s = str_slice(rest, 0u64, dot.to_u64())
+        let layer = parse_u64_ascii(layer_s)
+        if layer < 0i64 { return "" }
+        let suffix = str_slice(rest, (dot + 1i64).to_u64(), std.bytes.of_str(rest).len())
+        let mapped = if suffix == "attn_norm.weight" { "input_layernorm.weight" }
+            else if suffix == "post_attention_norm.weight" { "post_attention_layernorm.weight" }
+            else if suffix == "ffn_norm.weight" { "pre_feedforward_layernorm.weight" }
+            else if suffix == "post_ffw_norm.weight" { "post_feedforward_layernorm.weight" }
+            else if suffix == "attn_q.weight" { "self_attn.q_proj.weight" }
+            else if suffix == "attn_k.weight" { "self_attn.k_proj.weight" }
+            else if suffix == "attn_v.weight" { "self_attn.v_proj.weight" }
+            else if suffix == "attn_output.weight" { "self_attn.o_proj.weight" }
+            else if suffix == "attn_q_norm.weight" { "self_attn.q_norm.weight" }
+            else if suffix == "attn_k_norm.weight" { "self_attn.k_norm.weight" }
+            else if suffix == "ffn_gate.weight" { "mlp.gate_proj.weight" }
+            else if suffix == "ffn_up.weight" { "mlp.up_proj.weight" }
+            else if suffix == "ffn_down.weight" { "mlp.down_proj.weight" }
+            else { "" }
+        if mapped == "" { return "" }
+        return "model.layers.${layer}.${mapped}"
+    }
+    ""
+}
+
+pub fn is_supported_q35_ggml_name(hf_name: str, tie_word_embeddings: bool, has_q35_layout: bool) -> bool {
+    str_ends_with(hf_name, ".mlp.gate_proj.weight")
+        || str_ends_with(hf_name, ".mlp.up_proj.weight")
+        || str_ends_with(hf_name, ".mlp.down_proj.weight")
+        || str_ends_with(hf_name, ".mlp.shared_expert.gate_proj.weight")
+        || str_ends_with(hf_name, ".mlp.shared_expert.up_proj.weight")
+        || str_ends_with(hf_name, ".mlp.shared_expert.down_proj.weight")
+        || str_ends_with(hf_name, ".self_attn.q_proj.weight")
+        || str_ends_with(hf_name, ".self_attn.k_proj.weight")
+        || str_ends_with(hf_name, ".self_attn.v_proj.weight")
+        || str_ends_with(hf_name, ".self_attn.o_proj.weight")
+        || (!tie_word_embeddings && hf_name == "lm_head.weight")
+        || hf_name == "mtp.eh_proj.weight"
+        || hf_name == "mtp.lm_head.weight"
+        || str_ends_with(hf_name, ".linear_attn.in_proj_qkv.weight")
+        || str_ends_with(hf_name, ".linear_attn.in_proj_z.weight")
+        || (!has_q35_layout && str_ends_with(hf_name, ".linear_attn.out_proj.weight"))
+}
+
+/// Converts Qwen3.5 GGUF F32 tensors back to native hybrid conventions:
+/// - Subtracts `1.0` from zero-centered RMSNorms (`ssm_norm.weight` stays untouched).
+/// - Converts `ssm_a = -exp(A_log)` back to `A_log = ln(-ssm_a)`.
+pub fn transform_qwen35_gguf_f32(arch: str, hf_name: str, mut values: [f32]) fails { marrow_core.MarrowError } {
+    if arch != "qwen35" && arch != "qwen35moe" { return }
+    let is_zero_norm = hf_name == "model.language_model.norm.weight"
+        || hf_name == "model.norm.weight"
+        || hf_name == "mtp.enorm.weight"
+        || hf_name == "mtp.hnorm.weight"
+        || hf_name == "mtp.norm.weight"
+        || str_ends_with(hf_name, ".input_layernorm.weight")
+        || str_ends_with(hf_name, ".post_attention_layernorm.weight")
+        || str_ends_with(hf_name, ".self_attn.q_norm.weight")
+        || str_ends_with(hf_name, ".self_attn.k_norm.weight")
+    if is_zero_norm {
+        for i in 0u64..values.len() {
+            values[i] = values[i] - 1.0f32
+        }
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.A_log") {
+        for i in 0u64..values.len() {
+            let v = values[i]
+            if v.is_nan() || v.is_infinite() || v >= 0.0f32 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "invalid Qwen3.5 GGUF ssm_a value in ${hf_name}" }
+            }
+            values[i] = (-v).ln()
+        }
+    }
+}
+
+fn unpermute_blocks_u8(mut data: [u8], base_off: u64, block_bytes: u64, layout: Qwen35HeadLayout, ratio: u64) fails { marrow_core.MarrowError } {
+    let total = layout.num_v_heads * block_bytes
+    if base_off + total > data.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unpermute_blocks_u8 out of bounds" }
+    }
+    let tmp = Vec.with_capacity<u8>(total)
+    for _k in 0u64..total { tmp.push(0u8) }
+    for gg_head in 0u64..layout.num_v_heads {
+        let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio)
+        let src_off = base_off + gg_head * block_bytes
+        let dst_off = hf_head * block_bytes
+        for j in 0u64..block_bytes {
+            tmp[dst_off + j] = data[src_off + j]
+        }
+    }
+    for j in 0u64..total {
+        data[base_off + j] = tmp[j]
+    }
+}
+
+fn unpermute_blocks_f32(mut data: [f32], base_off: u64, block_elems: u64, layout: Qwen35HeadLayout, ratio: u64) fails { marrow_core.MarrowError } {
+    let total = layout.num_v_heads * block_elems
+    if base_off + total > data.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unpermute_blocks_f32 out of bounds" }
+    }
+    let tmp = Vec.with_capacity<f32>(total)
+    for _k in 0u64..total { tmp.push(0.0f32) }
+    for gg_head in 0u64..layout.num_v_heads {
+        let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio)
+        let src_off = base_off + gg_head * block_elems
+        let dst_off = hf_head * block_elems
+        for j in 0u64..block_elems {
+            tmp[dst_off + j] = data[src_off + j]
+        }
+    }
+    for j in 0u64..total {
+        data[base_off + j] = tmp[j]
+    }
+}
+
+/// Un-permutes whole-row raw GGML quantized bytes for Qwen3.5 `in_proj_z` and `in_proj_qkv`
+/// without dequantizing. Returns `true` when handled, or `false` when column-wise fallback is required (`out_proj`).
+pub fn unpermute_qwen35_v_heads_ggml(
+    hf_name: str,
+    mut raw_bytes: [u8],
+    rows: u64,
+    row_bytes: u64,
+    layout: Qwen35HeadLayout,
+) -> bool fails { marrow_core.MarrowError } {
+    let ratio = layout.group_ratio()
+    if ratio == 0u64 { return true }
+    let key_dim = layout.num_k_heads * layout.key_head_dim
+    let val_dim = layout.num_v_heads * layout.val_head_dim
+    let conv_dim = 2u64 * key_dim + val_dim
+    if str_ends_with(hf_name, ".linear_attn.in_proj_z.weight") {
+        if rows != val_dim || raw_bytes.len() != rows * row_bytes {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 GGML in_proj_z shape for ${hf_name}" }
+        }
+        unpermute_blocks_u8(mut raw_bytes, 0u64, layout.val_head_dim * row_bytes, layout, ratio)?
+        return true
+    }
+    if str_ends_with(hf_name, ".linear_attn.in_proj_qkv.weight") {
+        if rows != conv_dim || raw_bytes.len() != rows * row_bytes {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 GGML in_proj_qkv shape for ${hf_name}" }
+        }
+        let v_start = 2u64 * key_dim * row_bytes
+        unpermute_blocks_u8(mut raw_bytes, v_start, layout.val_head_dim * row_bytes, layout, ratio)?
+        return true
+    }
+    if str_ends_with(hf_name, ".linear_attn.out_proj.weight") {
+        return false
+    }
+    true
+}
+
+/// Un-permutes llama.cpp Gated DeltaNet V-heads back to HuggingFace order for F32 tensors.
+pub fn unpermute_qwen35_v_heads_f32(
+    hf_name: str,
+    mut values: [f32],
+    rows: u64,
+    cols: u64,
+    layout: Qwen35HeadLayout,
+) fails { marrow_core.MarrowError } {
+    let ratio = layout.group_ratio()
+    if ratio == 0u64 { return }
+    let key_dim = layout.num_k_heads * layout.key_head_dim
+    let val_dim = layout.num_v_heads * layout.val_head_dim
+    let conv_dim = 2u64 * key_dim + val_dim
+    if str_ends_with(hf_name, ".linear_attn.A_log") || str_ends_with(hf_name, ".linear_attn.dt_bias") {
+        if values.len() != layout.num_v_heads {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 gate vector len for ${hf_name}" }
+        }
+        unpermute_blocks_f32(mut values, 0u64, 1u64, layout, ratio)?
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.conv1d.weight") {
+        if rows != conv_dim || cols != layout.conv_kernel || values.len() != rows * cols {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 conv1d shape for ${hf_name}" }
+        }
+        let v_start = 2u64 * key_dim * cols
+        unpermute_blocks_f32(mut values, v_start, layout.val_head_dim * cols, layout, ratio)?
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.in_proj_a.weight") || str_ends_with(hf_name, ".linear_attn.in_proj_b.weight") {
+        if rows != layout.num_v_heads || values.len() != rows * cols {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 gate proj rows for ${hf_name}" }
+        }
+        unpermute_blocks_f32(mut values, 0u64, cols, layout, ratio)?
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.in_proj_z.weight") {
+        if rows != val_dim || values.len() != rows * cols {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 in_proj_z rows for ${hf_name}" }
+        }
+        unpermute_blocks_f32(mut values, 0u64, layout.val_head_dim * cols, layout, ratio)?
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.in_proj_qkv.weight") {
+        if rows != conv_dim || values.len() != rows * cols {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 in_proj_qkv rows for ${hf_name}" }
+        }
+        let v_start = 2u64 * key_dim * cols
+        unpermute_blocks_f32(mut values, v_start, layout.val_head_dim * cols, layout, ratio)?
+        return
+    }
+    if str_ends_with(hf_name, ".linear_attn.out_proj.weight") {
+        if cols != val_dim || values.len() != rows * cols {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected Qwen3.5 out_proj shape for ${hf_name}" }
+        }
+        let row_src = Vec.with_capacity<f32>(cols)
+        for _k in 0u64..cols { row_src.push(0.0f32) }
+        for r in 0u64..rows {
+            let row_off = r * cols
+            for j in 0u64..cols { row_src[j] = values[row_off + j] }
+            for gg_head in 0u64..layout.num_v_heads {
+                let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio)
+                let src_col = gg_head * layout.val_head_dim
+                let dst_col = hf_head * layout.val_head_dim
+                for j in 0u64..layout.val_head_dim {
+                    values[row_off + dst_col + j] = row_src[src_col + j]
+                }
+            }
+        }
+    }
+}
+
+/// Returns `(block_elems, block_bytes)` for supported GGML tensor types.
+pub fn ggml_type_geometry(ggml_type: u32) -> (u64, u64) fails { marrow_core.MarrowError } {
+    if ggml_type == GGML_TYPE_F32 { return (1u64, 4u64) }
+    if ggml_type == GGML_TYPE_F16 || ggml_type == GGML_TYPE_BF16 { return (1u64, 2u64) }
+    if ggml_type == GGML_TYPE_Q4_0 { return (32u64, 18u64) }
+    if ggml_type == GGML_TYPE_Q5_0 { return (32u64, 22u64) }
+    if ggml_type == GGML_TYPE_Q8_0 { return (32u64, 34u64) }
+    if ggml_type == GGML_TYPE_Q2_K { return (256u64, Q2_K_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_Q3_K { return (256u64, Q3_K_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_Q4_K { return (256u64, Q4_K_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_Q5_K { return (256u64, Q5_K_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_Q6_K { return (256u64, Q6_K_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_IQ4_NL { return (32u64, IQ4_NL_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_IQ4_XS { return (256u64, IQ4_XS_BLOCK_BYTES) }
+    if ggml_type == GGML_TYPE_MXFP4 { return (32u64, MXFP4_BLOCK_BYTES) }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported GGML type ${ggml_type}" }
+}
+
+/// Reads `Qwen35HeadLayout` from a GGUF header prefix for `qwen35`/`qwen35moe` architectures.
+pub fn read_qwen35_head_layout(header_bytes: [u8], arch: str) -> Qwen35HeadLayout fails { marrow_core.MarrowError } {
+    if arch != "qwen35" && arch != "qwen35moe" {
+        return Qwen35HeadLayout {
+            num_k_heads: 0u64,
+            num_v_heads: 0u64,
+            key_head_dim: 0u64,
+            val_head_dim: 0u64,
+            conv_kernel: 0u64,
+        }
+    }
+    let num_k_heads = gguf_get_u64_default(header_bytes, "${arch}.ssm.group_count", 0u64)
+    let num_v_heads = gguf_get_u64_default(header_bytes, "${arch}.ssm.time_step_rank", 0u64)
+    let key_head_dim = gguf_get_u64_default(header_bytes, "${arch}.ssm.state_size", 0u64)
+    let inner_size = gguf_get_u64_default(header_bytes, "${arch}.ssm.inner_size", 0u64)
+    let conv_kernel = gguf_get_u64_default(header_bytes, "${arch}.ssm.conv_kernel", 4u64)
+    if num_k_heads == 0u64 || num_v_heads == 0u64 || key_head_dim == 0u64 || inner_size == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${arch}.ssm.* metadata in GGUF header" }
+    }
+    if (inner_size % num_v_heads) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid ${arch}.ssm.inner_size=${inner_size} not divisible by ${num_v_heads}" }
+    }
+    if num_v_heads < num_k_heads || (num_v_heads % num_k_heads) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid ${arch} head counts: v_heads=${num_v_heads} k_heads=${num_k_heads}" }
+    }
+    Qwen35HeadLayout {
+        num_k_heads: num_k_heads,
+        num_v_heads: num_v_heads,
+        key_head_dim: key_head_dim,
+        val_head_dim: inner_size / num_v_heads,
+        conv_kernel: conv_kernel,
+    }
+}
+
+/// Packs an F32 slice into little-endian raw bytes.
+pub fn f32_slice_to_le_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 4u64)
+    for i in 0u64..values.len() {
+        let bits = values[i].to_bits()
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    out
+}
+
+/// Converts an F32 slice into round-to-nearest-even BF16 little-endian bytes via `marrow_core.Bf16.from_f32_rne`.
+pub fn f32_slice_to_bf16_le_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 2u64)
+    for i in 0u64..values.len() {
+        let bf16 = marrow_core.Bf16.from_f32_rne(values[i]).bits
+        out.push((bf16 & 255u16).to_u8())
+        out.push(((bf16 >> 8u16) & 255u16).to_u8())
+    }
+    out
+}

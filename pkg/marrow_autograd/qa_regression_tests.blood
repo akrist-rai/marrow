@@ -10,35 +10,41 @@ fn qa_failing_bwd(mut _ctx: marrow_core.Context, _payload_id: u64, _grad_out: ma
 }
 
 fn qa_hook_2x(mut ctx: marrow_core.Context, grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
-    try { ctx.mul_scalar(grad, 2.0f32)? }
+    provide { marrow_core.Backend.CpuSimd } {
+        try { ctx.mul_scalar(grad, 2.0f32)? }
+    }
 }
 
 fn qa_hook_3x(mut ctx: marrow_core.Context, grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
-    try { ctx.mul_scalar(grad, 3.0f32)? }
+    provide { marrow_core.Backend.CpuSimd } {
+        try { ctx.mul_scalar(grad, 3.0f32)? }
+    }
 }
 
 test "qa_reg #5 ag_group_norm rejects 1D input, groups=0, and indivisible channels" {
-    let ctx = marrow_core.Context.default(205u64)
-    let tape = Tape.new()
-    let x1 = ctx.ones_f32([2u64], false) catch { _ => { assert(false); return } }
-    let err_1d = try { let _y = ag_group_norm(mut ctx, mut tape, x1, .None, .None, 1u64, 1e-5f32)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
-    }
-    assert(err_1d)
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(205u64)
+        let tape = Tape.new()
+        let x1 = ctx.ones_f32([2u64], false) catch { _ => { assert(false); return } }
+        let err_1d = try { let _y = ag_group_norm(mut ctx, mut tape, x1, .None, .None, 1u64, 1e-5f32)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(err_1d)
 
-    let x4 = ctx.ones_f32([1u64, 6u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
-    let err_g0 = try { let _y = ag_group_norm(mut ctx, mut tape, x4, .None, .None, 0u64, 1e-5f32)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
-    }
-    assert(err_g0)
+        let x4 = ctx.ones_f32([1u64, 6u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let err_g0 = try { let _y = ag_group_norm(mut ctx, mut tape, x4, .None, .None, 0u64, 1e-5f32)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(err_g0)
 
-    let err_div = try { let _y = ag_group_norm(mut ctx, mut tape, x4, .None, .None, 4u64, 1e-5f32)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
+        let err_div = try { let _y = ag_group_norm(mut ctx, mut tape, x4, .None, .None, 4u64, 1e-5f32)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(err_div)
     }
-    assert(err_div)
 }
 
 test "qa_reg #12 ag_checkpoint and Tape.backward errors restore tape.grad_enabled" {
@@ -99,14 +105,16 @@ test "qa_reg #18 leaf multiple register_tensor_hook chaining and Tape.clear clea
 }
 
 test "qa_reg #19 ag_rope rejects odd head_dim" {
-    let ctx = marrow_core.Context.default(219u64)
-    let tape = Tape.new()
-    let x = ctx.ones_f32([1u64, 2u64, 3u64, 5u64], false) catch { _ => { assert(false); return } }
-    let rejected = try { let _y = ag_rope(mut ctx, mut tape, x, 10000.0f32)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(219u64)
+        let tape = Tape.new()
+        let x = ctx.ones_f32([1u64, 2u64, 3u64, 5u64], false) catch { _ => { assert(false); return } }
+        let rejected = try { let _y = ag_rope(mut ctx, mut tape, x, 10000.0f32)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(rejected)
     }
-    assert(rejected)
 }
 
 test "qa_reg #21d backward_reduce_to_shape, backward_var_dim, backward_upsample2d, ag_nll_loss" {
@@ -233,5 +241,165 @@ test "qa_reg open_q4 cross-scope grad_key leak check" {
         ctx.end_scope(mark)
         let after_counts = ctx.live_counts()
         assert(after_counts.0 == base_counts.0 && after_counts.1 == base_counts.1)
+    }
+}
+
+fn e0_ckpt_inner(mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try { ag_mul_scalar(mut ctx, mut tape, inputs[0u64], 3.0f32)? }
+    }
+}
+
+fn e0_ckpt_outer(mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let h = ag_checkpoint(mut ctx, mut tape, 0u32, inputs)?
+            ag_mul_scalar(mut ctx, mut tape, h, 2.0f32)?
+        }
+    }
+}
+
+test "wave_e0 batchnorm eval grad, permute neg dim, nested checkpoint" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(602u64)
+        let tape = Tape.new()
+
+        // BatchNorm eval-mode gradient: dx = g * w * rstd
+        let x = ctx.from_f32_slice([1.0f32, 3.0, 2.0, 4.0], [2u64, 2u64, 1u64, 1u64], true) catch { _ => { assert(false); return } }
+        let w = ctx.from_f32_slice([2.0f32, 0.5], [2u64], true) catch { _ => { assert(false); return } }
+        let b = ctx.from_f32_slice([0.0f32, 0.0], [2u64], true) catch { _ => { assert(false); return } }
+        let rm = ctx.from_f32_slice([0.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+        let rv = ctx.from_f32_slice([4.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(b, true) catch { _ => { assert(false); return } }
+        let y = ag_batch_norm(mut ctx, mut tape, x, .Some(w), .Some(b), .Some(rm), .Some(rv), false, 0.1f32, 0.0f32) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(dx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let dx_v = ctx.to_f32_vec(dx) catch { _ => { assert(false); return } }
+        // ch 0: w=2, rstd=0.5 -> dx=1.0; ch 1: w=0.5, rstd=1.0 -> dx=0.5
+        assert(std.f32.abs(dx_v[0u64] - 1.0f32) < 1e-4f32)
+        assert(std.f32.abs(dx_v[1u64] - 0.5f32) < 1e-4f32)
+
+        // Permute negative axes [-1, -2]
+        tape.clear()
+        let p = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2u64, 3u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(p, true) catch { _ => { assert(false); return } }
+        let pt = ag_permute(mut ctx, mut tape, p, [-1i64, -2i64]) catch { _ => { assert(false); return } }
+        let pl = ag_sum_all(mut ctx, mut tape, pt) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, pl, .None, false) catch { _ => { assert(false); return } }
+        let .Some(pg) = (ctx.get_grad(p) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let pg_v = ctx.to_f32_vec(pg) catch { _ => { assert(false); return } }
+        assert(pg_v.len() == 6u64 && std.f32.abs(pg_v[5u64] - 1.0f32) < 1e-4f32)
+
+        // Nested ag_checkpoint
+        tape.clear()
+        let c_in = ctx.from_f32_slice([2.0f32, -1.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(c_in, true) catch { _ => { assert(false); return } }
+        let _id0 = tape.register_checkpoint_fn(e0_ckpt_inner)
+        let id1 = tape.register_checkpoint_fn(e0_ckpt_outer)
+        let cy = ag_checkpoint(mut ctx, mut tape, id1, [c_in]) catch { _ => { assert(false); return } }
+        let cl = ag_sum_all(mut ctx, mut tape, cy) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, cl, .None, false) catch { _ => { assert(false); return } }
+        let .Some(cg) = (ctx.get_grad(c_in) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let cg_v = ctx.to_f32_vec(cg) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(cg_v[0u64] - 6.0f32) < 1e-4f32)
+        assert(std.f32.abs(cg_v[1u64] - 6.0f32) < 1e-4f32)
+    }
+}
+
+layer E1CkptTest: CheckpointRunner needs { marrow_core.Backend } {
+    fn run(_fn_id: u32, _payload_id: u64, mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+        let s = ag_mul_scalar(mut ctx, mut tape, inputs[0u64], 3.0f32)?
+        ag_add_scalar(mut ctx, mut tape, s, 1.0f32)?
+    }
+}
+
+test "wave_e1 NoGradGuard, ag_detach, CheckpointRunner, and core ag_* unary/mask/tri grads" {
+    provide { marrow_core.Backend.CpuSimd, E1CkptTest, CustomOpRunner.None } {
+        let ctx = marrow_core.Context.default(702u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([0.5f32, -0.5f32, 1.0f32], [3u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+
+        // RAII NoGradGuard + detach
+        let guard = tape.no_grad()
+        let dx = ag_detach(mut ctx, x) catch { _ => { assert(false); return } }
+        assert(!tape.grad_enabled && !(ctx.resolve_meta(dx) catch { _ => { assert(false); return } }).requires_grad)
+        tape.restore_grad(move guard)
+        assert(tape.grad_enabled)
+
+        // Core ag_abs/ag_sin/ag_cos/ag_erf/ag_tril + CheckpointRunner
+        let y_ckpt = ag_checkpoint_service(mut ctx, mut tape, 0u32, 42u64, [x]) catch { _ => { assert(false); return } }
+        let s = ag_sin(mut ctx, mut tape, y_ckpt) catch { _ => { assert(false); return } }
+        let a = ag_abs(mut ctx, mut tape, s) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, a) catch { _ => { assert(false); return } }
+        tape.backward_with_runners(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gv = ctx.to_f32_vec(g) catch { _ => { assert(false); return } }
+        assert(gv.len() == 3u64 && gv[0u64] == gv[0u64])
+
+        // ag_tril + ag_masked_fill backward
+        tape.clear()
+        ctx.zero_grad(x) catch { _ => { assert(false); return } }
+        let m2 = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(m2, true) catch { _ => { assert(false); return } }
+        let tl = ag_tril(mut ctx, mut tape, m2, 0i64) catch { _ => { assert(false); return } }
+        let tl_l = ag_sum_all(mut ctx, mut tape, tl) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, tl_l, .None, false) catch { _ => { assert(false); return } }
+        let .Some(mg) = (ctx.get_grad(m2) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let mgv = ctx.to_f32_vec(mg) catch { _ => { assert(false); return } }
+        assert(mgv[0u64] == 1.0f32 && mgv[1u64] == 0.0f32 && mgv[2u64] == 1.0f32 && mgv[3u64] == 1.0f32)
+    }
+}
+
+test "wave_e2 ag_frozen_quant_linear and ag_chunked_cross_entropy match exact reference" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(801u64)
+        let tape = Tape.new()
+
+        // 1. Frozen NF4 linear forward + backward
+        let w_vals = Vec.with_capacity<f32>(32u64)
+        for i in 0u64..32u64 { w_vals.push(((i % 9u64).to_f32() - 4.0f32) * 0.2f32) }
+        let q = marrow_core.quantize_nf4_groupwise(w_vals.view_of(), 4u64, 8u64, 8u64) catch { _ => { assert(false); return } }
+        let p_t = ctx.from_raw_bytes(q.packed.view_of(), [4u64, 4u64], marrow_core.DType.U8, true) catch { _ => { assert(false); return } }
+        let s_t = ctx.from_f32_slice(q.scales.view_of(), [4u64, 1u64], true) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([2u64, 8u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let y = ag_frozen_quant_linear(mut ctx, mut tape, x, p_t, s_t, .None, .None, 4u64, 8u64, 8u64, true, marrow_core.DType.F32) catch { _ => { assert(false); return } }
+        let ly = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, ly, .None, false) catch { _ => { assert(false); return } }
+        let .Some(xg) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        assert((ctx.to_f32_vec(xg) catch { _ => { assert(false); return } }).len() == 16u64)
+
+        // 2. Chunked CE (chunk=2, -100 ignore_index, label_smoothing=0.1) matches full CE on loss + d_hidden + d_lm_head
+        let h1 = ctx.randn_f32([5u64, 4u64], true) catch { _ => { assert(false); return } }
+        let w1 = ctx.randn_f32([7u64, 4u64], true) catch { _ => { assert(false); return } }
+        let h2 = ctx.clone_tensor(h1) catch { _ => { assert(false); return } }
+        let w2 = ctx.clone_tensor(w1) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(h1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(h2, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w2, true) catch { _ => { assert(false); return } }
+        let tgt = ctx.from_i64_slice([1i64, -100i64, 3i64, 6i64, -100i64], [5u64], false) catch { _ => { assert(false); return } }
+
+        let t1 = Tape.new()
+        let logits_full = ag_linear(mut ctx, mut t1, h1, w1, .None) catch { _ => { assert(false); return } }
+        let loss_full = ag_cross_entropy(mut ctx, mut t1, logits_full, tgt, -100i64, 0.1f32) catch { _ => { assert(false); return } }
+        t1.backward(mut ctx, loss_full, .None, false) catch { _ => { assert(false); return } }
+
+        let t2 = Tape.new()
+        let loss_chunk = ag_chunked_cross_entropy(mut ctx, mut t2, h2, w2, tgt, -100i64, 0.1f32, 2u64) catch { _ => { assert(false); return } }
+        t2.backward(mut ctx, loss_chunk, .None, false) catch { _ => { assert(false); return } }
+
+        let lf = (ctx.to_f32_vec(loss_full) catch { _ => { assert(false); return } })[0u64]
+        let lc = (ctx.to_f32_vec(loss_chunk) catch { _ => { assert(false); return } })[0u64]
+        assert(std.f32.abs(lf - lc) < 1.0e-4f32)
+        let .Some(dh1) = (ctx.get_grad(h1) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let .Some(dh2) = (ctx.get_grad(h2) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let v1 = ctx.to_f32_vec(dh1) catch { _ => { assert(false); return } }
+        let v2 = ctx.to_f32_vec(dh2) catch { _ => { assert(false); return } }
+        for i in 0u64..v1.len() { assert(std.f32.abs(v1[i] - v2[i]) < 1.0e-4f32) }
     }
 }

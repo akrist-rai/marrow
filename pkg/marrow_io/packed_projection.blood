@@ -1,0 +1,65 @@
+/// Streaming counterpart of the INT4 and INT8 safetensors packers in quant_io.blood.
+namespace marrow_io
+
+/// A projection, its scales and its zero points may live in different shards.
+pub struct PackedSource {
+    path: str
+    offset: u64
+    entry: SafeTensorEntry
+}
+
+pub fn PackedSource.new(path: str, offset: u64, entry: view SafeTensorEntry) -> PackedSource {
+    PackedSource {
+        path: path.clone(), offset: offset,
+        entry: SafeTensorEntry {
+            name: entry.name.clone(), dtype: entry.dtype, rank: entry.rank,
+            shape: entry.shape, begin: entry.begin, end: entry.end,
+        },
+    }
+}
+
+pub struct PackedProjection {
+    pub data: Vec<u8>
+    pub scales: Vec<f32>
+    pub zeros: Vec<f32>
+    pub group_size: u64 // zero denotes per-channel INT8
+}
+
+fn packed_group_size(q: view SafeTensorEntry, s: view SafeTensorEntry, rows: u64, cols: u64) -> u64 fails { marrow_core.MarrowError } {
+    if rows == 0u64 || cols == 0u64 || q.rank != 2u8 || q.shape[0u64] != rows ||
+        s.shape[0u64] != rows || s.dtype != marrow_core.DType.F32 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid projection or scale dimensions for ${q.name}" }
+    }
+    if q.dtype == marrow_core.DType.I8 && q.shape[1u64] == cols && s.rank == 1u8 {
+        return 0u64
+    }
+    if q.dtype == marrow_core.DType.U8 && cols % 2u64 == 0u64 && q.shape[1u64] == cols / 2u64 && s.rank == 2u8 {
+        let groups = s.shape[1u64]
+        if groups > 0u64 && cols % groups == 0u64 && (cols / groups) % 2u64 == 0u64 {
+            return cols / groups
+        }
+    }
+    fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid packed projection layout for ${q.name}" }
+}
+
+pub fn stream_packed_projection(
+    q: view PackedSource, scales: view PackedSource, zeros: view Option<PackedSource>,
+    rows: u64, cols: u64,
+) -> PackedProjection needs { ByteSource } fails { marrow_core.MarrowError } {
+    let gs = packed_group_size(q.entry, scales.entry, rows, cols)?
+    let z = if zeros is .Some(src) {
+        if gs == 0u64 || src.entry.rank != 2u8 || src.entry.dtype != marrow_core.DType.F32 ||
+            src.entry.shape[0u64] != rows || src.entry.shape[1u64] != cols / gs {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid zero points for ${q.entry.name}" }
+        }
+        stream_safetensors_f32(src.path, src.offset, src.entry)?
+    } else {
+        if gs != 0u64 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing zero points for ${q.entry.name}" }
+        }
+        Vec.new<f32>()
+    }
+    let data = stream_safetensors_raw_bytes(q.path, q.offset, q.entry)?
+    let scale_values = stream_safetensors_f32(scales.path, scales.offset, scales.entry)?
+    PackedProjection { data: move data, scales: move scale_values, zeros: move z, group_size: gs }
+}

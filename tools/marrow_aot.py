@@ -131,6 +131,7 @@ class ArenaPlan:
     savings_pct: float
     intermediate_count: int
     has_symbolic_dims: bool = False
+    offsets: dict[str, int] | None = None
 
 
 def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
@@ -209,6 +210,7 @@ def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
     naive = sum(sizes.values())
     order = sorted(defs.keys(), key=lambda name: (defs[name], -sizes[name]))
     active: list[tuple[int, int, int]] = []
+    offsets: dict[str, int] = {}
     peak = 0
     for name in order:
         byte_size = sizes[name]
@@ -227,6 +229,7 @@ def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
         placed_end = cursor + byte_size
         if placed_end > peak:
             peak = placed_end
+        offsets[name] = cursor
         active.append((end, cursor, placed_end))
 
     savings = ((naive - peak) / naive * 100.0) if naive > 0 else 0.0
@@ -236,6 +239,7 @@ def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
         savings_pct=savings,
         intermediate_count=len(sizes),
         has_symbolic_dims=has_symbolic_dims,
+        offsets=offsets,
     )
 
 
@@ -387,21 +391,25 @@ def _read_weights_from_archive(archive: zipfile.ZipFile) -> dict[str, tuple[list
     if not model_entries:
         raise ValueError("Missing model JSON inside .pt2 archive")
     prefix = model_entries[0].split("/")[0]
-    cfg_entries = [name for name in archive.namelist() if name.endswith("_weights_config.json")]
-    if not cfg_entries:
-        raise ValueError("Missing weights_config JSON inside .pt2 archive")
-    weights_cfg = json.loads(archive.read(cfg_entries[0]).decode("utf-8"))["config"]
+    dtype_map = {
+        1: "U8", 2: "I8", 3: "I16", 4: "I32", 5: "I64",
+        6: "F16", 7: "F32", 8: "F64", 12: "BOOL",
+        13: "BF16", 28: "U16", 34: "U32", 35: "U64",
+    }
     tensors: dict[str, tuple[list[int], bytes, str]] = {}
-    for name, entry in weights_cfg.items():
-        blob = archive.read(f"{prefix}/data/weights/{entry['path_name']}")
-        shape = [int(dim["as_int"]) for dim in entry["tensor_meta"]["sizes"]]
-        dtype_code = int(entry["tensor_meta"].get("dtype", 7))
-        st_dtype = {
-            1: "U8", 2: "I8", 3: "I16", 4: "I32", 5: "I64",
-            6: "F16", 7: "F32", 8: "F64", 12: "BOOL",
-            13: "BF16", 28: "U16", 34: "U32", 35: "U64",
-        }.get(dtype_code, "F32")
-        tensors[name] = (shape, blob, st_dtype)
+    cfg_entries = [name for name in archive.namelist() if name.endswith("_weights_config.json")]
+    const_entries = [name for name in archive.namelist() if name.endswith("_constants_config.json")]
+    if not cfg_entries and not const_entries:
+        raise ValueError("Missing weights_config JSON inside .pt2 archive")
+    for suffix, data_subdir in ((cfg_entries, "weights"), (const_entries, "constants")):
+        if not suffix:
+            continue
+        section_cfg = json.loads(archive.read(suffix[0]).decode("utf-8")).get("config", {})
+        for name, entry in section_cfg.items():
+            blob = archive.read(f"{prefix}/data/{data_subdir}/{entry['path_name']}")
+            shape = [int(dim["as_int"]) for dim in entry["tensor_meta"]["sizes"]]
+            dtype_code = int(entry["tensor_meta"].get("dtype", 7))
+            tensors[name] = (shape, blob, dtype_map.get(dtype_code, "F32"))
     return tensors
 
 
@@ -535,11 +543,53 @@ def _emit_lookup_lines(indent: str, ident: str, kind_label: str, key_name: str) 
     ]
 
 
+def _emit_device_wrapper_lines(device_target: str) -> list[str]:
+    if device_target not in ("cuda", "metal"):
+        return []
+    target_enum = "marrow_core.Device.Cuda { index: 0u8 }" if device_target == "cuda" else "marrow_core.Device.Metal { index: 0u8 }"
+    backend_layer = "marrow_cuda.CudaDevice" if device_target == "cuda" else "marrow_metal.MetalDevice"
+    gpu_needs = "marrow_cuda.CudaSys, marrow_cuda.CudaTrainSys, marrow_cuda.CudaDevSys" if device_target == "cuda" else "marrow_metal.MetalSys, marrow_metal.MetalTrainSys, marrow_metal.MetalDevSys"
+    return [
+        f"/// Lowered {device_target.upper()} entrypoint uploading weights/inputs to `{target_enum}` and cleaning up via `end_scope_backend`.",
+        "pub fn forward_device(",
+        "    mut ctx: marrow_core.Context,",
+        "    weights: Map<str, marrow_core.Tensor>,",
+        "    user_inputs: [marrow_core.Tensor],",
+        f") -> Vec<marrow_core.Tensor> needs {{ {gpu_needs} }} fails {{ marrow_core.MarrowError }} {{",
+        f"    provide {{ {backend_layer} }} {{",
+        f"        let dev = {target_enum}",
+        "        let mark = ctx.begin_scope()",
+        "        let dev_weights = Map.new<str, marrow_core.Tensor>()",
+        "        let wkeys = weights.keys_view()",
+        "        for wi in 0u64..wkeys.len() {",
+        "            if weights.lookup(wkeys[wi].clone()) is .Some(wt) {",
+        "                dev_weights.insert(wkeys[wi].clone(), ctx.to_device_backend(wt, dev)?)",
+        "            }",
+        "        }",
+        "        let dev_inputs = Vec.with_capacity<marrow_core.Tensor>(user_inputs.len())",
+        "        for ui in 0u64..user_inputs.len() {",
+        "            dev_inputs.push(ctx.to_device_backend(user_inputs[ui], dev)?)",
+        "        }",
+        "        let dev_outs = forward(mut ctx, dev_weights, dev_inputs.view_of())?",
+        "        let host_outs = Vec.with_capacity<marrow_core.Tensor>(dev_outs.len())",
+        "        for oi in 0u64..dev_outs.len() {",
+        "            host_outs.push(ctx.to_device_backend(dev_outs[oi], marrow_core.Device.Cpu)?)",
+        "        }",
+        "        ctx.end_scope_backend(mark)",
+        "        ctx.drain_external_frees_backend()",
+        "        host_outs",
+        "    }",
+        "}",
+        "",
+    ]
+
+
 def emit_static_blood_module(
     pt2_path: Path,
     namespace_name: str = "aot_model",
     fold_conv_bn: bool = True,
     model_json: dict | None = None,
+    device_target: str = "cpu",
 ) -> str:
     """Emit a pure-Blood source file implementing topological forward pass with verified `marrow_core` signatures."""
     if model_json is None:
@@ -1080,12 +1130,49 @@ def emit_static_blood_module(
         emitted_nodes.append({"uses": node_uses, "defs": node_defs, "lines": node_lines})
 
     sym_note = " (symbolic dims: lower-bound estimate)" if arena.has_symbolic_dims else ""
+    arena_offsets = arena.offsets or {}
     lines = [
-        f"/// Auto-generated static AOT v2 forward graph from {pt2_path.name} (marrow-aot).",
+        f"/// Auto-generated static AOT v3 forward graph from {pt2_path.name} (marrow-aot, target={device_target}).",
         f"/// Conv+BN folded: {len(folds)} | Static arena: {arena.arena_bytes} B vs {arena.naive_bytes} B naive ({arena.savings_pct:.1f}% saved){sym_note}.",
         f"namespace {namespace_name}",
         "",
+        f"pub const ARENA_PEAK_BYTES: u64 = {arena.arena_bytes}u64",
+        f"pub const ARENA_NAIVE_BYTES: u64 = {arena.naive_bytes}u64",
+        f"pub const ARENA_SAVINGS_PCT: f64 = {arena.savings_pct:.4f}f64",
+        "pub fn arena_offsets() -> Map<str, u64> {",
+        "    let map = Map.new<str, u64>()",
     ]
+    for tensor_name, offset_bytes in sorted(arena_offsets.items()):
+        lines.append(f'    map.insert("{tensor_name}", {offset_bytes}u64)')
+    lines.extend([
+        "    map",
+        "}",
+        "pub fn arena_plan_summary() -> str {",
+        f'    "target={device_target} peak={arena.arena_bytes} naive={arena.naive_bytes} folded={len(folds)} tensors={len(arena_offsets)}"',
+        "}",
+        "",
+    ])
+
+    # Precompute liveness for safe dead-intermediate release (`ctx.unpin_and_release`).
+    keep_names: set[str] = set(output_name_set)
+    for arg_name, _kind_label, _key_name in weight_lookups:
+        keep_names.add(arg_name)
+    for arg_name, _u_idx in user_input_bindings:
+        keep_names.add(arg_name)
+    defined_names: set[str] = set()
+    last_use_index: dict[str, int] = {}
+    for node_pos, entry in enumerate(emitted_nodes):
+        for used_name in entry["uses"]:
+            if used_name not in keep_names:
+                last_use_index[used_name] = node_pos
+        for def_name in entry["defs"]:
+            defined_names.add(def_name)
+            if def_name not in keep_names and def_name not in last_use_index:
+                last_use_index[def_name] = node_pos
+    dead_after_node: dict[int, list[str]] = {}
+    for tensor_name, dead_pos in last_use_index.items():
+        if tensor_name in defined_names and tensor_name not in keep_names:
+            dead_after_node.setdefault(dead_pos, []).append(tensor_name)
 
     if len(emitted_nodes) <= 40:
         lines.extend([
@@ -1099,14 +1186,17 @@ def emit_static_blood_module(
             lines.extend(_emit_lookup_lines("    ", sanitize_ident(arg_name), kind_label, key_name))
         for arg_name, u_idx in user_input_bindings:
             lines.append(f"    let {sanitize_ident(arg_name)} = user_inputs[{u_idx}u64]")
-        for entry in emitted_nodes:
+        for node_pos, entry in enumerate(emitted_nodes):
             lines.extend(entry["lines"])
+            for dead_name in dead_after_node.get(node_pos, []):
+                lines.append(f"    ctx.unpin_and_release({sanitize_ident(dead_name)})?")
         lines.append("    let outputs = Vec.new<marrow_core.Tensor>()")
         for out_name in output_names:
             lines.append(f"    outputs.push({sanitize_ident(out_name)})")
         lines.append("    outputs")
         lines.append("}")
         lines.append("")
+        lines.extend(_emit_device_wrapper_lines(device_target))
         return "\n".join(lines)
 
     chunk_size = 32
@@ -1181,8 +1271,12 @@ def emit_static_blood_module(
         for w_name in local_ws:
             kind_label, key_name = weight_lookup_map[w_name]
             lines.extend(_emit_lookup_lines("    ", sanitize_ident(w_name), kind_label, key_name))
-        for entry in chunks[ci]:
+        global_base = ci * chunk_size
+        for local_pos, entry in enumerate(chunks[ci]):
             lines.extend(entry["lines"])
+            global_pos = global_base + local_pos
+            for dead_name in dead_after_node.get(global_pos, []):
+                lines.append(f"    ctx.unpin_and_release({sanitize_ident(dead_name)})?")
         if len(live_out) == 1:
             lines.append(f"    {sanitize_ident(live_out[0])}")
         elif len(live_out) > 1:
@@ -1230,14 +1324,16 @@ def emit_static_blood_module(
     lines.append("    outputs")
     lines.append("}")
     lines.append("")
+    lines.extend(_emit_device_wrapper_lines(device_target))
     return "\n".join(lines)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate static Blood v2 AOT code from a .pt2 archive.")
+    parser = argparse.ArgumentParser(description="Generate static Blood v3 AOT code from a .pt2 archive.")
     parser.add_argument("pt2_path", type=Path)
     parser.add_argument("output_blood", type=Path)
     parser.add_argument("--namespace", default="aot_model")
+    parser.add_argument("--target", choices=("cpu", "cuda", "metal"), default="cpu")
     parser.add_argument("--fold-weights", type=Path, default=None)
     parser.add_argument("--report-json", type=Path, default=None)
     parser.add_argument("--no-fold", action="store_true")
@@ -1251,6 +1347,7 @@ def main() -> int:
                 return 1
             model_json = json.loads(archive.read(entries[0]).decode("utf-8"))
             analysis = analyze_pt2_aot(args.pt2_path, model_json=model_json)
+            analysis["target"] = args.target
             if analysis["arena_has_symbolic_dims"]:
                 print(
                     "warning: .pt2 graph contains symbolic dimensions; static arena size is a lower-bound estimate",
@@ -1261,6 +1358,7 @@ def main() -> int:
                 args.namespace,
                 fold_conv_bn=not args.no_fold,
                 model_json=model_json,
+                device_target=args.target,
             )
             args.output_blood.parent.mkdir(parents=True, exist_ok=True)
             args.output_blood.write_text(source, encoding="utf-8")

@@ -1,0 +1,178 @@
+/// Local model discovery (`marrow_run models`), health check (`marrow_run doctor`), and short-name resolution.
+namespace marrow_run
+
+fn ux_format_gb(bytes: u64) -> str {
+    let gb = bytes.to_f64() / (1024.0f64 * 1024.0f64 * 1024.0f64)
+    let out = ""
+    if gb >= 1.0f64 {
+        std.text.push_f64(mut out, gb, 2u8)
+        out.push(" GB")
+    } else {
+        let mb = bytes.to_f64() / (1024.0f64 * 1024.0f64)
+        std.text.push_f64(mut out, mb, 0u8)
+        out.push(" MB")
+    }
+    out
+}
+
+fn ux_pad_right(s: str, width: u64) -> str {
+    let len = std.bytes.of_str(s).len()
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    if len < width {
+        for _i in 0u64..(width - len) { out.push_byte(32u8) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn scan_local_models() -> Vec<marrow_io.LocalModel> needs { DiskFsSys } {
+    let cap = marrow_io.MODEL_LIST_CAPACITY
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let raw_len = 0u64
+    let _rc = DiskFsSys.scan_models(mut buf, cap, mut raw_len)
+    let safe_len = if raw_len < cap { raw_len } else { cap }
+    marrow_io.parse_model_listing(buf.view_of()[0u64..safe_len])
+}
+
+fn resolve_model_arg(req: str) -> Result<str, str> needs { DiskFsSys } {
+    if req.is_empty() { return .Err("empty model name or path") }
+    let rb = std.bytes.of_str(req)
+    if DiskFsSys.file_size(rb.view_of(), rb.len()) > 0u64 { return .Ok(req.clone()) }
+    let st_cand = "${req}/model.safetensors"
+    let stb = std.bytes.of_str(st_cand)
+    if DiskFsSys.file_size(stb.view_of(), stb.len()) > 0u64 { return .Ok(req.clone()) }
+    let cfg_cand = "${req}/config.json"
+    let cfgb = std.bytes.of_str(cfg_cand)
+    if DiskFsSys.file_size(cfgb.view_of(), cfgb.len()) > 0u64 { return .Ok(req.clone()) }
+    let models = scan_local_models()
+    marrow_io.resolve_cached_model(req, models.view_of())
+}
+
+fn read_gguf_header(model_path: str) -> marrow_io.GgufModelMeta needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    let pb = std.bytes.of_str(model_path)
+    let fsize = DiskFsSys.file_size(pb.view_of(), pb.len())
+    let cap = 1048576u64
+    while cap <= 67108864u64 {
+        let n = if fsize < cap { fsize } else { cap }
+        let hdr = Vec.with_capacity<u8>(n)
+        for _i in 0u64..n { hdr.push(0u8) }
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, n) != 0i32 {
+            fail marrow_core.MarrowError.Io { detail: "cannot read GGUF header" }
+        }
+        if gguf.inspect(hdr.view_of(), fsize).is_ok() || n == fsize {
+            return marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize)?
+        }
+        cap *= 2u64
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid GGUF or header exceeds 64 MiB" }
+}
+
+fn peek_gguf_arch(model_path: str) -> str needs { DiskFsSys } {
+    let meta = read_gguf_header(model_path) catch { _ => return "" }
+    meta.arch
+}
+
+fn model_arch(path: str) -> str needs { std.sys.Fs, DiskFsSys } {
+    if ends_with_ci(path.clone(), ".gguf") { return peek_gguf_arch(path) }
+    let bytes = std.sys.Fs.read("${path}/config.json") catch { _ => return "" }
+    let doc = std.json.Doc.parse_bytes(bytes.view_of()) catch { _ => return "" }
+    if doc.root().get("model_type") is .Some(node) {
+        if node.as_str() is .Some(name) { return name }
+    }
+    ""
+}
+
+// This is a routing check. The loader still validates the actual tensor layout.
+fn generation_route(arch: str, is_gguf: bool) -> str {
+    if arch == "llama" || arch == "qwen2" || arch == "qwen3" || arch == "mistral" || arch == "gemma" || arch == "gemma2" || arch == "gemma3" { return "decoder" }
+    if is_gguf && (arch == "qwen35" || arch == "qwen35moe") { return "hybrid" }
+    if arch == "gpt_neox" || arch == "bert" || arch == "roberta" || arch == "gpt2" { return "unsupported" }
+    "unknown"
+}
+
+fn run_models_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
+    let json_mode = false
+    for i in 1u64..args.len() {
+        let a = args[i].clone()
+        if a == "--json" { json_mode = true }
+        else if a == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { json_mode = true }
+        else if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_run models [--json]\n") catch { _ => {} }
+            return 0u8
+        }
+    }
+    let models = scan_local_models()
+    if json_mode {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"ok\",\"count\":${models.len()},\"models\":[")
+        for i in 0u64..models.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("{\"name\":")
+            json_string(mut out, models[i].name.clone())
+            out.push_str(",\"format\":")
+            json_string(mut out, models[i].fmt.clone())
+            out.push_str(",\"bytes\":${models[i].bytes},\"path\":")
+            json_string(mut out, models[i].path.clone())
+            let arch = model_arch(models[i].path.clone())
+            out.push_str(",\"architecture\":")
+            json_string(mut out, arch.clone())
+            out.push_str(",\"generation\":")
+            json_string(mut out, generation_route(arch, models[i].fmt == "gguf"))
+            out.push_str("}")
+        }
+        out.push_str("]}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
+        return 0u8
+    }
+    if models.is_empty() {
+        std.sys.Stdio.write_out("no local models found (checked MARROW_MODEL_DIR, ~/.cache/models, ~/.cache/marrow_hf, ~/.cache/huggingface/hub)\n") catch { _ => {} }
+        return 0u8
+    }
+    let name_w: u64 = 16u64
+    for i in 0u64..models.len() {
+        let l = std.bytes.of_str(models[i].name.clone()).len()
+        if l + 2u64 > name_w { name_w = l + 2u64 }
+    }
+    if name_w > 44u64 { name_w = 44u64 }
+    std.sys.Stdio.write_out("${ux_pad_right("NAME", name_w)}${ux_pad_right("FORMAT", 8u64)}${ux_pad_right("SIZE", 10u64)}ARCH / GENERATION / PATH\n") catch { _ => {} }
+    for i in 0u64..models.len() {
+        let m = models[i].clone()
+        let arch = model_arch(m.path.clone())
+        let route = generation_route(arch.clone(), m.fmt == "gguf")
+        std.sys.Stdio.write_out("${ux_pad_right(m.name, name_w)}${ux_pad_right(m.fmt, 8u64)}${ux_pad_right(ux_format_gb(m.bytes), 10u64)}${arch} / ${route} / ${m.path}\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_doctor_subcommand(args: [str]) -> u8 needs { std.sys.Stdio, RunGpuSys, DiskFsSys } {
+    let json_mode = false
+    for i in 1u64..args.len() {
+        let a = args[i].clone()
+        if a == "--json" { json_mode = true }
+        else if a == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { json_mode = true }
+        else if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_run doctor [--json]\n") catch { _ => {} }
+            return 0u8
+        }
+    }
+    let hc = RunGpuSys.has_cuda() != 0i32
+    let hm = RunGpuSys.has_metal() != 0i32
+    let ha = RunGpuSys.has_accel() != 0i32
+    let free_b: u64 = 0u64
+    let total_b: u64 = 0u64
+    let _mrc = RunGpuSys.gpu_mem_info(mut free_b, mut total_b)
+    let models = scan_local_models()
+    let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"version\":\"0.3.0\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b},\"cached_models\":${models.len()},\"pure_core_packages\":7,\"core_caps\":\"[]\",\"core_unsafe\":0}\n") catch { _ => {} }
+        return 0u8
+    }
+    std.sys.Stdio.write_out("marrow_run 0.3.0 doctor\n") catch { _ => {} }
+    std.sys.Stdio.write_out("  backend:       ${rec} (cuda=${hc}, metal=${hm}, accelerate=${ha})\n") catch { _ => {} }
+    if total_b > 0u64 {
+        std.sys.Stdio.write_out("  gpu vram:      ${ux_format_gb(free_b)} free / ${ux_format_gb(total_b)} total\n") catch { _ => {} }
+    }
+    std.sys.Stdio.write_out("  cached models: ${models.len()} (run `marrow_run models` to list)\n") catch { _ => {} }
+    std.sys.Stdio.write_out("  sandbox:       7 pure core packages (caps: [], 0 unsafe)\n") catch { _ => {} }
+    0u8
+}

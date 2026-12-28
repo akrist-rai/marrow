@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -219,6 +220,42 @@ def build_unigram_tokenizer() -> Tokenizer:
     return tokenizer
 
 
+def build_llama3_sequence_tokenizer() -> Tokenizer:
+    alphabet_chars = list(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {"<|begin_of_text|>": 0, "<|end_of_text|>": 1}
+    for character in alphabet_chars:
+        if character not in vocab:
+            vocab[character] = len(vocab)
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    tok.add_special_tokens([
+        AddedToken("<|begin_of_text|>", special=True),
+        AddedToken("<|end_of_text|>", special=True),
+    ])
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    tok.post_processor = processors.Sequence([
+        processors.ByteLevel(trim_offsets=True),
+        processors.TemplateProcessing(
+            single="<|begin_of_text|> $A",
+            special_tokens=[("<|begin_of_text|>", 0)],
+        ),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    return tok
+
+
+def build_nfc_vi_tokenizer() -> Tokenizer:
+    alphabet_chars = list(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {"<unk>": 0}
+    for character in alphabet_chars:
+        if character not in vocab:
+            vocab[character] = len(vocab)
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    tok.normalizer = normalizers.NFC()
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    tok.decoder = decoders.ByteLevel()
+    return tok
+
+
 def run_suite():
     library = load_marrow_library()
     library.blood_thread_enter()
@@ -253,7 +290,41 @@ def run_suite():
                     ("world hello", False),
                 ],
             ),
+            (
+                "llama3_sequence_bos",
+                build_llama3_sequence_tokenizer(),
+                [
+                    ("Hello (add_special=True)", True),
+                    ("Hello (add_special=False)", False),
+                ],
+            ),
+            (
+                "vi_nfc_roundtrip",
+                build_nfc_vi_tokenizer(),
+                [
+                    ("\u201cMarrow\u201d ch\u1ea1y kh\u00e1 nhanh \u2014 nh\u01b0ng tokenizer \u0111ang g\u1ed9p nh\u1ea7m d\u1ea5u!", False),
+                    ("o\u0323\u0302 e\u0323\u0302 a\u0302\u0301 u\u031b\u0303", False),
+                ],
+            ),
         ]
+
+        qwen3_tok_path = os.environ.get("MARROW_QWEN3_TOK", "")
+        if qwen3_tok_path and Path(qwen3_tok_path).is_file():
+            qwen_samples = [
+                ("Hello world from marrow runtime", False),
+                ("def train_step(ctx, loss): return opt.step(loss)", False),
+                ('{"status": "ok", "latency_ms": 1.97, "tokens": [1, 2, 3]}', False),
+                ("/usr/local/bin/marrow_run model.pt2 --in input.npy --format json", False),
+                ("\u201cMarrow\u201d ch\u1ea1y kh\u00e1 nhanh \u2014 nh\u01b0ng tokenizer \u0111ang g\u1ed9p nh\u1ea7m d\u1ea5u!", False),
+                ("Gi\u00e1 kho\u1ea3ng 100\u20ac\u2026 th\u1eadt s\u1ef1 \u0111\u00e1ng suy ngh\u0129.", False),
+                ("\u4f60\u597d\uff0c\u4e16\u754c\u3002\u6b22\u8fce\u6765\u5230\u4ee3\u7801\u5b9e\u9a8c\u5ba4\uff01", False),
+                ("Ship fast \U0001f680\U0001f525 and check parity \u2705", False),
+                ("import torch\nx = tensor.view(1, -1).contiguous()\n", False),
+                ("Email: user@example.com | URL: https://example.com/marrow", False),
+                ("Llama-3.2-1B & Qwen2.5-7B (INT4/FP16)", False),
+                ("   123\tand\t456\r\n   789", False),
+            ]
+            suites.append(("qwen3_real", Tokenizer.from_file(qwen3_tok_path), qwen_samples))
 
         for suite_name, hf_tokenizer, inputs in suites:
             spec_bytes = hf_tokenizer.to_str().encode("utf-8")

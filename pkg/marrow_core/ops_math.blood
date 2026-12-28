@@ -1,8 +1,67 @@
 /// Extended Tier-0 math, reduction, dropout, conv2d, and SDPA operators on Context (`caps: []`, zero `unsafe`).
 namespace marrow_core
 
-fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor fails { MarrowError } {
+// Rational evaluation of erf(x/sqrt(2)) for contiguous F32 GELU. Fit x*P(x²)/Q(x²)
+// on [0,6] with reweighted least squares. All denominator coefficients are positive.
+// Bound z for large inputs and clamp the result to [-1,1]. Use scalar erf for the tail.
+fn vector_gelu(input: [f32], mut out: [f32]) {
+    let numel = input.len()
+    let inv_sqrt2 = 0.7071067811865475f32
+    let one = std.simd.f32x8.splat(1.0f32)
+    let neg_one = std.simd.f32x8.splat(-1.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let cap = std.simd.f32x8.splat(36.0f32)
+    let i = 0u64
+    while i + 8u64 <= numel {
+        let v = std.simd.f32x8.load_slice(input, i)
+        let z = std.simd.f32x8.min(std.simd.f32x8.mul(v, v), cap)
+        let num = std.simd.f32x8.splat(1.557834909e-11f32)
+        let den = std.simd.f32x8.splat(5.724307406e-10f32)
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(8.992027207e-9f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(8.315231905e-8f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(5.851408639e-7f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(3.973431184e-6f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(2.466573609e-5f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(1.186890456e-4f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(4.960464494e-4f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(2.384037100e-3f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(1.065954662e-2f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(3.193139374e-2f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(7.561000178e-2f32))
+        den = std.simd.f32x8.fma(den, z, std.simd.f32x8.splat(2.614297475e-1f32))
+        num = std.simd.f32x8.fma(num, z, std.simd.f32x8.splat(7.978845605e-1f32))
+        den = std.simd.f32x8.fma(den, z, one)
+        let ratio = std.simd.f32x8.mul(v, std.simd.f32x8.div(num, den))
+        let erf_val = std.simd.f32x8.max(neg_one, std.simd.f32x8.min(one, ratio))
+        let y = std.simd.f32x8.mul(std.simd.f32x8.mul(v, half), std.simd.f32x8.add(one, erf_val))
+        std.simd.f32x8.store_slice(y, mut out, i)
+        i += 8u64
+    }
+    while i < numel {
+        let v = input[i]
+        out[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+        i += 1u64
+    }
+}
+
+fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let sub_op = if op_kind == 0u8 { DEV_UNARY_NEG }
+            else if op_kind == 1u8 { DEV_UNARY_ABS }
+            else if op_kind == 2u8 { DEV_UNARY_EXP }
+            else if op_kind == 3u8 { DEV_UNARY_LOG }
+            else if op_kind == 4u8 { DEV_UNARY_SQRT }
+            else if op_kind == 5u8 { DEV_UNARY_RSQRT }
+            else if op_kind == 6u8 { DEV_UNARY_TANH }
+            else if op_kind == 7u8 { DEV_UNARY_SIGMOID }
+            else if op_kind == 8u8 { DEV_UNARY_GELU_TANH }
+            else if op_kind == 9u8 { DEV_UNARY_GELU_EXACT }
+            else if op_kind == 10u8 { DEV_UNARY_POW_SCALAR }
+            else if op_kind == 11u8 { DEV_UNARY_GT_ZERO }
+            else { DEV_UNARY_SIGN }
+        return ctx.dev_unary(a, sub_op, param, 0.0f32)?
+    }
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
@@ -49,10 +108,14 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
                         out_data[i] = 0.5f32 * v * (1.0f32 + std.f32.tanh(inner))
                     }
                 } else if op_kind == 9u8 {
-                    let inv_sqrt2 = 0.7071067811865475f32
-                    for i in 0u64..numel {
-                        let v = a_sl[i]
-                        out_data[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+                    if ctx.vector_erf {
+                        vector_gelu(a_sl, mut out_data)
+                    } else {
+                        let inv_sqrt2 = 0.7071067811865475f32
+                        for i in 0u64..numel {
+                            let v = a_sl[i]
+                            out_data[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+                        }
                     }
                 } else if op_kind == 10u8 {
                     for i in 0u64..numel { out_data[i] = std.f32.pow(a_sl[i], param) }
@@ -91,22 +154,25 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.neg(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 0u8, 0.0f32)? }
-pub fn Context.abs(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 1u8, 0.0f32)? }
-pub fn Context.exp(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 2u8, 0.0f32)? }
-pub fn Context.log(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 3u8, 0.0f32)? }
-pub fn Context.sqrt(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 4u8, 0.0f32)? }
-pub fn Context.rsqrt(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 5u8, 0.0f32)? }
-pub fn Context.tanh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 6u8, 0.0f32)? }
-pub fn Context.sigmoid(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 7u8, 0.0f32)? }
-pub fn Context.gelu(mut ctx: Context, a: Tensor, approximate_tanh: bool) -> Tensor fails { MarrowError } {
+pub fn Context.neg(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 0u8, 0.0f32)? }
+pub fn Context.abs(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 1u8, 0.0f32)? }
+pub fn Context.exp(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 2u8, 0.0f32)? }
+pub fn Context.log(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 3u8, 0.0f32)? }
+pub fn Context.sqrt(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 4u8, 0.0f32)? }
+pub fn Context.rsqrt(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 5u8, 0.0f32)? }
+pub fn Context.tanh(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 6u8, 0.0f32)? }
+pub fn Context.sigmoid(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 7u8, 0.0f32)? }
+pub fn Context.gelu(mut ctx: Context, a: Tensor, approximate_tanh: bool) -> Tensor needs { Backend } fails { MarrowError } {
     unary_f32_op(mut ctx, a, if approximate_tanh { 8u8 } else { 9u8 }, 0.0f32)?
 }
-pub fn Context.pow_scalar(mut ctx: Context, a: Tensor, p: f32) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 10u8, p)? }
-pub fn Context.gt_zero_mask(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_f32_op(mut ctx, a, 11u8, 0.0f32)? }
+pub fn Context.pow_scalar(mut ctx: Context, a: Tensor, p: f32) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 10u8, p)? }
+pub fn Context.gt_zero_mask(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } { unary_f32_op(mut ctx, a, 11u8, 0.0f32)? }
 
-pub fn Context.clamp(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) -> Tensor fails { MarrowError } {
+pub fn Context.clamp(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_unary(a, DEV_UNARY_CLAMP, min_val, max_val)?
+    }
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
@@ -125,8 +191,13 @@ pub fn Context.clamp(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) ->
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.sum_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.sum_all(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let numel = compute_numel(meta.shape, meta.rank)
+        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
+        return ctx.dev_reduce_axis(flat, 0i64, false, DEV_REDUCE_SUM)?
+    }
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
@@ -146,8 +217,13 @@ pub fn Context.sum_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowErro
     ctx.register_f32_tensor(move out_data, bucket, zero_shape(), 0u8, false)
 }
 
-pub fn Context.mean_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.mean_all(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let numel = compute_numel(meta.shape, meta.rank)
+        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
+        return ctx.dev_reduce_axis(flat, 0i64, false, DEV_REDUCE_MEAN)?
+    }
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     if numel == 0u64 {
@@ -157,7 +233,11 @@ pub fn Context.mean_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowErr
     ctx.mul_scalar(s, 1.0f32 / numel.to_f32())?
 }
 
-pub fn Context.sum_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.sum_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
+    let m0 = ctx.resolve_meta(a)?
+    if dev_is_gpu(m0.device) {
+        return ctx.dev_reduce_axis(a, dim, keepdim, DEV_REDUCE_SUM)?
+    }
     let a_c = ctx.contiguous(a)?
     let meta = ctx.resolve_meta(a_c)?
     check_cpu_f32(meta)?
@@ -205,8 +285,11 @@ pub fn Context.sum_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> 
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank.to_u8(), false)
 }
 
-pub fn Context.mean_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.mean_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_reduce_axis(a, dim, keepdim, DEV_REDUCE_MEAN)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     let count = meta.shape[d]
     if count == 0u64 {
@@ -217,7 +300,7 @@ pub fn Context.mean_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) ->
 }
 
 /// Reduces `grad` down to `target_shape`/`target_rank` by summing broadcasted axes.
-pub fn Context.sum_to_size(mut ctx: Context, grad: Tensor, target_shape: [u64; 8], target_rank: u8) -> Tensor fails { MarrowError } {
+pub fn Context.sum_to_size(mut ctx: Context, grad: Tensor, target_shape: [u64; 8], target_rank: u8) -> Tensor needs { Backend } fails { MarrowError } {
     let cur = grad
     let meta = ctx.resolve_meta(cur)?
     if shape_eq(meta.shape, meta.rank, target_shape, target_rank) {
@@ -238,7 +321,11 @@ pub fn Context.sum_to_size(mut ctx: Context, grad: Tensor, target_shape: [u64; 8
     cur
 }
 
-pub fn Context.log_softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor fails { MarrowError } {
+pub fn Context.log_softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let m0 = ctx.resolve_meta(input)?
+    if dev_is_gpu(m0.device) {
+        return ctx.dev_softmax(input, dim, true)?
+    }
     let x_c = ctx.contiguous(input)?
     let x_meta = ctx.resolve_meta(x_c)?
     check_cpu_f32(x_meta)?
@@ -280,11 +367,14 @@ pub fn Context.log_softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor 
     ctx.register_f32_tensor(move out_data, bucket, x_meta.shape, x_meta.rank, false)
 }
 
-pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor fails { MarrowError } {
+pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
     if tensors.len() == 0u64 {
         fail MarrowError.ShapeMismatch { detail: "cat expects at least one tensor" }
     }
     let first_meta = ctx.resolve_meta(tensors[0u64])?
+    if dev_is_gpu(first_meta.device) {
+        return ctx.dev_cat(tensors, dim)?
+    }
     check_cpu_f32(first_meta)?
     let d = normalize_dim(dim, first_meta.rank)?
     let out_shape = first_meta.shape
@@ -337,11 +427,35 @@ pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor fail
 }
 
 /// Inverted dropout returning `(output, mask_f32)` using deterministic `Philox4x32-10`.
-pub fn Context.dropout(mut ctx: Context, input: Tensor, p: f32, training: bool) -> (Tensor, Tensor) fails { MarrowError } {
+pub fn Context.dropout(mut ctx: Context, input: Tensor, p: f32, training: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     if p < 0.0f32 || p >= 1.0f32 {
         fail MarrowError.InvalidStride { detail: "dropout probability p must be in [0, 1)" }
     }
     let meta = ctx.resolve_meta(input)?
+    if dev_is_gpu(meta.device) {
+        if !training || p == 0.0f32 {
+            let out_c = ctx.dev_clone_tensor(input)?
+            let mask = ctx.full_on_device(meta.shape[0u64..meta.rank.to_u64()], 1.0f32, meta.dtype, meta.device, false)?
+            return (out_c, mask)
+        }
+        let numel = compute_numel(meta.shape, meta.rank)
+        let scale = 1.0f32 / (1.0f32 - p)
+        let (mask_data, mask_bucket) = ctx.pop_f32_buf(numel)
+        let idx: u64 = 0u64
+        while idx < numel {
+            let r = philox_next_4(mut ctx.rng)
+            mask_data[idx] = if philox_u32_to_uniform_f32(r.c0) >= p { 1.0f32 } else { 0.0f32 }
+            if idx + 1u64 < numel { mask_data[idx + 1u64] = if philox_u32_to_uniform_f32(r.c1) >= p { 1.0f32 } else { 0.0f32 } }
+            if idx + 2u64 < numel { mask_data[idx + 2u64] = if philox_u32_to_uniform_f32(r.c2) >= p { 1.0f32 } else { 0.0f32 } }
+            if idx + 3u64 < numel { mask_data[idx + 3u64] = if philox_u32_to_uniform_f32(r.c3) >= p { 1.0f32 } else { 0.0f32 } }
+            idx += 4u64
+        }
+        let mask_cpu = ctx.register_f32_tensor(move mask_data, mask_bucket, meta.shape, meta.rank, false)
+        let mask_dev = ctx.to_device_backend(mask_cpu, meta.device)?
+        let mask_typed = if meta.dtype == DType.F32 { mask_dev } else { ctx.dev_cast_dtype(mask_dev, meta.dtype)? }
+        let out = ctx.mul_scalar(ctx.mul(input, mask_typed)?, scale)?
+        return (out, mask_typed)
+    }
     check_cpu_f32(meta)?
     if !training || p == 0.0f32 {
         let out_c = ctx.clone_tensor(input)?
@@ -388,6 +502,10 @@ pub fn Context.dropout(mut ctx: Context, input: Tensor, p: f32, training: bool) 
 }
 
 pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64, groups: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let xm0 = ctx.resolve_meta(input)?
+    if dev_is_gpu(xm0.device) {
+        return ctx.dev_conv2d_fwd(input, weight, bias, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups)?
+    }
     let x_c = ctx.contiguous(input)?
     let w_c = ctx.contiguous(weight)?
     let xm = ctx.resolve_meta(x_c)?
@@ -547,6 +665,13 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
 }
 
 pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal: bool, scale: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    let qm0 = ctx.resolve_meta(q)?
+    if dev_is_gpu(qm0.device) {
+        let hd = qm0.shape[qm0.rank.to_u64() - 1u64]
+        let eff_sc = if scale > 0.0f32 { scale } else { (1.0f64 / std.f64.sqrt(hd.to_f64())).to_f32() }
+        let (out, _lse) = ctx.dev_sdpa(q, k, v, .None, is_causal, eff_sc)?
+        return out
+    }
     let qc = ctx.contiguous(q)?
     let kc = ctx.contiguous(k)?
     let vc = ctx.contiguous(v)?

@@ -98,3 +98,21 @@ test "qa_reg #32d random_split subsets preserve exact counts and disjoint elemen
     }
     for k in 0u64..7u64 { assert(seen[k]) }
 }
+
+test "wave_e2 SFT chat jsonl assistant mask, packing, and dynamic padding" {
+    let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"<|im_start|>\":3,\"<|im_end|>\":4,\"user\":5,\"assistant\":6,\"\\n\":7,\" \":8},\"merges\":[]}}"
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(std.bytes.of_str(tok_json)) catch { _ => { assert(false); return } }
+    let jsonl = "{\"messages\":[{\"role\":\"user\",\"content\":\"ab\"},{\"role\":\"assistant\",\"content\":\"bc\"}]}\n{\"text\":\"abc\"}\n"
+    let samples = parse_sft_jsonl_samples(std.bytes.of_str(jsonl), tok, 32u64, true, 4i64) catch { _ => { assert(false); return } }
+    assert(samples.len() == 2u64)
+    let has_mask = false
+    let has_unmasked = false
+    for i in 0u64..samples[0u64].targets.len() {
+        if samples[0u64].targets[i] == -100i64 { has_mask = true } else { has_unmasked = true }
+    }
+    assert(has_mask && has_unmasked)
+    let packed = pack_sft_samples(samples.view_of(), 8u64, 0i64, 4i64)
+    assert(packed.len() >= 1u64 && packed.chunks_in[0u64].len() == 8u64)
+    let (inp, tgt, mask, b, ml) = collate_padded_tokens(samples.view_of(), 0i64, 32u64)
+    assert(b == 2u64 && inp.len() == b * ml && tgt.len() == b * ml && mask.len() == b * ml)
+}

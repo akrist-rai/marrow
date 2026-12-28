@@ -2,56 +2,58 @@
 namespace marrow_nn
 
 test "ModuleRegistry dotted names, lifecycle, freeze, and strict load_state_dict" {
-    let ctx = marrow_core.Context.default(1u64)
-    let reg = ModuleRegistry.new()
-    let root = reg.add_module("model")
-    let fc1 = Linear.new(mut ctx, mut reg, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
-    let fc2 = Linear.new(mut ctx, mut reg, "fc2", 6u64, 3u64, true) catch { _ => { assert(false); return } }
-    reg.register_module(root, "fc1", fc1.mod_id)
-    reg.register_module(root, "fc2", fc2.mod_id)
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1u64)
+        let reg = ModuleRegistry.new()
+        let root = reg.add_module("model")
+        let fc1 = Linear.new(mut ctx, mut reg, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
+        let fc2 = Linear.new(mut ctx, mut reg, "fc2", 6u64, 3u64, true) catch { _ => { assert(false); return } }
+        reg.register_module(root, "fc1", fc1.mod_id)
+        reg.register_module(root, "fc2", fc2.mod_id)
 
-    let sd = reg.state_dict(root)
-    assert(sd.contains("fc1.weight"))
-    assert(sd.contains("fc1.bias"))
-    assert(sd.contains("fc2.weight"))
-    assert(sd.contains("fc2.bias"))
+        let sd = reg.state_dict(root)
+        assert(sd.contains("fc1.weight"))
+        assert(sd.contains("fc1.bias"))
+        assert(sd.contains("fc2.weight"))
+        assert(sd.contains("fc2.bias"))
 
-    let n_all = reg.num_parameters(ctx, root, false) catch { _ => { assert(false); return } }
-    assert(n_all == 24u64 + 6u64 + 18u64 + 3u64)
-    reg.freeze(mut ctx, root) catch { _ => { assert(false); return } }
-    let n_frozen = reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }
-    assert(n_frozen == 0u64)
-    reg.unfreeze(mut ctx, root) catch { _ => { assert(false); return } }
-    assert((reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }) == n_all)
+        let n_all = reg.num_parameters(ctx, root, false) catch { _ => { assert(false); return } }
+        assert(n_all == 24u64 + 6u64 + 18u64 + 3u64)
+        reg.freeze(mut ctx, root) catch { _ => { assert(false); return } }
+        let n_frozen = reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }
+        assert(n_frozen == 0u64)
+        reg.unfreeze(mut ctx, root) catch { _ => { assert(false); return } }
+        assert((reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }) == n_all)
 
-    reg.eval(root)
-    assert(!reg.is_training(fc1.mod_id))
-    reg.train(root)
-    assert(reg.is_training(fc1.mod_id))
+        reg.eval(root)
+        assert(!reg.is_training(fc1.mod_id))
+        reg.train(root)
+        assert(reg.is_training(fc1.mod_id))
 
-    // Shape mismatch rejected by load_state_dict.
-    let bad_shape = Map.new<str, marrow_core.Tensor>()
-    bad_shape.insert("fc1.weight", ctx.zeros([2u64, 2u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } })
-    let shape_err = try { reg.load_state_dict(mut ctx, root, bad_shape, false)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        other => {
-            std.r#test.fail_msg("expected ShapeMismatch, got ${std.text.show(other)}")
-            false
+        // Shape mismatch rejected by load_state_dict.
+        let bad_shape = Map.new<str, marrow_core.Tensor>()
+        bad_shape.insert("fc1.weight", ctx.zeros([2u64, 2u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } })
+        let shape_err = try { reg.load_state_dict(mut ctx, root, bad_shape, false)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            other => {
+                std.r#test.fail_msg("expected ShapeMismatch, got ${std.text.show(other)}")
+                false
+            }
         }
-    }
-    assert(shape_err)
+        assert(shape_err)
 
-    // Missing key rejected under strict = true
-    let partial = Map.new<str, marrow_core.Tensor>()
-    partial.insert("fc1.weight", fc1.weight)
-    let rejected = try { reg.load_state_dict(mut ctx, root, partial, true)?; false } catch {
-        marrow_core.MarrowError.InvalidArchive { .. } => true
-        other => {
-            std.r#test.fail_msg("expected InvalidArchive, got ${std.text.show(other)}")
-            false
+        // Missing key rejected under strict = true
+        let partial = Map.new<str, marrow_core.Tensor>()
+        partial.insert("fc1.weight", fc1.weight)
+        let rejected = try { reg.load_state_dict(mut ctx, root, partial, true)?; false } catch {
+            marrow_core.MarrowError.InvalidArchive { .. } => true
+            other => {
+                std.r#test.fail_msg("expected InvalidArchive, got ${std.text.show(other)}")
+                false
+            }
         }
+        assert(rejected)
     }
-    assert(rejected)
 }
 
 test "orthogonal_ produces near-orthonormal rows and eye_ sets diagonal" {
@@ -249,8 +251,8 @@ test "Sequential, fusion, LSTM, GRU, MoELayer, EMA, and einops run end-to-end" {
         tape.clear()
 
         // EMA.
-        let ema = EMA.new(ctx, [l1.weight], 0.9f32) catch { _ => { assert(false); return } }
-        ema.update(ctx, [l1.weight]) catch { _ => { assert(false); return } }
+        let ema = EMA.new(mut ctx, [l1.weight], 0.9f32) catch { _ => { assert(false); return } }
+        ema.update(mut ctx, [l1.weight]) catch { _ => { assert(false); return } }
         ema.apply_shadow(mut ctx, [l1.weight]) catch { _ => { assert(false); return } }
         ema.restore(mut ctx, [l1.weight]) catch { _ => { assert(false); return } }
 
@@ -292,7 +294,7 @@ layer MockNnDeviceTransfer: marrow_core.DeviceTransfer {
 }
 
 test "ModuleRegistry to_device moves params and buffers and preserves pinned" {
-    provide { MockNnDeviceTransfer } {
+    provide { MockNnDeviceTransfer, marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(19u64)
         let reg = ModuleRegistry.new()
         let lin = Linear.new(mut ctx, mut reg, "fc", 3u64, 2u64, true) catch { _ => { assert(false); return } }
@@ -354,5 +356,31 @@ test "KVCache incremental decode matches full-sequence TransformerBlock forward"
         for d in 0u64..8u64 {
             assert(std.f32.abs(last_cached[d] - y_full[24u64 + d]) < 1e-4f32)
         }
+    }
+}
+
+test "TransformerBlock.new_with_config supports decoupled head_dim, q_norm/k_norm, and QKV bias" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(42u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        // dim=8, heads=4, kv_heads=2, head_dim=4 -> q_dim=16 != dim=8
+        let blk = TransformerBlock.new_with_config(mut ctx, mut reg, "qwen3_blk", 8u64, 16u64, 4u64, 2u64, 4u64, 1e-6f32, true, true) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([1u64, 3u64, 8u64], false) catch { _ => { assert(false); return } }
+        let y = blk.forward_with_options(mut ctx, mut tape, x, .None, true, true, 1000000.0f32) catch { _ => { assert(false); return } }
+        let ym = ctx.resolve_meta(y) catch { _ => { assert(false); return } }
+        assert(ym.shape[0u64] == 1u64 && ym.shape[1u64] == 3u64 && ym.shape[2u64] == 8u64)
+        let loss = marrow_autograd.ag_mean_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(blk.q_proj.weight) catch { _ => { assert(false); return } }).is_some())
+        if blk.q_proj.bias is .Some(qb) {
+            assert((ctx.get_grad(qb) catch { _ => { assert(false); return } }).is_some())
+        } else { assert(false) }
+        if blk.q_norm is .Some(qn) {
+            assert((ctx.get_grad(qn.weight) catch { _ => { assert(false); return } }).is_some())
+        } else { assert(false) }
+        if blk.k_norm is .Some(kn) {
+            assert((ctx.get_grad(kn.weight) catch { _ => { assert(false); return } }).is_some())
+        } else { assert(false) }
     }
 }

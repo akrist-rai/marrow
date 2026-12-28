@@ -1,0 +1,226 @@
+/// Live cross-device test, compiled by examples/decoder_gpu/run.py --verify.
+namespace decoder_gpu
+
+fn small_lm(mut ctx: marrow_core.Context, mut reg: marrow_nn.ModuleRegistry) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+    marrow_nn.Sequential.build(mut ctx, mut reg, "check", 16u64, [
+        .Embedding { vocab: 16u64 },
+        .CausalBlock { hidden: 32u64, heads: 4u64, kv_heads: 2u64 },
+        .CausalBlock { hidden: 32u64, heads: 4u64, kv_heads: 2u64 },
+        .RMSNorm,
+        .Projection { width: 16u64 },
+    ])?
+}
+
+fn verify() needs { marrow_core.Backend, marrow_nn.DecoderBackend } fails { marrow_core.MarrowError } {
+    verify_fit()?
+    verify_streams()?
+    let cpu = marrow_core.Context.default(13u64)
+    let cpu_reg = marrow_nn.ModuleRegistry.new()
+    let reference = small_lm(mut cpu, mut cpu_reg)?
+    let params = cpu_reg.parameters(reference.mod_id)
+    let tape = marrow_autograd.Tape.new()
+    let adam = marrow_optim.AdamW.with_lr(cpu, params.view_of(), 0.001f32)?
+
+    let ctx = marrow_core.Context.default(13u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = small_lm(mut ctx, mut reg)?
+    let weights = reg.parameters(model.mod_id)
+    let trainer = model.trainer(ctx, reg, 2u64, 4u64)?
+    let opt = marrow_nn.DecoderAdamW.with_lr(0.001f32)
+    for i in 0i64..3i64 {
+        let x = [1i64, 2i64, 1i64, i, 3i64, 4i64, 5i64, 1i64]
+        let y = [2i64, 1i64, i, 8i64, 4i64, 5i64, 1i64, 2i64]
+        let rows = [1i64, 2i64, 1i64, i, 8i64, 3i64, 4i64, 5i64, 1i64, 2i64]
+        let mark = cpu.begin_scope()
+        let ids = cpu.from_i64_slice(x, [2u64, 4u64], false)?
+        let target = cpu.from_i64_slice(y, [2u64, 4u64], false)?
+        let logits = reference.forward(mut cpu, mut tape, cpu_reg, ids)?
+        let loss = marrow_nn.token_cross_entropy(mut cpu, mut tape, logits, target)?
+        let expected = adam.backward_step(mut cpu, mut tape, loss)?
+        cpu.end_scope(mark)
+        let result = if i == 0i64 { trainer.train_batch(mut ctx, x, y, opt)? } else { trainer.train_next(mut ctx, rows, opt)? }
+        let .Some(got) = result else {
+            fail marrow_core.MarrowError.Io { detail: "unexpected gradient overflow" }
+        }
+        if !(std.f32.abs(got - expected) < 1e-4f32) {
+            fail marrow_core.MarrowError.Io { detail: "loss mismatch at step ${i}" }
+        }
+        trainer.sync_weights(mut ctx)?
+        for j in 0u64..params.len() {
+            let a = cpu.to_f32_vec(params[j])?
+            let b = ctx.to_f32_vec(weights[j])?
+            for k in 0u64..a.len() {
+                if !(std.f32.abs(a[k] - b[k]) < 1e-4f32) {
+                    fail marrow_core.MarrowError.Io { detail: "parameter ${j} mismatch at step ${i}, element ${k}" }
+                }
+            }
+        }
+    }
+    let rejected = false
+    trainer.set_batch([0i64], [0i64]) catch { _ => { rejected = true } }
+    let stale = try {
+        let _step = trainer.step(mut ctx, opt)?
+        false
+    } catch { _ => true }
+    if !rejected || !stale || trainer.updates() != 3u64 {
+        fail marrow_core.MarrowError.Io { detail: "failed batch must invalidate previous data" }
+    }
+    trainer.set_windows([1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64])?
+    let invalid = try {
+        let _loss = trainer.train_next(mut ctx, [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 16i64], opt)?
+        false
+    } catch { _ => true }
+    let invalidated = try {
+        let _step = trainer.step(mut ctx, opt)?
+        false
+    } catch { _ => true }
+    if !invalid || !invalidated || trainer.updates() != 3u64 {
+        fail marrow_core.MarrowError.Io { detail: "invalid next token reused a stale batch" }
+    }
+    let initial = ctx.resolve_meta(weights[0u64])?
+    ctx.bump_version(weights[weights.len() - 1u64])?
+    let conflict = try {
+        trainer.sync_weights(mut ctx)?
+        false
+    } catch {
+        marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+        _ => false
+    }
+    ctx.check_version(initial)?
+    trainer.close()?
+    trainer.close()?
+    let closed = try {
+        let _loss = trainer.step(mut ctx, opt)?
+        false
+    } catch { _ => true }
+    if !closed || !conflict {
+        fail marrow_core.MarrowError.Io { detail: "trainer lifecycle mismatch" }
+    }
+}
+
+/// Compare the high-level API with four explicit batches on the same device.
+/// The fifth token in a window also starts the next window.
+fn verify_fit() needs { marrow_core.Backend, marrow_nn.DecoderBackend } fails { marrow_core.MarrowError } {
+    let opt = marrow_nn.DecoderAdamW.with_lr(0.001f32)
+    let ctx = marrow_core.Context.default(33u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = small_lm(mut ctx, mut reg)?
+    let weights = reg.parameters(model.mod_id)
+    let before = ctx.resolve_meta(weights[0u64])?
+    let short = try {
+        let _r = model.fit_tokens(mut ctx, reg, [1i64, 2i64], 2u64, 4u64, 1u64, opt)?
+        false
+    } catch { _ => true }
+    let invalid = try {
+        let _r = model.fit_tokens(mut ctx, reg, [
+            1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+            9i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 16i64,
+        ], 2u64, 4u64, 1u64, opt)?
+        false
+    } catch { _ => true }
+    if !short || !invalid {
+        fail marrow_core.MarrowError.Io { detail: "fit accepted an invalid stream" }
+    }
+    ctx.check_version(before)?
+    let fit = model.fit_tokens(mut ctx, reg, [
+        1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+        9i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 2i64,
+    ], 2u64, 4u64, 2u64, opt)?
+    let other = marrow_core.Context.default(33u64)
+    let registry = marrow_nn.ModuleRegistry.new()
+    let reference = small_lm(mut other, mut registry)?
+    let trainer = reference.trainer(other, registry, 2u64, 4u64)?
+    for epoch in 0u64..2u64 {
+        let .Some(first) = trainer.train_next(mut other, [
+            1i64, 2i64, 3i64, 4i64, 5i64, 5i64, 6i64, 7i64, 8i64, 9i64,
+        ], opt)? else { fail marrow_core.MarrowError.Io { detail: "first step overflow" } }
+        let .Some(last) = trainer.train_next(mut other, [
+            9i64, 1i64, 2i64, 3i64, 4i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+        ], opt)? else { fail marrow_core.MarrowError.Io { detail: "second step overflow" } }
+        let expected = if epoch == 0u64 { first } else { last }
+        let actual = if epoch == 0u64 { fit.first_loss } else { fit.last_loss }
+        if fit.updates != 4u64 || fit.unused_pairs != 1u64 || !(std.f32.abs(actual - expected) < 1e-4f32) {
+            fail marrow_core.MarrowError.Io { detail: "fit report mismatch" }
+        }
+    }
+    trainer.sync_weights(mut other)?
+    trainer.close()?
+    let params = registry.parameters(reference.mod_id)
+    for j in 0u64..params.len() {
+        let a = other.to_f32_vec(params[j])?
+        let b = ctx.to_f32_vec(weights[j])?
+        for i in 0u64..a.len() {
+            if !(std.f32.abs(a[i] - b[i]) < 1e-4f32) {
+                fail marrow_core.MarrowError.Io { detail: "fit changed optimizer or batch order" }
+            }
+        }
+    }
+}
+
+/// A schedule spanning calls must preserve moments, the global step and CPU versions.
+fn verify_streams() needs { marrow_core.Backend, marrow_nn.DecoderBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(21u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = small_lm(mut ctx, mut reg)?
+    let weights = reg.parameters(model.mod_id)
+    let before = ctx.resolve_meta(weights[0u64])?
+    let trainer = model.trainer(ctx, reg, 2u64, 4u64)?
+    let opt = marrow_nn.DecoderAdamW.with_lr(0.001f32)
+    let first = trainer.fit_tokens(mut ctx, [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64], 2u64, opt)?
+    let invalid = try {
+        let _r = trainer.fit_tokens(mut ctx, [
+            1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+            9i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, -1i64,
+        ], 1u64, opt)?
+        false
+    } catch { _ => true }
+    let stale = try {
+        let _step = trainer.step(mut ctx, opt)?
+        false
+    } catch { _ => true }
+    if !invalid || !stale || trainer.updates() != 2u64 {
+        fail marrow_core.MarrowError.Io { detail: "invalid stream modified resident optimizer" }
+    }
+    opt.lr = 0.0003f32
+    let next = trainer.fit_tokens(mut ctx, [9i64, 8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64, 1i64, 0i64], 1u64, opt)?
+    if first.updates != 2u64 || next.updates != 1u64 || next.unused_pairs != 1u64 || trainer.updates() != 3u64 {
+        fail marrow_core.MarrowError.Io { detail: "per-stream and cumulative update counts differ" }
+    }
+    ctx.check_version(before)?
+    trainer.sync_weights(mut ctx)?
+    trainer.close()?
+
+    let other = marrow_core.Context.default(21u64)
+    let registry = marrow_nn.ModuleRegistry.new()
+    let base = small_lm(mut other, mut registry)?
+    let control = base.trainer(other, registry, 2u64, 4u64)?
+    opt.lr = 0.001f32
+    for i in 0u64..2u64 {
+        let .Some(loss) = control.train_batch(mut other, [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64],
+            [2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64], opt)? else {
+            fail marrow_core.MarrowError.Io { detail: "unexpected reference overflow" }
+        }
+        let expected = if i == 0u64 { first.first_loss } else { first.last_loss }
+        if !(std.f32.abs(loss - expected) < 1e-4f32) { fail marrow_core.MarrowError.Io { detail: "first stream loss mismatch" } }
+    }
+    opt.lr = 0.0003f32
+    let .Some(loss) = control.train_batch(mut other, [9i64, 8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64],
+        [8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64, 1i64], opt)? else {
+        fail marrow_core.MarrowError.Io { detail: "unexpected reference overflow after learning rate change" }
+    }
+    if !(std.f32.abs(loss - next.first_loss) < 1e-4f32) || next.first_loss != next.last_loss {
+        fail marrow_core.MarrowError.Io { detail: "second stream loss mismatch" }
+    }
+    control.sync_weights(mut other)?
+    control.close()?
+    let params = registry.parameters(base.mod_id)
+    for j in 0u64..params.len() {
+        let a = other.to_f32_vec(params[j])?
+        let b = ctx.to_f32_vec(weights[j])?
+        for k in 0u64..a.len() {
+            if !(std.f32.abs(a[k] - b[k]) < 1e-4f32) {
+                fail marrow_core.MarrowError.Io { detail: "training across streams reset optimizer state" }
+            }
+        }
+    }
+}

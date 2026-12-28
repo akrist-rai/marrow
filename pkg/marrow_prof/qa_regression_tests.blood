@@ -27,3 +27,24 @@ test "qa_reg #13 #37 TraceRecorder.record_with_ids and RFC 8259 control-char esc
     assert(std.text.contains(json, "\\u001f"))
     assert(std.text.contains(json, "\\u0002"))
 }
+
+test "wave_e3 TraceRecorder GPU kernel track, VRAM counter track, and summary_json" {
+    let rec = TraceRecorder.new()
+    rec.record("step", "train", 0u64, 500u64, "cpu")
+    rec.record_gpu_kernel("d_gemm", 1u32, 10u64, 120u64, "(16,1,1)", "(128,1,1)", "bf16")
+    rec.record_gpu_kernel("d_rmsnorm", 1u32, 130u64, 30u64, "(4,1,1)", "(256,1,1)", "f32")
+    rec.record_vram_counter(100u64, 104_857_600u64, 209_715_200u64, 157_286_400u64)
+    assert(rec.len() == 4u64)
+    assert(rec.peak_vram_bytes() == 157_286_400u64)
+    let json = rec.to_perfetto_json()
+    assert(std.text.contains(json, "\"ph\":\"M\""))
+    assert(std.text.contains(json, "\"ph\":\"X\""))
+    assert(std.text.contains(json, "\"ph\":\"C\""))
+    assert(std.text.contains(json, "\"name\":\"VRAM\""))
+    assert(std.text.contains(json, "\"grid\":\"(16,1,1)\""))
+    let sum = rec.summary_json()
+    assert(std.text.contains(sum, "\"cpu_total_us\":500"))
+    assert(std.text.contains(sum, "\"gpu_total_us\":150"))
+    assert(std.text.contains(sum, "\"kernel_count\":2"))
+    assert(std.text.contains(sum, "\"peak_vram_bytes\":157286400"))
+}

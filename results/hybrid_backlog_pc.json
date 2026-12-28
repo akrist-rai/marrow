@@ -1,0 +1,174 @@
+{
+  "gates": {
+    "gate1_mtp_rollback_parity": {
+      "status": "pass",
+      "tokens": [
+        32,
+        38,
+        14,
+        19,
+        28,
+        24,
+        35,
+        16,
+        16,
+        23,
+        36,
+        60
+      ],
+      "mtp_weights_loaded": true,
+      "mtp_proposed": 24,
+      "mtp_accepted": 0,
+      "mtp_auto_disabled": true
+    },
+    "gate2_hybrid_moe_routing": {
+      "status": "pass",
+      "arch": "qwen35moe",
+      "num_experts": 4,
+      "tokens": [
+        47,
+        10,
+        7,
+        30,
+        31,
+        53,
+        34,
+        34
+      ],
+      "prefill_ms": 1.663,
+      "decode_tps": 1991.92
+    },
+    "gate3_batched_dp4a_m2_to_m8": {
+      "status": "pass",
+      "seq_m1_tokens": [
+        8,
+        15,
+        57,
+        36,
+        34,
+        29,
+        31,
+        14
+      ],
+      "checks": {
+        "m2": {
+          "got": 15,
+          "expected": 15,
+          "prefill_ms": 0.321
+        },
+        "m3": {
+          "got": 57,
+          "expected": 57,
+          "prefill_ms": 0.332
+        },
+        "m4": {
+          "got": 36,
+          "expected": 36,
+          "prefill_ms": 0.344
+        },
+        "m5": {
+          "got": 34,
+          "expected": 34,
+          "prefill_ms": 0.348
+        },
+        "m6": {
+          "got": 29,
+          "expected": 29,
+          "prefill_ms": 0.652
+        },
+        "m7": {
+          "got": 31,
+          "expected": 31,
+          "prefill_ms": 0.375
+        },
+        "m8": {
+          "got": 14,
+          "expected": 14,
+          "prefill_ms": 0.359
+        }
+      }
+    },
+    "gate4_qwen35_9b_ab": {
+      "status": "pass",
+      "baseline_1deb78d": {
+        "prefill_ms": 161.182,
+        "decode_ms": 300.27,
+        "decode_tps": 49.96,
+        "tg128_tps": 48.28,
+        "pp512_ms": 424.856,
+        "pp512_tps": 1205.11
+      },
+      "run1_cold": {
+        "prefill_ms": 91.611,
+        "decode_ms": 323.725,
+        "decode_tps": 46.34,
+        "tg128_tps": 48.31,
+        "pp512_ms": 422.618,
+        "pp512_tps": 1211.5
+      },
+      "run2_warm": {
+        "prefill_ms": 89.685,
+        "decode_ms": 300.628,
+        "decode_tps": 49.9,
+        "tg128_tps": 48.32,
+        "pp512_ms": 423.492,
+        "pp512_tps": 1208.99
+      },
+      "delta_warm_vs_1deb78d": {
+        "prefill_ms": -71.497,
+        "decode_ms": 0.358,
+        "decode_tps": -0.06,
+        "tg128_tps": 0.04,
+        "pp512_ms": -1.364,
+        "pp512_tps": 3.88
+      },
+      "token_ids": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369
+      ],
+      "ggml_tensors": 178,
+      "f32_tensors": 249,
+      "mtp_weights_loaded": false
+    },
+    "gate5_qwen35_35b_a3b_moe": {
+      "status": "pass",
+      "arch": "qwen35moe",
+      "num_experts": 256,
+      "ggml_tensors": 342,
+      "f32_tensors": 391,
+      "prefill_ms": 334.809,
+      "decode_ms": 481.527,
+      "decode_tps": 22.84,
+      "text": " Paris.\nThe capital of France is Paris.\nThe",
+      "token_ids": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13,
+        198,
+        760
+      ]
+    }
+  },
+  "overall": "pass"
+}

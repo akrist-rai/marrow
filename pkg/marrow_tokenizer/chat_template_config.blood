@@ -1,0 +1,208 @@
+/// HuggingFace `tokenizer_config.json` parser and chat-template renderer with `tool` role (`caps: []`, zero `unsafe`).
+namespace marrow_tokenizer
+
+pub struct ChatMessageExt {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str
+    pub tool_calls_json: str
+}
+
+pub struct TokenizerConfig {
+    pub bos_token: str
+    pub eos_token: str
+    pub chat_template: str
+}
+
+fn extract_token_str(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(s) { return s }
+    if node.get("content") is .Some(cn) {
+        if cn.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+pub fn parse_tokenizer_config_json(bytes: [u8]) -> TokenizerConfig {
+    let cfg = TokenizerConfig { bos_token: "", eos_token: "", chat_template: "" }
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => return cfg }
+    let root = doc.root()
+    if root.get("bos_token") is .Some(bn) { cfg.bos_token = extract_token_str(bn) }
+    if root.get("eos_token") is .Some(en) { cfg.eos_token = extract_token_str(en) }
+    if root.get("chat_template") is .Some(tn) {
+        if tn.as_str() is .Some(ts) {
+            cfg.chat_template = ts
+        } else if tn.is_array() {
+            let it = tn.elems()
+            while it.next(tn) is .Some(item) {
+                if item.get("template") is .Some(tv) {
+                    if tv.as_str() is .Some(ts) {
+                        cfg.chat_template = ts
+                        break
+                    }
+                }
+            }
+        }
+    }
+    cfg
+}
+
+fn detect_template_family(cfg: view TokenizerConfig, model_type: str) -> str {
+    let t = cfg.chat_template
+    if std.text.contains(t, "<|start_header_id|>") { return "llama3" }
+    if std.text.contains(t, "<|im_start|>") { return "qwen" }
+    if std.text.contains(t, "<start_of_turn>") { return "gemma" }
+    if std.text.contains(t, "<｜User｜>") || std.text.contains(t, "<|User|>") { return "deepseek" }
+    if std.text.contains(t, "<|user|>") && std.text.contains(t, "<|end|>") { return "phi3" }
+    if std.text.contains(t, "[INST]") { return "mistral" }
+    let mt = std.text.lower(model_type)
+    if std.text.contains(mt, "qwen") { return "qwen" }
+    if std.text.contains(mt, "llama") { return "llama3" }
+    if std.text.contains(mt, "gemma") { return "gemma" }
+    if std.text.contains(mt, "deepseek") { return "deepseek" }
+    if std.text.contains(mt, "phi") { return "phi3" }
+    if std.text.contains(mt, "mistral") || std.text.contains(mt, "mixtral") { return "mistral" }
+    "qwen"
+}
+
+/// Renders chat messages (including `tool` role and `tool_calls_json`) using `tokenizer_config.json` hints.
+pub fn render_chat_template(
+    cfg: view TokenizerConfig,
+    model_type: str,
+    messages: [ChatMessageExt],
+    add_generation_prompt: bool,
+) -> str {
+    let fam = detect_template_family(cfg, model_type)
+    let out = std.bytes.Bytes.new()
+    if fam == "llama3" {
+        let bos = if !cfg.bos_token.is_empty() { cfg.bos_token.clone() } else { "<|begin_of_text|>" }
+        out.push_str(bos)
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            let r = if m.role == "tool" { "ipython" } else { m.role.clone() }
+            out.push_str("<|start_header_id|>")
+            out.push_str(r)
+            out.push_str("<|end_header_id|>\n\n")
+            if !m.tool_calls_json.is_empty() {
+                out.push_str(m.tool_calls_json.clone())
+            } else {
+                out.push_str(m.content.clone())
+            }
+            out.push_str("<|eot_id|>")
+        }
+        if add_generation_prompt {
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        }
+    } else if fam == "gemma" {
+        let bos = if !cfg.bos_token.is_empty() { cfg.bos_token.clone() } else { "<bos>" }
+        out.push_str(bos)
+        let pending_sys = ""
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            if m.role == "system" {
+                pending_sys = if pending_sys.is_empty() { m.content.clone() } else { "${pending_sys}\n${m.content}" }
+            } else if m.role == "user" || m.role == "tool" {
+                out.push_str("<start_of_turn>user\n")
+                if !pending_sys.is_empty() { out.push_str(pending_sys); out.push_str("\n\n"); pending_sys = "" }
+                if m.role == "tool" {
+                    out.push_str("<tool_response>\n")
+                    out.push_str(m.content.clone())
+                    out.push_str("\n</tool_response>")
+                } else {
+                    out.push_str(m.content.clone())
+                }
+                out.push_str("<end_of_turn>\n")
+            } else {
+                if !pending_sys.is_empty() {
+                    out.push_str("<start_of_turn>user\n"); out.push_str(pending_sys); out.push_str("<end_of_turn>\n")
+                    pending_sys = ""
+                }
+                out.push_str("<start_of_turn>model\n")
+                if !m.tool_calls_json.is_empty() { out.push_str(m.tool_calls_json.clone()) }
+                else { out.push_str(m.content.clone()) }
+                out.push_str("<end_of_turn>\n")
+            }
+        }
+        if add_generation_prompt { out.push_str("<start_of_turn>model\n") }
+    } else if fam == "deepseek" {
+        let bos = if !cfg.bos_token.is_empty() { cfg.bos_token.clone() } else { "<｜begin▁of▁sentence｜>" }
+        out.push_str(bos)
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            if m.role == "system" {
+                out.push_str(m.content.clone())
+            } else if m.role == "user" {
+                out.push_str("<｜User｜>")
+                out.push_str(m.content.clone())
+            } else if m.role == "tool" {
+                out.push_str("<｜tool▁outputs▁begin｜>")
+                out.push_str(m.content.clone())
+                out.push_str("<｜tool▁outputs▁end｜>")
+            } else {
+                out.push_str("<｜Assistant｜>")
+                if !m.tool_calls_json.is_empty() { out.push_str(m.tool_calls_json.clone()) }
+                else { out.push_str(m.content.clone()) }
+                out.push_str("<｜end▁of▁sentence｜>")
+            }
+        }
+        if add_generation_prompt { out.push_str("<｜Assistant｜>") }
+    } else if fam == "phi3" {
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            out.push_str("<|")
+            out.push_str(m.role.clone())
+            out.push_str("|>\n")
+            out.push_str(m.content.clone())
+            out.push_str("<|end|>\n")
+        }
+        if add_generation_prompt { out.push_str("<|assistant|>\n") }
+    } else if fam == "mistral" {
+        out.push_str("<s>")
+        let pending_sys = ""
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            if m.role == "system" {
+                pending_sys = if pending_sys.is_empty() { m.content.clone() } else { "${pending_sys}\n${m.content}" }
+            } else if m.role == "user" {
+                out.push_str("[INST] ")
+                if !pending_sys.is_empty() { out.push_str(pending_sys); out.push_str("\n\n"); pending_sys = "" }
+                out.push_str(m.content.clone())
+                out.push_str(" [/INST]")
+            } else if m.role == "tool" {
+                out.push_str("[TOOL_RESULTS] ")
+                out.push_str(m.content.clone())
+                out.push_str(" [/TOOL_RESULTS]")
+            } else {
+                out.push_str(" ")
+                if !m.tool_calls_json.is_empty() { out.push_str("[TOOL_CALLS] "); out.push_str(m.tool_calls_json.clone()) }
+                else { out.push_str(m.content.clone()) }
+                out.push_str("</s>")
+            }
+        }
+    } else {
+        // Qwen / ChatML default with native tool role & tool_call XML tags.
+        for i in 0u64..messages.len() {
+            let m = messages[i]
+            if m.role == "tool" {
+                out.push_str("<|im_start|>user\n<tool_response>\n")
+                out.push_str(m.content.clone())
+                out.push_str("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push_str("<|im_start|>")
+                out.push_str(m.role.clone())
+                out.push_str("\n")
+                if !m.tool_calls_json.is_empty() {
+                    out.push_str("<tool_call>\n")
+                    out.push_str(m.tool_calls_json.clone())
+                    out.push_str("\n</tool_call>")
+                } else {
+                    out.push_str(m.content.clone())
+                }
+                out.push_str("<|im_end|>\n")
+            }
+        }
+        if add_generation_prompt {
+            out.push_str("<|im_start|>assistant\n")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

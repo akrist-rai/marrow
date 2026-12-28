@@ -94,3 +94,95 @@ test "SplitRegex handles Llama3/Qwen2 contractions digits and general split beha
     let mp = apply_split_regex("foo,bar", ",", "MergedWithPrevious", false)
     assert(mp.len() == 2u64 && mp[0u64] == "foo," && mp[1u64] == "bar")
 }
+
+test "GGUF BPE keeps chat boundaries atomic without adding a BOS prefix" {
+    let vocab = ["a", "<|im_start|>", "<|im_end|>"]
+    let tok = Tokenizer.from_gguf_vocab(vocab, [], [], "gpt2", 1i64, 2i64)
+    let ids = tok.encode("<|im_start|>a<|im_end|>", false)
+    assert(ids.len() == 3u64)
+    assert(ids[0u64] == 1u32 && ids[1u64] == 0u32 && ids[2u64] == 2u32)
+    assert(tok.decode(ids.view_of(), true) == "a")
+}
+
+test "GGUF control tokens and user pieces are atomic but only controls are skipped" {
+    let tok = Tokenizer.from_gguf_vocab_with_types(
+        ["a", "<|end|>", "<handle>"], [], [], "gpt2", -1i64, -1i64, [1u32, 3u32, 4u32],
+    )
+    let ids = tok.encode("a<handle><|end|>", false)
+    assert(ids.len() == 3u64 && ids[1u64] == 2u32 && ids[2u64] == 1u32)
+    assert(tok.decode(ids.view_of(), true) == "a<handle>")
+}
+
+test "tokenizer_gguf_tiktoken_spm_batch_pair_and_bert_norm" {
+    // 1. GGUF embedded vocab (Unigram/SPM style)
+    let g_toks = ["<unk>", "<s>", "</s>", "▁hi", "▁", "a"]
+    let g_scores = [-100.0f32, 0.0f32, 0.0f32, -0.5f32, -2.0f32, -3.0f32]
+    let g_merges: [str] = []
+    let gtok = Tokenizer.from_gguf_vocab(g_toks, g_merges, g_scores, "llama", 1i64, 2i64)
+    let gids = gtok.encode("hi", true)
+    assert(gids.len() == 2u64 && gids[0u64] == 1u32 && gids[1u64] == 3u32)
+    assert(gtok.decode(gids.view_of(), true) == "hi")
+
+    // 2. Tiktoken base64 loader ("aGVsbG8=" = "hello", "aQ==" = "i")
+    let tk_bytes = std.bytes.of_str("aGVsbG8= 0\naQ== 1\n")
+    let ttok = Tokenizer.from_tiktoken_bytes(tk_bytes.view_of())
+    assert(ttok.token_to_id("hello") == .Some(0u32))
+    assert(ttok.token_to_id("i") == .Some(1u32))
+
+    // 3. Minimal SentencePiece protobuf (ModelProto.pieces: field 1 len-delimited { field 1="▁ok", field 2=-1.0f32 })
+    let sp_buf = std.bytes.Bytes.new()
+    let piece_bytes = std.bytes.of_str("▁ok")
+    // inner message: 0x0A <len> <piece_bytes> 0x15 <4-byte LE float -1.0 = 0xBF800000>
+    let inner_len = 2u64 + piece_bytes.len() + 5u64
+    sp_buf.push_byte(0x0Au8)
+    sp_buf.push_byte(inner_len.to_u8())
+    sp_buf.push_byte(0x0Au8)
+    sp_buf.push_byte(piece_bytes.len().to_u8())
+    for i in 0u64..piece_bytes.len() { sp_buf.push_byte(piece_bytes[i]) }
+    sp_buf.push_byte(0x15u8)
+    sp_buf.push_byte(0x00u8); sp_buf.push_byte(0x00u8); sp_buf.push_byte(0x80u8); sp_buf.push_byte(0xBFu8)
+    let stok = Tokenizer.from_sentencepiece_bytes(sp_buf.view_of()) catch { _ => { assert(false); return } }
+    assert(stok.vocab_size() == 1u64)
+    let sids = stok.encode("ok", false)
+    assert(sids.len() == 1u64 && sids[0u64] == 0u32)
+
+    // 4. encode_batch & encode_pair
+    let batch = gtok.encode_batch(["hi", "a"], false)
+    assert(batch.len() == 2u64 && batch[0u64][0u64] == 3u32)
+    let (pids, ttypes) = gtok.encode_pair("hi", "a", true)
+    assert(pids.len() == 4u64 && ttypes[0u64] == 0u8 && ttypes[1u64] == 0u8 && ttypes[2u64] == 1u8)
+
+    // 5. BertNormalizer (CJK spacing + StripAccents + lowercase)
+    let norm = bert_normalize_text("Café你好", true, true, true, true)
+    assert(std.text.contains(norm, "cafe"))
+    assert(std.text.contains(norm, " 你 "))
+    assert(std.text.contains(norm, " 好 "))
+
+    // 6. tokenizer_config.json + Tool role template
+    let tcfg_json = "{\"bos_token\":\"<|begin_of_text|>\",\"eos_token\":\"<|im_end|>\",\"chat_template\":\"<|im_start|>\"}"
+    let tcfg = parse_tokenizer_config_json(std.bytes.of_str(tcfg_json).view_of())
+    let msgs = [
+        ChatMessageExt { role: "user", content: "weather?", tool_call_id: "", tool_calls_json: "" },
+        ChatMessageExt { role: "tool", content: "{\"temp\":22}", tool_call_id: "c1", tool_calls_json: "" },
+    ]
+    let rendered = render_chat_template(tcfg, "qwen3", msgs, true)
+    assert(std.text.contains(rendered, "<tool_response>"))
+    assert(std.text.contains(rendered, "{\"temp\":22}"))
+    assert(std.text.ends_with(rendered, "<|im_start|>assistant\n"))
+}
+
+test "generated prefixes hold partial UTF-8 until the last byte arrives" {
+    let json = "{\"decoder\":{\"type\":\"ByteFallback\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"<0xE1>\":1,\"<0xBB>\":2,\"<0xA7>\":3,\"<0xEF>\":4,\"<0xBF>\":5,\"<0xBD>\":6},\"merges\":[]}}"
+    let bytes = std.bytes.of_str(json)
+    let tok = Tokenizer.from_json_bytes(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tok.decode_prefix([0u32, 1u32], false) == "a")
+    assert(tok.decode_prefix([0u32, 1u32, 2u32], false) == "a")
+    assert(tok.decode_prefix([0u32, 1u32, 2u32, 3u32], false) == "aủ")
+    assert(tok.decode_prefix([4u32, 5u32, 6u32], false) == "�")
+    assert(tok.decode([1u32], false) == "�")
+    let inverse = build_unicode_to_byte_map()
+    assert(decode_byte_level_with(inverse, "aá»", true) == "a")
+    assert(decode_byte_level_with(inverse, "aá»§", true) == "aủ")
+    assert(complete_prefix_len([65u8, 240u8, 159u8, 144u8]) == 1u64)
+    assert(complete_prefix_len([65u8, 240u8, 159u8, 144u8, 177u8]) == 5u64)
+}

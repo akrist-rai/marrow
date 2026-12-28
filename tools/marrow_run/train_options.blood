@@ -1,0 +1,72 @@
+namespace marrow_run
+
+fn train_flag(cmd: str, option: str) -> bool {
+    if option == "--json" { return true }
+    if (cmd == "train" || cmd == "finetune") && (option == "--fp16" || option == "--bf16") { return true }
+    if cmd == "train" && option == "--demo" { return true }
+    cmd == "finetune" && (option == "--pack" || option == "--grad-checkpoint" || option == "--qlora" || option == "--lora")
+}
+
+fn train_value(cmd: str, option: str) -> bool {
+    if option == "--format" { return true }
+    if cmd != "merge-lora" && (option == "--device" || option == "--data" || option == "--seq-len") { return true }
+    if (cmd == "train" || cmd == "finetune") && (option == "--steps" || option == "--grad-accum" || option == "--lr" || option == "--telemetry") { return true }
+    if cmd == "train" { return option == "--arch" || option == "--resume" || option == "--save-ckpt" }
+    if cmd == "eval" { return option == "--adapter" || option == "--chunk-ce" }
+    if cmd == "merge-lora" { return option == "--adapter" || option == "--out" || option == "--dtype" }
+    option == "--out" || option == "--rank" || option == "--alpha" || option == "--min-lr" ||
+        option == "--batch" || option == "--chunk-ce" || option == "--target" || option == "--group-size"
+}
+
+fn train_option_error(key: str, value: str) -> str {
+    if value.is_empty() || value.starts_with("--") { return "$key requires a value" }
+    if key == "--arch" && value != "tiny" && value != "small" { return "--arch expects tiny or small" }
+    if key == "--format" && value != "text" && value != "json" { return "--format expects json or text" }
+    if key == "--dtype" && value != "f32" && value != "bf16" { return "--dtype expects f32 or bf16" }
+    if key == "--target" && value != "all" && value != "qkv" { return "--target expects all or qkv" }
+    if key == "--device" && value != "auto" && value != "cuda" && value != "metal" && value != "cpu" {
+        return "--device expects auto, cpu, cuda or metal"
+    }
+    if key == "--lr" || key == "--alpha" || key == "--min-lr" {
+        let .Some(v) = parse_f32_simple(value) else { return "$key expects a number" }
+        if !std.f32.is_finite(v) || v < 0.0f32 || (key != "--min-lr" && v == 0.0f32) {
+            return "$key must be finite and positive (zero allowed for --min-lr)"
+        }
+    }
+    if key == "--steps" || key == "--grad-accum" || key == "--rank" || key == "--seq-len" ||
+        key == "--chunk-ce" || key == "--group-size" || key == "--batch" {
+        let .Some(n) = parse_u64_strict(value) else { return "$key expects an integer" }
+        if (n == 0u64 && key != "--chunk-ce") || n > 2_147_483_647u64 { return "invalid $key count: $value" }
+    }
+    ""
+}
+
+fn train_args_error(cmd: str, args: [str]) -> str {
+    let positional = false
+    let seen = Set.new<str>()
+    let i = 1u64
+    while i < args.len() {
+        let key = args[i].clone()
+        if !key.starts_with("-") && cmd != "train" && !positional {
+            positional = true
+            i += 1u64
+            continue
+        }
+        if seen.contains(key) { return "duplicate $key" }
+        seen.insert(key.clone())
+        if train_flag(cmd, key) {
+            i += 1u64
+            continue
+        }
+        if !train_value(cmd, key) { return "unsupported $cmd option: $key" }
+        if i + 1u64 >= args.len() { return "$key requires a value" }
+        let err = train_option_error(key, args[i + 1u64])
+        if !err.is_empty() { return err }
+        i += 2u64
+    }
+    if seen.contains("--fp16") && seen.contains("--bf16") { return "choose only one precision" }
+    if seen.contains("--lora") && seen.contains("--qlora") { return "choose only one LoRA mode" }
+    if seen.contains("--demo") && seen.contains("--data") { return "choose --data or --demo" }
+    if seen.contains("--format") && seen.contains("--json") { return "choose --format or --json" }
+    ""
+}

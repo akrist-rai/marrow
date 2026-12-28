@@ -1,0 +1,73 @@
+{
+  "platform": "windows",
+  "gpu_e4_probe": "GPU_E4_OK moe_err=0.000000 fp8_err=0.000000 ssm_err=0.000000 leak=0",
+  "grammar_bench": "GRAM_BENCH_OK vocab=151936 build_ms=9.07 ref_ms=4.78 cold_ms=0.16 warm_ms=0.25 speedup_cold=29.92x speedup_warm=18.97x hits=3",
+  "gemma2_parity": {
+    "gpu_text": "t31t31t31t48t48t48",
+    "cpu_text": "t31t31t31t48t48t48",
+    "match": true
+  },
+  "marrow_serve": {
+    "health": {
+      "status": "ok",
+      "model": "qwen3",
+      "prefix_cache_hits": 0,
+      "paged_batch": true,
+      "active_slots": 0
+    },
+    "options_cors": 204,
+    "keep_alive": true,
+    "sse_8_concurrent_ms": 30.02,
+    "sse_8_results": [
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ],
+      [
+        200,
+        true,
+        8
+      ]
+    ],
+    "batch_decode_status": 200,
+    "batch_fork_status": 200,
+    "seed_deterministic": true,
+    "logprobs_count": 6,
+    "tool_calls_ok": true,
+    "embedding_dim": 64,
+    "embedding_norm": 1.0,
+    "prefix_hits_before_emb": 0,
+    "prefix_hits_after_emb": 0
+  }
+}

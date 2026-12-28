@@ -1,0 +1,165 @@
+/// A single convolution and a linear classifier for 8x8 handwritten digits.
+namespace marrow_digits
+
+fn read_file(path: str, hint: str) -> Vec<u8> needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.read(path) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "Cannot read ${std.text.show(err)}. ${hint}" }
+    }
+}
+
+fn save_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "Cannot write ${std.text.show(err)}" }
+    }
+}
+
+fn print_line(line: str) needs { std.sys.Stdio } fails { marrow_core.MarrowError } {
+    std.sys.Stdio.write_out(line) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "Cannot write to stdout: ${std.text.show(err)}" }
+    }
+}
+
+fn read_rows(path: str, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let hint = "Run uv run --no-project --script prepare.py from the project root."
+    let rows = read_file(path, hint)?
+    let expected = count * 65u64
+    if rows.len() != expected {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "${path}: expected ${expected} bytes, got ${rows.len()}. ${hint}" }
+    }
+    // Each record contains 64 grayscale values in [0, 16] and one class in [0, 9].
+    for i in 0u64..rows.len() {
+        let limit = if i % 65u64 == 64u64 { 9u8 } else { 16u8 }
+        if rows[i] > limit {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "${path}: invalid value at byte ${i}. ${hint}" }
+        }
+    }
+    rows
+}
+
+fn make_network(mut m: marrow_nn.ModelCtx) -> marrow_nn.GraphBuilder needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let g = marrow_nn.GraphBuilder.new()
+    let input = g.input()
+    let conv = g.conv2d(mut m, "conv", input, 1u64, 8u64, 3u64, 1i64, 1i64, true)?
+    let positive = g.relu(conv)
+    let flat = g.flatten(positive, 1i64, -1i64)
+    let _output = g.linear(mut m, "head", flat, 512u64, 10u64, true)?
+    g
+}
+
+fn batch(mut m: marrow_nn.ModelCtx, rows: [u8], start: u64, n: u64) -> (marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let images = Vec.with_capacity<f32>(n * 64u64)
+    let labels = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        let offset = (start + i) * 65u64
+        for j in 0u64..64u64 {
+            images.push(rows[offset + j].to_f32() / 16.0f32)
+        }
+        labels.push(rows[offset + 64u64].to_i64())
+    }
+    let x = m.ctx.from_f32_slice(images.view_of(), [n, 1u64, 8u64, 8u64], false)?
+    let y = m.ctx.from_i64_slice(labels.view_of(), [n], false)?
+    (x, y)
+}
+
+fn run_epoch(mut m: marrow_nn.ModelCtx, g: marrow_nn.GraphBuilder, mut opt: marrow_optim.AdamW, rows: [u8]) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    m.train()
+    let total = 0.0f32
+    for i in 0u64..45u64 {
+        let mark = m.begin_step()
+        defer m.end_step(mark)
+        let (x, y) = batch(mut m, rows, i * 32u64, 32u64)?
+        let z = g.forward(mut m, x)?
+        let loss = marrow_nn.cross_entropy_loss(mut m.ctx, mut m.tape, z, y, -100i64, 0.0f32)?
+        total += opt.backward_step(mut m.ctx, mut m.tape, loss)?
+    }
+    total / 45.0f32
+}
+
+fn best_class(logits: [f32], offset: u64) -> u64 {
+    let best = 0u64
+    for j in 1u64..10u64 {
+        if logits[offset + j] > logits[offset + best] { best = j }
+    }
+    best
+}
+
+test "highest logit decides each row independently" {
+    let z = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -4.0f32, -5.0f32, -3.0f32, -9.0f32, -9.0f32, -9.0f32, -9.0f32, -9.0f32, -9.0f32, -9.0f32]
+    assert best_class(z, 0u64) == 0u64
+    assert best_class(z, 10u64) == 2u64
+}
+
+fn score(mut m: marrow_nn.ModelCtx, g: marrow_nn.GraphBuilder, rows: [u8], label: str) needs { marrow_core.Backend, std.sys.Fs, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    m.eval()
+    let mark = m.begin_step()
+    defer m.end_step(mark)
+    let guard = m.tape.no_grad()
+    defer m.tape.restore_grad(move guard)
+    let count = rows.len() / 65u64
+    let (x, _y) = batch(mut m, rows, 0u64, count)?
+    let z = g.forward(mut m, x)?
+    let values = m.ctx.to_f32_vec(z)?
+    let correct = 0u64
+    for i in 0u64..count {
+        if best_class(values.view_of(), i * 10u64) == rows[i * 65u64 + 64u64].to_u64() { correct += 1u64 }
+    }
+    let named = Map.new<str, marrow_core.Tensor>()
+    named.insert("logits", z)
+    let payload = marrow_io.write_safetensors(m.ctx, named)?
+    save_file("data/${label}.safetensors", payload.view_of())?
+    print_line("${label} correct=${correct}/${count}\n")?
+}
+
+fn experiment(reload: bool) needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } fails { marrow_core.MarrowError } {
+    let seed = if reload { 99u64 } else { 17u64 }
+    let m = marrow_nn.ModelCtx.new(seed, "digits")
+    let g = make_network(mut m)?
+    let test_rows = read_rows("data/test.bin", 357u64)?
+    if reload {
+        let bytes = read_file("data/digits.safetensors", "Run training before reload.")?
+        let state = marrow_io.read_safetensors(mut m.ctx, bytes.view_of(), false) catch {
+            err => fail marrow_core.MarrowError.InvalidArchive { detail: "data/digits.safetensors: ${std.text.show(err)}" }
+        }
+        m.reg.load_state_dict(mut m.ctx, m.root_id, state, true) catch {
+            err => fail marrow_core.MarrowError.InvalidArchive { detail: "data/digits.safetensors: ${std.text.show(err)}" }
+        }
+        score(mut m, g, test_rows.view_of(), "reload")?
+    } else {
+        let train_rows = read_rows("data/train.bin", 1440u64)?
+        score(mut m, g, test_rows.view_of(), "before")?
+        let params = m.trainable_params()?
+        let opt = marrow_optim.AdamW.with_lr(m.ctx, params.view_of(), 0.01f32)?
+        for epoch in 1u64..6u64 {
+            let mean_loss = run_epoch(mut m, g, mut opt, train_rows.view_of())?
+            let loss_str = ""
+            std.text.push_f64(mut loss_str, mean_loss.to_f64(), 6u8)
+            print_line("epoch=${epoch} mean_ce=${loss_str}\n")?
+        }
+        let weights = marrow_io.write_safetensors(m.ctx, m.reg.state_dict(m.root_id))?
+        save_file("data/digits.safetensors", weights.view_of())?
+        score(mut m, g, test_rows.view_of(), "after")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let reload = args.len() == 1u64 && args[0] == "reload"
+    if args.len() > 0u64 && !reload {
+        std.sys.Stdio.eprintln("Use no argument to train or 'reload' to evaluate the saved model")
+        return 2u8
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        experiment(reload) catch {
+            err => {
+                let reason = match err {
+                    marrow_core.MarrowError.Io { detail } => detail.clone()
+                    marrow_core.MarrowError.InvalidArchive { detail } => detail.clone()
+                    _ => std.text.show(err)
+                }
+                std.sys.Stdio.eprintln("digits failed: ${reason}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

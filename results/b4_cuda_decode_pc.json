@@ -1,0 +1,84 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "overall_pass": true,
+  "rows": [
+    {
+      "label": "llama_4l_d512_fp16",
+      "weight_bytes": 50350080,
+      "kv_bytes": 1572864,
+      "prefill_ms": 0.704,
+      "sync_tps": 3432.37,
+      "batch_tps": 3752.39,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 407945033
+    },
+    {
+      "label": "llama_8l_d768_fp16",
+      "weight_bytes": 138464256,
+      "kv_bytes": 3145728,
+      "prefill_ms": 1.646,
+      "sync_tps": 1438.52,
+      "batch_tps": 1507.97,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 141983708
+    },
+    {
+      "label": "llama_12l_d1024_fp16",
+      "weight_bytes": 320966656,
+      "kv_bytes": 4718592,
+      "prefill_ms": 2.786,
+      "sync_tps": 708.61,
+      "batch_tps": 731.21,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 674967917
+    },
+    {
+      "label": "llama_12l_d1024_int8",
+      "weight_bytes": 177786880,
+      "kv_bytes": 4718592,
+      "prefill_ms": 4.226,
+      "sync_tps": 1015.08,
+      "batch_tps": 1043.39,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 769806273
+    },
+    {
+      "label": "llama_12l_d1024_int4_g64",
+      "weight_bytes": 123441152,
+      "kv_bytes": 4718592,
+      "prefill_ms": 4.218,
+      "sync_tps": 1085.86,
+      "batch_tps": 1118.47,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 877146979
+    },
+    {
+      "label": "qwen3_0_6b_hf_fp16",
+      "weight_bytes": 1192202240,
+      "kv_bytes": 29360128,
+      "prefill_ms": 6.313,
+      "sync_tps": 223.76,
+      "batch_tps": 226.05,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 318917032
+    },
+    {
+      "label": "qwen3_0_6b_gguf_q4kxl",
+      "weight_bytes": 579372544,
+      "kv_bytes": 29360128,
+      "prefill_ms": 9.82,
+      "sync_tps": 346.36,
+      "batch_tps": 345.61,
+      "tokens_exact": true,
+      "live_allocs": 0,
+      "hash": 581604007
+    }
+  ]
+}

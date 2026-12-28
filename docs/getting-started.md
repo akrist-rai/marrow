@@ -6,7 +6,7 @@ This guide covers installation, minimal Blood setup, running the five examples, 
 
 Install these tools before building `marrow`:
 
-- **Blood `v0.0.22+`** compiler on `PATH`.
+- **Blood `v0.0.24`** compiler on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
 - Optional: **CUDA toolkit** for `marrow_cuda` on Windows or Linux.
 - Optional: **Xcode Command Line Tools** for `marrow_metal` on Apple Silicon macOS.
@@ -21,7 +21,7 @@ git clone https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
-2. Run the setup script for your platform. It runs `blood check` and `blood test`, builds CPU CLIs, and prints GPU check commands.
+2. Run the setup script for your platform. It runs `blood check` and `blood test`, builds the CLIs and compiles CUDA kernels on NVIDIA systems.
 
 macOS / Linux:
 
@@ -32,10 +32,12 @@ macOS / Linux:
 Windows (PowerShell 5.1+):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
 
-`scripts/install.ps1` checks `$env:BLOOD_CC` before searching `PATH` for `clang.exe`.
+The installer builds five CLIs in `build/`, including `marrow_hub`. On Windows, `-Global` copies them to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
+
+On a machine with `nvidia-smi`, install the CUDA toolkit, LLVM with `llc` and `opt`, a host C++ compiler and `uv`. The installer builds five CUDA kernel files for the first GPU. Set `MARROW_GPU_ARCH` to override the target (for example `sm_86`). To skip the CUDA build, use `-CpuOnly` on Windows or set `MARROW_CPU_ONLY=1` on Linux. To build just the kernels later, run `uv run --no-project python tools/build_cuda_train.py --all` and keep the five `.cubin` files beside the executables.
 
 3. Run the core workspace test suite anytime from the repository root.
 
@@ -45,20 +47,19 @@ blood test
 
 Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N failed=0 skipped=0 refused=0 cached=...`, where `picked` and `passed` equal the total test count and `cached` counts unchanged suites reused from cache.
 
-## Add `marrow` to an existing Blood project
+## Create a standalone project
 
-Run `blood pkg add` for each package you need, pinned to `v0.2.1`:
+Use Blood 0.0.24 with [marrow v0.3.0](https://github.com/codepawl/marrow/releases/tag/v0.3.0). For a reproducible checkout, add `--branch v0.3.0` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.0` so the builder APIs match the example.
 
 ```bash
-blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_autograd --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_tokenizer --tag=v0.2.1
+uv run --no-project python scripts/new_project.py ../my-model
+cd ../my-model
+blood run --release marrow_transformer_lm.main
 ```
 
-`--tag=v0.2.1` pins the tagged release, while `main` includes subsequent bugfixes, documentation updates, and GPU improvements.
+The script copies the six core packages and their manifests into an empty project, creates `package.lock`, fetches the Blood dependencies and runs `blood check`. Edit `app/main.blood` in that project. Keep the copied packages and lockfile together. The app can build independently of the source checkout.
+
+To train a CNN on handwritten digits, pass `--example digits` with a different destination and follow [the digits guide](../examples/digits/README.md). It includes the data preparation script and a PyTorch check of the reloaded model.
 
 ## Minimal Blood program
 
@@ -102,10 +103,44 @@ The script prints `PASS` for `quickstart`, `cnn_resnet`, `rnn_sequence`, `transf
 
 ## `marrow_run` CLI reference
 
-`marrow_run` executes `.pt2` graphs on CPU (`Backend.CpuSimd`).
+Use `marrow_run <command> --help` to see the options for an individual command. For a complete training and checkpoint example, see [Train from scratch and resume](../skill/recipes/custom-models-and-training.md#5-train-from-scratch-and-resume).
+
+### Find and run a model
+
+```bash
+marrow_hub pull hf://HuggingFaceTB/SmolLM2-135M-Instruct:config.json
+marrow_hub pull hf://HuggingFaceTB/SmolLM2-135M-Instruct:tokenizer.json
+marrow_hub pull hf://HuggingFaceTB/SmolLM2-135M-Instruct:tokenizer_config.json
+marrow_hub pull hf://HuggingFaceTB/SmolLM2-135M-Instruct:model.safetensors
+marrow_run models --json
+marrow_run fit SmolLM2-135M-Instruct --json
+marrow_run generate SmolLM2-135M-Instruct --device cpu --prompt "What is the capital of France?"
+marrow_run chat SmolLM2-135M-Instruct --device cpu
+```
+
+Each pull downloads one file. The hub stores files under `MARROW_CACHE_DIR/hub`, then `HF_HOME/hub` if the first variable is unset. The default is `~/.cache/marrow_hf/hub`. Set `MARROW_MODEL_DIR` to scan a separate collection. The runner and server accept a path, an exact name or a unique partial match.
+
+`fits` estimates the memory budget. Check `generation` separately for the architecture route. An unknown architecture needs a loader check. A recognized architecture still requires valid compatible weights. For a BERT encoder, export the graph as `.pt2`.
+
+Automatic formatting reads common template markers from the tokenizer and preserves already formatted prompts. Use `--chat-format raw` for a plain continuation or a custom template. Qwen3 accepts `--no-think` in chat mode and single-turn generation. In chat, use `/reset` to clear history and `/quit` to exit.
+
+### Save and reload quantized weights
+
+Create an empty directory called `packed`. Copy `config.json`, `tokenizer.json` and the tokenizer configuration there from your source model. Then run the following commands from its parent directory.
+
+```bash
+marrow_run quantize SmolLM2-135M-Instruct --mode i4 --group-size 64 --out packed/model.safetensors
+marrow_run generate packed --prompt "What is the capital of France?"
+```
+
+Use `--mode i8` for per-channel INT8. A local directory must contain one unsharded `model.safetensors`. A standalone weights file lacks the configuration and tokenizer that generation needs.
+
+### Run an exported graph
+
+The runner accepts `.pt2` models and a subset of ONNX on CPU. Use `--inspect` to check a graph and its input order.
 
 ```text
-marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]
+marrow_run <model.pt2|model.onnx> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]
 ```
 
 | Flag | Purpose |
@@ -119,4 +154,4 @@ marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.jso
 | `--version`, `-V`, `-v` | Print the `marrow_run` version and exit |
 | `--help`, `-h` | Print CLI usage text and exit |
 
-For `Bf16` and `F16` `.pt2` models, `marrow_run` accepts `float32` `.npy` inputs because NumPy `.npy` lacks `bfloat16`. It prints a `stderr` warning and upcasts weights to `F32` on CPU. Integer inputs (`I64`) must match the expected input dtype and fail with `DTypeMismatch` if given `float32`.
+FP16 `.npy` inputs can be passed directly to `.pt2`. ONNX inputs must be float32. For `Bf16` and `F16` `.pt2` models, `marrow_run` accepts `float32` `.npy` inputs because NumPy `.npy` lacks `bfloat16`. It prints a `stderr` warning and upcasts weights to `F32` on CPU. Integer inputs (`I64`) must match the expected input dtype and fail with `DTypeMismatch` if given `float32`.

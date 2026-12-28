@@ -1,0 +1,13 @@
+Package {
+    name: "marrow_digits"
+    version: "0.3.0"
+    entry: "marrow_digits.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
+        Dep { name: "marrow_io" }
+    ]
+}

@@ -1,0 +1,89 @@
+namespace marrow_nn
+
+test "KVCache reuses storage, preserves old views and rejects mismatched updates atomically" {
+    let ctx = marrow_core.Context.default(41u64)
+    let cache = KVCache.new(1u64)
+    let counts = ctx.live_counts()
+    let mark = ctx.begin_scope()
+    try {
+        let src = ctx.ones_f32([1u64, 2u64, 3u64, 4u64], false)?
+        let (k, v) = cache.update(mut ctx, 0u64, src, src)?
+        let key_id = ctx.resolve_meta(k)?.storage_key_raw
+        let value_id = ctx.resolve_meta(v)?.storage_key_raw
+        assert(key_id != value_id && key_id != ctx.resolve_meta(src)?.storage_key_raw)
+        let old_view = ctx.slice_dim(k, 2i64, 0i64, 3i64, 1i64)?
+        let next = ctx.full_f32([1u64, 2u64, 1u64, 4u64], 2.0f32, false)?
+        let wrong = ctx.zeros([1u64, 3u64, 1u64, 4u64], marrow_core.DType.F32, false)?
+        let rejected = try {
+            let _bad = cache.update(mut ctx, 0u64, next, wrong)?
+            false
+        } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(rejected && cache.seq_len(ctx, 0u64)? == 3u64)
+        let (k4, v4) = cache.update(mut ctx, 0u64, next, next)?
+        assert(ctx.resolve_meta(k4)?.storage_key_raw == key_id)
+        assert(ctx.resolve_meta(v4)?.storage_key_raw == value_id)
+        let (k5, v5) = cache.update(mut ctx, 0u64, next, next)?
+        assert(ctx.resolve_meta(k5)?.storage_key_raw != key_id)
+        assert(ctx.resolve_meta(v5)?.storage_key_raw != value_id)
+        assert(cache.seq_len(ctx, 0u64)? == 5u64)
+        let vals = ctx.to_f32_vec(k5)?
+        for idx in 0u64..40u64 {
+            let expected = if idx % 20u64 < 12u64 { 1.0f32 } else { 2.0f32 }
+            assert(vals[idx] == expected)
+        }
+        let surviving_view = ctx.slice_dim(v5, 2i64, 4i64, 5i64, 1i64)?
+        cache.reset_with(mut ctx)?
+        assert(ctx.to_f32_vec(old_view)?[0u64] == 1.0f32)
+        assert(ctx.to_f32_vec(surviving_view)?[0u64] == 2.0f32)
+        assert(ctx.to_f32_vec(src)?[0u64] == 1.0f32)
+        ctx.end_scope(mark)
+        let after = ctx.live_counts()
+        assert(after.0 == counts.0 && after.1 == counts.1)
+    } catch { _ => { assert(false) } }
+}
+
+test "batched grouped attention matches expanded K and V through prefill, growth and decode" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(42u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let cache = KVCache.new(1u64)
+        try {
+            let block = TransformerBlock.new(mut ctx, mut reg, "block", 16u64, 32u64, 4u64, 2u64, 1e-5f32)?
+            let x = ctx.randn_f32([2u64, 11u64, 16u64], false)?
+            let reference = block.forward_with_options(mut ctx, mut tape, x, .None, true, true, 10000.0f32)?
+            let expected = ctx.to_f32_vec(reference)?
+            tape.clear()
+            tape.grad_enabled = false
+            let full = block.forward_with_options(mut ctx, mut tape, x, .None, true, true, 10000.0f32)?
+            let actual = ctx.to_f32_vec(full)?
+            for idx in 0u64..expected.len() {
+                assert(std.f32.abs(actual[idx] - expected[idx]) < 1e-5f32)
+            }
+            let counts = ctx.live_counts()
+            let start = 0u64
+            while start < 11u64 {
+                let mark = ctx.begin_scope()
+                let chunk = if start == 0u64 { 3u64 } else { 1u64 }
+                let stop = start + chunk
+                let input = ctx.slice_dim(x, 1i64, start.to_i64(), stop.to_i64(), 1i64)?
+                let out = block.forward_cached(mut ctx, mut tape, input, mut cache, 0u64, true, 10000.0f32)?
+                let values = ctx.to_f32_vec(out)?
+                for batch in 0u64..2u64 {
+                    let base = (batch * 11u64 + start) * 16u64
+                    for i in 0u64..(chunk * 16u64) {
+                        assert(std.f32.abs(values[batch * chunk * 16u64 + i] - expected[base + i]) < 1e-5f32)
+                    }
+                }
+                ctx.end_scope(mark)
+                start = stop
+            }
+            cache.reset_with(mut ctx)?
+            let after = ctx.live_counts()
+            assert(after.0 == counts.0 && after.1 == counts.1)
+        } catch { _ => { assert(false) } }
+    }
+}

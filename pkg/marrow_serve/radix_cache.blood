@@ -1,0 +1,136 @@
+/// Radix-tree LRU prefix cache over token sequences for KV slot reuse (`zero unsafe`).
+namespace marrow_serve
+
+struct RadixEdge {
+    token: u32
+    child: u64
+}
+
+struct RadixNode {
+    edges: Vec<RadixEdge>
+    kv_slot: i64
+    depth: u64
+    last_tick: u64
+    pinned: u64
+}
+
+pub struct RadixPrefixCache {
+    nodes: Vec<RadixNode>
+    tick: u64
+    pub hits_count: u64
+    pub max_entries: u64
+    pub live_entries: u64
+}
+
+pub fn RadixPrefixCache.new(max_entries: u64) -> RadixPrefixCache {
+    let nodes = Vec.new<RadixNode>()
+    nodes.push(RadixNode {
+        edges: Vec.new<RadixEdge>(),
+        kv_slot: -1i64,
+        depth: 0u64,
+        last_tick: 0u64,
+        pinned: 0u64,
+    })
+    RadixPrefixCache {
+        nodes: move nodes,
+        tick: 0u64,
+        hits_count: 0u64,
+        max_entries: if max_entries == 0u64 { 64u64 } else { max_entries },
+        live_entries: 0u64,
+    }
+}
+
+pub fn RadixPrefixCache.hits(rc: view RadixPrefixCache) -> u64 {
+    rc.hits_count
+}
+
+fn find_child(node: view RadixNode, tok: u32) -> Option<u64> {
+    for i in 0u64..node.edges.len() {
+        if node.edges[i].token == tok { return .Some(node.edges[i].child) }
+    }
+    .None
+}
+
+/// Find the deepest cached prefix matching `tokens` (at most `tokens.len() - 1` so at least 1 suffix token runs).
+/// Returns `(Option<kv_slot>, matched_len)`.
+pub fn RadixPrefixCache.match_prefix(mut rc: RadixPrefixCache, tokens: [u32]) -> (Option<u64>, u64) {
+    rc.tick += 1u64
+    if tokens.len() <= 1u64 { return (.None, 0u64) }
+    let limit = tokens.len() - 1u64
+    let cur: u64 = 0u64
+    let best_node: i64 = -1i64
+    let best_slot: i64 = -1i64
+    let best_len: u64 = 0u64
+    for i in 0u64..limit {
+        let .Some(nxt) = find_child(rc.nodes[cur], tokens[i]) else { break }
+        cur = nxt
+        if rc.nodes[cur].kv_slot >= 0i64 {
+            best_node = cur.to_i64()
+            best_slot = rc.nodes[cur].kv_slot
+            best_len = i + 1u64
+        }
+    }
+    if best_node >= 0i64 && best_slot >= 0i64 {
+        rc.nodes[best_node.to_u64()].last_tick = rc.tick
+        rc.hits_count += 1u64
+        return (.Some(best_slot.to_u64()), best_len)
+    }
+    (.None, 0u64)
+}
+
+/// Record `tokens` as backed by `kv_slot` in the radix tree.
+pub fn RadixPrefixCache.insert(mut rc: RadixPrefixCache, tokens: [u32], kv_slot: u64) {
+    rc.tick += 1u64
+    let cur: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        if find_child(rc.nodes[cur], tok) is .Some(nxt) {
+            cur = nxt
+        } else {
+            let nid = rc.nodes.len()
+            rc.nodes.push(RadixNode {
+                edges: Vec.new<RadixEdge>(),
+                kv_slot: -1i64,
+                depth: i + 1u64,
+                last_tick: rc.tick,
+                pinned: 0u64,
+            })
+            rc.nodes[cur].edges.push(RadixEdge { token: tok, child: nid })
+            cur = nid
+        }
+    }
+    if rc.nodes[cur].kv_slot < 0i64 {
+        rc.live_entries += 1u64
+    }
+    rc.nodes[cur].kv_slot = kv_slot.to_i64()
+    rc.nodes[cur].last_tick = rc.tick
+}
+
+/// Evict the least-recently-used unpinned KV slot entry, returning its slot id if any.
+pub fn RadixPrefixCache.evict_lru(mut rc: RadixPrefixCache) -> Option<u64> {
+    let best_idx: i64 = -1i64
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 1u64..rc.nodes.len() {
+        let n = rc.nodes[i]
+        if n.kv_slot >= 0i64 && n.pinned == 0u64 && n.last_tick < oldest {
+            oldest = n.last_tick
+            best_idx = i.to_i64()
+        }
+    }
+    if best_idx < 0i64 { return .None }
+    let bi = best_idx.to_u64()
+    let evicted = rc.nodes[bi].kv_slot.to_u64()
+    rc.nodes[bi].kv_slot = -1i64
+    if rc.live_entries > 0u64 { rc.live_entries -= 1u64 }
+    .Some(evicted)
+}
+
+pub fn RadixPrefixCache.clear_slot(mut rc: RadixPrefixCache, kv_slot: u64) {
+    let target = kv_slot.to_i64()
+    for i in 1u64..rc.nodes.len() {
+        if rc.nodes[i].kv_slot == target {
+            rc.nodes[i].kv_slot = -1i64
+            if rc.live_entries > 0u64 { rc.live_entries -= 1u64 }
+        }
+    }
+}

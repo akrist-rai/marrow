@@ -1,0 +1,422 @@
+/// Lightweight JSON request parser and string escaper for OpenAI-compatible endpoints (`zero unsafe`).
+namespace marrow_serve
+
+pub struct ChatReqMessage {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str
+    pub tool_calls_json: str
+}
+
+pub struct ChatCompletionReq {
+    pub model: str
+    pub messages: Vec<ChatReqMessage>
+    pub max_tokens: u64
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: u64
+    pub stream: bool
+    pub stop: Vec<str>
+    pub seed: i64
+    pub logprobs: bool
+    pub top_logprobs: u64
+    pub n: u64
+    pub presence_penalty: f32
+    pub frequency_penalty: f32
+    pub repetition_penalty: f32
+    pub tool_choice: str
+    pub json_schema: str
+    pub tools_json: str
+}
+
+pub struct EmbeddingsReq {
+    pub model: str
+    pub input_text: str
+}
+
+pub struct BatchDecodeReq {
+    pub tokens: Vec<u32>
+    pub slots: Vec<u64>
+}
+
+pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34u8)
+    let bs = std.bytes.of_str(text)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 { out.push_str(" ") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+}
+
+struct Cursor {
+    data: [u8]
+    pos: u64
+}
+
+fn ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn skip_ws(mut c: Cursor) {
+    while c.pos < c.data.len() && ws(c.data[c.pos]) { c.pos += 1u64 }
+}
+
+fn expect(mut c: Cursor, b: u8) -> bool {
+    skip_ws(mut c)
+    if c.pos < c.data.len() && c.data[c.pos] == b {
+        c.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+fn peek(c: view Cursor) -> Option<u8> {
+    if c.pos < c.data.len() { .Some(c.data[c.pos]) } else { .None }
+}
+
+fn parse_str(mut c: Cursor) -> str fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    if !expect(mut c, 34u8) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected JSON string" }
+    }
+    let out = std.bytes.Bytes.new()
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        c.pos += 1u64
+        if b == 34u8 { return std.bytes.Bytes.into_str_lossy(move out) }
+        if b == 92u8 && c.pos < c.data.len() {
+            let e = c.data[c.pos]
+            c.pos += 1u64
+            if e == 34u8 { out.push_byte(34u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(e) }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "unterminated JSON string" }
+}
+
+fn parse_raw_slice(mut c: Cursor) -> str fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    let start = c.pos
+    skip_value(mut c)?
+    let out = std.bytes.Bytes.new()
+    for i in start..c.pos { out.push_byte(c.data[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn match_lit(mut c: Cursor, lit: str) -> bool {
+    skip_ws(mut c)
+    let lb = std.bytes.of_str(lit)
+    if c.pos + lb.len() > c.data.len() { return false }
+    for i in 0u64..lb.len() {
+        if c.data[c.pos + i] != lb[i] { return false }
+    }
+    c.pos += lb.len()
+    true
+}
+
+fn parse_number_f64(mut c: Cursor) -> f64 fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    let start = c.pos
+    while c.pos < c.data.len() {
+        let ch = c.data[c.pos]
+        if (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected JSON number" }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..c.pos { out.push_byte(c.data[i]) }
+    let s = std.bytes.Bytes.into_str_lossy(move out)
+    std.num.parse_f64(s) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid JSON number" }
+    }
+}
+
+fn skip_value(mut c: Cursor) fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    let .Some(b) = peek(c) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected EOF" }
+    }
+    if b == 34u8 { let _ = parse_str(mut c)?; return () }
+    if b == 123u8 {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if expect(mut c, 125u8) { return () }
+        while true {
+            let _k = parse_str(mut c)?
+            if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+            skip_value(mut c)?
+            if expect(mut c, 44u8) { continue }
+            if expect(mut c, 125u8) { return () }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+        }
+    }
+    if b == 91u8 {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if expect(mut c, 93u8) { return () }
+        while true {
+            skip_value(mut c)?
+            if expect(mut c, 44u8) { continue }
+            if expect(mut c, 93u8) { return () }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']'" }
+        }
+    }
+    if match_lit(mut c, "true") || match_lit(mut c, "false") || match_lit(mut c, "null") {
+        return ()
+    }
+    let _ = parse_number_f64(mut c)?
+}
+
+fn parse_response_format_schema(mut c: Cursor) -> str fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    if !expect(mut c, 123u8) { skip_value(mut c)?; return "" }
+    let schema_raw = ""
+    skip_ws(mut c)
+    if expect(mut c, 125u8) { return "" }
+    while true {
+        let key = parse_str(mut c)?
+        if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+        skip_ws(mut c)
+        if key == "json_schema" && peek(c) is .Some(123u8) {
+            c.pos += 1u64
+            skip_ws(mut c)
+            if !expect(mut c, 125u8) {
+                while true {
+                    let sk = parse_str(mut c)?
+                    if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+                    if sk == "schema" { schema_raw = parse_raw_slice(mut c)? }
+                    else { skip_value(mut c)? }
+                    if expect(mut c, 44u8) { continue }
+                    if expect(mut c, 125u8) { break }
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+                }
+            }
+        } else {
+            skip_value(mut c)?
+        }
+        if expect(mut c, 44u8) { continue }
+        if expect(mut c, 125u8) { break }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+    }
+    schema_raw
+}
+
+pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_core.MarrowError } {
+    let c = Cursor { data: std.bytes.of_str(body), pos: 0u64 }
+    let req = ChatCompletionReq {
+        model: "default",
+        messages: Vec.new<ChatReqMessage>(),
+        max_tokens: 128u64,
+        temperature: 0.0f32,
+        top_p: 1.0f32,
+        top_k: 0u64,
+        stream: false,
+        stop: Vec.new<str>(),
+        seed: -1i64,
+        logprobs: false,
+        top_logprobs: 0u64,
+        n: 1u64,
+        presence_penalty: 0.0f32,
+        frequency_penalty: 0.0f32,
+        repetition_penalty: 1.0f32,
+        tool_choice: "",
+        json_schema: "",
+        tools_json: "",
+    }
+    if !expect(mut c, 123u8) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "request body must be JSON object" }
+    }
+    skip_ws(mut c)
+    if expect(mut c, 125u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "messages must be a non-empty array" } }
+    while true {
+        let key = parse_str(mut c)?
+        if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+        skip_ws(mut c)
+        if key == "model" {
+            req.model = parse_str(mut c)?
+        } else if key == "max_tokens" || key == "max_completion_tokens" {
+            let v = parse_number_f64(mut c)?
+            if v > 0.0f64 { req.max_tokens = v.to_u64() }
+        } else if key == "temperature" {
+            req.temperature = parse_number_f64(mut c)?.to_f32()
+        } else if key == "top_p" {
+            req.top_p = parse_number_f64(mut c)?.to_f32()
+        } else if key == "top_k" {
+            let v = parse_number_f64(mut c)?
+            if v >= 0.0f64 { req.top_k = v.to_u64() }
+        } else if key == "seed" {
+            req.seed = parse_number_f64(mut c)?.to_i64()
+        } else if key == "logprobs" {
+            if match_lit(mut c, "true") { req.logprobs = true }
+            else if match_lit(mut c, "false") { req.logprobs = false }
+            else { skip_value(mut c)? }
+        } else if key == "top_logprobs" {
+            let v = parse_number_f64(mut c)?
+            if v >= 0.0f64 { req.top_logprobs = v.to_u64() }
+        } else if key == "n" {
+            let v = parse_number_f64(mut c)?
+            if v >= 1.0f64 { req.n = v.to_u64() }
+        } else if key == "presence_penalty" {
+            req.presence_penalty = parse_number_f64(mut c)?.to_f32()
+        } else if key == "frequency_penalty" {
+            req.frequency_penalty = parse_number_f64(mut c)?.to_f32()
+        } else if key == "repetition_penalty" {
+            req.repetition_penalty = parse_number_f64(mut c)?.to_f32()
+        } else if key == "tool_choice" {
+            skip_ws(mut c)
+            if peek(c) is .Some(34u8) { req.tool_choice = parse_str(mut c)? }
+            else { req.tool_choice = parse_raw_slice(mut c)? }
+        } else if key == "stream" {
+            if match_lit(mut c, "true") { req.stream = true }
+            else if match_lit(mut c, "false") { req.stream = false }
+            else { skip_value(mut c)? }
+        } else if key == "stop" {
+            skip_ws(mut c)
+            if peek(c) is .Some(34u8) {
+                req.stop.push(parse_str(mut c)?)
+            } else if expect(mut c, 91u8) {
+                skip_ws(mut c)
+                if !expect(mut c, 93u8) {
+                    while true {
+                        req.stop.push(parse_str(mut c)?)
+                        if expect(mut c, 44u8) { continue }
+                        if expect(mut c, 93u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid stop array" }
+                    }
+                }
+            } else {
+                skip_value(mut c)?
+            }
+        } else if key == "response_format" {
+            req.json_schema = parse_response_format_schema(mut c)?
+        } else if key == "tools" {
+            req.tools_json = parse_raw_slice(mut c)?
+        } else if key == "messages" {
+            if !expect(mut c, 91u8) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "messages must be array" }
+            }
+            skip_ws(mut c)
+            if !expect(mut c, 93u8) {
+                while true {
+                    if !expect(mut c, 123u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "message must be object" } }
+                    let mrole = "user"
+                    let mcontent = ""
+                    let mtc_id = ""
+                    let mtc_json = ""
+                    skip_ws(mut c)
+                    if !expect(mut c, 125u8) {
+                        while true {
+                            let mk = parse_str(mut c)?
+                            if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+                            if mk == "role" { mrole = parse_str(mut c)? }
+                            else if mk == "content" {
+                                skip_ws(mut c)
+                                if peek(c) is .Some(34u8) { mcontent = parse_str(mut c)? }
+                                else { skip_value(mut c)? }
+                            } else if mk == "tool_call_id" {
+                                mtc_id = parse_str(mut c)?
+                            } else if mk == "tool_calls" {
+                                mtc_json = parse_raw_slice(mut c)?
+                            } else { skip_value(mut c)? }
+                            if expect(mut c, 44u8) { continue }
+                            if expect(mut c, 125u8) { break }
+                            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid message object" }
+                        }
+                    }
+                    req.messages.push(ChatReqMessage { role: mrole, content: mcontent, tool_call_id: mtc_id, tool_calls_json: mtc_json })
+                    if expect(mut c, 44u8) { continue }
+                    if expect(mut c, 93u8) { break }
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid messages array" }
+                }
+            }
+        } else {
+            skip_value(mut c)?
+        }
+        if expect(mut c, 44u8) { continue }
+        if expect(mut c, 125u8) { break }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+    }
+    if req.messages.len() == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "messages must be a non-empty array" }
+    }
+    req
+}
+
+pub fn parse_embeddings_req(body: str) -> EmbeddingsReq fails { marrow_core.MarrowError } {
+    let c = Cursor { data: std.bytes.of_str(body), pos: 0u64 }
+    let req = EmbeddingsReq { model: "default", input_text: "" }
+    if !expect(mut c, 123u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "body must be JSON object" } }
+    skip_ws(mut c)
+    if expect(mut c, 125u8) { return req }
+    while true {
+        let key = parse_str(mut c)?
+        if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+        if key == "model" { req.model = parse_str(mut c)? }
+        else if key == "input" {
+            skip_ws(mut c)
+            if peek(c) is .Some(34u8) { req.input_text = parse_str(mut c)? }
+            else { req.input_text = parse_raw_slice(mut c)? }
+        } else { skip_value(mut c)? }
+        if expect(mut c, 44u8) { continue }
+        if expect(mut c, 125u8) { break }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+    }
+    req
+}
+
+pub fn parse_batch_decode_req(body: str) -> BatchDecodeReq fails { marrow_core.MarrowError } {
+    let c = Cursor { data: std.bytes.of_str(body), pos: 0u64 }
+    let req = BatchDecodeReq { tokens: Vec.new<u32>(), slots: Vec.new<u64>() }
+    if !expect(mut c, 123u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "body must be JSON object" } }
+    skip_ws(mut c)
+    if expect(mut c, 125u8) { return req }
+    while true {
+        let key = parse_str(mut c)?
+        if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
+        if key == "tokens" && expect(mut c, 91u8) {
+            skip_ws(mut c)
+            if !expect(mut c, 93u8) {
+                while true {
+                    req.tokens.push(parse_number_f64(mut c)?.to_u32())
+                    if expect(mut c, 44u8) { continue }
+                    if expect(mut c, 93u8) { break }
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid tokens array" }
+                }
+            }
+        } else if key == "slots" && expect(mut c, 91u8) {
+            skip_ws(mut c)
+            if !expect(mut c, 93u8) {
+                while true {
+                    req.slots.push(parse_number_f64(mut c)?.to_u64())
+                    if expect(mut c, 44u8) { continue }
+                    if expect(mut c, 93u8) { break }
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid slots array" }
+                }
+            }
+        } else { skip_value(mut c)? }
+        if expect(mut c, 44u8) { continue }
+        if expect(mut c, 125u8) { break }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}'" }
+    }
+    req
+}

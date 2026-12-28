@@ -1,0 +1,28 @@
+{
+  "platform": "win32",
+  "gpu_e2_probe": {
+    "passed": true,
+    "output": "GPU_E2_OK deq_f32=0.000000 deq_bf16=0.00164 ce_err=0.000000 ckpt_gerr=0.000000 qlora=15.7125->1.8517 leak=0"
+  },
+  "cli_e2e": {
+    "model": "Qwen3-0.6B",
+    "used_real_qwen3": true,
+    "train_step_end": 12,
+    "train_loss": [
+      29.66507,
+      1.35995
+    ],
+    "qlora_device": "cuda",
+    "qlora_loss": [
+      7.99918,
+      2.51652
+    ],
+    "qlora_tok_s": 244.29,
+    "peak_vram_mb": 2049.5,
+    "eval_pre_loss": 8.19329,
+    "eval_post_loss": 1.98481,
+    "merged_layers": 196,
+    "generate_ok": true
+  },
+  "status": "pass"
+}

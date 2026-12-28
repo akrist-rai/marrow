@@ -68,18 +68,39 @@ pub fn Context.asinh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError 
 pub fn Context.atan(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 4u8)? }
 pub fn Context.atanh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 5u8)? }
 pub fn Context.ceil(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 6u8)? }
-pub fn Context.cos(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 7u8)? }
+pub fn Context.cos(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_COS, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 7u8)?
+}
 pub fn Context.cosh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 8u8)? }
-pub fn Context.erf(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 9u8)? }
-pub fn Context.expm1(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 10u8)? }
+pub fn Context.erf(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_ERF, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 9u8)?
+}
+pub fn Context.expm1(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_EXPM1, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 10u8)?
+}
 pub fn Context.floor(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 11u8)? }
 pub fn Context.log10(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 12u8)? }
-pub fn Context.log1p(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 13u8)? }
+pub fn Context.log1p(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_LOG1P, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 13u8)?
+}
 pub fn Context.log2(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 14u8)? }
-pub fn Context.reciprocal(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 15u8)? }
+pub fn Context.reciprocal(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_RECIPROCAL, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 15u8)?
+}
 pub fn Context.round(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 16u8)? }
-pub fn Context.sign(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 17u8)? }
-pub fn Context.sin(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 18u8)? }
+pub fn Context.sign(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_SIGN, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 17u8)?
+}
+pub fn Context.sin(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_SIN, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 18u8)?
+}
 pub fn Context.sinh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 19u8)? }
 pub fn Context.tan(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 20u8)? }
 pub fn Context.trunc(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 21u8)? }

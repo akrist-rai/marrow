@@ -1,0 +1,232 @@
+/// Multimodal Vision-Language Model seam: ViT patch encoder + 2-layer GELU projector + CausalLM (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct VisionEncoderConfig {
+    pub in_channels: u64
+    pub image_size: u64
+    pub patch_size: u64
+    pub dim: u64
+    pub depth: u64
+    pub heads: u64
+    pub mlp_dim: u64
+    pub eps: f32
+}
+
+@derive(Copy)
+pub struct VlmConfig {
+    pub vision: VisionEncoderConfig
+    pub projector_hidden: u64
+    pub lm: CausalLMConfig
+}
+
+pub struct MultimodalProjector {
+    pub mod_id: u32
+    pub fc1: Linear
+    pub fc2: Linear
+}
+
+pub fn MultimodalProjector.new(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    vision_dim: u64,
+    hidden_dim: u64,
+    lm_dim: u64,
+) -> MultimodalProjector needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let fc1 = Linear.new(mut ctx, mut reg, "fc1", vision_dim, hidden_dim, true)?
+    let fc2 = Linear.new(mut ctx, mut reg, "fc2", hidden_dim, lm_dim, true)?
+    reg.register_child(mod_id, "fc1", fc1.mod_id)
+    reg.register_child(mod_id, "fc2", fc2.mod_id)
+    MultimodalProjector { mod_id: mod_id, fc1: fc1, fc2: fc2 }
+}
+
+pub fn MultimodalProjector.forward(
+    proj: MultimodalProjector,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    vis_tokens: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = proj.fc1.forward(mut ctx, mut tape, vis_tokens)?
+    let a = marrow_autograd.ag_gelu(mut ctx, mut tape, h, true)?
+    proj.fc2.forward(mut ctx, mut tape, a)?
+}
+
+pub struct VisionLanguageModel {
+    pub mod_id: u32
+    pub patch_conv: Conv2d
+    pub pos_emb: marrow_core.Tensor
+    pub vis_norm1: Vec<LayerNorm>
+    pub vis_attn: Vec<MultiheadAttention>
+    pub vis_norm2: Vec<LayerNorm>
+    pub vis_fc1: Vec<Linear>
+    pub vis_fc2: Vec<Linear>
+    pub vis_out_norm: LayerNorm
+    pub projector: MultimodalProjector
+    pub lm: CausalLM
+    pub num_patches: u64
+    pub vis_dim: u64
+}
+
+pub fn VisionLanguageModel.new(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    cfg: VlmConfig,
+) -> VisionLanguageModel needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let grid = cfg.vision.image_size / cfg.vision.patch_size
+    let num_patches = grid * grid
+    let mod_id = reg.add_module(move name)
+    let patch_conv = Conv2d.new_ext(
+        mut ctx, mut reg, "patch_conv",
+        cfg.vision.in_channels, cfg.vision.dim, cfg.vision.patch_size, cfg.vision.patch_size,
+        cfg.vision.patch_size.to_i64(), cfg.vision.patch_size.to_i64(), 0i64, 0i64, 1i64, 1i64, 1i64, true,
+    )?
+    reg.register_child(mod_id, "patch_conv", patch_conv.mod_id)
+    let pos_emb = ctx.randn_f32([1u64, num_patches, cfg.vision.dim], true)?
+    ctx.set_requires_grad(pos_emb, true)?
+    reg.register_param(mut ctx, mod_id, "pos_emb", pos_emb)?
+
+    let vis_norm1 = Vec.with_capacity<LayerNorm>(cfg.vision.depth)
+    let vis_attn = Vec.with_capacity<MultiheadAttention>(cfg.vision.depth)
+    let vis_norm2 = Vec.with_capacity<LayerNorm>(cfg.vision.depth)
+    let vis_fc1 = Vec.with_capacity<Linear>(cfg.vision.depth)
+    let vis_fc2 = Vec.with_capacity<Linear>(cfg.vision.depth)
+    for i in 0u64..cfg.vision.depth {
+        let n1 = LayerNorm.new(mut ctx, mut reg, "vn1_${i}", cfg.vision.dim, cfg.vision.eps)?
+        let at = MultiheadAttention.new(mut ctx, mut reg, "va_${i}", cfg.vision.dim, cfg.vision.heads, cfg.vision.heads, true)?
+        let n2 = LayerNorm.new(mut ctx, mut reg, "vn2_${i}", cfg.vision.dim, cfg.vision.eps)?
+        let f1 = Linear.new(mut ctx, mut reg, "vf1_${i}", cfg.vision.dim, cfg.vision.mlp_dim, true)?
+        let f2 = Linear.new(mut ctx, mut reg, "vf2_${i}", cfg.vision.mlp_dim, cfg.vision.dim, true)?
+        reg.register_child(mod_id, "vn1_${i}", n1.mod_id)
+        reg.register_child(mod_id, "va_${i}", at.mod_id)
+        reg.register_child(mod_id, "vn2_${i}", n2.mod_id)
+        reg.register_child(mod_id, "vf1_${i}", f1.mod_id)
+        reg.register_child(mod_id, "vf2_${i}", f2.mod_id)
+        vis_norm1.push(n1)
+        vis_attn.push(at)
+        vis_norm2.push(n2)
+        vis_fc1.push(f1)
+        vis_fc2.push(f2)
+    }
+    let vis_out_norm = LayerNorm.new(mut ctx, mut reg, "vis_out_norm", cfg.vision.dim, cfg.vision.eps)?
+    let projector = MultimodalProjector.new(mut ctx, mut reg, "projector", cfg.vision.dim, cfg.projector_hidden, cfg.lm.dim)?
+    let lm = CausalLM.new(mut ctx, mut reg, "lm", cfg.lm)?
+    reg.register_child(mod_id, "vis_out_norm", vis_out_norm.mod_id)
+    reg.register_child(mod_id, "projector", projector.mod_id)
+    reg.register_child(mod_id, "lm", lm.mod_id)
+    VisionLanguageModel {
+        mod_id: mod_id, patch_conv: patch_conv, pos_emb: pos_emb,
+        vis_norm1: vis_norm1, vis_attn: vis_attn, vis_norm2: vis_norm2, vis_fc1: vis_fc1, vis_fc2: vis_fc2,
+        vis_out_norm: vis_out_norm, projector: projector, lm: move lm,
+        num_patches: num_patches, vis_dim: cfg.vision.dim,
+    }
+}
+
+/// Encodes `[B, C, H, W]` images into `[B, N_patches, lm.dim]` visual prefix embeddings.
+pub fn VisionLanguageModel.encode_images(
+    vlm: VisionLanguageModel,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    images: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let im_meta = ctx.resolve_meta(images)?
+    let batch = im_meta.shape[0u64]
+    let conv_out = vlm.patch_conv.forward(mut ctx, mut tape, images)?
+    let flat = marrow_autograd.ag_reshape(mut ctx, mut tape, conv_out, [batch, vlm.vis_dim, vlm.num_patches])?
+    let tokens = marrow_autograd.ag_permute(mut ctx, mut tape, flat, [0i64, 2i64, 1i64])?
+    let h = marrow_autograd.ag_add(mut ctx, mut tape, tokens, vlm.pos_emb)?
+    for i in 0u64..vlm.vis_attn.len() {
+        let n1 = vlm.vis_norm1[i].forward(mut ctx, mut tape, h)?
+        let a = vlm.vis_attn[i].forward(mut ctx, mut tape, n1, n1, n1, .None, false, .None, 0u64)?
+        h = marrow_autograd.ag_add(mut ctx, mut tape, h, a)?
+        let n2 = vlm.vis_norm2[i].forward(mut ctx, mut tape, h)?
+        let m0 = vlm.vis_fc1[i].forward(mut ctx, mut tape, n2)?
+        let m1 = marrow_autograd.ag_gelu(mut ctx, mut tape, m0, true)?
+        let m2 = vlm.vis_fc2[i].forward(mut ctx, mut tape, m1)?
+        h = marrow_autograd.ag_add(mut ctx, mut tape, h, m2)?
+    }
+    let hn = vlm.vis_out_norm.forward(mut ctx, mut tape, h)?
+    vlm.projector.forward(mut ctx, mut tape, hn)?
+}
+
+/// Forward pass returning `[B, N_patches + S, vocab]` when `pixel_values` is `Some`, else `[B, S, vocab]`.
+pub fn VisionLanguageModel.forward(
+    vlm: VisionLanguageModel,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    input_ids: marrow_core.Tensor,
+    pixel_values: Option<marrow_core.Tensor>,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let txt_emb = vlm.lm.tok_emb.forward(mut ctx, mut tape, input_ids)?
+    let h = if pixel_values is .Some(imgs) {
+        let vis_emb = vlm.encode_images(mut ctx, mut tape, imgs)?
+        marrow_autograd.ag_cat(mut ctx, mut tape, [vis_emb, txt_emb], 1i64)?
+    } else {
+        txt_emb
+    }
+    for i in 0u64..vlm.lm.blocks.len() {
+        if vlm.lm.blocks.get_view(i) is .Some(blk) {
+            h = blk.forward_with_options(mut ctx, mut tape, h, .None, true, true, vlm.lm.theta)?
+        }
+    }
+    h = vlm.lm.norm.forward(mut ctx, mut tape, h)?
+    if vlm.lm.lm_head is .Some(head) {
+        return head.forward(mut ctx, mut tape, h)?
+    }
+    marrow_autograd.ag_linear(mut ctx, mut tape, h, vlm.lm.tok_emb.weight, .None)?
+}
+
+test "vlm_end_to_end_forward_backward_and_train" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(77u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = ModuleRegistry.new()
+        let cfg = VlmConfig {
+            vision: VisionEncoderConfig { in_channels: 3u64, image_size: 8u64, patch_size: 4u64, dim: 16u64, depth: 1u64, heads: 2u64, mlp_dim: 32u64, eps: 1.0e-5f32 },
+            projector_hidden: 24u64,
+            lm: CausalLMConfig.llama(32u64, 16u64, 32u64, 1u64, 2u64, 2u64),
+        }
+        let vlm = VisionLanguageModel.new(mut ctx, mut reg, "tiny_vlm", cfg) catch { _ => { assert(false); return } }
+        let imgs = ctx.randn_f32([1u64, 3u64, 8u64, 8u64], false) catch { _ => { assert(false); return } }
+        let ids = ctx.from_i64_slice([1i64, 2i64, 3i64], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let tgts = ctx.from_i64_slice([2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64], [1u64, 7u64], false) catch { _ => { assert(false); return } }
+        let params = reg.trainable_parameters(ctx, vlm.mod_id) catch { _ => { assert(false); return } }
+
+        let logits = vlm.forward(mut ctx, mut tape, ids, .Some(imgs)) catch { _ => { assert(false); return } }
+        let lg_meta = ctx.resolve_meta(logits) catch { _ => { assert(false); return } }
+        let b_out = lg_meta.shape[0u64]
+        let s_out = lg_meta.shape[1u64]
+        let v_out = lg_meta.shape[2u64]
+        // 4 patches + 3 text tokens = 7
+        assert(b_out == 1u64 && s_out == 7u64 && v_out == 32u64)
+        let loss0 = token_cross_entropy(mut ctx, mut tape, logits, tgts) catch { _ => { assert(false); return } }
+        let l0 = (ctx.to_f32_vec(loss0) catch { _ => { assert(false); return } })[0u64]
+        tape.backward(mut ctx, loss0, .None, false) catch { _ => { assert(false); return } }
+        // Gradients must reach vision patch_conv, projector, and LM tok_emb.
+        assert((ctx.get_grad(vlm.patch_conv.weight) catch { _ => .None }) is .Some(_))
+        assert((ctx.get_grad(vlm.projector.fc1.weight) catch { _ => .None }) is .Some(_))
+        assert((ctx.get_grad(vlm.lm.tok_emb.weight) catch { _ => .None }) is .Some(_))
+
+        let lr_step = 0.05f32
+        let last_loss = l0
+        for _step in 0u64..3u64 {
+            for pi in 0u64..params.len() {
+                if (ctx.get_grad(params[pi]) catch { _ => .None }) is .Some(gt) {
+                    let pv = ctx.to_f32_vec(params[pi]) catch { _ => { assert(false); return } }
+                    let gv = ctx.to_f32_vec(gt) catch { _ => { assert(false); return } }
+                    for k in 0u64..pv.len() { pv[k] = pv[k] - lr_step * gv[k] }
+                    ctx.write_f32_inplace_backend(params[pi], pv.view_of()) catch { _ => { assert(false); return } }
+                    ctx.zero_grad_backend(params[pi]) catch { _ => { assert(false); return } }
+                }
+            }
+            tape.clear()
+            let lg = vlm.forward(mut ctx, mut tape, ids, .Some(imgs)) catch { _ => { assert(false); return } }
+            let ls = token_cross_entropy(mut ctx, mut tape, lg, tgts) catch { _ => { assert(false); return } }
+            last_loss = (ctx.to_f32_vec(ls) catch { _ => { assert(false); return } })[0u64]
+            tape.backward(mut ctx, ls, .None, false) catch { _ => { assert(false); return } }
+        }
+        assert(last_loss < l0)
+    }
+}

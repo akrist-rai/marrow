@@ -1,10 +1,22 @@
-# Fair Cross-Framework Benchmark Methodology
+# Fair cross-framework benchmarks
 
-This document defines the rules used to compare `marrow` against PyTorch, ONNX Runtime, Apple MLX, and Candle (Rust). Every rule fixes a specific measurement asymmetry found during the internal audit.
+`tools/bench_competitors.py` measures warm inference, training and cold process launches in separate tracks.
+Use `tools/compare_benchmarks.py` to compare each eligible marrow row with its fastest measured peer on the same accelerator.
+The comparison includes eager and compiled implementations. Read each row's execution tier before drawing a conclusion about a framework.
 
-## 1. Frozen models, weights, and inputs
+For a balanced run, the command validates launch orders and recomputes medians from the primary timings. It reports wins, ties and losses against the fastest measured peer on that accelerator. Previous binaries and hybrid CoreML runs stay in the detailed tables. They do not enter this ranking. A noisy process in either selected runner flags the pair. A missing process, inconsistent sampling, failed validation or an unbalanced schedule stops the comparison.
 
-Every framework loads `.pt2`, `.onnx`, `.safetensors`, `_input.npy`, and `_ref_out.npy` exported from one frozen PyTorch model instance by `tools/export_competitor_models.py` (`ref_cos = 1.0000000`).
+```sh
+uv run --no-project python tools/compare_benchmarks.py results/metal4-final-training-macos.json results/cuda-prefill-pc.json results/cuda-strided-f32-pc.json
+```
+
+Protocol 2 adds output magnitude checks, loss trajectories, optimizer step counts and per-row sample counts.
+Earlier receipts lack some of this evidence. The comparison tool lists exclusions on standard error.
+
+## 1. Frozen models, weights and inputs
+
+`tools/export_competitor_models.py` exports the model formats, input and reference output from one PyTorch instance per model.
+`tests/phase10_gpu_train_gate.py` writes the shared training parameters, inputs and targets.
 
 ### Inference (`build/competitor_models/`)
 
@@ -21,51 +33,147 @@ Every framework loads `.pt2`, `.onnx`, `.safetensors`, `_input.npy`, and `_ref_o
 | `llama_4l` | `4` layers, `B=4`, `S=64`, `D=256`, `H=4`, `KV=2`, `HD=64`, `FFN=688`, `vocab=1024` | Seeded `.bin` tensors (`seed=7`) |
 | `MiniResNet` | `B=16`, `C_in=3`, `C_hid=32`, `32x32`, `10` classes | Seeded `.bin` tensors (`seed=9`) |
 
-## 2. Accuracy gate
+## 2. Accuracy checks
 
-A framework timing counts only when its output passes the numerical accuracy gate against the PyTorch `F32` reference (`TF32=OFF`).
+Inference uses a PyTorch F32 reference with TF32 disabled.
+Outputs must match the reference shape and contain finite values.
+The native warm graph returns a flat vector, so the runner checks its length and restores the reference dimensions.
+A cosine check alone accepts logits scaled by a positive constant.
+The second check divides the L2 norm of the difference by the reference L2 norm.
 
-- Inference `F32`: `cosine_sim >= 0.9999`.
-- Inference `TF32` and `FP16`: `cosine_sim >= 0.999`.
-- Training `F32`: initial `loss_diff <= 1e-4` against PyTorch `F32`.
+| Inference mode | Minimum cosine | Maximum relative L2 |
+| --- | ---: | ---: |
+| F32 | 0.9999 | 0.02 |
+| TF32 or FP16 | 0.999 | 0.05 |
 
-## 3. Dual-timer symmetry
+Training compares each model against PyTorch F32 on the same device using the identical saved batch throughout.
+Define `scale = max(1, abs(reference_loss0))`.
+The initial absolute loss difference must stay within `1e-4` for F32 or `0.001 * scale` for reduced precision.
+Every measured pre-update loss must stay within `0.01 * scale` of its reference at the same step.
+The fixed denominator avoids division by a nearly zero loss after convergence.
 
-Do not compare a hardware GPU event from one framework against a host wall clock from another framework. Every warm benchmark reports both timers:
+A missing reference, nonfinite observation, missing sample or skipped update invalidates the comparison.
+These are short trajectory checks. They provide no evidence about final model quality on unseen data.
 
-- **`host_e2e_ms`**: host wall clock (`perf_counter`, `QueryPerformanceCounter`, or `clock_gettime`) bracketing dispatch, encoding, execution, and device sync.
-- **`device_kernel_ms`**: GPU hardware timeline (`cuEventElapsedTime`, `torch.cuda.Event`, or Metal `GPUEndTime - GPUStartTime`) when available. If `MPSGraphExecutable` triggers `commitAndContinue`, `marrow_metal` falls back to step wall clock (`t1 - g_mt_cb_t0`). This avoids trailing sub-CB timings.
+## 3. What the timers include
 
-## 4. Execution tiers
+Compare `host_med_ms` across frameworks. Each sample includes host dispatch and waits for device completion.
+Warm GPU inference starts with resident inputs. It leaves outputs on the device until verification.
+ONNX Runtime CoreML uses host arrays and permits multiple compute units, so the report keeps it separate.
+Training includes scalar loss retrieval after each optimizer step.
 
-Label every row with its exact execution tier:
+Device timings are diagnostics where available. CUDA uses events.
+The Metal backend can span multiple command buffers. The cross-framework runner omits device time for marrow on Metal because the backend can return elapsed step time.
+The comparison tool never ranks rows by device timing.
 
-- **Eager**: normal op-by-op dispatch (`pytorch_cuda_eager`, `pytorch_mps`, `mlx_eager`).
-- **Compiled or Static Graph**: captured or compiled execution (`marrow_cuda CUDAGraph`, `marrow_metal 1-CB`, `torch.cuda.CUDAGraph`, `ORT CUDA Graph + IOBinding`, `mlx mx.compile`). JSON receipts record this flag as `used_static_graph` (never `used_cuda_graph` on macOS).
-- **Native Binary**: standalone binary without Python (`marrow_run`, `candle_rust`).
+## 4. Execution tiers and providers
 
-## 5. Precision parity
+The runner records eager dispatch, compiled execution, static graphs or native binaries in `tier`.
+It excludes failed static graph capture from graph comparisons.
+For ONNX Runtime, the runner verifies that the requested execution provider is active.
+It profiles a separate CoreML session after timing and records node counts by provider.
+An all-CPU fallback fails the CoreML check.
 
-Separate `F32 (TF32=OFF)`, `TF32`, and `FP16` into distinct columns. Disable PyTorch TF32 explicitly for `F32` baselines (`allow_tf32 = False`). On inference, `marrow_metal` uses a native `FP16` activation arena (with `F32` internal accumulation). On training, the roofline gate (`min_dim >= 64` and `m*n*k >= 4M` for GEMMs, `ci >= 64 && co >= 64` for Metal Conv2D) routes small shapes to `F32`. Track 2 JSON receipts record `f16_hits`, `f32_hits`, and `effective_precision` (`f32`, `tf32`, `fp16`, or `f32_routed`) so routed `F32` runs are never labeled as `FP16`.
+## 5. Precision
 
-## 6. Fair training step work
+F32 disables TF32 in PyTorch and ONNX Runtime CUDA. The runner sets `MLX_ENABLE_TF32=0` before importing MLX.
+[Reduced precision on M5](https://github.com/ml-explore/mlx/issues/3860) can otherwise change the result even with F32 inputs.
 
-In PyTorch `RefLlama`, pre-allocate causal masks and RoPE `cos`/`sin` tables outside the timed loop. Use native `F.scaled_dot_product_attention` so PyTorch is not artificially slowed down. Measure PyTorch in `F32 (TF32=OFF)`, `TF32`, and `AMP FP16` with `GradScaler`. Run `marrow` with `check_inf_nan = false` for `F32`/`TF32`/`FP16` (no mid-step host stall) and `check_inf_nan = true` with `loss_scale = 128.0` for `AMP FP16` using GPU-side conditional AdamW updates. On macOS, `bench_competitors.py` also benchmarks `MLX` NHWC `MiniResNet` training via `bench_mlx_train_resnet()`.
+The CUDA TF32 row enables reduced precision on the same F32 model.
+The runner checks both graph capture settings and [ONNX Runtime CUDA TF32 options](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32).
+These options allow specific math modes. They do not establish the precision of every operation.
 
-## 7. Fair cold start, Peak RSS, and disk footprint
+FP16 training uses F32 master parameters and optimizer state.
+Operator precision and layouts can differ by backend.
+The native runner records `f16_hits`, `f32_hits` and `effective_precision`.
 
-Every cold-start contestant must perform the same work inside a fresh process:
+Each compiled Metal training step counts once in the selected precision. Independent kernels record their own hits.
+The compiled MiniResNet path casts filters and activations for convolution and uses F32 for BatchNorm and residuals.
+A request with no FP16 hits produces `f32_routed` and cannot compete as FP16.
 
-1. Load real weights from disk (`.pt2`, `.onnx`, or `.safetensors`).
-2. Run inference in evaluation mode with autograd disabled.
-3. Compute the exact final output (including CLS pooling and L2 normalization for `bge_small_en_v1_5`).
-4. Write `output.npy` to disk.
+## 6. Training step
 
-Report cold wall `ms` (median and min across `5` runs), `Peak RSS (MB)`, and runtime disk footprint (`MB`).
+All implementations compute mean cross-entropy, backpropagate and apply bias-corrected AdamW.
+The learning rate is `0.001`, betas are `(0.9, 0.999)`, epsilon is `1e-8` and weight decay is `0.01`.
+The runner explicitly enables bias correction in [MLX AdamW](https://ml-explore.github.io/mlx/build/html/python/optimizers/_autosummary/mlx.optimizers.AdamW.html).
+MLX compiles the training step and evaluates parameter, optimizer and BatchNorm state each iteration.
+PyTorch and MLX use native scaled dot product attention and prepare rotary tables before timing.
 
-## 8. Statistical discipline and provider verification
+Plain FP16 runs without scaling.
+AMP FP16 starts with loss scale 128 and checks for overflow.
+The runner disables scaler growth for the measured run and rejects skipped updates.
+Only Llama has a matched native AMP row.
 
-- Warm benchmarks use `warmup=10` and `iters=30`. Report `median`, `min`, `p95`, and `CV%` using `np.median`.
-- If a contestant reports `host_cv_pct > 10.0`, `run_with_cv_guard()` cools down for `3 s` and retries once, recording `retried: true` and `first_cv_pct`.
-- Log `session.get_providers()` for ONNX Runtime to prevent silent CPU fallbacks.
-- On Apple Silicon, run benchmarks over `ssh` with `caffeinate -dimsu` and insert a brief cooldown between contestants.
+### Timing variation
+
+Run `bench_cuda_transformers.py` or `bench_metal_order.py` with `--steady` for 240 warmups followed by 360 synchronized measurements per process. This preset keeps the same request boundaries as the short run. It saves the individual host times for runners that expose them. The older executable and Candle expose only aggregate timings. The Metal clock uses monotonic uptime. A Metal graph can span several command buffers, so the trace omits device time on Metal.
+
+Use `tools/analyze_timing_noise.py` with one or more steady JSON files and `--out build/noise.json`. Read the three kinds of variation separately.
+
+* Request CV measures jitter within one process. The comparison keeps its original warning when any process exceeds 10%.
+* Window CV measures how much mean latency changes across twelve consecutive windows of thirty requests each. Every request counts, including stalls.
+* Launch CV measures how much the median changes between fresh processes and different positions in the launch order.
+
+For CUDA event pairs the report includes the host and device correlation. It also scans 20 to 300 Hz for periodic slowdowns. Each sample contributes the positive part of device time above the median, weighted by the phase of its approximate finish time. A peak near the desktop refresh rate suggests periodic contention. It cannot identify the responsible process. Cumulative host time omits bookkeeping between replays.
+
+### Balanced Transformer inference
+
+Pass `--long` to `bench_cuda_transformers.py` or `bench_metal_order.py` for 40 warmups and 180 timed iterations per process. The default is 10 and 30. Aggregate the host median from each fresh process with equal weight. Count paired wins within launch orders.
+
+The 10% coefficient of variation flag still applies to individual processes. Longer sampling can expose more stalls. Keep every valid run, including noisy ones.
+
+`bench_metal_order.py` compares marrow, PyTorch MPS and both MLX execution modes in four orders. Use `--extended` to include Candle Metal and ONNX Runtime CoreML in six orders. Use `--prefill-pair` to isolate Llama F32 against PyTorch MPS, with each runner first three times.
+
+Use `--encoder-baseline PATH` to compare FP16 BGE with a previous marrow binary, PyTorch MPS and ORT CoreML. Use `--encoder-six` for the same input across all six current implementations. Use `--prefill-baseline PATH` to test both prefill precisions against PyTorch MPS, both MLX modes, Candle and an earlier marrow build.
+
+CoreML node counts reflect execution providers. They cannot identify the compute unit inside CoreML.
+
+`bench_cuda_transformers.py` compares current and previous marrow binaries with PyTorch and ONNX Runtime in four orders. All four use CUDA Graph replay. Choose `--precision f32`, `--precision tf32` or `--precision fp16`. F32 and TF32 use the same saved model and input arrays. The current runner fingerprints the exported graph, state dictionary, reference output and ONNX model alongside the input.
+
+The `--resnet` and `--prefill` options add eager and compiled PyTorch to that comparison for a single model. Six orders put each runner in every position once and each ordered pair of runners next to each other once. Each process records 10 warmups and 30 timed iterations. The table reports the median of the six process medians.
+
+A single process above 10% host CV flags that runner as noisy. Compilation and capture finish before the timed iterations. Eager and compiled results have separate columns from explicit CUDA Graph replay.
+
+The CUDA compiler sweep runs three precisions in fixed order. It is a diagnostic for choosing what to investigate. Use the counterbalanced runs to compare warm timings.
+
+Add `--startup` to measure process lifetime for both marrow binaries in a separate alternating test. This includes graph capture, a single replay and file output. The JSON records executable, cubin and input hashes. Each framework runs in a fresh process. This also isolates the different CUDA major versions used by PyTorch and ONNX Runtime on the test PC.
+
+Both scripts report the median of the per-process medians. They keep every process and flag any implementation with a process above 10% CV. A change of rank between sessions matters even when the variation within a process is low.
+
+### Balanced training repeats on Metal
+
+`bench_metal_training.py` starts a separate process for each framework in each position. It tries all six orders with three frameworks. A previous marrow executable adds a fourth runner. Four balanced orders then place each implementation in every position once and follow each predecessor once.
+
+Use `--amp-only` for six paired processes per implementation with three starts in each position. The Llama trainer scales the loss by 128, unscales gradients and checks for overflow. The harness requires all 40 optimizer updates. It excludes MLX from this test because the measured MLX path has no matched overflow handling.
+
+The runner fingerprints the saved inputs and parameters before and after the experiment. The configuration file changes with the requested precision and is excluded. A separate PyTorch F32 process supplies the reference trajectory. The runner rejects a mismatched precision, a missed optimizer update or an invalid loss trajectory. All timed processes contribute to the reported median. A process with more than 10% CV flags the corresponding result as noisy.
+
+The Metal decoder reports `mpp_hits` for completed forward and backward encodings. The count includes the initial loss and gradient check, warmups and measured updates. The [numerical test](../tests/metal_decoder_parity.py) runs both the Metal 4 and MPSGraph implementations against the same PyTorch F32 initialization. It checks relative L2 errors for each tensor and for the full set. It also checks each loss separately.
+
+The timed workload keeps the batch resident, includes the synchronized scalar loss and excludes model setup and weight downloads. The comparison measures the low-level runtime. The convenience trainer checks gradients for overflow even when loss scaling is off.
+
+## 7. Cold start and footprint
+
+Each launch starts a fresh process, loads weights, performs one evaluation and writes the full output to disk.
+The parent verifies each output after timing. The default is five launches per model and runtime.
+The runner rotates the launch order and leaves the OS file cache intact.
+The Candle binary also reads the reference file and computes cosine inside its process. This adds work to its cold time.
+
+The report includes per-launch times and peak resident memory in MiB.
+On Windows this is the peak working set.
+Disk footprint measures the named executable or installed package directory in MiB.
+It excludes shared dependencies outside that path. The values do not represent complete deployment sizes.
+
+## 8. Sampling and reporting
+
+Warm runs default to 10 warmups and 30 timed samples for every implementation.
+All rows report the median, nearest-rank p95 and sample coefficient of variation (CV). Most include the minimum.
+When host CV exceeds 10%, the runner waits three seconds and tries once more.
+The first observation remains primary. The JSON keeps the diagnostic retry, including any error.
+
+The report pairs rows with equal sample counts, warmups, precision and accelerator.
+It labels a comparison noisy if either primary CV exceeds 10%, even when a retry is faster or steadier.
+It reports equal medians as ties. It flags rows as `close` when the gap divided by the faster median falls within the larger CV.
+
+These labels describe variation within one run. Statistical significance requires repeated, independent trials.
+For partial runs, use a fresh `--out` path or append a track with matching environment and sampling metadata.

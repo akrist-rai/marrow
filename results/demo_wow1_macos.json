@@ -1,0 +1,94 @@
+{
+  "platform": "macos",
+  "demo": "wow1_agent_custom_net",
+  "standalone_native": {
+    "status": "ok",
+    "mode": "standalone_cpu",
+    "steps": 12,
+    "param_count": 5188,
+    "first_loss": 1.40186,
+    "last_loss": 0.00016,
+    "train_ms": 58.201,
+    "eval_ms": 0.309,
+    "pred_class": 0,
+    "binary_bytes": 865885,
+    "binary_mb": 0.826,
+    "build_ms": 3338.8,
+    "native_wall_ms": 447.33,
+    "zero_python": true
+  },
+  "gpu_train": {
+    "status": "ok",
+    "mode": "gpu",
+    "device": "metal",
+    "steps": 12,
+    "param_count": 5188,
+    "first_loss": 1.40186,
+    "last_loss": 0.00016,
+    "train_ms": 205.882,
+    "leak": 0,
+    "telemetry_steps": 12,
+    "telemetry": [
+      {
+        "step": 0,
+        "loss": 1.40186,
+        "lr": 0.02
+      },
+      {
+        "step": 1,
+        "loss": 1.29008,
+        "lr": 0.02
+      },
+      {
+        "step": 2,
+        "loss": 1.05074,
+        "lr": 0.02
+      },
+      {
+        "step": 3,
+        "loss": 0.73769,
+        "lr": 0.02
+      },
+      {
+        "step": 4,
+        "loss": 0.41952,
+        "lr": 0.02
+      },
+      {
+        "step": 5,
+        "loss": 0.18161,
+        "lr": 0.02
+      },
+      {
+        "step": 6,
+        "loss": 0.07534,
+        "lr": 0.02
+      },
+      {
+        "step": 7,
+        "loss": 0.00947,
+        "lr": 0.02
+      },
+      {
+        "step": 8,
+        "loss": 0.00192,
+        "lr": 0.02
+      },
+      {
+        "step": 9,
+        "loss": 0.0008,
+        "lr": 0.02
+      },
+      {
+        "step": 10,
+        "loss": 0.00037,
+        "lr": 0.02
+      },
+      {
+        "step": 11,
+        "loss": 0.00016,
+        "lr": 0.02
+      }
+    ]
+  }
+}

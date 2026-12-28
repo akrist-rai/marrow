@@ -1,0 +1,43 @@
+{
+  "platform": "windows",
+  "audit_target": "921a0f2",
+  "model": "Qwen3.5-9B-Q4_K_M.gguf",
+  "parity_16_exact": true,
+  "token_ids_16": [11751, 13, 198, 760, 6511, 314, 9338, 369, 11751, 13, 198, 760, 6511, 314, 9338, 369],
+  "baseline_921a0f2": {
+    "decode_tps": 46.27,
+    "tg128_tps": 45.96,
+    "pp512_ms": 466.006,
+    "pp512_tps": 1098.7
+  },
+  "after_audit_opt": {
+    "ggml_tensors": 178,
+    "f32_tensors": 249,
+    "prefill_ms": 161.182,
+    "decode_ms": 300.27,
+    "decode_tps": 49.96,
+    "tg128_tps": 48.28,
+    "pp512_ms": 424.856,
+    "pp512_tps": 1205.11
+  },
+  "speedup_vs_921a0f2": {
+    "decode_tps_pct": 7.97,
+    "tg128_tps_pct": 5.05,
+    "pp512_tps_pct": 9.69
+  },
+  "prompt_smoke": {
+    "prompt": "Explain gravity in one sentence.",
+    "decode_tps": 48.47,
+    "text_prefix": "\n\n<think>\nThinking Process:\n\n1.  **Analyze the Request:**\n    *   Topic: Gravity."
+  },
+  "cpu_moe_avx2_test": {
+    "avx2_fma": true,
+    "max_err": 0.0,
+    "negative_dim_guard": true
+  },
+  "blood_test": {
+    "picked": 198,
+    "passed": 198,
+    "failed": 0
+  }
+}

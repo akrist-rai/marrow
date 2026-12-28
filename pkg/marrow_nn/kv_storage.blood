@@ -1,0 +1,134 @@
+/// Append-only CPU storage. Each head has a contiguous buffer, padded to the
+/// next power of two in tokens. Prefix views expose only initialized positions.
+namespace marrow_nn
+
+fn check_cache_append(ctx: marrow_core.Context, prev: Option<marrow_core.Tensor>, meta: marrow_core.TensorMeta) -> u64 fails { marrow_core.MarrowError } {
+    if meta.rank != 4u8 || meta.shape[0u64] == 0u64 || meta.shape[1u64] == 0u64 ||
+       meta.shape[2u64] == 0u64 || meta.shape[3u64] == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "KVCache expects nonempty [batch, heads, sequence, width] tensors" }
+    }
+    if meta.device != marrow_core.Device.Cpu || meta.dtype != marrow_core.DType.F32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "KVCache expects CPU F32 tensors" }
+    }
+    if prev is .Some(t) {
+        let old = ctx.resolve_meta(t)?
+        if old.shape[0u64] != meta.shape[0u64] || old.shape[1u64] != meta.shape[1u64] || old.shape[3u64] != meta.shape[3u64] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "KVCache batch, heads or width changed. Call reset_with before a new sequence." }
+        }
+        return old.shape[2u64]
+    }
+    0u64
+}
+
+fn retire_prefix(mut ctx: marrow_core.Context, t: marrow_core.Tensor, replacement: Option<marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    let key = ctx.resolve_meta(t)?.storage_key_raw
+    let idx = ctx.storage_index(key)?
+    let shared = ctx.storages.values_view()[idx].ref_count > 1u32
+    if shared {
+        let reused = match replacement {
+            .Some(next) => ctx.resolve_meta(next)?.storage_key_raw == key
+            .None => false
+        }
+        // A surviving view still references a retired buffer. Let the arena
+        // recycle that buffer when its final view leaves scope.
+        if !reused { ctx.unpin(t)? }
+    }
+    ctx.unpin_and_release(t)?
+}
+
+fn copy_cache_rows(mut dst: [f32], stride: u64, start: u64, src: [f32], rows: u64) {
+    let width = src.len() / rows
+    for row in 0u64..rows {
+        let base = row * stride + start
+        let offset = row * width
+        for col in 0u64..width { dst[base + col] = src[offset + col] }
+    }
+}
+
+fn append_prefix(
+    mut ctx: marrow_core.Context, prev: Option<marrow_core.Tensor>, chunk: marrow_core.Tensor,
+    meta: marrow_core.TensorMeta, used: u64,
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let rows = meta.shape[0u64] * meta.shape[1u64]
+    let dim = meta.shape[3u64]
+    let size = used + meta.shape[2u64]
+    let values = ctx.to_f32_vec(chunk)?
+    let shape = meta.shape
+    shape[2u64] = size
+    if prev is .Some(t) {
+        let old = ctx.resolve_meta(t)?
+        let stride = old.strides[1u64].to_u64()
+        if size * dim <= stride {
+            // Older views cannot address the suffix. Leave their version intact.
+            let idx = ctx.storage_index(old.storage_key_raw)?
+            let slots = ctx.storages.values_mut()
+            let buf = std.mem.replace(mut slots[idx].buf, marrow_core.StorageBuf.CpuF32 { data: Vec.new<f32>() })
+            match move buf {
+                marrow_core.StorageBuf.CpuF32 { data } => {
+                    copy_cache_rows(mut data, stride, used * dim, values.view_of(), rows)
+                    slots[idx].buf = marrow_core.StorageBuf.CpuF32 { data: move data }
+                }
+                other => {
+                    slots[idx].buf = move other
+                    fail marrow_core.MarrowError.UnsupportedOp { name: "KVCache requires CPU F32 storage" }
+                }
+            }
+            return ctx.register_view(old.storage_key_raw, 0i64, shape, old.strides, 4u8, meta.dtype, meta.device, true)?
+        }
+    }
+    let capacity = 1u64
+    while capacity < size { capacity *= 2u64 }
+    let stride = capacity * dim
+    let (data, bucket) = ctx.pop_f32_buf(rows * stride)
+    if prev is .Some(t) {
+        let prior = ctx.to_f32_vec(t)?
+        copy_cache_rows(mut data, stride, 0u64, prior.view_of(), rows)
+    }
+    copy_cache_rows(mut data, stride, used * dim, values.view_of(), rows)
+    let padded = shape
+    padded[2u64] = capacity
+    let storage = ctx.register_f32_tensor(move data, bucket, padded, 4u8, true)
+    if capacity == size { return storage }
+    let full = ctx.resolve_meta(storage)?
+    let prefix = ctx.register_view(full.storage_key_raw, 0i64, shape, full.strides, 4u8, meta.dtype, meta.device, true)?
+    ctx.unpin_and_release(storage)?
+    prefix
+}
+
+// A single query sees the full cache. Pass each head's valid prefix directly
+// to the backend, skipping spare capacity and sharing K/V across query heads.
+fn decode_attention(
+    mut ctx: marrow_core.Context, q: marrow_core.Tensor, k: marrow_core.Tensor,
+    v: marrow_core.Tensor, scale: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let qm = ctx.resolve_meta(q)?
+    let km = ctx.resolve_meta(k)?
+    let vm = ctx.resolve_meta(v)?
+    let dim = qm.shape[3u64]
+    let kv_heads = km.shape[1u64]
+    let group = qm.shape[1u64] / kv_heads
+    let q_size = group * dim
+    let kv_size = km.shape[2u64] * dim
+    let rows = qm.shape[0u64] * kv_heads
+    let query = ctx.to_f32_vec(q)?
+    let (output, bucket) = ctx.pop_f32_buf(rows * q_size)
+    let ki = ctx.storage_index(km.storage_key_raw)?
+    let vi = ctx.storage_index(vm.storage_key_raw)?
+    let slots = ctx.storages.values_view()
+    let marrow_core.StorageBuf.CpuF32 { data: keys } = slots[ki].buf else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "KVCache requires CPU F32 keys" }
+    }
+    let marrow_core.StorageBuf.CpuF32 { data: values } = slots[vi].buf else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "KVCache requires CPU F32 values" }
+    }
+    for row in 0u64..rows {
+        let qo = row * q_size
+        let ko = row * km.strides[1u64].to_u64()
+        let vo = row * vm.strides[1u64].to_u64()
+        marrow_core.Backend.sdpa_f32(
+            query.view_of()[qo..(qo + q_size)], keys[ko..(ko + kv_size)], values[vo..(vo + kv_size)],
+            group, 1u64, 1u64, km.shape[2u64], dim, false, scale, mut output[qo..(qo + q_size)],
+        )
+    }
+    ctx.register_f32_tensor(move output, bucket, qm.shape, 4u8, false)
+}

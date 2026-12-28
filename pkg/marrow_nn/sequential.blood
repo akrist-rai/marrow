@@ -1,0 +1,314 @@
+/// Shape-checked stacks. The width tracks the last feature axis.
+namespace marrow_nn
+
+@derive(Copy)
+pub enum LayerSpec {
+    Linear { width: u64 }
+    Projection { width: u64 }
+    Conv2d { out_ch: u64, kernel: u64, stride: i64, pad: i64, bias: bool }
+    BatchNorm2d
+    GroupNorm { groups: u64 }
+    MaxPool2d { kernel: u64, stride: u64 }
+    AvgPool2d { kernel: u64, stride: u64 }
+    AdaptiveAvgPool2d { out_h: u64, out_w: u64 }
+    Flatten
+    Relu
+    Gelu
+    Silu
+    Tanh
+    Sigmoid
+    LayerNorm
+    RMSNorm
+    Dropout { p: f32 }
+    Embedding { vocab: u64 }
+    CausalBlock { hidden: u64, heads: u64, kv_heads: u64 }
+    CausalStack { depth: u64, hidden: u64, heads: u64, kv_heads: u64 }
+    CausalBlockCfg { cfg: TransformerBlockConfig }
+    CausalStackCfg { depth: u64, cfg: TransformerBlockConfig }
+}
+
+fn check_attention_dims(dim: u64, heads: u64, kv_heads: u64) fails { marrow_core.MarrowError } {
+    if dim == 0u64 || heads == 0u64 || kv_heads == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "attention width and head counts must be positive" }
+    }
+    if dim % heads != 0u64 || heads % kv_heads != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "width ${dim} must divide evenly into ${heads} heads and ${heads} heads into ${kv_heads} KV heads" }
+    }
+}
+
+fn check_block_dims(dim: u64, hidden: u64, heads: u64, kv_heads: u64) fails { marrow_core.MarrowError } {
+    check_attention_dims(dim, heads, kv_heads)?
+    if hidden == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Transformer hidden size must be positive" }
+    }
+}
+
+fn layer_output_width(spec: LayerSpec, input_width: u64) -> u64 {
+    match spec {
+        LayerSpec.Linear { width } => width
+        LayerSpec.Projection { width } => width
+        LayerSpec.Conv2d { out_ch, .. } => out_ch
+        _ => input_width
+    }
+}
+
+// Expand before validation and initialization. Each repetition constructs
+// independent parameters and uses the next numeric checkpoint key.
+fn stack_item(spec: LayerSpec) -> (LayerSpec, u64) {
+    match spec {
+        LayerSpec.CausalStack { depth, hidden, heads, kv_heads } => (
+            LayerSpec.CausalBlock { hidden: hidden, heads: heads, kv_heads: kv_heads }, depth
+        )
+        LayerSpec.CausalStackCfg { depth, cfg } => (
+            LayerSpec.CausalBlockCfg { cfg: cfg }, depth
+        )
+        _ => (spec, 1u64)
+    }
+}
+
+fn check_stack(input_width: u64, specs: [LayerSpec], registered: u64) fails { marrow_core.MarrowError } {
+    if input_width == 0u64 || specs.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Sequential.build needs an input width and at least one layer" }
+    }
+    let module_count = registered + 1u64
+    let width = input_width
+    for idx in 0u64..specs.len() {
+        let (spec, copies) = stack_item(specs[idx])
+        // A TransformerBlock registers itself, two norms and seven projections.
+        let modules = match spec {
+            LayerSpec.CausalBlock { .. } => 10u64
+            LayerSpec.CausalBlockCfg { cfg } => if cfg.qk_norm { 12u64 } else { 10u64 }
+            LayerSpec.Relu => 0u64
+            LayerSpec.Gelu => 0u64
+            LayerSpec.Silu => 0u64
+            LayerSpec.Tanh => 0u64
+            LayerSpec.Sigmoid => 0u64
+            LayerSpec.Flatten => 0u64
+            LayerSpec.MaxPool2d { .. } => 0u64
+            LayerSpec.AvgPool2d { .. } => 0u64
+            LayerSpec.AdaptiveAvgPool2d { .. } => 0u64
+            _ => 1u64
+        }
+        if copies == 0u64 || module_count > 4294967296u64 ||
+            (modules > 0u64 && copies > (4294967296u64 - module_count) / modules) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: depth must be positive and fit the module registry" }
+        }
+        module_count += copies * modules
+        match spec {
+            LayerSpec.Embedding { vocab } => {
+                if idx != 0u64 || vocab == 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: place Embedding first and use a positive vocabulary size" }
+                }
+            }
+            LayerSpec.CausalBlock { hidden, heads, kv_heads } => {
+                check_block_dims(width, hidden, heads, kv_heads)?
+                if (width / heads) % 2u64 != 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: RoPE needs an even width per head" }
+                }
+            }
+            LayerSpec.CausalBlockCfg { cfg } => {
+                check_attention_dims(cfg.heads * cfg.head_dim, cfg.heads, cfg.kv_heads)?
+                if cfg.head_dim % 2u64 != 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: RoPE needs an even head_dim" }
+                }
+                if cfg.dim != width || cfg.hidden == 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: CausalBlockCfg dim mismatch or zero hidden" }
+                }
+            }
+            LayerSpec.Conv2d { out_ch, kernel, stride, .. } => {
+                if out_ch == 0u64 || kernel == 0u64 || stride <= 0i64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: Conv2d requires positive out_ch, kernel, stride" }
+                }
+            }
+            LayerSpec.GroupNorm { groups } => {
+                if groups == 0u64 || width % groups != 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: GroupNorm groups must divide channels" }
+                }
+            }
+            LayerSpec.Dropout { p } => {
+                if !(p >= 0.0f32 && p < 1.0f32) {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: use a dropout probability in [0, 1)" }
+                }
+            }
+            _ => ()
+        }
+        width = layer_output_width(spec, width)
+        if width == 0u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: output width must be positive" }
+        }
+    }
+}
+
+fn build_layer(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, spec: LayerSpec) -> Layer needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    match spec {
+        LayerSpec.Linear { width } => Layer.Linear { inner: Linear.new(mut ctx, mut reg, move name, dim, width, true)? }
+        LayerSpec.Projection { width } => Layer.Linear { inner: Linear.new(mut ctx, mut reg, move name, dim, width, false)? }
+        LayerSpec.Conv2d { out_ch, kernel, stride, pad, bias } => Layer.Conv2d { inner: Conv2d.new(mut ctx, mut reg, move name, dim, out_ch, kernel, kernel, stride, stride, pad, pad, bias)? }
+        LayerSpec.BatchNorm2d => Layer.BatchNorm2d { inner: BatchNorm2d.new(mut ctx, mut reg, move name, dim, 1.0e-5f32, 0.1f32)? }
+        LayerSpec.GroupNorm { groups } => Layer.GroupNorm { inner: GroupNorm.new(mut ctx, mut reg, move name, groups, dim, 1.0e-5f32)? }
+        LayerSpec.MaxPool2d { kernel, stride } => Layer.MaxPool2d { inner: MaxPool2d.new(kernel, kernel, stride, stride, 0u64, 0u64) }
+        LayerSpec.AvgPool2d { kernel, stride } => Layer.AvgPool2d { inner: AvgPool2d.new(kernel, kernel, stride, stride, 0u64, 0u64) }
+        LayerSpec.AdaptiveAvgPool2d { out_h, out_w } => Layer.AdaptiveAvgPool2d { inner: AdaptiveAvgPool2d.new(out_h, out_w) }
+        LayerSpec.Flatten => Layer.Flatten { inner: Flatten.new(1i64, -1i64) }
+        LayerSpec.Relu => Layer.Relu
+        LayerSpec.Gelu => Layer.Gelu
+        LayerSpec.Silu => Layer.Silu
+        LayerSpec.Tanh => Layer.Tanh
+        LayerSpec.Sigmoid => Layer.Sigmoid
+        LayerSpec.LayerNorm => Layer.LayerNorm { inner: LayerNorm.new(mut ctx, mut reg, move name, dim, 1e-5f32)? }
+        LayerSpec.RMSNorm => Layer.RMSNorm { inner: RMSNorm.new(mut ctx, mut reg, move name, dim, 1e-5f32)? }
+        LayerSpec.Dropout { p } => Layer.Dropout { inner: Dropout.new(mut reg, move name, p) }
+        LayerSpec.Embedding { vocab } => Layer.Embedding { inner: Embedding.new(mut ctx, mut reg, move name, vocab, dim)? }
+        LayerSpec.CausalStack { .. } => fail marrow_core.MarrowError.UnsupportedOp { name: "unexpanded stack" }
+        LayerSpec.CausalStackCfg { .. } => fail marrow_core.MarrowError.UnsupportedOp { name: "unexpanded stack" }
+        LayerSpec.CausalBlock { hidden, heads, kv_heads } => Layer.CausalBlock {
+            inner: TransformerBlock.new(mut ctx, mut reg, move name, dim, hidden, heads, kv_heads, 1e-5f32)?,
+            theta: 10000.0f32,
+        }
+        LayerSpec.CausalBlockCfg { cfg } => Layer.CausalBlock {
+            inner: TransformerBlock.from_config(mut ctx, mut reg, move name, cfg)?,
+            theta: cfg.theta,
+        }
+    }
+}
+
+/// Infer each input width from the preceding layer and register numeric checkpoint keys.
+pub fn Sequential.build(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_width: u64, specs: [LayerSpec]) -> Sequential needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_stack(input_width, specs, reg.modules.len())?
+    let seq = Sequential.new(mut reg, move name)
+    let width = input_width
+    for idx in 0u64..specs.len() {
+        let (spec, copies) = stack_item(specs[idx])
+        for _copy in 0u64..copies {
+            let index = seq.len()
+            let layer = build_layer(mut ctx, mut reg, "${index}", width, spec)?
+            seq.push(mut reg, move layer)
+            width = layer_output_width(spec, width)
+        }
+    }
+    seq
+}
+
+pub fn GenerateConfig.greedy(max_new_tokens: u64) -> GenerateConfig {
+    GenerateConfig.default(max_new_tokens)
+}
+
+fn decoder_depth(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, prompt: [i64]) -> u64 fails { marrow_core.MarrowError } {
+    if prompt.is_empty() || seq.layers.len() < 3u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "generate needs a prompt, an embedding, a causal block and a vocabulary projection" }
+    }
+    if reg.is_training(seq.mod_id) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "call reg.eval(model.mod_id) before generate" }
+    }
+    let vocab = match seq.layers[0u64] {
+        Layer.Embedding { inner } => ctx.resolve_meta(inner.weight)?.shape[0u64]
+        _ => fail marrow_core.MarrowError.ShapeMismatch { detail: "start the decoder with an embedding" }
+    }
+    let output_width = match seq.layers[seq.layers.len() - 1u64] {
+        Layer.Linear { inner } => ctx.resolve_meta(inner.weight)?.shape[0u64]
+        _ => fail marrow_core.MarrowError.ShapeMismatch { detail: "end the decoder with a linear layer or projection" }
+    }
+    if vocab != output_width {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "decoder head width ${output_width} must match vocabulary size ${vocab}" }
+    }
+    for idx in 0u64..prompt.len() {
+        if prompt[idx] < 0i64 || prompt[idx].to_u64() >= vocab {
+            fail marrow_core.MarrowError.OutOfBounds { index: prompt[idx], size: vocab }
+        }
+    }
+    let depth = 0u64
+    for idx in 1u64..(seq.layers.len() - 1u64) {
+        match seq.layers[idx] {
+            Layer.CausalBlock { .. } => { depth += 1u64 }
+            Layer.RMSNorm { .. } => ()
+            Layer.LayerNorm { .. } => ()
+            Layer.Dropout { inner } => {
+                if reg.is_training(inner.mod_id) {
+                    fail marrow_core.MarrowError.UnsupportedOp { name: "disable dropout before generate" }
+                }
+            }
+            Layer.Linear { .. } => ()
+            Layer.Relu => ()
+            Layer.Silu => ()
+            Layer.Gelu => ()
+            Layer.Sigmoid => ()
+            Layer.Tanh => ()
+            Layer.Identity => ()
+            _ => fail marrow_core.MarrowError.UnsupportedOp { name: "generate cannot cache layer ${idx}" }
+        }
+    }
+    if depth == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "generate needs at least one causal block" }
+    }
+    depth
+}
+
+fn decoder_logits(
+    seq: Sequential, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape,
+    reg: ModuleRegistry, feed: [i64], mut cache: KVCache,
+) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ids = ctx.from_i64_slice(feed, [1u64, feed.len()], false)?
+    let current = ids
+    let block_id = 0u64
+    for idx in 0u64..seq.layers.len() {
+        if seq.layers.get_view(idx) is .Some(layer) {
+            if layer is Layer.CausalBlock { inner: block, theta: theta } {
+                let hidden = block.forward_cached(mut ctx, mut tape, current, mut cache, block_id, true, theta)?
+                current = reg.apply_hooks(mut ctx, mut tape, block.mod_id, current, hidden)?
+                block_id += 1u64
+            } else {
+                // At prefill the vocabulary projection needs only the last position.
+                // Registered forward hooks still receive the full sequence.
+                if idx + 1u64 == seq.layers.len() && feed.len() > 1u64 && reg.fwd_hooks.is_empty() {
+                    let stop = feed.len().to_i64()
+                    current = ctx.slice_dim(current, 1i64, stop - 1i64, stop, 1i64)?
+                }
+                current = layer.forward(mut ctx, mut tape, reg, current)?
+            }
+        }
+    }
+    let logits = reg.apply_hooks(mut ctx, mut tape, seq.mod_id, ids, current)?
+    let meta = ctx.resolve_meta(logits)?
+    if meta.rank != 3u8 || meta.shape[0u64] != 1u64 || meta.shape[2u64] == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "generate expects logits shaped [1, sequence, vocabulary]" }
+    }
+    let last = ctx.select(logits, 1i64, -1i64)?
+    ctx.to_f32_vec(last)?
+}
+
+/// Cached, batch-one generation. Keep only the prompt, token history, and live K/V tensors across steps.
+pub fn Sequential.generate(seq: Sequential, mut ctx: marrow_core.Context, reg: ModuleRegistry, prompt: [i64], config: GenerateConfig) -> Vec<i64> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let depth = decoder_depth(seq, ctx, reg, prompt)?
+    let tape = marrow_autograd.Tape.new()
+    tape.grad_enabled = false
+    let cache = KVCache.new(depth)
+    let rng = marrow_core.PhiloxState { seed: config.seed, offset: 0u64 }
+    let tokens = Vec.with_capacity<i64>(prompt.len())
+    for idx in 0u64..prompt.len() { tokens.push(prompt[idx]) }
+    let outer = ctx.begin_scope()
+    for step in 0u64..config.max_new_tokens {
+        let mark = ctx.begin_scope()
+        let start = if step == 0u64 { 0u64 } else { tokens.len() - 1u64 }
+        let scores = decoder_logits(seq, mut ctx, mut tape, reg, tokens.view_of()[start..tokens.len()], mut cache) catch {
+            err => {
+                // Drop temporary views before releasing pinned cache entries that own their storage.
+                ctx.end_scope(mark)
+                try { cache.reset_with(mut ctx)? } catch { _ => () }
+                ctx.end_scope(outer)
+                fail marrow_autograd.clone_marrow_error(err)
+            }
+        }
+        ctx.end_scope(mark)
+        let next = sample_next_token(scores.view_of(), tokens.view_of(), config, mut rng)
+        tokens.push(next)
+        if next == config.eos_token_id { break }
+    }
+    cache.reset_with(mut ctx) catch {
+        err => {
+            ctx.end_scope(outer)
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    ctx.end_scope(outer)
+    tokens
+}

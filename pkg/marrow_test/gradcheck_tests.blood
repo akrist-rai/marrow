@@ -56,11 +56,13 @@ fn fwd_softmax_weighted(mut ctx: marrow_core.Context, mut tape: marrow_autograd.
 }
 
 fn buggy_bwd(mut ctx: marrow_core.Context, _payload_id: u64, grad_out: marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError> {
-    try {
-        let wrong = ctx.mul_scalar(grad_out, 5.0f32)?
-        let out = Vec.new<marrow_core.Tensor>()
-        out.push(wrong)
-        out
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let wrong = ctx.mul_scalar(grad_out, 5.0f32)?
+            let out = Vec.new<marrow_core.Tensor>()
+            out.push(wrong)
+            out
+        }
     }
 }
 

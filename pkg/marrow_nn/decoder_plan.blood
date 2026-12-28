@@ -1,0 +1,234 @@
+/// Check the exact architecture supported by device-resident AdamW before any upload.
+namespace marrow_nn
+
+@derive(Copy)
+pub struct DecoderShape {
+    pub depth: u64
+    pub batch: u64
+    pub seq_len: u64
+    pub dim: u64
+    pub hidden: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub vocab: u64
+    pub eps: f32
+    pub theta: f32
+    pub has_qk_norm: bool
+    pub has_qkv_bias: bool
+    pub tied_lm_head: bool
+    pub rope_scale_type: u8
+    pub rope_factor: f32
+    pub rope_low_freq_factor: f32
+    pub rope_high_freq_factor: f32
+    pub rope_orig_ctx: u64
+    pub ffn_act: u8
+    pub rmsnorm_unit_offset: bool
+    pub attn_logit_softcap: f32
+    pub final_logit_softcap: f32
+    pub sliding_window: u64
+    pub swa_pattern: u64
+    pub num_experts: u64
+    pub num_experts_per_tok: u64
+    pub moe_intermediate: u64
+    pub hybrid_state_dim: u64
+}
+
+pub fn DecoderShape.simple(
+    depth: u64,
+    batch: u64,
+    seq_len: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+    eps: f32,
+    theta: f32,
+) -> DecoderShape {
+    DecoderShape {
+        depth: depth,
+        batch: batch,
+        seq_len: seq_len,
+        dim: dim,
+        hidden: hidden,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: if heads > 0u64 { dim / heads } else { 0u64 },
+        vocab: vocab,
+        eps: eps,
+        theta: theta,
+        has_qk_norm: false,
+        has_qkv_bias: false,
+        tied_lm_head: false,
+        rope_scale_type: 0u8,
+        rope_factor: 1.0f32,
+        rope_low_freq_factor: 1.0f32,
+        rope_high_freq_factor: 4.0f32,
+        rope_orig_ctx: 0u64,
+        ffn_act: 0u8,
+        rmsnorm_unit_offset: false,
+        attn_logit_softcap: 0.0f32,
+        final_logit_softcap: 0.0f32,
+        sliding_window: 0u64,
+        swa_pattern: 0u64,
+        num_experts: 0u64,
+        num_experts_per_tok: 0u64,
+        moe_intermediate: 0u64,
+        hybrid_state_dim: 0u64,
+    }
+}
+
+pub fn DecoderShape.eff_head_dim(s: DecoderShape) -> u64 {
+    if s.head_dim > 0u64 { s.head_dim } else if s.heads > 0u64 { s.dim / s.heads } else { 0u64 }
+}
+
+pub struct DecoderPlan {
+    pub shape: DecoderShape
+    pub weights: Vec<marrow_core.Tensor>
+}
+
+fn check_decoder_module(reg: ModuleRegistry, id: u32, require_training: bool) fails { marrow_core.MarrowError } {
+    let .Some(m) = reg.modules.get_view(id.to_u64()) else {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "decoder module is missing from the registry" }
+    }
+    if require_training && !m.training {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "device training requires train mode and no module hooks" }
+    }
+    if !require_training && m.training {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "call reg.eval(model.mod_id) before device generation" }
+    }
+    if m.fwd_hook_id != 0u32 || m.bwd_hook_id != 0u32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "device decoder does not support module hooks" }
+    }
+    for i in 0u64..m.children.len() {
+        if m.children.get_view(i) is .Some(child) { check_decoder_module(reg, child.1, require_training)? }
+    }
+}
+
+fn decoder_weight(ctx: marrow_core.Context, mut out: Vec<marrow_core.Tensor>, t: marrow_core.Tensor, rows: u64, cols: u64, require_grad: bool) fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    let rank = if cols == 0u64 { 1u8 } else { 2u8 }
+    if m.rank != rank || m.shape[0u64] != rows || (rank == 2u8 && m.shape[1u64] != cols) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "incompatible decoder weight at index ${out.len()}" }
+    }
+    if !m.pinned || (require_grad && !m.requires_grad) || m.hook_id != 0u32 || m.dtype != marrow_core.DType.F32 || m.device != marrow_core.Device.Cpu ||
+        m.storage_offset != 0i64 || !marrow_core.is_contiguous(m.shape, m.strides, m.rank) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "expected contiguous CPU F32 parameters without hooks" }
+    }
+    out.push(t)
+}
+
+fn decoder_projection(ctx: marrow_core.Context, mut out: Vec<marrow_core.Tensor>, p: Linear, rows: u64, cols: u64, require_grad: bool) fails { marrow_core.MarrowError } {
+    if p.bias is .Some(_b) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "device decoder needs a bias-free Projection" }
+    }
+    decoder_weight(ctx, mut out, p.weight, rows, cols, require_grad)?
+}
+
+fn valid_positive(v: f32) -> bool {
+    v > 0.0f32 && !std.f32.is_infinite(v)
+}
+
+fn decoder_shape(seq: Sequential, ctx: marrow_core.Context, batch: u64, seq_len: u64) -> DecoderShape fails { marrow_core.MarrowError } {
+    if seq.len() < 4u64 || batch == 0u64 || seq_len == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected positive batch and sequence length with Embedding, CausalBlock, RMSNorm and Projection" }
+    }
+    let Layer.Embedding { inner: emb } = seq.layers[0u64] else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "device decoder must start with Embedding" }
+    }
+    let Layer.CausalBlock { inner: first, theta: base } = seq.layers[1u64] else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "expected CausalBlock after Embedding" }
+    }
+    let em = ctx.resolve_meta(emb.weight)?
+    let vocab = em.shape[0u64]
+    let dim = em.shape[1u64]
+    let hidden = ctx.resolve_meta(first.gate_proj.weight)?.shape[0u64]
+    let hd = first.head_dim
+    if vocab == 0u64 || hd == 0u64 || hd % 2u64 != 0u64 || first.heads == 0u64 || first.kv_heads == 0u64 || (first.heads % first.kv_heads) != 0u64 || !valid_positive(base) || !valid_positive(first.norm1.eps) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected positive vocab, epsilon, RoPE base and even head width" }
+    }
+    // Native kernels index token, activation and logits buffers with 32-bit lanes.
+    let limit = 2147483647u64
+    if batch > limit / seq_len / dim || batch > limit / seq_len / hidden || batch > limit / seq_len / vocab ||
+        dim > limit / dim || dim > limit / hidden || dim > limit / vocab {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "decoder exceeds device index range" }
+    }
+    let has_qk = first.q_norm.is_some() && first.k_norm.is_some()
+    let has_qb = first.q_proj.bias.is_some() || first.k_proj.bias.is_some() || first.v_proj.bias.is_some()
+    DecoderShape {
+        depth: seq.len() - 3u64, batch: batch, seq_len: seq_len, dim: dim, hidden: hidden,
+        heads: first.heads, kv_heads: first.kv_heads, head_dim: hd, vocab: vocab,
+        eps: first.norm1.eps, theta: base,
+        has_qk_norm: has_qk, has_qkv_bias: has_qb, tied_lm_head: false,
+        rope_scale_type: 0u8, rope_factor: 1.0f32, rope_low_freq_factor: 1.0f32,
+        rope_high_freq_factor: 4.0f32, rope_orig_ctx: 0u64,
+        ffn_act: 0u8, rmsnorm_unit_offset: false, attn_logit_softcap: 0.0f32, final_logit_softcap: 0.0f32,
+        sliding_window: 0u64, swa_pattern: 0u64, num_experts: 0u64, num_experts_per_tok: 0u64,
+        moe_intermediate: 0u64, hybrid_state_dim: 0u64,
+    }
+}
+
+fn build_decoder_plan(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, batch: u64, seq_len: u64, require_training: bool) -> DecoderPlan fails { marrow_core.MarrowError } {
+    let s = decoder_shape(seq, ctx, batch, seq_len)?
+    check_decoder_module(reg, seq.mod_id, require_training)?
+    let out = Vec.with_capacity<marrow_core.Tensor>(3u64 + 9u64 * s.depth)
+    let d = s.dim
+    let hd = s.eff_head_dim()
+    let q_dim = s.heads * hd
+    let kv = hd * s.kv_heads
+    if seq.layers[0u64] is Layer.Embedding { inner: e } {
+        decoder_weight(ctx, mut out, e.weight, s.vocab, d, require_training)?
+    }
+    for i in 1u64..(s.depth + 1u64) {
+        let Layer.CausalBlock { inner: b, theta: base } = seq.layers[i] else {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "expected a stack of causal blocks" }
+        }
+        if b.heads != s.heads || b.kv_heads != s.kv_heads || b.head_dim != hd || base != s.theta ||
+            b.norm1.eps != s.eps || b.norm2.eps != s.eps {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "inconsistent decoder settings at block ${i}" }
+        }
+        decoder_weight(ctx, mut out, b.norm1.weight, d, 0u64, require_training)?
+        decoder_projection(ctx, mut out, b.q_proj, q_dim, d, require_training)?
+        decoder_projection(ctx, mut out, b.k_proj, kv, d, require_training)?
+        decoder_projection(ctx, mut out, b.v_proj, kv, d, require_training)?
+        decoder_projection(ctx, mut out, b.o_proj, d, q_dim, require_training)?
+        decoder_weight(ctx, mut out, b.norm2.weight, d, 0u64, require_training)?
+        decoder_projection(ctx, mut out, b.gate_proj, s.hidden, d, require_training)?
+        decoder_projection(ctx, mut out, b.up_proj, s.hidden, d, require_training)?
+        decoder_projection(ctx, mut out, b.down_proj, d, s.hidden, require_training)?
+    }
+    let Layer.RMSNorm { inner: norm } = seq.layers[s.depth + 1u64] else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "expected RMSNorm before the decoder projection" }
+    }
+    if norm.eps != s.eps {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "inconsistent final RMSNorm epsilon" }
+    }
+    decoder_weight(ctx, mut out, norm.weight, d, 0u64, require_training)?
+    let Layer.Linear { inner: head } = seq.layers[s.depth + 2u64] else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "expected decoder vocabulary projection" }
+    }
+    decoder_projection(ctx, mut out, head, s.vocab, d, require_training)?
+    if require_training {
+        let registered = reg.parameters(seq.mod_id)
+        let seen = Map.new<u64, bool>()
+        for i in 0u64..out.len() {
+            let key = ctx.resolve_meta(out[i])?.storage_key_raw
+            if seen.contains(key) || registered.len() != out.len() || registered[i] != out[i] {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "device AdamW needs distinct registered weights in model order" }
+            }
+            seen.insert(key, true)
+        }
+    }
+    DecoderPlan { shape: s, weights: move out }
+}
+
+/// The parameter order matches both native decoder runtimes. Never silently skip a layer.
+pub fn Sequential.decoder_plan(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, batch: u64, seq_len: u64) -> DecoderPlan fails { marrow_core.MarrowError } {
+    build_decoder_plan(seq, ctx, reg, batch, seq_len, true)?
+}
+
+/// Validated eval-mode decoder layout for GPU-resident KV-cache generation.
+pub fn Sequential.decoder_infer_plan(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, max_seq: u64) -> DecoderPlan fails { marrow_core.MarrowError } {
+    build_decoder_plan(seq, ctx, reg, 1u64, max_seq, false)?
+}

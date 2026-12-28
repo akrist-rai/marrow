@@ -28,7 +28,7 @@ CORE_PACKAGES = [
     "marrow_test",
 ]
 
-OPT_IN_FFI = ["marrow_cblas_sys", "marrow_cuda", "marrow_metal"]
+OPT_IN_FFI = ["marrow_cblas_sys", "marrow_cuda", "marrow_metal", "marrow_cuda_nn", "marrow_metal_nn"]
 
 SOURCE_EXTS = {".blood", ".c", ".m", ".cu", ".metal", ".py", ".md", ".yml", ".yaml", ".sh", ".ps1"}
 
@@ -84,24 +84,16 @@ def check_manifest_versions() -> list[str]:
 
 def check_paths_and_dashes() -> list[str]:
     errs: list[str] = []
-    bad_paths = [
-        "C:\\Users\\nxan2",
-        "C:/Users/nxan2",
-        "/Users/an",
-    ]
+    home_path = re.compile(r"(?i)(?:[a-z]:)?/+users/+[\w.-]+(?:/|$|[\s\x22'])")
     for path in git_tracked_files():
         if not path.is_file():
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         if path.suffix in SOURCE_EXTS:
             text = path.read_text(encoding="utf-8", errors="ignore")
-            for bp in bad_paths:
-                if bp in text:
-                    if bp in ("D:\\tools", "D:/tools") and rel == "AGENTS.md":
-                        continue
-                    if rel == "tests/regression_guard.py":
-                        continue
-                    errs.append(f"{rel} contains personal machine path {bp}")
+            for line_number, line in enumerate(text.splitlines(), 1):
+                if home_path.search(line.replace("\\", "/")):
+                    errs.append(f"{rel}:{line_number} contains a personal home directory")
         if path.suffix == ".md" and not rel.startswith("literature/"):
             text = path.read_text(encoding="utf-8", errors="ignore")
             for line_number, line in enumerate(text.splitlines(), 1):
@@ -154,14 +146,53 @@ def check_cuda_smem_barriers() -> list[str]:
 def check_gpu_shim_guards() -> list[str]:
     errs: list[str] = []
     cuda_shim = (REPO_ROOT / "pkg/marrow_cuda/cuda_shim.c").read_text(encoding="utf-8")
-    for needle in ("g->dtype_mode >= 1", "CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT", "min_dim >= 64ULL"):
+    for needle in ("g->dtype_mode >= 1", "CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT", "min_dim >= 64ULL", '#include "cuda_kv_decode.h"'):
         if needle not in cuda_shim:
             errs.append(f"pkg/marrow_cuda/cuda_shim.c missing guard: {needle}")
 
     metal_shim = (REPO_ROOT / "pkg/marrow_metal/metal_shim.m").read_text(encoding="utf-8")
-    for needle in ("mm1.batchSize = bk", "min_dim >= 64ULL"):
+    for needle in ("mm1.batchSize = bk", "min_dim >= 64ULL", '#include "metal_kv_decode.h"'):
         if needle not in metal_shim:
             errs.append(f"pkg/marrow_metal/metal_shim.m missing guard: {needle}")
+
+    train_cu = (REPO_ROOT / "pkg/marrow_cuda/kernels/train_ops.cu").read_text(encoding="utf-8")
+    for kernel_name in (
+        "t_kv_rope_append_f32",
+        "t_kv_rope_append_devpos_f32",
+        "t_kv_gqa_sdpa_f32",
+        "t_kv_gqa_sdpa_devpos_f32",
+        "t_gemm_q8_f32",
+        "t_gemm_q4_f32",
+        "t_gemv_qkv_q4_f32",
+        "t_gemv_swiglu_q4_f32",
+    ):
+        if kernel_name not in train_cu:
+            errs.append(f"pkg/marrow_cuda/kernels/train_ops.cu missing kernel: {kernel_name}")
+
+    cuda_kv = (REPO_ROOT / "pkg/marrow_cuda/cuda_kv_decode.h").read_text(encoding="utf-8")
+    for needle in ("CUgraphExec", "cuGraphLaunch"):
+        if needle not in cuda_kv:
+            errs.append(f"pkg/marrow_cuda/cuda_kv_decode.h missing CUDAGraph decode guard: {needle}")
+
+    metal_kv = (REPO_ROOT / "pkg/marrow_metal/metal_kv_decode.h").read_text(encoding="utf-8")
+    for needle in ("simdgroup_float8x8", "mt_kv_prefill_q4", "mt_q4_dot16"):
+        if needle not in metal_kv:
+            errs.append(f"pkg/marrow_metal/metal_kv_decode.h missing Metal decode/prefill guard: {needle}")
+
+    pt2_blood = (REPO_ROOT / "pkg/marrow_io/pt2.blood").read_text(encoding="utf-8")
+    for needle in ("Pt2Program.inspect_only", "parse_zip_span_index"):
+        if needle not in pt2_blood:
+            errs.append(f"pkg/marrow_io/pt2.blood missing zero-copy pt2 guard: {needle}")
+
+    dec_gen = (REPO_ROOT / "pkg/marrow_nn/decoder_generator.blood").read_text(encoding="utf-8")
+    for needle in ("Sequential.pack_quantized_state", "DecoderGenerator.from_quantized_state"):
+        if needle not in dec_gen:
+            errs.append(f"pkg/marrow_nn/decoder_generator.blood missing quantized safetensors guard: {needle}")
+
+    for adapter_rel in ("pkg/marrow_cuda_nn/decoder.blood", "pkg/marrow_metal_nn/decoder.blood"):
+        adapter_txt = (REPO_ROOT / adapter_rel).read_text(encoding="utf-8")
+        if "pub layer DecoderInfer" not in adapter_txt:
+            errs.append(f"{adapter_rel} missing pub layer DecoderInfer")
 
     metal_runner = (REPO_ROOT / "pkg/marrow_metal/metal_graph_runner.blood").read_text(encoding="utf-8")
     if "sh.rank <= 4u8" not in metal_runner or "sh.rank == 2u8" in metal_runner:
@@ -228,7 +259,7 @@ def check_docs_and_benchmark_consistency() -> list[str]:
 
     # 2. README.md core test count must match actual #[test] count across root workspace.blood packages.
     ws_text = (REPO_ROOT / "workspace.blood").read_text(encoding="utf-8")
-    ws_pkgs = re.findall(r'"(pkg/[^"]+)"', ws_text)
+    ws_pkgs = re.findall(r'"((?:pkg|tools|examples)/[^"]+)"', ws_text)
     actual_tests = 0
     for rel_pkg in ws_pkgs:
         pkg_dir = REPO_ROOT / rel_pkg
@@ -255,11 +286,49 @@ def check_docs_and_benchmark_consistency() -> list[str]:
         mac_txt = json.dumps(mac_data)
         if '"used_cuda_graph"' in mac_txt:
             errs.append("results/competitor-benchmarks-macos.json must use used_static_graph, not used_cuda_graph")
+
+    # 5. GPU KV-cache decode and quantized decode receipts must exist and pass parity/leak gates.
+    for kv_receipt in ("gpu-kv-decode-pc.json", "gpu-kv-decode-macos.json"):
+        kv_path = REPO_ROOT / "results" / kv_receipt
+        if not kv_path.is_file():
+            errs.append(f"missing receipt results/{kv_receipt}")
+        else:
+            kv_data = json.loads(kv_path.read_text(encoding="utf-8"))
+            if "live_allocs=0" not in str(kv_data.get("verify_cpu_and_leak", "")):
+                errs.append(f"results/{kv_receipt} missing live_allocs=0 verification")
+            if not kv_data.get("pytorch_parity", {}).get("tokens_exact", False):
+                errs.append(f"results/{kv_receipt} failed pytorch_parity.tokens_exact")
+    for quant_receipt in ("quant-decode-pc.json", "quant-decode-macos.json"):
+        q_path = REPO_ROOT / "results" / quant_receipt
+        if not q_path.is_file():
+            errs.append(f"missing receipt results/{quant_receipt}")
+        else:
+            q_data = json.loads(q_path.read_text(encoding="utf-8"))
+            decode_par = q_data.get("decode_parity", {})
+            if float(decode_par.get("i8_cos_vs_f32", 0.0)) < 0.999 or float(decode_par.get("i4_cos_vs_f32", 0.0)) < 0.98:
+                errs.append(f"results/{quant_receipt} quantized cosine similarity below gate")
     return errs
+
+
+def check_recipe_signatures() -> list[str]:
+    """The shortened API reference must preserve the fallible calls used by examples."""
+    reference = (REPO_ROOT / "skill/marrow.sig").read_text(encoding="utf-8")
+    errors = []
+    for name, path in [
+        ("ModelCtx.trainable_params", "pkg/marrow_nn/graph_builder.blood"),
+        ("write_safetensors", "pkg/marrow_io/safetensors.blood"),
+    ]:
+        source = (REPO_ROOT / path).read_text(encoding="utf-8")
+        signature = next((line for line in source.splitlines() if line.startswith(f"pub fn {name}(")), "")
+        entry = next((line for line in reference.splitlines() if line.startswith(f"fn {name}(")), "")
+        if not signature or not entry or ("fails {" in signature) != ("fails { MarrowError }" in entry):
+            errors.append(f"skill/marrow.sig must match the failure contract for {name} in {path}")
+    return errors
 
 
 def main() -> int:
     checks = [
+        ("recipe_signatures", check_recipe_signatures),
         ("core_sandbox", check_core_sandbox),
         ("opt_in_ffi_isolation", check_opt_in_isolation),
         ("manifest_versions", check_manifest_versions),

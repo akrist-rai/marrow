@@ -1,0 +1,320 @@
+/// Declarative `ModelCtx` and `GraphBuilder` DAG DSL (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+/// Owns `Context`, `Tape`, `ModuleRegistry`, root module ID, and target device for clean authoring.
+pub struct ModelCtx {
+    pub ctx: marrow_core.Context
+    pub tape: marrow_autograd.Tape
+    pub reg: ModuleRegistry
+    pub root_id: u32
+    pub device: marrow_core.Device
+}
+
+pub fn ModelCtx.new(seed: u64, move name: str) -> ModelCtx {
+    let reg = ModuleRegistry.new()
+    let root_id = reg.add_module(move name)
+    ModelCtx {
+        ctx: marrow_core.Context.default(seed),
+        tape: marrow_autograd.Tape.new(),
+        reg: move reg,
+        root_id: root_id,
+        device: marrow_core.Device.Cpu,
+    }
+}
+
+pub fn ModelCtx.to_device(mut m: ModelCtx, dev: marrow_core.Device) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    m.reg.to_device_backend(mut m.ctx, m.root_id, dev)?
+    m.device = dev
+}
+
+pub fn ModelCtx.train(mut m: ModelCtx) { m.reg.train(m.root_id) }
+pub fn ModelCtx.eval(mut m: ModelCtx) { m.reg.eval(m.root_id) }
+pub fn ModelCtx.params(m: ModelCtx) -> Vec<marrow_core.Tensor> { m.reg.parameters(m.root_id) }
+pub fn ModelCtx.trainable_params(m: ModelCtx) -> Vec<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    m.reg.trainable_parameters(m.ctx, m.root_id)?
+}
+pub fn ModelCtx.begin_step(mut m: ModelCtx) -> marrow_core.ScopeMark {
+    m.tape.clear()
+    m.ctx.begin_scope()
+}
+pub fn ModelCtx.end_step(mut m: ModelCtx, mark: marrow_core.ScopeMark) needs { marrow_core.Backend } {
+    m.ctx.end_scope_backend(mark)
+}
+pub fn ModelCtx.sub_module(mut m: ModelCtx, move name: str) -> u32 {
+    let key = name.clone()
+    let cid = m.reg.add_module(move name)
+    m.reg.register_child(m.root_id, move key, cid)
+    cid
+}
+
+pub fn ModelCtx.linear(mut m: ModelCtx, move name: str, in_dim: u64, out_dim: u64, use_bias: bool) -> Linear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = Linear.new(mut m.ctx, mut m.reg, move name, in_dim, out_dim, use_bias)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.conv2d(mut m: ModelCtx, move name: str, in_ch: u64, out_ch: u64, kernel: u64, stride: i64, pad: i64, use_bias: bool) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = Conv2d.new(mut m.ctx, mut m.reg, move name, in_ch, out_ch, kernel, kernel, stride, stride, pad, pad, use_bias)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.conv2d_ex(mut m: ModelCtx, move name: str, in_ch: u64, out_ch: u64, kh: u64, kw: u64, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64, use_bias: bool) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = Conv2d.new_ext(mut m.ctx, mut m.reg, move name, in_ch, out_ch, kh, kw, sh, sw, ph, pw, dh, dw, groups, use_bias)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.conv_transpose2d(mut m: ModelCtx, move name: str, in_ch: u64, out_ch: u64, kernel: u64, stride: u64, pad: u64, use_bias: bool) -> ConvTranspose2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = ConvTranspose2d.new(mut m.ctx, mut m.reg, move name, in_ch, out_ch, kernel, kernel, stride, stride, pad, pad, 1u64, use_bias)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.bn2d(mut m: ModelCtx, move name: str, channels: u64, eps: f32, momentum: f32) -> BatchNorm2d fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = BatchNorm2d.new(mut m.ctx, mut m.reg, move name, channels, eps, momentum)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.group_norm(mut m: ModelCtx, move name: str, groups: u64, channels: u64, eps: f32) -> GroupNorm fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = GroupNorm.new(mut m.ctx, mut m.reg, move name, groups, channels, eps)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.layer_norm(mut m: ModelCtx, move name: str, dim: u64, eps: f32) -> LayerNorm fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = LayerNorm.new(mut m.ctx, mut m.reg, move name, dim, eps)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.rms_norm(mut m: ModelCtx, move name: str, dim: u64, eps: f32) -> RMSNorm fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = RMSNorm.new(mut m.ctx, mut m.reg, move name, dim, eps)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.embedding(mut m: ModelCtx, move name: str, vocab: u64, dim: u64) -> Embedding needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = Embedding.new(mut m.ctx, mut m.reg, move name, vocab, dim)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.dropout(mut m: ModelCtx, move name: str, p: f32) -> Dropout {
+    let key = name.clone()
+    let layer = Dropout.new(mut m.reg, move name, p)
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+pub fn ModelCtx.causal_block(mut m: ModelCtx, move name: str, cfg: TransformerBlockConfig) -> TransformerBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let layer = TransformerBlock.from_config(mut m.ctx, mut m.reg, move name, cfg)?
+    m.reg.register_child(m.root_id, move key, layer.mod_id)
+    layer
+}
+
+@derive(Copy, Eq)
+pub struct NodeId {
+    pub idx: u64
+}
+
+pub enum GraphOp {
+    Input
+    LinearNode { src: NodeId, layer: Linear }
+    Conv2dNode { src: NodeId, layer: Conv2d }
+    ConvTr2dNode { src: NodeId, layer: ConvTranspose2d }
+    Bn2dNode { src: NodeId, layer: BatchNorm2d }
+    GnNode { src: NodeId, layer: GroupNorm }
+    LnNode { src: NodeId, layer: LayerNorm }
+    RmsNode { src: NodeId, layer: RMSNorm }
+    EmbNode { src: NodeId, layer: Embedding }
+    CausalNode { src: NodeId, layer: TransformerBlock, theta: f32 }
+    DropoutNode { src: NodeId, layer: Dropout }
+    ReluNode { src: NodeId }
+    GeluNode { src: NodeId }
+    SiluNode { src: NodeId }
+    SigmoidNode { src: NodeId }
+    TanhNode { src: NodeId }
+    MaxPool2dNode { src: NodeId, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64 }
+    AvgPool2dNode { src: NodeId, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64 }
+    AdaptiveAvgPool2dNode { src: NodeId, out_h: u64, out_w: u64 }
+    UpsampleNearest2dNode { src: NodeId, out_h: u64, out_w: u64 }
+    FlattenNode { src: NodeId, start_dim: i64, end_dim: i64 }
+    ReshapeNode { src: NodeId, dims: Vec<u64> }
+    MeanDimNode { src: NodeId, dim: i64, keepdim: bool }
+    AddNode { lhs: NodeId, rhs: NodeId }
+    MulNode { lhs: NodeId, rhs: NodeId }
+    CatNode { lhs: NodeId, rhs: NodeId, dim: i64 }
+}
+
+pub struct GraphBuilder {
+    pub ops: Vec<GraphOp>
+}
+
+pub fn GraphBuilder.new() -> GraphBuilder {
+    let ops = Vec.with_capacity<GraphOp>(32u64)
+    ops.push(GraphOp.Input)
+    GraphBuilder { ops: ops }
+}
+
+pub fn GraphBuilder.input(_g: GraphBuilder) -> NodeId {
+    NodeId { idx: 0u64 }
+}
+
+fn push_op(mut g: GraphBuilder, move op: GraphOp) -> NodeId {
+    let idx = g.ops.len()
+    g.ops.push(move op)
+    NodeId { idx: idx }
+}
+
+pub fn GraphBuilder.linear(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, in_dim: u64, out_dim: u64, use_bias: bool) -> NodeId needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer = m.linear(move name, in_dim, out_dim, use_bias)?
+    push_op(mut g, GraphOp.LinearNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.conv2d(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, in_ch: u64, out_ch: u64, kernel: u64, stride: i64, pad: i64, use_bias: bool) -> NodeId needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer = m.conv2d(move name, in_ch, out_ch, kernel, stride, pad, use_bias)?
+    push_op(mut g, GraphOp.Conv2dNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.conv_transpose2d(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, in_ch: u64, out_ch: u64, kernel: u64, stride: u64, pad: u64, use_bias: bool) -> NodeId needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer = m.conv_transpose2d(move name, in_ch, out_ch, kernel, stride, pad, use_bias)?
+    push_op(mut g, GraphOp.ConvTr2dNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.bn2d(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, channels: u64) -> NodeId fails { marrow_core.MarrowError } {
+    let layer = m.bn2d(move name, channels, 1.0e-5f32, 0.1f32)?
+    push_op(mut g, GraphOp.Bn2dNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.group_norm(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, groups: u64, channels: u64) -> NodeId fails { marrow_core.MarrowError } {
+    let layer = m.group_norm(move name, groups, channels, 1.0e-5f32)?
+    push_op(mut g, GraphOp.GnNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.layer_norm(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, dim: u64) -> NodeId fails { marrow_core.MarrowError } {
+    let layer = m.layer_norm(move name, dim, 1.0e-5f32)?
+    push_op(mut g, GraphOp.LnNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.rms_norm(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, dim: u64) -> NodeId fails { marrow_core.MarrowError } {
+    let layer = m.rms_norm(move name, dim, 1.0e-6f32)?
+    push_op(mut g, GraphOp.RmsNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.embedding(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, vocab: u64, dim: u64) -> NodeId needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer = m.embedding(move name, vocab, dim)?
+    push_op(mut g, GraphOp.EmbNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.causal_block(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, cfg: TransformerBlockConfig) -> NodeId needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer = m.causal_block(move name, cfg)?
+    push_op(mut g, GraphOp.CausalNode { src: src, layer: layer, theta: cfg.theta })
+}
+
+pub fn GraphBuilder.dropout(mut g: GraphBuilder, mut m: ModelCtx, move name: str, src: NodeId, p: f32) -> NodeId {
+    let layer = m.dropout(move name, p)
+    push_op(mut g, GraphOp.DropoutNode { src: src, layer: layer })
+}
+
+pub fn GraphBuilder.relu(mut g: GraphBuilder, src: NodeId) -> NodeId { push_op(mut g, GraphOp.ReluNode { src: src }) }
+pub fn GraphBuilder.gelu(mut g: GraphBuilder, src: NodeId) -> NodeId { push_op(mut g, GraphOp.GeluNode { src: src }) }
+pub fn GraphBuilder.silu(mut g: GraphBuilder, src: NodeId) -> NodeId { push_op(mut g, GraphOp.SiluNode { src: src }) }
+pub fn GraphBuilder.sigmoid(mut g: GraphBuilder, src: NodeId) -> NodeId { push_op(mut g, GraphOp.SigmoidNode { src: src }) }
+pub fn GraphBuilder.tanh(mut g: GraphBuilder, src: NodeId) -> NodeId { push_op(mut g, GraphOp.TanhNode { src: src }) }
+
+pub fn GraphBuilder.max_pool2d(mut g: GraphBuilder, src: NodeId, kernel: u64, stride: u64, pad: u64) -> NodeId {
+    push_op(mut g, GraphOp.MaxPool2dNode { src: src, kh: kernel, kw: kernel, sh: stride, sw: stride, ph: pad, pw: pad })
+}
+pub fn GraphBuilder.avg_pool2d(mut g: GraphBuilder, src: NodeId, kernel: u64, stride: u64, pad: u64) -> NodeId {
+    push_op(mut g, GraphOp.AvgPool2dNode { src: src, kh: kernel, kw: kernel, sh: stride, sw: stride, ph: pad, pw: pad })
+}
+pub fn GraphBuilder.adaptive_avg_pool2d(mut g: GraphBuilder, src: NodeId, out_h: u64, out_w: u64) -> NodeId {
+    push_op(mut g, GraphOp.AdaptiveAvgPool2dNode { src: src, out_h: out_h, out_w: out_w })
+}
+pub fn GraphBuilder.upsample_nearest2d(mut g: GraphBuilder, src: NodeId, out_h: u64, out_w: u64) -> NodeId {
+    push_op(mut g, GraphOp.UpsampleNearest2dNode { src: src, out_h: out_h, out_w: out_w })
+}
+pub fn GraphBuilder.flatten(mut g: GraphBuilder, src: NodeId, start_dim: i64, end_dim: i64) -> NodeId {
+    push_op(mut g, GraphOp.FlattenNode { src: src, start_dim: start_dim, end_dim: end_dim })
+}
+pub fn GraphBuilder.reshape(mut g: GraphBuilder, src: NodeId, dims: [u64]) -> NodeId {
+    let v = Vec.with_capacity<u64>(dims.len())
+    for i in 0u64..dims.len() { v.push(dims[i]) }
+    push_op(mut g, GraphOp.ReshapeNode { src: src, dims: move v })
+}
+pub fn GraphBuilder.mean_dim(mut g: GraphBuilder, src: NodeId, dim: i64, keepdim: bool) -> NodeId {
+    push_op(mut g, GraphOp.MeanDimNode { src: src, dim: dim, keepdim: keepdim })
+}
+pub fn GraphBuilder.add(mut g: GraphBuilder, lhs: NodeId, rhs: NodeId) -> NodeId {
+    push_op(mut g, GraphOp.AddNode { lhs: lhs, rhs: rhs })
+}
+pub fn GraphBuilder.mul(mut g: GraphBuilder, lhs: NodeId, rhs: NodeId) -> NodeId {
+    push_op(mut g, GraphOp.MulNode { lhs: lhs, rhs: rhs })
+}
+pub fn GraphBuilder.cat(mut g: GraphBuilder, lhs: NodeId, rhs: NodeId, dim: i64) -> NodeId {
+    push_op(mut g, GraphOp.CatNode { lhs: lhs, rhs: rhs, dim: dim })
+}
+
+pub fn GraphBuilder.forward_node(g: GraphBuilder, mut m: ModelCtx, x: marrow_core.Tensor, out_node: NodeId) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if out_node.idx >= g.ops.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: out_node.idx.to_i64(), size: g.ops.len() }
+    }
+    let vals = Vec.with_capacity<marrow_core.Tensor>(out_node.idx + 1u64)
+    for i in 0u64..(out_node.idx + 1u64) {
+        let res = match g.ops.get_view(i) {
+            .Some(op) => match op {
+                GraphOp.Input => x
+                GraphOp.LinearNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.Conv2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.ConvTr2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.Bn2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, vals[src.idx])?
+                GraphOp.GnNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.LnNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.RmsNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.EmbNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.CausalNode { src, layer, theta } => layer.forward_with_options(mut m.ctx, mut m.tape, vals[src.idx], .None, true, true, theta)?
+                GraphOp.DropoutNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, vals[src.idx])?
+                GraphOp.ReluNode { src } => marrow_autograd.ag_relu(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.GeluNode { src } => marrow_autograd.ag_gelu(mut m.ctx, mut m.tape, vals[src.idx], true)?
+                GraphOp.SiluNode { src } => marrow_autograd.ag_silu(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.SigmoidNode { src } => marrow_autograd.ag_sigmoid(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.TanhNode { src } => marrow_autograd.ag_tanh(mut m.ctx, mut m.tape, vals[src.idx])?
+                GraphOp.MaxPool2dNode { src, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_max_pool2d(mut m.ctx, mut m.tape, vals[src.idx], kh, kw, sh, sw, ph, pw)?
+                GraphOp.AvgPool2dNode { src, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_avg_pool2d(mut m.ctx, mut m.tape, vals[src.idx], kh, kw, sh, sw, ph, pw)?
+                GraphOp.AdaptiveAvgPool2dNode { src, out_h, out_w } => marrow_autograd.ag_adaptive_avg_pool2d(mut m.ctx, mut m.tape, vals[src.idx], out_h, out_w)?
+                GraphOp.UpsampleNearest2dNode { src, out_h, out_w } => marrow_autograd.ag_upsample_nearest2d(mut m.ctx, mut m.tape, vals[src.idx], out_h, out_w)?
+                GraphOp.FlattenNode { src, start_dim, end_dim } => {
+                    let fl = Flatten.new(start_dim, end_dim)
+                    fl.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+                }
+                GraphOp.ReshapeNode { src, dims } => marrow_autograd.ag_reshape(mut m.ctx, mut m.tape, vals[src.idx], dims.view_of())?
+                GraphOp.MeanDimNode { src, dim, keepdim } => marrow_autograd.ag_mean_dim(mut m.ctx, mut m.tape, vals[src.idx], dim, keepdim)?
+                GraphOp.AddNode { lhs, rhs } => marrow_autograd.ag_add(mut m.ctx, mut m.tape, vals[lhs.idx], vals[rhs.idx])?
+                GraphOp.MulNode { lhs, rhs } => marrow_autograd.ag_mul(mut m.ctx, mut m.tape, vals[lhs.idx], vals[rhs.idx])?
+                GraphOp.CatNode { lhs, rhs, dim } => marrow_autograd.ag_cat(mut m.ctx, mut m.tape, [vals[lhs.idx], vals[rhs.idx]], dim)?
+            }
+            .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: g.ops.len() }
+        }
+        vals.push(res)
+    }
+    vals[out_node.idx]
+}
+
+pub fn GraphBuilder.forward(g: GraphBuilder, mut m: ModelCtx, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if g.ops.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "empty GraphBuilder" }
+    }
+    g.forward_node(mut m, x, NodeId { idx: g.ops.len() - 1u64 })?
+}

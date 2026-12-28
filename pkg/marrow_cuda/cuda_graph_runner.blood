@@ -6,11 +6,20 @@ pub extern service CudaGraphSys {
     fn destroy(handle: u64) = "marrow_cg_destroy"
     fn arena_ptr(handle: u64, offset: u64) -> u64 = "marrow_cg_arena_ptr"
     fn scratch_ptr(handle: u64, offset: u64) -> u64 = "marrow_cg_scratch_ptr"
+    fn upload_three(handle: u64, @ptr first: [f32], n0: u64, @ptr second: [f32], n1: u64, @ptr third: [f32], n2: u64, mut base: u64) -> i32 = "marrow_cg_upload_three"
     fn upload_f32(handle: u64, @ptr src: [f32], numel: u64, mut out_dptr: u64) -> i32 = "marrow_cg_upload_f32"
+    fn finish_uploads() -> i32 = "marrow_cg_finish_uploads"
+    fn free_ptr(handle: u64, dptr: u64) -> i32 = "marrow_cg_free_ptr"
+    fn vram_bytes(handle: u64) -> u64 = "marrow_cg_vram_bytes"
+    fn half_weight(handle: u64, src: u64, n: u64) -> u64 = "marrow_cg_half_weight"
     fn upload_f16_from_f32(handle: u64, @ptr src: [f32], numel: u64, mut out_dptr: u64) -> i32 = "marrow_cg_upload_f16_from_f32"
+    fn upload_bf16_from_f32(handle: u64, @ptr src: [f32], numel: u64, mut out_dptr: u64) -> i32 = "marrow_cg_upload_bf16_from_f32"
     fn upload_bytes(handle: u64, @ptr src: [u8], bytes: u64, mut out_dptr: u64) -> i32 = "marrow_cg_upload_bytes"
     fn update_f32(dptr: u64, @ptr src: [f32], numel: u64) -> i32 = "marrow_cg_update_f32"
     fn update_bytes(dptr: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_cg_update_bytes"
+    fn fuse_conv_relu(handle: u64, src: u64, residual: u64, dst: u64, count: u64) -> i32 = "marrow_cg_fuse_conv_relu"
+    fn add_packed_gate(handle: u64, x: u64, dst: u64, gate: u64, up: u64, rows: u64, dim: u64, hidden: u64) -> i32 = "marrow_cg_add_packed_gate"
+    fn add_packed_attention(handle: u64, x: u64, dst: u64, qw: u64, kw: u64, vw: u64, qb: u64, kb: u64, vb: u64, batch: u64, seq_len: u64, heads: u64, width: u64, causal: i32, scale: f32, kv_heads: u64, cosine: u64, sine: u64) -> i32 = "marrow_cg_add_packed_attention"
     fn add_gemm(handle: u64, trans_a: i32, trans_b: i32, m: u64, n: u64, k: u64, d_a: u64, d_b: u64, d_c: u64, d_bias: u64, d_b16: u64, d_bias16: u64) -> i32 = "marrow_cg_add_gemm"
     fn set_last_gemm_act(handle: u64, act_kind: i32) -> i32 = "marrow_cg_set_last_gemm_act"
     fn add_gemm_f16a(handle: u64, m: u64, n: u64, k: u64, d_a: u64, d_a16: u64, d_b: u64, d_c: u64, d_bias: u64) -> i32 = "marrow_cg_add_gemm_f16a"
@@ -48,7 +57,7 @@ fn slot_elem_bytes(dtype: marrow_core.DType) -> u64 {
     match dtype {
         marrow_core.DType.I64 | marrow_core.DType.F64 | marrow_core.DType.U64 | marrow_core.DType.C64 => 8u64
         marrow_core.DType.F16 | marrow_core.DType.Bf16 | marrow_core.DType.I16 | marrow_core.DType.U16 => 2u64
-        marrow_core.DType.I8 | marrow_core.DType.U8 | marrow_core.DType.Bool => 1u64
+        marrow_core.DType.I8 | marrow_core.DType.U8 | marrow_core.DType.Bool | marrow_core.DType.F8E4M3 => 1u64
         _ => 4u64
     }
 }
@@ -190,6 +199,364 @@ fn emit_contiguous_reduce(
     CudaGraphSys.add_simple(handle, 35i32, in_ptr, out_ptr, 0u64, 0u64, outer, axis_len, inner, is_mean, 0u64, 0.0f32)
 }
 
+// A folded BatchNorm may have been scheduled later than its convolution.
+// Only consider adjacent nodes, and skip no externally visible branch.
+fn try_conv_relu(handle: u64, nodes: [marrow_io.CompiledPt2Node], i: u64, folded: u64,
+                 uses: [u64], shapes: [marrow_io.SlotShape], ptrs: [u64]) -> u64 needs { CudaGraphSys } {
+    let j = i + 1u64
+    let src = nodes[i].out_slot0
+    if folded != marrow_io.PT2_NO_SLOT {
+        if j >= nodes.len() || nodes[j].op_id != 40u8 || nodes[j].out_slot0 != folded { return 0u64 }
+        src = folded
+        j += 1u64
+    } else if nodes[i].in_slot2 == marrow_io.PT2_NO_SLOT { return 0u64 }
+    if j >= nodes.len() || uses[src] != 1u64 { return 0u64 }
+    let count = shapes[src].numel
+    let residual = 0u64
+    let value = src
+    if nodes[j].op_id == 23u8 {
+        let add = nodes[j]
+        if add.has_scalar1 || uses[add.out_slot0] != 1u64 { return 0u64 }
+        let other = if add.in_slot0 == src { add.in_slot1 } else if add.in_slot1 == src { add.in_slot0 } else { marrow_io.PT2_NO_SLOT }
+        if other == marrow_io.PT2_NO_SLOT || shapes[other].numel != count ||
+           shapes[other].rank != shapes[src].rank || shapes[add.out_slot0].numel != count { return 0u64 }
+        residual = ptrs[other]
+        if residual == 0u64 { return 0u64 }
+        value = add.out_slot0
+        j += 1u64
+    }
+    if j >= nodes.len() || nodes[j].op_id != 5u8 || nodes[j].in_slot0 != value { return 0u64 }
+    let dst = nodes[j].out_slot0
+    if shapes[dst].numel != count || CudaGraphSys.fuse_conv_relu(handle, ptrs[src], residual, ptrs[dst], count) != 0i32 { return 0u64 }
+    j - i
+}
+
+// Private projection temporaries permit a single packed matmul followed
+// by attention that reads and writes token-major tensors directly.
+fn swap_heads(node: view marrow_io.CompiledPt2Node) -> bool {
+    if node.op_id == 52u8 {
+        return (node.i_arg0 == 1i64 && node.i_arg1 == 2i64) ||
+               (node.i_arg0 == 2i64 && node.i_arg1 == 1i64)
+    }
+    if node.op_id != 51u8 || node.ints0.len() != 4u64 { return false }
+    node.ints0[0u64] == 0i64 && node.ints0[1u64] == 2i64 &&
+    node.ints0[2u64] == 1i64 && node.ints0[3u64] == 3i64
+}
+
+fn try_packed_attention(handle: u64, nodes: [marrow_io.CompiledPt2Node], i: u64, uses: [u64],
+                        shapes: [marrow_io.SlotShape], ptrs: [u64], frozen: [bool]) -> bool needs { CudaGraphSys } {
+    if i + 12u64 > nodes.len() || nodes[i + 9u64].op_id != 44u8 { return false }
+    let att = nodes[i + 9u64]
+    if att.in_slot3 != marrow_io.PT2_NO_SLOT { return false }
+    let merge = nodes[i + 10u64]
+    let flat = nodes[i + 11u64]
+    if !swap_heads(merge) || merge.in_slot0 != att.out_slot0 || flat.op_id != 50u8 || flat.in_slot0 != merge.out_slot0 { return false }
+    let src = nodes[i].in_slot0
+    let x = shapes[src]
+    if x.rank != 3u8 || x.dtype != marrow_core.DType.F32 { return false }
+    let batch = x.shape[0u64]
+    let seq = x.shape[1u64]
+    let dim = x.shape[2u64]
+    let q = shapes[att.in_slot0]
+    if q.rank != 4u8 || q.shape[0u64] != batch || q.shape[2u64] != seq { return false }
+    let heads = q.shape[1u64]
+    let width = q.shape[3u64]
+    if dim != heads * width || width == 0u64 || flat.out_slot0 == marrow_io.PT2_NO_SLOT { return false }
+    let dst = shapes[flat.out_slot0]
+    if dst.rank != 3u8 || dst.shape[0u64] != batch || dst.shape[1u64] != seq || dst.shape[2u64] != dim { return false }
+    let att_inputs = [att.in_slot0, att.in_slot1, att.in_slot2]
+    let weights = [0u64, 0u64, 0u64]
+    let biases = [0u64, 0u64, 0u64]
+    for side in 0u64..3u64 {
+        let start = i + side * 3u64
+        let proj = nodes[start]
+        let split = nodes[start + 1u64]
+        let perm = nodes[start + 2u64]
+        if proj.op_id != 1u8 || proj.in_slot0 != src || proj.in_slot2 == marrow_io.PT2_NO_SLOT { return false }
+        if split.op_id != 50u8 || split.in_slot0 != proj.out_slot0 { return false }
+        if !swap_heads(perm) || perm.in_slot0 != split.out_slot0 || perm.out_slot0 != att_inputs[side] { return false }
+        let sh = shapes[split.out_slot0]
+        if sh.rank != 4u8 || sh.shape[0u64] != batch || sh.shape[1u64] != seq ||
+           sh.shape[2u64] != heads || sh.shape[3u64] != width { return false }
+        let matrix = shapes[proj.in_slot1]
+        let bias = shapes[proj.in_slot2]
+        if matrix.rank != 2u8 || matrix.shape[0u64] != dim || matrix.shape[1u64] != dim { return false }
+        if bias.rank != 1u8 || bias.numel != dim { return false }
+        if !frozen[proj.in_slot1] || !frozen[proj.in_slot2] { return false }
+        weights[side] = ptrs[proj.in_slot1]
+        biases[side] = ptrs[proj.in_slot2]
+        if weights[side] == 0u64 || biases[side] == 0u64 { return false }
+    }
+    for j in 0u64..11u64 {
+        if uses[nodes[i + j].out_slot0] != 1u64 { return false }
+    }
+    let scale = if att.f_arg0 > 0.0f32 { att.f_arg0 } else { (1.0f64 / std.f64.sqrt(width.to_f64())).to_f32() }
+    let causal = if att.b_arg0 { 1i32 } else { 0i32 }
+    CudaGraphSys.add_packed_attention(handle, ptrs[src], ptrs[flat.out_slot0],
+        weights[0u64], weights[1u64], weights[2u64], biases[0u64], biases[1u64], biases[2u64],
+        batch, seq, heads, width, causal, scale, heads, 0u64, 0u64) == 0i32
+}
+
+// Match split-half RoPE by slot identity, before lowering into an arena
+// whose offsets can alias. All eight intermediates must be private.
+fn matches_rotary(
+    nodes: [marrow_io.CompiledPt2Node],
+    i: u64,
+    uses: [u64],
+    shapes: [marrow_io.SlotShape],
+) -> bool {
+    if i + 9u64 > nodes.len() { return false }
+    let expected = [59u8, 59u8, 27u8, 27u8, 25u8, 27u8, 27u8, 23u8, 60u8]
+    for j in 0u64..9u64 {
+        let op = nodes[i + j]
+        if op.op_id != expected[j] || op.has_scalar1 { return false }
+        if j < 8u64 {
+            let count = if j < 2u64 { 2u64 } else { 1u64 }
+            if uses[op.out_slot0] != count { return false }
+        }
+    }
+    let src = nodes[i].in_slot0
+    let x = shapes[src]
+    if x.rank != 4u8 || x.dtype != marrow_core.DType.F32 || x.numel > 4294967295u64 { return false }
+    let width = x.shape[3u64]
+    let seq = x.shape[2u64]
+    if width < 2u64 || width % 2u64 != 0u64 || x.numel == 0u64 { return false }
+    let h = width / 2u64
+    let join = nodes[i + 8u64]
+    if join.extra_slots.len() != 2u64 || (join.i_arg0 != 3i64 && join.i_arg0 != -1i64) { return false }
+    for part in 0u64..2u64 {
+        let slice = nodes[i + part]
+        if slice.in_slot0 != src || (slice.i_arg0 != 3i64 && slice.i_arg0 != -1i64) { return false }
+        if slice.i_arg1 != (part * h).to_i64() || slice.i_arg3 != 1i64 { return false }
+        if shapes[slice.out_slot0].shape[3u64] != h { return false }
+        let k = i + 2u64 + part * 3u64
+        for side in 0u64..2u64 {
+            let mul = nodes[k + side]
+            let which = if part == side { 0u64 } else { 1u64 }
+            if mul.in_slot0 != nodes[i + side].out_slot0 || mul.in_slot1 != nodes[i + 2u64 + which].in_slot1 { return false }
+            let table = shapes[mul.in_slot1]
+            if table.dtype != marrow_core.DType.F32 || table.rank > 4u8 || table.numel != seq * h { return false }
+            let dims = compute_4d_dims(table.shape, table.rank)
+            if dims[2u64].to_u64() != seq || dims[3u64].to_u64() != h { return false }
+        }
+        let combine = nodes[k + 2u64]
+        if combine.in_slot0 != nodes[k].out_slot0 || combine.in_slot1 != nodes[k + 1u64].out_slot0 { return false }
+        if join.extra_slots[part] != combine.out_slot0 { return false }
+    }
+    true
+}
+
+fn try_rotary(
+    handle: u64,
+    nodes: [marrow_io.CompiledPt2Node],
+    i: u64,
+    uses: [u64],
+    shapes: [marrow_io.SlotShape],
+    ptrs: [u64],
+) -> bool needs { CudaGraphSys } {
+    if !matches_rotary(nodes, i, uses, shapes) { return false }
+    let src = nodes[i].in_slot0
+    let x = shapes[src]
+    let seq = x.shape[2u64]
+    let h = x.shape[3u64] / 2u64
+    let join = nodes[i + 8u64]
+    let cos_ptr = ptrs[nodes[i + 2u64].in_slot1]
+    let sin_ptr = ptrs[nodes[i + 3u64].in_slot1]
+    CudaGraphSys.add_simple(handle, 44i32, ptrs[src], cos_ptr, sin_ptr, ptrs[join.out_slot0],
+        x.numel, seq, h, 0u64, 0u64, 0.0f32) == 0i32
+}
+
+// A common export inserts unsqueeze, expand, clone and reshape on
+// both K and V. Pass their original heads to SDPA when these values
+// have no other consumers and the final output cannot overwrite them.
+fn matches_grouped_attention(
+    nodes: [marrow_io.CompiledPt2Node],
+    i: u64,
+    uses: [u64],
+    shapes: [marrow_io.SlotShape],
+    ptrs: [u64],
+    packed: bool,
+) -> bool {
+    if i + 9u64 > nodes.len() { return false }
+    let att = nodes[i + 8u64]
+    if att.op_id != 44u8 || att.in_slot3 != marrow_io.PT2_NO_SLOT { return false }
+    let q = shapes[att.in_slot0]
+    if q.rank != 4u8 || q.numel == 0u64 || q.dtype != marrow_core.DType.F32 { return false }
+    let batch = q.shape[0u64]
+    let heads = q.shape[1u64]
+    let sq = q.shape[2u64]
+    let hd = q.shape[3u64]
+    let out = ptrs[att.out_slot0]
+    let k = nodes[i].in_slot0
+    let inputs = [att.in_slot1, att.in_slot2]
+    let expected = [57u8, 53u8, 62u8, 50u8]
+    for side in 0u64..2u64 {
+        let start = i + side * 4u64
+        let slot = nodes[start].in_slot0
+        for j in 0u64..4u64 {
+            let op = nodes[start + j]
+            if op.op_id != expected[j] || op.in_slot0 != slot || uses[op.out_slot0] != 1u64 { return false }
+            slot = op.out_slot0
+        }
+        if slot != inputs[side] { return false }
+        let src = nodes[start].in_slot0
+        let shape = shapes[src]
+        let axis = nodes[start].i_arg0
+        if shape.rank != 4u8 || shape.numel == 0u64 || shape.dtype != q.dtype || (axis != 2i64 && axis != -3i64) { return false }
+        if shape.shape[0u64] != batch || shape.shape[1u64] != shapes[k].shape[1u64] { return false }
+        if shape.shape[2u64] != shapes[k].shape[2u64] || shape.shape[3u64] != hd { return false }
+        let expand = shapes[nodes[start + 1u64].out_slot0]
+        let final_shape = shapes[slot]
+        let kv = shape.shape[1u64]
+        let sk = shape.shape[2u64]
+        if kv == 0u64 || heads % kv != 0u64 || expand.rank != 5u8 || final_shape.rank != 4u8 { return false }
+        if expand.shape[0u64] != batch || expand.shape[1u64] != kv || expand.shape[2u64] != heads / kv { return false }
+        if expand.shape[3u64] != sk || expand.shape[4u64] != hd { return false }
+        if final_shape.shape[0u64] != batch || final_shape.shape[1u64] != heads { return false }
+        if final_shape.shape[2u64] != sk || final_shape.shape[3u64] != hd { return false }
+        // Only the unpacked kernel still reads K/V in the arena while
+        // writing the attention result. Packed K/V live in private scratch.
+        if !packed && ptrs[src] < out + 4u64 * q.numel && out < ptrs[src] + 4u64 * shape.numel { return false }
+    }
+    true
+}
+
+fn try_grouped_attention(
+    handle: u64,
+    nodes: [marrow_io.CompiledPt2Node],
+    i: u64,
+    uses: [u64],
+    shapes: [marrow_io.SlotShape],
+    ptrs: [u64],
+) -> bool needs { CudaGraphSys } {
+    if !matches_grouped_attention(nodes, i, uses, shapes, ptrs, false) { return false }
+    let att = nodes[i + 8u64]
+    let q = shapes[att.in_slot0]
+    let batch = q.shape[0u64]
+    let heads = q.shape[1u64]
+    let sq = q.shape[2u64]
+    let hd = q.shape[3u64]
+    let out = ptrs[att.out_slot0]
+    let k = nodes[i].in_slot0
+    let v = nodes[i + 4u64].in_slot0
+    let scale = if att.f_arg0 > 0.0f32 { att.f_arg0 } else { (1.0f64 / std.f64.sqrt(hd.to_f64())).to_f32() }
+    let causal = if att.b_arg0 { 1i32 } else { 0i32 }
+    CudaGraphSys.add_sdpa_masked(
+        handle, ptrs[att.in_slot0], ptrs[k], ptrs[v], 0u64, out, CudaGraphSys.scratch_ptr(handle, 0u64),
+        batch, heads, shapes[k].shape[1u64], sq, shapes[k].shape[2u64], hd,
+        causal, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, scale,
+    ) == 0i32
+}
+
+// Exported decoder attention, in order: three split projections, two
+// rotations, grouped KV expansion and SDPA, then merge back to tokens.
+// Check slot identities before touching scratch or allocating weights.
+fn try_packed_rotary(handle: u64, nodes: [marrow_io.CompiledPt2Node], i: u64, uses: [u64],
+                     shapes: [marrow_io.SlotShape], ptrs: [u64], frozen: [bool]) -> u64 needs { CudaGraphSys } {
+    if i + 31u64 > nodes.len() || nodes[i + 9u64].op_id != 59u8 { return 0u64 }
+    let qr = i + 9u64
+    let kr = qr + 9u64
+    let gqa = kr + 9u64
+    if !matches_rotary(nodes, qr, uses, shapes) || !matches_rotary(nodes, kr, uses, shapes) { return 0u64 }
+    let is_gqa = (gqa + 12u64 <= nodes.len()) && matches_grouped_attention(nodes, gqa, uses, shapes, ptrs, true)
+    let att_idx = if is_gqa { gqa + 8u64 } else { gqa }
+    if att_idx + 4u64 > nodes.len() { return 0u64 }
+    let att = nodes[att_idx]
+    let merge = nodes[att_idx + 1u64]
+    let copy = nodes[att_idx + 2u64]
+    let flat = nodes[att_idx + 3u64]
+    if !is_gqa {
+        if att.op_id != 44u8 || att.in_slot3 != marrow_io.PT2_NO_SLOT { return 0u64 }
+    }
+    let cosine = nodes[qr + 2u64].in_slot1
+    let sine = nodes[qr + 3u64].in_slot1
+    if nodes[kr + 2u64].in_slot1 != cosine || nodes[kr + 3u64].in_slot1 != sine { return 0u64 }
+    if !frozen[cosine] || !frozen[sine] { return 0u64 }
+    let k_rot_target = if is_gqa { nodes[gqa].in_slot0 } else { att.in_slot1 }
+    if nodes[qr + 8u64].out_slot0 != att.in_slot0 || nodes[kr + 8u64].out_slot0 != k_rot_target { return 0u64 }
+    if uses[att.in_slot0] != 1u64 || uses[k_rot_target] != 1u64 { return 0u64 }
+    if !swap_heads(merge) || merge.in_slot0 != att.out_slot0 || uses[att.out_slot0] != 1u64 { return 0u64 }
+    if copy.op_id != 62u8 || copy.in_slot0 != merge.out_slot0 || uses[merge.out_slot0] != 1u64 { return 0u64 }
+    if flat.op_id != 50u8 || flat.in_slot0 != copy.out_slot0 || uses[copy.out_slot0] != 1u64 { return 0u64 }
+    let src = nodes[i].in_slot0
+    let x = shapes[src]
+    if x.rank != 3u8 || x.dtype != marrow_core.DType.F32 { return 0u64 }
+    let batch = x.shape[0u64]
+    let seq = x.shape[1u64]
+    let dim = x.shape[2u64]
+    let q = shapes[att.in_slot0]
+    let heads = q.shape[1u64]
+    let width = q.shape[3u64]
+    let kv_heads = shapes[k_rot_target].shape[1u64]
+    if dim != heads * width || kv_heads == 0u64 || heads < kv_heads || heads % kv_heads != 0u64 { return 0u64 }
+    if is_gqa && heads == kv_heads { return 0u64 }
+    if !is_gqa && heads != kv_heads { return 0u64 }
+    let dst = shapes[flat.out_slot0]
+    if dst.rank != 3u8 || dst.shape[0u64] != batch || dst.shape[1u64] != seq || dst.shape[2u64] != dim { return 0u64 }
+    let v_target = if is_gqa { nodes[gqa + 4u64].in_slot0 } else { att.in_slot2 }
+    let inputs = [nodes[qr].in_slot0, nodes[kr].in_slot0, v_target]
+    let weights = [0u64, 0u64, 0u64]
+    let biases = [0u64, 0u64, 0u64]
+    let first_has_bias = nodes[i].in_slot2 != marrow_io.PT2_NO_SLOT
+    for side in 0u64..3u64 {
+        let start = i + 3u64 * side
+        let proj = nodes[start]
+        let split = nodes[start + 1u64]
+        let perm = nodes[start + 2u64]
+        let has_b = proj.in_slot2 != marrow_io.PT2_NO_SLOT
+        if proj.op_id != 1u8 || proj.in_slot0 != src || has_b != first_has_bias { return 0u64 }
+        if split.op_id != 50u8 || split.in_slot0 != proj.out_slot0 { return 0u64 }
+        if !swap_heads(perm) || perm.in_slot0 != split.out_slot0 || perm.out_slot0 != inputs[side] { return 0u64 }
+        let reads = if side == 2u64 { 1u64 } else { 2u64 }
+        if uses[proj.out_slot0] != 1u64 || uses[split.out_slot0] != 1u64 || uses[perm.out_slot0] != reads { return 0u64 }
+        let count = if side == 0u64 { heads } else { kv_heads }
+        let sh = shapes[split.out_slot0]
+        if sh.rank != 4u8 || sh.shape[0u64] != batch || sh.shape[1u64] != seq ||
+           sh.shape[2u64] != count || sh.shape[3u64] != width { return 0u64 }
+        let matrix = shapes[proj.in_slot1]
+        if !frozen[proj.in_slot1] || matrix.dtype != marrow_core.DType.F32 || matrix.rank != 2u8 { return 0u64 }
+        if matrix.shape[0u64] != count * width || matrix.shape[1u64] != dim { return 0u64 }
+        weights[side] = ptrs[proj.in_slot1]
+        if has_b {
+            let bsh = shapes[proj.in_slot2]
+            if !frozen[proj.in_slot2] || bsh.dtype != marrow_core.DType.F32 || bsh.numel != count * width { return 0u64 }
+            biases[side] = ptrs[proj.in_slot2]
+        }
+    }
+    let scale = if att.f_arg0 > 0.0f32 { att.f_arg0 } else { (1.0f64 / std.f64.sqrt(width.to_f64())).to_f32() }
+    let causal = if att.b_arg0 { 1i32 } else { 0i32 }
+    if CudaGraphSys.add_packed_attention(handle, ptrs[src], ptrs[flat.out_slot0],
+        weights[0u64], weights[1u64], weights[2u64], biases[0u64], biases[1u64], biases[2u64],
+        batch, seq, heads, width, causal, scale, kv_heads, ptrs[cosine], ptrs[sine]) == 0i32 {
+        return if is_gqa { 39u64 } else { 31u64 }
+    }
+    0u64
+}
+
+// Keep the gate preactivation in the SiLU tensor's storage while the
+// other projection runs. Its output and the activation must be private.
+fn can_delay_silu(nodes: [marrow_io.CompiledPt2Node], i: u64, uses: [u64],
+                  shapes: [marrow_io.SlotShape], ptrs: [u64]) -> bool {
+    if i + 4u64 > nodes.len() { return false }
+    let gate = nodes[i]
+    let act = nodes[i + 1u64]
+    let up = nodes[i + 2u64]
+    let mul = nodes[i + 3u64]
+    if act.op_id != 6u8 || up.op_id != 1u8 || mul.op_id != 27u8 || mul.has_scalar1 { return false }
+    if gate.in_slot2 != marrow_io.PT2_NO_SLOT || act.in_slot0 != gate.out_slot0 { return false }
+    if gate.in_slot0 != up.in_slot0 || uses[gate.out_slot0] != 1u64 || uses[act.out_slot0] != 1u64 { return false }
+    if mul.in_slot0 != act.out_slot0 || mul.in_slot1 != up.out_slot0 { return false }
+    let count = shapes[act.out_slot0].numel
+    if shapes[up.out_slot0].numel != count || shapes[mul.out_slot0].numel != count { return false }
+    let dst = ptrs[act.out_slot0]
+    let sources = [gate.in_slot0, gate.in_slot1]
+    for j in 0u64..2u64 {
+        let slot = sources[j]
+        if dst < ptrs[slot] + 4u64 * shapes[slot].numel && ptrs[slot] < dst + 4u64 * count { return false }
+    }
+    true
+}
+
 fn build_cuda_graph_handle(
     prog: marrow_io.Pt2Program,
     mut ctx: marrow_core.Context,
@@ -246,15 +613,91 @@ fn build_cuda_graph_handle(
     }
 
     let dev_ptrs = Vec.with_capacity<u64>(slot_count)
+    let frozen = Vec.with_capacity<bool>(slot_count)
     let dev_f16_ptrs = Vec.with_capacity<u64>(slot_count)
     for s in 0u64..slot_count {
         let off = arena_offs[s]
         dev_ptrs.push(if off != marrow_io.PT2_NO_SLOT { CudaGraphSys.arena_ptr(handle, off) } else { 0u64 })
         dev_f16_ptrs.push(0u64)
+        frozen.push(false)
+    }
+
+    // A shared allocation keeps the individual tensor addresses usable
+    // if attention fusion declines this graph or a weight has other users.
+    let is_low = dtype_mode == 2i32 || dtype_mode == 3i32
+    let f32_needed = Vec.with_capacity<bool>(slot_count)
+    let low_consumed = Vec.with_capacity<bool>(slot_count)
+    let owned_w_ptr = Vec.with_capacity<bool>(slot_count)
+    for _s in 0u64..slot_count {
+        f32_needed.push(false)
+        low_consumed.push(false)
+        owned_w_ptr.push(false)
+    }
+    for ni in 0u64..prog.compiled_nodes.len() {
+        if prog.compiled_nodes.get_view(ni) is .Some(nd) {
+            if nd.op_id == 1u8 {
+                if nd.in_slot2 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot2] = true }
+            } else if nd.op_id == 45u8 {
+                if nd.in_slot2 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot2] = true }
+            } else if nd.op_id == 36u8 {
+                if nd.in_slot1 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot1] = true }
+                if !is_low && nd.in_slot0 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot0] = true }
+            } else {
+                if nd.in_slot0 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot0] = true }
+                if nd.in_slot1 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot1] = true }
+                if nd.in_slot2 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot2] = true }
+                if nd.in_slot3 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot3] = true }
+                if nd.in_slot4 != marrow_io.PT2_NO_SLOT { f32_needed[nd.in_slot4] = true }
+            }
+            for ej in 0u64..nd.extra_slots.len() {
+                let es = nd.extra_slots[ej]
+                if es != marrow_io.PT2_NO_SLOT { f32_needed[es] = true }
+            }
+        }
+    }
+    if !is_low {
+        let index = Vec.with_capacity<u64>(slot_count)
+        for _s in 0u64..slot_count { index.push(marrow_io.PT2_NO_SLOT) }
+        for i in 0u64..prog.weight_slots.len() {
+            let (slot, _weight) = prog.weight_slots[i]
+            if shapes[slot].dtype == marrow_core.DType.F32 { index[slot] = i }
+        }
+        let nodes = prog.compiled_nodes.view_of()
+        for i in 0u64..nodes.len() {
+            if i + 9u64 >= nodes.len() || nodes[i].op_id != 1u8 { continue }
+            if nodes[i + 9u64].op_id != 44u8 && nodes[i + 9u64].op_id != 59u8 { continue }
+            let query = nodes[i]
+            let key = nodes[i + 3u64]
+            let value = nodes[i + 6u64]
+            if key.op_id != 1u8 || value.op_id != 1u8 || query.in_slot0 != key.in_slot0 || query.in_slot0 != value.in_slot0 { continue }
+            for part in 0u64..2u64 {
+                let a = if part == 0u64 { query.in_slot1 } else { query.in_slot2 }
+                let b = if part == 0u64 { key.in_slot1 } else { key.in_slot2 }
+                let c = if part == 0u64 { value.in_slot1 } else { value.in_slot2 }
+                if a >= slot_count || b >= slot_count || c >= slot_count || a == b || b == c || a == c { continue }
+                if frozen[a] || frozen[b] || frozen[c] { continue }
+                if index[a] == marrow_io.PT2_NO_SLOT || index[b] == marrow_io.PT2_NO_SLOT || index[c] == marrow_io.PT2_NO_SLOT { continue }
+                if shapes[a].numel % 32u64 != 0u64 || shapes[b].numel % 32u64 != 0u64 ||
+                   shapes[a].numel + shapes[b].numel + shapes[c].numel > 16777216u64 { continue }
+                let first = ctx.to_f32_vec(prog.weight_slots[index[a]].1)?
+                let second = ctx.to_f32_vec(prog.weight_slots[index[b]].1)?
+                let third = ctx.to_f32_vec(prog.weight_slots[index[c]].1)?
+                let base = 0u64
+                if CudaGraphSys.upload_three(handle, first.view_of(), first.len(), second.view_of(), second.len(),
+                                             third.view_of(), third.len(), mut base) != 0i32 { continue }
+                dev_ptrs[a] = base
+                dev_ptrs[b] = base + first.len() * 4u64
+                dev_ptrs[c] = dev_ptrs[b] + second.len() * 4u64
+                frozen[a] = true
+                frozen[b] = true
+                frozen[c] = true
+            }
+        }
     }
 
     for i in 0u64..prog.weight_slots.len() {
         let (slot_id, wt) = prog.weight_slots[i]
+        if frozen[slot_id] { continue }
         let sh = shapes[slot_id]
         let dptr: u64 = 0u64
         if sh.dtype == marrow_core.DType.F32 {
@@ -264,12 +707,8 @@ fn build_cuda_graph_handle(
                 fail marrow_core.MarrowError.InvalidArchive { detail: "upload_f32 weight failed" }
             }
             dev_ptrs[slot_id] = dptr
-            if dtype_mode == 2i32 && sh.rank <= 4u8 {
-                let d16: u64 = 0u64
-                if CudaGraphSys.upload_f16_from_f32(handle, fv.view_of(), sh.numel, mut d16) == 0i32 {
-                    dev_f16_ptrs[slot_id] = d16
-                }
-            }
+            frozen[slot_id] = true
+            owned_w_ptr[slot_id] = true
         } else {
             let raw_v = ctx.to_raw_bytes(wt)?
             if CudaGraphSys.upload_bytes(handle, raw_v.view_of(), raw_v.len(), mut dptr) != 0i32 {
@@ -317,7 +756,15 @@ fn build_cuda_graph_handle(
             if nd.in_slot2 != marrow_io.PT2_NO_SLOT { use_counts[nd.in_slot2] += 1u64 }
             if nd.in_slot3 != marrow_io.PT2_NO_SLOT { use_counts[nd.in_slot3] += 1u64 }
             if nd.in_slot4 != marrow_io.PT2_NO_SLOT { use_counts[nd.in_slot4] += 1u64 }
+            for j in 0u64..nd.extra_slots.len() {
+                let slot = nd.extra_slots[j]
+                if slot != marrow_io.PT2_NO_SLOT { use_counts[slot] += 1u64 }
+            }
         }
+    }
+    for j in 0u64..prog.output_slots.len() {
+        let slot = prog.output_slots[j]
+        if slot != marrow_io.PT2_NO_SLOT { use_counts[slot] += 1u64 }
     }
     let skip_node = Vec.with_capacity<bool>(node_count)
     let fold_w_ptr = Vec.with_capacity<u64>(node_count)
@@ -415,10 +862,16 @@ fn build_cuda_graph_handle(
                         fold_b_ptr[i] = fb_ptr
                         fold_out_slot[i] = bn.out_slot0
                         skip_node[bn_idx] = true
-                        if dtype_mode == 2i32 {
+                        if is_low {
                             let fw16_ptr: u64 = 0u64
-                            if CudaGraphSys.upload_f16_from_f32(handle, w_fold.view_of(), wsh.numel, mut fw16_ptr) == 0i32 {
+                            let urc = if dtype_mode == 3i32 {
+                                CudaGraphSys.upload_bf16_from_f32(handle, w_fold.view_of(), wsh.numel, mut fw16_ptr)
+                            } else {
+                                CudaGraphSys.upload_f16_from_f32(handle, w_fold.view_of(), wsh.numel, mut fw16_ptr)
+                            }
+                            if urc == 0i32 {
                                 fold_w16_ptr[i] = fw16_ptr
+                                low_consumed[cv.in_slot1] = true
                             }
                         }
                     }
@@ -427,13 +880,25 @@ fn build_cuda_graph_handle(
         }
     }
 
+    if CudaGraphSys.finish_uploads() != 0i32 {
+        CudaGraphSys.destroy(handle)
+        fail marrow_core.MarrowError.InvalidArchive { detail: "CUDA weight transfer failed" }
+    }
+
+    let fuse_product = Vec.with_capacity<bool>(node_count)
     let fused_lin_act = Vec.with_capacity<i32>(node_count)
     for _i in 0u64..node_count {
         fused_lin_act.push(0i32)
+        fuse_product.push(false)
     }
     for i in 0u64..node_count {
         if skip_node[i] { continue }
         if prog.compiled_nodes.get_view(i) is .Some(nd) {
+            if nd.op_id == 1u8 && can_delay_silu(prog.compiled_nodes.view_of(), i, use_counts.view_of(), shapes.view_of(), dev_ptrs.view_of()) {
+                fold_out_slot[i] = prog.compiled_nodes[i + 1u64].out_slot0
+                skip_node[i + 1u64] = true
+                fuse_product[i + 3u64] = true
+            }
             if nd.op_id == 1u8 && nd.in_slot2 != marrow_io.PT2_NO_SLOT && use_counts[nd.out_slot0] == 1u64 {
                 if (i + 1u64) < node_count {
                     if prog.compiled_nodes.get_view(i + 1u64) is .Some(nx) {
@@ -457,6 +922,77 @@ fn build_cuda_graph_handle(
     for i in 0u64..node_count {
         if skip_node[i] { continue }
         if prog.compiled_nodes.get_view(i) is .Some(nd) {
+            if is_low && nd.op_id == 1u8 && i + 3u64 < node_count && fuse_product[i + 3u64] {
+                let up = prog.compiled_nodes[i + 2u64]
+                let mul = prog.compiled_nodes[i + 3u64]
+                let left = shapes[nd.in_slot1]
+                let right = shapes[up.in_slot1]
+                if up.in_slot2 == marrow_io.PT2_NO_SLOT && use_counts[up.out_slot0] == 1u64 &&
+                   left.dtype == marrow_core.DType.F32 && right.dtype == marrow_core.DType.F32 &&
+                   shapes[nd.in_slot0].dtype == marrow_core.DType.F32 &&
+                   frozen[nd.in_slot1] && frozen[up.in_slot1] && left.rank == 2u8 && right.rank == 2u8 &&
+                   left.shape[0u64] == right.shape[0u64] && left.shape[1u64] == right.shape[1u64] && left.shape[1u64] > 0u64 {
+                    let rows = shapes[nd.in_slot0].numel / left.shape[1u64]
+                    if CudaGraphSys.add_packed_gate(handle, dev_ptrs[nd.in_slot0], dev_ptrs[mul.out_slot0],
+                        dev_ptrs[nd.in_slot1], dev_ptrs[up.in_slot1], rows, left.shape[1u64], left.shape[0u64]) == 0i32 {
+                        low_consumed[nd.in_slot1] = true
+                        low_consumed[up.in_slot1] = true
+                        skip_node[i + 2u64] = true
+                        skip_node[i + 3u64] = true
+                        continue
+                    }
+                }
+            }
+            if nd.op_id == 1u8 {
+                let rot_skip = try_packed_rotary(
+                    handle, prog.compiled_nodes.view_of(), i, use_counts.view_of(),
+                    shapes.view_of(), dev_ptrs.view_of(), frozen.view_of(),
+                )
+                if rot_skip > 0u64 {
+                    low_consumed[nd.in_slot1] = true
+                    low_consumed[prog.compiled_nodes[i + 3u64].in_slot1] = true
+                    low_consumed[prog.compiled_nodes[i + 6u64].in_slot1] = true
+                    for j in 1u64..rot_skip { skip_node[i + j] = true }
+                    continue
+                }
+            }
+            if nd.op_id == 1u8 && try_packed_attention(
+                handle, prog.compiled_nodes.view_of(), i, use_counts.view_of(),
+                shapes.view_of(), dev_ptrs.view_of(), frozen.view_of(),
+            ) {
+                low_consumed[nd.in_slot1] = true
+                low_consumed[prog.compiled_nodes[i + 3u64].in_slot1] = true
+                low_consumed[prog.compiled_nodes[i + 6u64].in_slot1] = true
+                for j in 1u64..12u64 { skip_node[i + j] = true }
+                continue
+            }
+            if fuse_product[i] {
+                let status = CudaGraphSys.add_simple(handle, 43i32, dev_ptrs[nd.in_slot0], dev_ptrs[nd.in_slot1],
+                    dev_ptrs[nd.out_slot0], 0u64, shapes[nd.out_slot0].numel, 0u64, 0u64, 0u64, 0u64, 0.0f32)
+                if status != 0i32 {
+                    CudaGraphSys.destroy(handle)
+                    fail marrow_core.MarrowError.UnsupportedOp { name: "cuda_graph gated product" }
+                }
+                continue
+            }
+            // A contiguous clone followed by a reshape can return to the
+            // original storage. Neither copy has an observable effect.
+            if nd.op_id == 62u8 && i + 1u64 < node_count && use_counts[nd.out_slot0] == 1u64 {
+                if prog.compiled_nodes.get_view(i + 1u64) is .Some(next) {
+                    if next.op_id == 50u8 && next.in_slot0 == nd.out_slot0 && dev_ptrs[next.out_slot0] == dev_ptrs[nd.in_slot0] {
+                        skip_node[i + 1u64] = true
+                        continue
+                    }
+                }
+            }
+            if nd.op_id == 57u8 && try_grouped_attention(handle, prog.compiled_nodes.view_of(), i, use_counts.view_of(), shapes.view_of(), dev_ptrs.view_of()) {
+                for j in 1u64..9u64 { skip_node[i + j] = true }
+                continue
+            }
+            if nd.op_id == 59u8 && try_rotary(handle, prog.compiled_nodes.view_of(), i, use_counts.view_of(), shapes.view_of(), dev_ptrs.view_of()) {
+                for j in 1u64..9u64 { skip_node[i + j] = true }
+                continue
+            }
             if nd.op_id == 6u8 && use_counts[nd.out_slot0] == 1u64 && (i + 1u64) < node_count && !skip_node[i + 1u64] {
                 if prog.compiled_nodes.get_view(i + 1u64) is .Some(nx) {
                     if nx.op_id == 27u8 && !nx.has_scalar1 {
@@ -477,6 +1013,24 @@ fn build_cuda_graph_handle(
                     }
                 }
             }
+            // Allocate a half copy only when a projection or embedding needs it. Packed
+            // attention has already converted directly to its final storage.
+            if is_low && nd.op_id == 36u8 {
+                let eslot = nd.in_slot0
+                if eslot != marrow_io.PT2_NO_SLOT && frozen[eslot] && dev_f16_ptrs[eslot] == 0u64 {
+                    dev_f16_ptrs[eslot] = CudaGraphSys.half_weight(handle, dev_ptrs[eslot], shapes[eslot].numel)
+                }
+            }
+            if is_low && (nd.op_id == 1u8 || (nd.op_id == 45u8 && fold_w_ptr[i] == 0u64)) {
+                let slots = [nd.in_slot1, nd.in_slot2]
+                let count = if nd.op_id == 1u8 { 2u64 } else { 1u64 }
+                for j in 0u64..count {
+                    let slot = slots[j]
+                    if slot != marrow_io.PT2_NO_SLOT && frozen[slot] && dev_f16_ptrs[slot] == 0u64 {
+                        dev_f16_ptrs[slot] = CudaGraphSys.half_weight(handle, dev_ptrs[slot], shapes[slot].numel)
+                    }
+                }
+            }
             let rc = emit_cuda_node(handle, prog, mut ctx, nd, shapes.view_of(), dev_ptrs.view_of(), dev_f16_ptrs.view_of(), fold_w_ptr[i], fold_w16_ptr[i], fold_b_ptr[i], fold_out_slot[i], fused_lin_act[i]) catch {
                 err => {
                     CudaGraphSys.destroy(handle)
@@ -486,6 +1040,24 @@ fn build_cuda_graph_handle(
             if rc != 0i32 {
                 CudaGraphSys.destroy(handle)
                 fail marrow_core.MarrowError.UnsupportedOp { name: "cuda_graph op_id=${nd.op_id} rc=${rc}" }
+            }
+            if is_low && nd.op_id == 45u8 && fold_w_ptr[i] != 0u64 && fold_w16_ptr[i] != 0u64 {
+                let _ = CudaGraphSys.free_ptr(handle, fold_w_ptr[i])
+                fold_w_ptr[i] = 0u64
+            }
+            if nd.op_id == 45u8 {
+                let tail = try_conv_relu(handle, prog.compiled_nodes.view_of(), i, fold_out_slot[i],
+                    use_counts.view_of(), shapes.view_of(), dev_ptrs.view_of())
+                for j in 0u64..tail { skip_node[i + j + 1u64] = true }
+            }
+        }
+    }
+
+    if is_low {
+        for s in 0u64..slot_count {
+            if owned_w_ptr[s] && !f32_needed[s] && (dev_f16_ptrs[s] != 0u64 || low_consumed[s]) {
+                let _ = CudaGraphSys.free_ptr(handle, dev_ptrs[s])
+                dev_ptrs[s] = 0u64
             }
         }
     }
@@ -601,7 +1173,7 @@ fn emit_cuda_node(
     if op == 36u8 {
         let wsh = shapes[nd.in_slot0]
         let ish = shapes[nd.in_slot1]
-        return CudaGraphSys.add_simple(handle, 2i32, dev_ptrs[nd.in_slot0], dev_ptrs[nd.in_slot1], dev_ptrs[nd.out_slot0], 0u64, ish.numel, wsh.shape[1u64], 0u64, 0u64, 0u64, 0.0f32)
+        return CudaGraphSys.add_simple(handle, 2i32, dev_ptrs[nd.in_slot0], dev_ptrs[nd.in_slot1], dev_ptrs[nd.out_slot0], dev_f16_ptrs[nd.in_slot0], ish.numel, wsh.shape[1u64], 0u64, 0u64, 0u64, 0.0f32)
     }
     if op == 37u8 {
         let xsh = shapes[nd.in_slot0]

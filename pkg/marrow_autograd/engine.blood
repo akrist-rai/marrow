@@ -147,6 +147,18 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
             push_if_valid(mut stack, a.meta.grad_node_idx)
             push_if_valid(mut stack, b.meta.grad_node_idx)
         }
+        GradNode.ToDtype { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.MaskedFill { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.ScatterAdd { input, src, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, src.meta.grad_node_idx)
+        }
+        GradNode.TriMask { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.FrozenQuantLinear { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.ChunkedCrossEntropy { hidden, lm_head, .. } => {
+            push_if_valid(mut stack, hidden.meta.grad_node_idx)
+            push_if_valid(mut stack, lm_head.meta.grad_node_idx)
+        }
     }
 }
 
@@ -170,9 +182,33 @@ fn add_grad_to_node(mut ctx: marrow_core.Context, mut node_grads: Vec<u64>, mut 
     }
 }
 
-fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedTensor, saved_out: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedTensor, saved_out: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     ctx.check_version(input.meta)?
     ctx.check_version(saved_out.meta)?
+    if marrow_core.dev_is_gpu(input.meta.device) {
+        let (sub_op, p0) = match op {
+            UnaryKind.Neg => (marrow_core.DEV_UNARY_NEG, 0.0f32)
+            UnaryKind.Abs => (marrow_core.DEV_UNARY_ABS, 0.0f32)
+            UnaryKind.Exp => (marrow_core.DEV_UNARY_EXP, 0.0f32)
+            UnaryKind.Expm1 => (marrow_core.DEV_UNARY_EXPM1, 0.0f32)
+            UnaryKind.Log => (marrow_core.DEV_UNARY_LOG, 0.0f32)
+            UnaryKind.Log1p => (marrow_core.DEV_UNARY_LOG1P, 0.0f32)
+            UnaryKind.Sqrt => (marrow_core.DEV_UNARY_SQRT, 0.0f32)
+            UnaryKind.Rsqrt => (marrow_core.DEV_UNARY_RSQRT, 0.0f32)
+            UnaryKind.Reciprocal => (marrow_core.DEV_UNARY_RECIPROCAL, 0.0f32)
+            UnaryKind.Sin => (marrow_core.DEV_UNARY_SIN, 0.0f32)
+            UnaryKind.Cos => (marrow_core.DEV_UNARY_COS, 0.0f32)
+            UnaryKind.Erf => (marrow_core.DEV_UNARY_ERF, 0.0f32)
+            UnaryKind.Tanh => (marrow_core.DEV_UNARY_TANH, 0.0f32)
+            UnaryKind.Sigmoid => (marrow_core.DEV_UNARY_SIGMOID, 0.0f32)
+            UnaryKind.Relu => (marrow_core.DEV_UNARY_RELU, 0.0f32)
+            UnaryKind.Silu => (marrow_core.DEV_UNARY_SILU, 0.0f32)
+            UnaryKind.GeluApprox => (marrow_core.DEV_UNARY_GELU_TANH, 0.0f32)
+            UnaryKind.GeluExact => (marrow_core.DEV_UNARY_GELU_EXACT, 0.0f32)
+            UnaryKind.PowScalar { p } => (marrow_core.DEV_UNARY_POW_SCALAR, p)
+        }
+        return ctx.dev_unary_bwd(g, .Some(input.tensor), .Some(saved_out.tensor), sub_op, p0, 0.0f32)?
+    }
     let xv = ctx.to_f32_vec(input.tensor)?
     let yv = ctx.to_f32_vec(saved_out.tensor)?
     let gv = ctx.to_f32_vec(g)?
@@ -183,9 +219,17 @@ fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedT
         let gi = gv[i]
         let dx = match op {
             UnaryKind.Neg => -gi
+            UnaryKind.Abs => if x > 0.0f32 { gi } else if x < 0.0f32 { -gi } else { 0.0f32 }
             UnaryKind.Exp => gi * y
+            UnaryKind.Expm1 => gi * std.f32.exp(x)
             UnaryKind.Log => gi / x
+            UnaryKind.Log1p => gi / (1.0f32 + x)
             UnaryKind.Sqrt => 0.5f32 * gi / y
+            UnaryKind.Rsqrt => -0.5f32 * gi * y * y * y
+            UnaryKind.Reciprocal => -gi / (x * x)
+            UnaryKind.Sin => gi * std.f32.cos(x)
+            UnaryKind.Cos => -gi * std.f32.sin(x)
+            UnaryKind.Erf => gi * 1.1283791670955126f32 * std.f32.exp(-x * x)
             UnaryKind.Tanh => gi * (1.0f32 - y * y)
             UnaryKind.Sigmoid => gi * y * (1.0f32 - y)
             UnaryKind.Relu => if x > 0.0f32 { gi } else { 0.0f32 }
@@ -214,6 +258,12 @@ fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedT
 }
 
 pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    provide { CheckpointRunner.None, CustomOpRunner.None } {
+        tape.backward_with_runners(mut ctx, loss, grad_output, retain_graph)?
+    }
+}
+
+pub fn Tape.backward_with_runners(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend, CheckpointRunner, CustomOpRunner } fails { marrow_core.MarrowError } {
     let prev_grad_flag = tape.grad_enabled
     tape.grad_enabled = false
     try {
@@ -225,9 +275,10 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
         }
     }
     tape.grad_enabled = prev_grad_flag
+    ctx.drain_external_frees_backend()
 }
 
-priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend, CheckpointRunner, CustomOpRunner } fails { marrow_core.MarrowError } {
     let loss_meta = ctx.resolve_meta(loss)?
     let root_idx = loss_meta.grad_node_idx
     if root_idx == marrow_core.NO_GRAD_NODE {
@@ -235,7 +286,11 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
     }
     let seed_grad = match grad_output {
         .Some(g) => g
-        .None => ctx.ones_f32(loss_meta.shape[0u64..loss_meta.rank.to_u64()], false)?
+        .None => if marrow_core.dev_is_gpu(loss_meta.device) {
+            ctx.full_on_device(loss_meta.shape[0u64..loss_meta.rank.to_u64()], 1.0f32, loss_meta.dtype, loss_meta.device, false)?
+        } else {
+            ctx.ones_f32(loss_meta.shape[0u64..loss_meta.rank.to_u64()], false)?
+        }
     }
     let n_nodes = tape.nodes.len()
     let deps = Vec.with_capacity<u32>(n_nodes)
@@ -431,13 +486,41 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
                 if bias is .Some(b) {
                     if b.meta.requires_grad {
-                        let db = ctx.sum_dim(g2d, 0i64, false)?
+                        let db = if marrow_core.dev_is_gpu(b.meta.device) {
+                            ctx.dev_sum_rows(g2d)?
+                        } else {
+                            ctx.sum_dim(g2d, 0i64, false)?
+                        }
                         add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, b.meta.grad_node_idx, db)?
                     }
                 }
             }
             GradNode.RmsNorm { input, weight, eps } => {
                 ctx.check_version(input.meta)?
+                if marrow_core.dev_is_gpu(input.meta.device) {
+                    let (gptr, dev, _gm) = ctx.dev_ptr_contig(g)?
+                    let (xptr, _xd, xm) = ctx.dev_ptr_contig(input.tensor)?
+                    let cols = xm.shape[xm.rank.to_u64() - 1u64]
+                    let rows = marrow_core.compute_numel(xm.shape, xm.rank) / cols
+                    let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+                    let wptr = match weight { .Some(ws) => { ctx.check_version(ws.meta)?; (ctx.dev_ptr_contig(ws.tensor)?).0 }, .None => 0u64 }
+                    let need_dx = if input.meta.requires_grad { 1i64 } else { 0i64 }
+                    let need_dw = match weight { .Some(ws) => if ws.meta.requires_grad { 1i64 } else { 0i64 }, .None => 0i64 }
+                    let dx_opt: Option<marrow_core.Tensor> = if need_dx != 0i64 { .Some(ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?) } else { .None }
+                    let dw_sh = [cols, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+                    let dw_opt: Option<marrow_core.Tensor> = if need_dw != 0i64 { .Some(ctx.alloc_device_tensor(dw_sh, 1u8, xm.dtype, dev, false)?) } else { .None }
+                    let dxp = match dx_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+                    let dwp = match dw_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_RMSNORM_BWD, xm.dtype, [gptr, xptr, wptr, 0u64, dxp, dwp], [rows.to_i64(), cols.to_i64(), has_w, need_dx, need_dw], [eps]) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                    if dx_opt is .Some(dx) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                    if weight is .Some(ws) {
+                        if dw_opt is .Some(dw) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, ws.meta.grad_node_idx, dw)? }
+                    }
+                    continue
+                }
                 let xv = ctx.to_f32_vec(input.tensor)?
                 let gv = ctx.to_f32_vec(g)?
                 let cols = input.meta.shape[input.meta.rank.to_u64() - 1u64]
@@ -493,6 +576,36 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             }
             GradNode.LayerNorm { input, weight, bias, eps } => {
                 ctx.check_version(input.meta)?
+                if marrow_core.dev_is_gpu(input.meta.device) {
+                    let (gptr, dev, _gm) = ctx.dev_ptr_contig(g)?
+                    let (xptr, _xd, xm) = ctx.dev_ptr_contig(input.tensor)?
+                    let cols = xm.shape[xm.rank.to_u64() - 1u64]
+                    let rows = marrow_core.compute_numel(xm.shape, xm.rank) / cols
+                    let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+                    let wptr = match weight { .Some(ws) => { ctx.check_version(ws.meta)?; (ctx.dev_ptr_contig(ws.tensor)?).0 }, .None => 0u64 }
+                    let need_dx = if input.meta.requires_grad { 1i64 } else { 0i64 }
+                    let need_dw = match weight { .Some(ws) => if ws.meta.requires_grad { 1i64 } else { 0i64 }, .None => 0i64 }
+                    let need_db = match bias { .Some(bs) => if bs.meta.requires_grad { 1i64 } else { 0i64 }, .None => 0i64 }
+                    let dx_opt: Option<marrow_core.Tensor> = if need_dx != 0i64 { .Some(ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?) } else { .None }
+                    let c_sh = [cols, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+                    let dw_opt: Option<marrow_core.Tensor> = if need_dw != 0i64 { .Some(ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?) } else { .None }
+                    let db_opt: Option<marrow_core.Tensor> = if need_db != 0i64 { .Some(ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?) } else { .None }
+                    let dxp = match dx_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+                    let dwp = match dw_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+                    let dbp = match db_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_LAYERNORM_BWD, xm.dtype, [gptr, xptr, wptr, 0u64, 0u64, dxp, dwp, dbp], [rows.to_i64(), cols.to_i64(), has_w, need_dx, need_dw, need_db], [eps]) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                    if dx_opt is .Some(dx) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                    if weight is .Some(ws) {
+                        if dw_opt is .Some(dw) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, ws.meta.grad_node_idx, dw)? }
+                    }
+                    if bias is .Some(bs) {
+                        if db_opt is .Some(db) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                    }
+                    continue
+                }
                 let xv = ctx.to_f32_vec(input.tensor)?
                 let gv = ctx.to_f32_vec(g)?
                 let cols = input.meta.shape[input.meta.rank.to_u64() - 1u64]
@@ -558,10 +671,14 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             }
             GradNode.Softmax { saved_out, input_node, dim } => {
                 ctx.check_version(saved_out.meta)?
-                let gy = ctx.mul(g, saved_out.tensor)?
-                let sum_gy = ctx.sum_dim(gy, dim, true)?
-                let diff = ctx.sub(g, sum_gy)?
-                let dx = ctx.mul(saved_out.tensor, diff)?
+                let dx = if marrow_core.dev_is_gpu(saved_out.meta.device) {
+                    ctx.dev_softmax_bwd(g, saved_out.tensor, dim)?
+                } else {
+                    let gy = ctx.mul(g, saved_out.tensor)?
+                    let sum_gy = ctx.sum_dim(gy, dim, true)?
+                    let diff = ctx.sub(g, sum_gy)?
+                    ctx.mul(saved_out.tensor, diff)?
+                }
                 add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input_node, dx)?
             }
             GradNode.LogSoftmax { saved_out, input_node, dim } => {
@@ -575,6 +692,11 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 ctx.check_version(weight.meta)?
                 let vocab = weight.meta.shape[0u64]
                 let dim = weight.meta.shape[1u64]
+                if marrow_core.dev_is_gpu(weight.meta.device) {
+                    let dw = ctx.dev_emb_bwd(g, indices.tensor, vocab, dim)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)?
+                    continue
+                }
                 let gv = ctx.to_f32_vec(g)?
                 let iv = ctx.to_i64_vec(indices.tensor)?
                 let dw_v = Vec.with_capacity<f32>(vocab * dim)
@@ -591,12 +713,24 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)?
             }
             GradNode.SumAll { input } => {
+                if marrow_core.dev_is_gpu(input.meta.device) {
+                    let g_exp = ctx.expand(g, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                    let dx = ctx.dev_ensure_contiguous(g_exp)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                    continue
+                }
                 let gv = ctx.to_f32_vec(g)?
                 let dx = ctx.full_f32(input.meta.shape[0u64..input.meta.rank.to_u64()], gv[0u64], false)?
                 add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
             }
             GradNode.MeanAll { input } => {
                 let numel = marrow_core.compute_numel(input.meta.shape, input.meta.rank)
+                if marrow_core.dev_is_gpu(input.meta.device) {
+                    let g_exp = ctx.expand(g, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                    let dx = ctx.mul_scalar(g_exp, 1.0f32 / numel.to_f32())?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                    continue
+                }
                 let gv = ctx.to_f32_vec(g)?
                 let dx = ctx.full_f32(input.meta.shape[0u64..input.meta.rank.to_u64()], gv[0u64] / numel.to_f32(), false)?
                 add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
@@ -622,6 +756,15 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             }
             GradNode.CrossEntropy { logits, targets, ignore_index, label_smoothing } => {
                 ctx.check_version(logits.meta)?
+                if marrow_core.dev_is_gpu(logits.meta.device) {
+                    let (_lt, dl_opt) = ctx.dev_ce_fwd_bwd(logits.tensor, targets.tensor, ignore_index, label_smoothing, true, 1.0f32)?
+                    if dl_opt is .Some(dl_raw) {
+                        let g_cast = if ctx.resolve_meta(g)?.dtype == logits.meta.dtype { g } else { ctx.dev_cast_dtype(g, logits.meta.dtype)? }
+                        let dx = ctx.mul(dl_raw, g_cast)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, logits.meta.grad_node_idx, dx)?
+                    }
+                    continue
+                }
                 let n_rows = logits.meta.shape[0u64]
                 let n_classes = logits.meta.shape[1u64]
                 let probs = ctx.softmax(logits.tensor, -1i64)?
@@ -655,10 +798,14 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 ctx.check_version(pred.meta)?
                 ctx.check_version(target.meta)?
                 let numel = marrow_core.compute_numel(pred.meta.shape, pred.meta.rank).to_f32()
-                let gv = ctx.to_f32_vec(g)?
-                let factor = 2.0f32 * gv[0u64] / numel
                 let diff = ctx.sub(pred.tensor, target.tensor)?
-                let dp = ctx.mul_scalar(diff, factor)?
+                let dp = if marrow_core.dev_is_gpu(pred.meta.device) {
+                    let scaled = ctx.mul_scalar(diff, 2.0f32 / numel)?
+                    ctx.mul(scaled, g)?
+                } else {
+                    let gv = ctx.to_f32_vec(g)?
+                    ctx.mul_scalar(diff, 2.0f32 * gv[0u64] / numel)?
+                }
                 if pred.meta.requires_grad {
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, pred.meta.grad_node_idx, dp)?
                 }
@@ -670,6 +817,15 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             GradNode.L1Loss { pred, target } => {
                 ctx.check_version(pred.meta)?
                 ctx.check_version(target.meta)?
+                if marrow_core.dev_is_gpu(pred.meta.device) {
+                    let numel = marrow_core.compute_numel(pred.meta.shape, pred.meta.rank).to_f32()
+                    let diff = ctx.sub(pred.tensor, target.tensor)?
+                    let sgn = ctx.dev_unary(diff, marrow_core.DEV_UNARY_SIGN, 0.0f32, 0.0f32)?
+                    let dp = ctx.mul(ctx.mul_scalar(sgn, 1.0f32 / numel)?, g)?
+                    if pred.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, pred.meta.grad_node_idx, dp)? }
+                    if target.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, ctx.neg(dp)?)? }
+                    continue
+                }
                 let pv = ctx.to_f32_vec(pred.tensor)?
                 let tv = ctx.to_f32_vec(target.tensor)?
                 let gv = ctx.to_f32_vec(g)?
@@ -692,6 +848,20 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             GradNode.BceWithLogits { logits, target } => {
                 ctx.check_version(logits.meta)?
                 ctx.check_version(target.meta)?
+                if marrow_core.dev_is_gpu(logits.meta.device) {
+                    let numel = marrow_core.compute_numel(logits.meta.shape, logits.meta.rank).to_f32()
+                    let sig = ctx.sigmoid(logits.tensor)?
+                    let g_sc = ctx.mul_scalar(g, 1.0f32 / numel)?
+                    if logits.meta.requires_grad {
+                        let dl = ctx.mul(ctx.sub(sig, target.tensor)?, g_sc)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, logits.meta.grad_node_idx, dl)?
+                    }
+                    if target.meta.requires_grad {
+                        let dt = ctx.mul(ctx.neg(logits.tensor)?, g_sc)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, dt)?
+                    }
+                    continue
+                }
                 let lv = ctx.to_f32_vec(logits.tensor)?
                 let tv = ctx.to_f32_vec(target.tensor)?
                 let gv = ctx.to_f32_vec(g)?
@@ -712,16 +882,31 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, dt)?
                 }
             }
-            GradNode.Custom { op_id, payload_id, inputs } => {
-                let entry = tape.custom_ops[op_id.to_u64()]
-                let func = entry.func
-                let grads = match func(mut ctx, payload_id, g) {
-                    .Ok(val) => val
-                    .Err(err) => fail clone_marrow_error(err)
-                }
-                let grad_keys = Vec.with_capacity<u64>(grads.len())
-                for i in 0u64..grads.len() {
-                    grad_keys.push(grads[i].key_raw)
+            GradNode.Custom { op_id, payload_id, inputs, use_service, is_v2 } => {
+                let in_tensors = Vec.with_capacity<marrow_core.Tensor>(inputs.len())
+                for i in 0u64..inputs.len() { in_tensors.push(inputs[i].tensor) }
+                let grad_keys = Vec.new<u64>()
+                if use_service {
+                    let gs = CustomOpRunner.backward(op_id, payload_id, mut ctx, in_tensors.view_of(), g)?
+                    for i in 0u64..gs.len() { grad_keys.push(gs[i].key_raw) }
+                } else if is_v2 {
+                    let entry = tape.custom_ops_v2[op_id.to_u64()]
+                    let func = entry.func
+                    match func(mut ctx, payload_id, in_tensors.view_of(), g) {
+                        .Ok(val) => {
+                            for i in 0u64..val.len() { grad_keys.push(val[i].key_raw) }
+                        }
+                        .Err(err) => fail clone_marrow_error(err)
+                    }
+                } else {
+                    let entry = tape.custom_ops[op_id.to_u64()]
+                    let func = entry.func
+                    match func(mut ctx, payload_id, g) {
+                        .Ok(val) => {
+                            for i in 0u64..val.len() { grad_keys.push(val[i].key_raw) }
+                        }
+                        .Err(err) => fail clone_marrow_error(err)
+                    }
                 }
                 for i in 0u64..inputs.len() {
                     if i < grad_keys.len() && inputs[i].meta.requires_grad {
@@ -730,24 +915,86 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     }
                 }
             }
-            GradNode.Checkpoint { fn_id, saved_rng, inputs } => {
+            GradNode.Checkpoint { fn_id, payload_id, saved_rng, inputs, use_service, is_v2 } => {
                 // Recompute forward inside a nested ScopeMark with exact PhiloxState replay.
                 let cur_rng = ctx.get_rng_state()
                 ctx.set_rng_state(saved_rng)
                 let local_mark = ctx.begin_scope()
+                // Copy registries into local_tape so nested ag_checkpoint and ag_custom work.
                 let local_tape = Tape.new()
+                for ci in 0u64..tape.checkpoint_fns.len() { local_tape.checkpoint_fns.push(tape.checkpoint_fns[ci]) }
+                for ci in 0u64..tape.checkpoint_fns_v2.len() { local_tape.checkpoint_fns_v2.push(tape.checkpoint_fns_v2[ci]) }
+                for ci in 0u64..tape.custom_ops.len() { local_tape.custom_ops.push(tape.custom_ops[ci]) }
+                for ci in 0u64..tape.custom_ops_v2.len() { local_tape.custom_ops_v2.push(tape.custom_ops_v2[ci]) }
+                for ci in 0u64..tape.tensor_hooks.len() { local_tape.tensor_hooks.push(tape.tensor_hooks[ci]) }
                 let local_inputs = Vec.with_capacity<marrow_core.Tensor>(inputs.len())
                 for i in 0u64..inputs.len() {
-                    let clone_in = ctx.clone_tensor(inputs[i].tensor)?
-                    ctx.set_requires_grad(clone_in, inputs[i].meta.requires_grad)?
+                    ctx.check_version(inputs[i].meta) catch {
+                        err => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
+                    let clone_in = ctx.clone_tensor(inputs[i].tensor) catch {
+                        err => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
+                    ctx.set_requires_grad(clone_in, inputs[i].meta.requires_grad) catch {
+                        err => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
                     local_inputs.push(clone_in)
                 }
-                let f_fn = tape.checkpoint_fns[fn_id.to_u64()].func
-                let local_out = match f_fn(mut ctx, mut local_tape, local_inputs) {
-                    .Ok(val) => val
-                    .Err(err) => fail clone_marrow_error(err)
+                let local_out = if use_service {
+                    CheckpointRunner.run(fn_id, payload_id, mut ctx, mut local_tape, local_inputs) catch {
+                        err => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
+                } else if is_v2 {
+                    let f_fn = tape.checkpoint_fns_v2[fn_id.to_u64()].func
+                    match f_fn(mut ctx, mut local_tape, payload_id, local_inputs) {
+                        .Ok(val) => val
+                        .Err(err) => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
+                } else {
+                    let f_fn = tape.checkpoint_fns[fn_id.to_u64()].func
+                    match f_fn(mut ctx, mut local_tape, local_inputs) {
+                        .Ok(val) => val
+                        .Err(err) => {
+                            let e2 = clone_marrow_error(err)
+                            ctx.set_rng_state(cur_rng)
+                            ctx.end_scope_backend(local_mark)
+                            fail e2
+                        }
+                    }
                 }
-                local_tape.backward(mut ctx, local_out, .Some(g), false)?
+                local_tape.backward_with_runners(mut ctx, local_out, .Some(g), false) catch {
+                    err => {
+                        let e2 = clone_marrow_error(err)
+                        ctx.set_rng_state(cur_rng)
+                        ctx.end_scope_backend(local_mark)
+                        fail e2
+                    }
+                }
                 ctx.set_rng_state(cur_rng)
                 // Promote leaf grads out of the nested scope before reclaiming intermediates.
                 let saved_grads = Vec.with_capacity<marrow_core.Tensor>(inputs.len())
@@ -761,6 +1008,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     }
                 }
                 ctx.end_step_keep(local_mark, saved_grads)
+                ctx.drain_external_frees_backend()
             }
             GradNode.MulScalar { input, scalar } => {
                 if input.meta.requires_grad {
@@ -774,12 +1022,16 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.ActExt { op, input } => {
+                ctx.check_version(input.meta)?
                 if input.meta.requires_grad {
                     let dx = backward_act_ext(mut ctx, op, input, g)?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
             GradNode.Sdpa { q, k, v, mask, is_causal, scale } => {
+                ctx.check_version(q.meta)?
+                ctx.check_version(k.meta)?
+                ctx.check_version(v.meta)?
                 let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, is_causal, scale, g)?
                 if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
                 if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
@@ -806,6 +1058,8 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.Conv2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => {
+                ctx.check_version(input.meta)?
+                ctx.check_version(weight.meta)?
                 let (dx, dwt, db) = ctx.convolution_backward_2d_ext(g, input.tensor, weight.tensor, sh, sw, ph, pw, dh, dw, groups)?
                 if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
                 if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dwt)? }
@@ -829,8 +1083,10 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
                 }
             }
-            GradNode.BatchNorm { input, weight, bias, mean, rstd, .. } => {
-                let (dx, dw, db) = backward_batch_norm(mut ctx, input, weight, mean, rstd, g)?
+            GradNode.BatchNorm { input, weight, bias, mean, rstd, training, .. } => {
+                ctx.check_version(input.meta)?
+                if weight is .Some(ws) { ctx.check_version(ws.meta)? }
+                let (dx, dw, db) = backward_batch_norm(mut ctx, input, weight, mean, rstd, training, g)?
                 if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
                 if weight is .Some(ws) {
                     if ws.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, ws.meta.grad_node_idx, dw)? }
@@ -840,6 +1096,8 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.GroupNorm { input, weight, bias, mean, rstd, groups } => {
+                ctx.check_version(input.meta)?
+                if weight is .Some(ws) { ctx.check_version(ws.meta)? }
                 let (dx, dw, db) = backward_group_norm(mut ctx, input, weight, mean, rstd, groups, g)?
                 if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
                 if weight is .Some(ws) {
@@ -886,12 +1144,19 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.MatMulNd { lhs, rhs } => {
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
                 let lm = lhs.meta
                 let rm = rhs.meta
                 if lm.rank == 1u8 && rm.rank == 1u8 {
-                    let gs = (ctx.to_f32_vec(g)?)[0u64]
-                    if lm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm.grad_node_idx, ctx.mul_scalar(rhs.tensor, gs)?)? }
-                    if rm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rm.grad_node_idx, ctx.mul_scalar(lhs.tensor, gs)?)? }
+                    if marrow_core.dev_is_gpu(lm.device) {
+                        if lm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm.grad_node_idx, ctx.mul(rhs.tensor, g)?)? }
+                        if rm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rm.grad_node_idx, ctx.mul(lhs.tensor, g)?)? }
+                    } else {
+                        let gs = (ctx.to_f32_vec(g)?)[0u64]
+                        if lm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm.grad_node_idx, ctx.mul_scalar(rhs.tensor, gs)?)? }
+                        if rm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rm.grad_node_idx, ctx.mul_scalar(lhs.tensor, gs)?)? }
+                    }
                 } else {
                     if lm.requires_grad {
                         let rt = if rm.rank == 1u8 { ctx.unsqueeze(rhs.tensor, 1i64)? } else { ctx.transpose(rhs.tensor, -2i64, -1i64)? }
@@ -913,7 +1178,10 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 if input.meta.requires_grad {
                     let inv = Vec.with_capacity<i64>(rank.to_u64())
                     for _i in 0u64..rank.to_u64() { inv.push(0i64) }
-                    for i in 0u64..rank.to_u64() { inv[order[i].to_u64()] = i.to_i64() }
+                    for i in 0u64..rank.to_u64() {
+                        let ax = if order[i] < 0i64 { rank.to_i64() + order[i] } else { order[i] }
+                        inv[ax.to_u64()] = i.to_i64()
+                    }
                     let dx = ctx.permute(g, inv.view_of())?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
@@ -925,6 +1193,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.Cat { inputs, dim } => {
+                for i in 0u64..inputs.len() { ctx.check_version(inputs[i].meta)? }
                 let d_norm = if dim < 0i64 { inputs[0u64].meta.rank.to_i64() + dim } else { dim }
                 let sizes = Vec.with_capacity<u64>(inputs.len())
                 for i in 0u64..inputs.len() { sizes.push(inputs[i].meta.shape[d_norm.to_u64()]) }
@@ -937,28 +1206,47 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             }
             GradNode.SliceDim { input, dim, start, stop } => {
                 if input.meta.requires_grad {
-                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let zeros = if marrow_core.dev_is_gpu(input.meta.device) {
+                        ctx.full_on_device(input.meta.shape[0u64..input.meta.rank.to_u64()], 0.0f32, input.meta.dtype, input.meta.device, false)?
+                    } else {
+                        ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    }
                     let dx = ctx.slice_scatter(zeros, g, dim, start, stop, 1i64)?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
             GradNode.SliceDimStep { input, dim, start, stop, step } => {
                 if input.meta.requires_grad {
-                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let zeros = if marrow_core.dev_is_gpu(input.meta.device) {
+                        ctx.full_on_device(input.meta.shape[0u64..input.meta.rank.to_u64()], 0.0f32, input.meta.dtype, input.meta.device, false)?
+                    } else {
+                        ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    }
                     let dx = ctx.slice_scatter(zeros, g, dim, start, stop, step)?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
             GradNode.Select { input, dim, index } => {
                 if input.meta.requires_grad {
-                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let zeros = if marrow_core.dev_is_gpu(input.meta.device) {
+                        ctx.full_on_device(input.meta.shape[0u64..input.meta.rank.to_u64()], 0.0f32, input.meta.dtype, input.meta.device, false)?
+                    } else {
+                        ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    }
                     let dx = ctx.select_scatter(zeros, g, dim, index)?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
             GradNode.Where { cond, lhs, rhs } => {
+                ctx.check_version(cond.meta)?
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
                 let gm = ctx.resolve_meta(g)?
-                let zero_g = ctx.zeros(gm.shape[0u64..gm.rank.to_u64()], marrow_core.DType.F32, false)?
+                let zero_g = if marrow_core.dev_is_gpu(gm.device) {
+                    ctx.full_on_device(gm.shape[0u64..gm.rank.to_u64()], 0.0f32, gm.dtype, gm.device, false)?
+                } else {
+                    ctx.zeros(gm.shape[0u64..gm.rank.to_u64()], marrow_core.DType.F32, false)?
+                }
                 if lhs.meta.requires_grad {
                     let gl = ctx.where_self(cond.tensor, g, zero_g)?
                     let dlr = backward_reduce_to_shape(mut ctx, gl, lhs.meta)?
@@ -971,7 +1259,13 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.Clamp { input, lo, hi } => {
+                ctx.check_version(input.meta)?
                 if input.meta.requires_grad {
+                    if marrow_core.dev_is_gpu(input.meta.device) {
+                        let dxt = ctx.dev_unary_bwd(g, .Some(input.tensor), .None, marrow_core.DEV_UNARY_CLAMP, lo, hi)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dxt)?
+                        continue
+                    }
                     let xv = ctx.to_f32_vec(input.tensor)?
                     let gv = ctx.to_f32_vec(g)?
                     let (dx, dx_b) = ctx.pop_f32_buf(gv.len())
@@ -983,6 +1277,8 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
             }
             GradNode.Gather { input, index, dim } => {
+                ctx.check_version(input.meta)?
+                ctx.check_version(index.meta)?
                 if input.meta.requires_grad {
                     let dx = backward_scatter_indices(mut ctx, input, index, dim, g, true)?
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
@@ -1032,6 +1328,238 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
                 if b.meta.requires_grad {
                     if db_opt is .Some(db) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, b.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.ToDtype { input, src_dtype } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.to_dtype(g, src_dtype)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.MaskedFill { input, mask } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.masked_fill(g, mask.tensor, 0.0f32)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.ScatterAdd { input, index, src, dim } => {
+                if input.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, g)?
+                }
+                if src.meta.requires_grad {
+                    let ds = ctx.gather(g, dim, index.tensor)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, src.meta.grad_node_idx, ds)?
+                }
+            }
+            GradNode.TriMask { input, diagonal, upper } => {
+                if input.meta.requires_grad {
+                    let dx = if upper { ctx.triu(g, diagonal)? } else { ctx.tril(g, diagonal)? }
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.FrozenQuantLinear { input, packed, scales, zeros, rows, cols, group_size, is_nf4, compute_dtype } => {
+                if input.meta.requires_grad {
+                    let im = input.meta
+                    let dx = if marrow_core.dev_is_gpu(im.device) {
+                        let local = ctx.begin_scope()
+                        let z_opt: Option<marrow_core.Tensor> = match zeros {
+                            .Some(zs) => .Some(zs.tensor)
+                            .None => .None
+                        }
+                        let w_deq = ctx.dev_dequant_4bit(packed.tensor, scales.tensor, z_opt, rows, cols, group_size, is_nf4, compute_dtype)?
+                        let gm = ctx.resolve_meta(g)?
+                        let g_c = if gm.dtype == compute_dtype { g } else { ctx.dev_cast_dtype(g, compute_dtype)? }
+                        let g_2d = ctx.view(ctx.dev_ensure_contiguous(g_c)?, [marrow_core.compute_numel(gm.shape, gm.rank) / rows, rows])?
+                        let dx_2d = ctx.dev_gemm(g_2d, w_deq, false, false, 1.0f32)?
+                        let dx_v = ctx.view(dx_2d, im.shape[0u64..im.rank.to_u64()])?
+                        let dx_out = if im.dtype == compute_dtype { dx_v } else { ctx.dev_cast_dtype(dx_v, im.dtype)? }
+                        ctx.end_step_keep(local, [dx_out])
+                        ctx.drain_external_frees_backend()
+                        dx_out
+                    } else {
+                        let pv = ctx.to_raw_bytes(packed.tensor)?
+                        let sv = ctx.to_f32_vec(scales.tensor)?
+                        let w_f32 = if is_nf4 {
+                            marrow_core.dequantize_nf4_groupwise(marrow_core.QuantNf4Weight {
+                                rows: rows, cols: cols, group_size: group_size, packed: move pv, scales: move sv,
+                            })
+                        } else {
+                            let zv = match zeros {
+                                .Some(zs) => ctx.to_f32_vec(zs.tensor)?
+                                .None => {
+                                    let z0 = Vec.with_capacity<f32>(sv.len())
+                                    for _i in 0u64..sv.len() { z0.push(0.0f32) }
+                                    z0
+                                }
+                            }
+                            marrow_core.dequantize_int4_groupwise(marrow_core.QuantInt4Weight {
+                                rows: rows, cols: cols, group_size: group_size, packed: move pv, scales: move sv, zeros: move zv,
+                            })
+                        }
+                        let wt = ctx.from_f32_slice(w_f32.view_of(), [rows, cols], false)?
+                        let gm = ctx.resolve_meta(g)?
+                        let gv = ctx.to_f32_vec(g)?
+                        let g_2d = ctx.from_f32_slice(gv.view_of(), [marrow_core.compute_numel(gm.shape, gm.rank) / rows, rows], false)?
+                        let dx_2d = ctx.matmul(g_2d, wt)?
+                        ctx.view(dx_2d, im.shape[0u64..im.rank.to_u64()])?
+                    }
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.ChunkedCrossEntropy { hidden, lm_head, targets, ignore_index, label_smoothing, chunk_size } => {
+                let hm = hidden.meta
+                let wm = lm_head.meta
+                let dim = wm.shape[1u64]
+                let vocab = wm.shape[0u64]
+                let rows = if hm.rank == 3u8 { hm.shape[0u64] * hm.shape[1u64] } else { hm.shape[0u64] }
+                let cs = if chunk_size == 0u64 { 64u64 } else { chunk_size }
+                let g_scalar: f32 = if marrow_core.dev_is_gpu(hm.device) {
+                    let lc = ctx.begin_scope()
+                    let gc = ctx.to_device_backend(g, marrow_core.Device.Cpu)?
+                    let gv = ctx.to_f32_vec(gc)?
+                    ctx.end_scope_backend(lc)
+                    gv[0u64]
+                } else {
+                    (ctx.to_f32_vec(g)?)[0u64]
+                }
+                let t_cpu = if marrow_core.dev_is_gpu(targets.meta.device) {
+                    let lt = ctx.begin_scope()
+                    let tc = ctx.to_device_backend(targets.tensor, marrow_core.Device.Cpu)?
+                    let tv = ctx.to_i64_vec(tc)?
+                    ctx.end_scope_backend(lt)
+                    tv
+                } else {
+                    ctx.to_i64_vec(targets.tensor)?
+                }
+                let total_valid: u64 = 0u64
+                for r in 0u64..rows {
+                    let tv = t_cpu[r]
+                    if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { total_valid += 1u64 }
+                }
+                if total_valid > 0u64 && marrow_core.dev_is_gpu(hm.device) {
+                    let h_flat = ctx.view(ctx.dev_ensure_contiguous(hidden.tensor)?, [rows, dim])?
+                    let t_flat = ctx.view(ctx.dev_ensure_contiguous(targets.tensor)?, [rows])?
+                    let w_f32 = if wm.dtype == marrow_core.DType.F32 { lm_head.tensor } else { ctx.dev_cast_dtype(lm_head.tensor, marrow_core.DType.F32)? }
+                    let dh_chunks = Vec.new<marrow_core.Tensor>()
+                    let dw_acc_opt: Option<marrow_core.Tensor> = if lm_head.meta.requires_grad {
+                        .Some(ctx.full_on_device([vocab, dim], 0.0f32, marrow_core.DType.F32, hm.device, true)?)
+                    } else {
+                        .None
+                    }
+                    let start: u64 = 0u64
+                    while start < rows {
+                        let stop = if start + cs <= rows { start + cs } else { rows }
+                        let c_len = stop - start
+                        let c_valid: u64 = 0u64
+                        for r in start..stop {
+                            let tv = t_cpu[r]
+                            if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { c_valid += 1u64 }
+                        }
+                        if c_valid == 0u64 {
+                            if hidden.meta.requires_grad {
+                                dh_chunks.push(ctx.full_on_device([c_len, dim], 0.0f32, marrow_core.DType.F32, hm.device, false)?)
+                            }
+                        } else {
+                            let cmark = ctx.begin_scope()
+                            let h_ch = ctx.slice_dim(h_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                            let h_ch_f = if hm.dtype == marrow_core.DType.F32 { h_ch } else { ctx.dev_cast_dtype(h_ch, marrow_core.DType.F32)? }
+                            let t_ch = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                            let logits_ch = ctx.dev_linear(h_ch_f, w_f32, .None)?
+                            let l_scale = g_scalar * (c_valid.to_f32() / total_valid.to_f32())
+                            let (_lc, dl_opt) = ctx.dev_ce_fwd_bwd(logits_ch, t_ch, ignore_index, label_smoothing, true, l_scale)?
+                            if dl_opt is .Some(dlogits) {
+                                if hidden.meta.requires_grad {
+                                    let dh_ch = ctx.dev_gemm(dlogits, w_f32, false, false, 1.0f32)?
+                                    ctx.end_step_keep(cmark, [dh_ch])
+                                    ctx.drain_external_frees_backend()
+                                    if dw_acc_opt is .Some(dw_acc) {
+                                        let cmark2 = ctx.begin_scope()
+                                        let h_ch2 = ctx.slice_dim(h_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                                        let h_ch2_f = if hm.dtype == marrow_core.DType.F32 { h_ch2 } else { ctx.dev_cast_dtype(h_ch2, marrow_core.DType.F32)? }
+                                        let t_ch2 = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                                        let logits_ch2 = ctx.dev_linear(h_ch2_f, w_f32, .None)?
+                                        let (_lc2, dl2_opt) = ctx.dev_ce_fwd_bwd(logits_ch2, t_ch2, ignore_index, label_smoothing, true, l_scale)?
+                                        if dl2_opt is .Some(dl2) {
+                                            let dw_part = ctx.dev_gemm(dl2, h_ch2_f, true, false, 1.0f32)?
+                                            let next_dw = ctx.add(dw_acc, dw_part)?
+                                            ctx.dev_copy_into_inplace(dw_acc, next_dw)?
+                                        }
+                                        ctx.end_scope_backend(cmark2)
+                                    }
+                                    dh_chunks.push(dh_ch)
+                                } else {
+                                    if dw_acc_opt is .Some(dw_acc) {
+                                        let dw_part = ctx.dev_gemm(dlogits, h_ch_f, true, false, 1.0f32)?
+                                        let next_dw = ctx.add(dw_acc, dw_part)?
+                                        ctx.dev_copy_into_inplace(dw_acc, next_dw)?
+                                    }
+                                    ctx.end_scope_backend(cmark)
+                                }
+                            } else {
+                                ctx.end_scope_backend(cmark)
+                            }
+                        }
+                        start = stop
+                    }
+                    if hidden.meta.requires_grad {
+                        let dh_cat = if dh_chunks.len() == 1u64 { dh_chunks[0u64] } else { ctx.cat(dh_chunks.view_of(), 0i64)? }
+                        let dh_shaped = ctx.view(dh_cat, hm.shape[0u64..hm.rank.to_u64()])?
+                        let dh_final = if hm.dtype == marrow_core.DType.F32 { dh_shaped } else { ctx.dev_cast_dtype(dh_shaped, hm.dtype)? }
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, hidden.meta.grad_node_idx, dh_final)?
+                    }
+                    if dw_acc_opt is .Some(dw_acc) {
+                        let dw_out = if wm.dtype == marrow_core.DType.F32 { ctx.dev_clone_tensor(dw_acc)? } else { ctx.dev_cast_dtype(dw_acc, wm.dtype)? }
+                        ctx.unpin_and_release(dw_acc)?
+                        ctx.drain_external_frees_backend()
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_out)?
+                    }
+                } else if total_valid > 0u64 {
+                    let hv = ctx.to_f32_vec(hidden.tensor)?
+                    let wv = ctx.to_f32_vec(lm_head.tensor)?
+                    let dh_vec = Vec.with_capacity<f32>(rows * dim)
+                    for _i in 0u64..(rows * dim) { dh_vec.push(0.0f32) }
+                    let dw_vec = Vec.with_capacity<f32>(vocab * dim)
+                    for _i in 0u64..(vocab * dim) { dw_vec.push(0.0f32) }
+                    let ls = label_smoothing.to_f64()
+                    let inv_v = 1.0f64 / vocab.to_f64()
+                    let inv_valid = g_scalar.to_f64() / total_valid.to_f64()
+                    for r in 0u64..rows {
+                        let tv = t_cpu[r]
+                        if tv == ignore_index || tv < 0i64 || tv.to_u64() >= vocab { continue }
+                        let tgt = tv.to_u64()
+                        let mval: f64 = -1.0e38f64
+                        let row_logits = Vec.with_capacity<f64>(vocab)
+                        for v in 0u64..vocab {
+                            let s: f64 = 0.0f64
+                            for d in 0u64..dim { s += hv[r * dim + d].to_f64() * wv[v * dim + d].to_f64() }
+                            row_logits.push(s)
+                            if s > mval { mval = s }
+                        }
+                        let sum_e: f64 = 0.0f64
+                        for v in 0u64..vocab { sum_e += std.f64.exp(row_logits[v] - mval) }
+                        let inv_sum = 1.0f64 / sum_e
+                        for v in 0u64..vocab {
+                            let prob = std.f64.exp(row_logits[v] - mval) * inv_sum
+                            let target_p = (if v == tgt { 1.0f64 - ls } else { 0.0f64 }) + ls * inv_v
+                            let dl = (prob - target_p) * inv_valid
+                            for d in 0u64..dim {
+                                if hidden.meta.requires_grad {
+                                    dh_vec[r * dim + d] = dh_vec[r * dim + d] + (dl * wv[v * dim + d].to_f64()).to_f32()
+                                }
+                                if lm_head.meta.requires_grad {
+                                    dw_vec[v * dim + d] = dw_vec[v * dim + d] + (dl * hv[r * dim + d].to_f64()).to_f32()
+                                }
+                            }
+                        }
+                    }
+                    if hidden.meta.requires_grad {
+                        let dh_t = ctx.from_f32_slice(dh_vec.view_of(), hm.shape[0u64..hm.rank.to_u64()], false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, hidden.meta.grad_node_idx, dh_t)?
+                    }
+                    if lm_head.meta.requires_grad {
+                        let dw_t = ctx.from_f32_slice(dw_vec.view_of(), [vocab, dim], false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_t)?
+                    }
                 }
             }
         }

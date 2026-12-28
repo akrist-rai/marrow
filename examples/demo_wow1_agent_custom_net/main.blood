@@ -1,0 +1,84 @@
+/// Agent-authored custom residual CNN trained via ModelCtx + GraphBuilder + AdamW with zero Python.
+namespace marrow_demo_wow1
+
+fn fmt_f(val: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, val, digits)
+    out
+}
+
+fn run_demo() -> (f32, f32, u64, u64, f64, f64, i64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = marrow_nn.ModelCtx.new(42u64, "agent_rescnn")
+    let g = marrow_nn.GraphBuilder.new()
+    let x_node = g.input()
+    let stem = g.conv2d(mut m, "stem", x_node, 3u64, 16u64, 3u64, 1i64, 1i64, true)?
+    let h = g.group_norm(mut m, "gn1", stem, 4u64, 16u64)?
+    let h = g.silu(h)
+    let r1 = g.conv2d(mut m, "res1", h, 16u64, 16u64, 3u64, 1i64, 1i64, true)?
+    let r1 = g.silu(r1)
+    let r2 = g.conv2d(mut m, "res2", r1, 16u64, 16u64, 3u64, 1i64, 1i64, true)?
+    let h = g.add(stem, r2)
+    let h = g.adaptive_avg_pool2d(h, 1u64, 1u64)
+    let h = g.flatten(h, 1i64, -1i64)
+    let _logits_node = g.linear(mut m, "head", h, 16u64, 4u64, true)?
+
+    let params = m.trainable_params()?
+    let param_count: u64 = 0u64
+    for i in 0u64..params.len() {
+        let pm = m.ctx.resolve_meta(params[i])?
+        param_count += marrow_core.compute_numel(pm.shape, pm.rank)
+    }
+    let opt = marrow_optim.AdamW.with_lr(m.ctx, params, 0.02f32)?
+
+    let x = m.ctx.randn_f32([4u64, 3u64, 8u64, 8u64], true)?
+    let targets = m.ctx.from_i64_slice([0i64, 1i64, 2i64, 3i64], [4u64], true)?
+
+    let steps: u64 = 12u64
+    let first_loss: f32 = 0.0f32
+    let last_loss: f32 = 0.0f32
+    let t_train0 = std.perf.now_ns()
+    for step in 0u64..steps {
+        let mark = m.begin_step()
+        let logits = g.forward(mut m, x)?
+        let loss = marrow_nn.cross_entropy_loss(mut m.ctx, mut m.tape, logits, targets, -100i64, 0.0f32)?
+        last_loss = opt.backward_step(mut m.ctx, mut m.tape, loss)?
+        if step == 0u64 { first_loss = last_loss }
+        m.end_step(mark)
+    }
+    let train_ms = (std.perf.now_ns() - t_train0).to_f64() / 1.0e6f64
+
+    m.eval()
+    let t_eval0 = std.perf.now_ns()
+    let emark = m.begin_step()
+    let eval_logits = g.forward(mut m, x)?
+    let lv = m.ctx.to_f32_vec(eval_logits)?
+    m.end_step(emark)
+    let eval_ms = (std.perf.now_ns() - t_eval0).to_f64() / 1.0e6f64
+
+    let pred_class: i64 = 0i64
+    let best = lv[0u64]
+    for c in 1u64..4u64 {
+        if lv[c] > best {
+            best = lv[c]
+            pred_class = c.to_i64()
+        }
+    }
+    (first_loss, last_loss, steps, param_count, train_ms, eval_ms, pred_class)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let (first, last, steps, param_count, train_ms, eval_ms, pred_class) = run_demo() catch {
+            err => {
+                std.sys.Stdio.eprintln("demo_wow1 failed: ${std.text.show(err)}")
+                return 1u8
+            }
+        }
+        if !(last < first) {
+            std.sys.Stdio.eprintln("demo_wow1 loss did not drop: ${fmt_f(first.to_f64(), 5u8)} -> ${fmt_f(last.to_f64(), 5u8)}")
+            return 2u8
+        }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"mode\":\"standalone_cpu\",\"steps\":${steps},\"param_count\":${param_count},\"first_loss\":${fmt_f(first.to_f64(), 5u8)},\"last_loss\":${fmt_f(last.to_f64(), 5u8)},\"train_ms\":${fmt_f(train_ms, 3u8)},\"eval_ms\":${fmt_f(eval_ms, 3u8)},\"pred_class\":${pred_class}}\n") catch { _ => {} }
+    }
+    0u8
+}

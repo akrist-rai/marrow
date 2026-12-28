@@ -1,47 +1,31 @@
 # Quickstart Example
 
-This example trains a two-layer MLP with `AdamW` over 20 steps and exports weights to `safetensors` in memory.
+This example trains a two-layer MLP with `AdamW` over 20 steps and saves and reloads its weights through `safetensors` in memory.
 
-## Run from a local workspace
-
-1. Copy `examples/quickstart`, the five core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`), and `package.lock` into one workspace folder.
-2. Save a `workspace.blood` file in that folder.
-
-```text
-Workspace {
-    members: [
-        "pkg/marrow_core",
-        "pkg/marrow_autograd",
-        "pkg/marrow_nn",
-        "pkg/marrow_optim",
-        "pkg/marrow_io",
-        "examples/quickstart",
-    ]
-}
-```
-
-3. Build the binary with `blood build`.
+## Run from the repository root
 
 ```bash
-blood build marrow_quickstart.main --release -o quickstart
+blood run --release marrow_quickstart.main
 ```
-
-4. Run `./quickstart` on macOS or Linux, or `.\quickstart.exe` on Windows.
 
 The binary prints the initial loss, final loss, and exported byte size.
 
 ```text
-marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=503 bytes
+marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=495 bytes
 ```
 
-## Add packages from GitHub
+## Change the network
 
-Pin the packages to tag `v0.2.1` inside an existing Blood project.
+The input has four features. Change `8u64` to widen the hidden layer. `Sequential.build` infers the input width of the next layer.
 
-```bash
-blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_autograd --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.2.1
-blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.2.1
+```blood
+let model = marrow_nn.Sequential.build(mut ctx, mut reg, "model", 4u64, [
+    .Linear { width: 8u64 },
+    .Relu,
+    .Linear { width: 2u64 },
+])?
 ```
+
+The [training loop](main.blood) uses `opt.backward_step(mut ctx, mut tape, loss)?` with AdamW. SGD supports the same call. It clears previous gradients, runs backpropagation, clears the tape and updates the weights. The return value is the loss before the update. For gradient accumulation or clipping, call `zero_grad`, `backward` and `step` separately.
+
+The checkpoint stores `0.weight`, `0.bias`, `2.weight` and `2.bias`. ReLU occupies position 1 and owns no parameters.

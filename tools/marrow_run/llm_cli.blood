@@ -1,0 +1,1462 @@
+/// Unified `marrow_run generate` and `marrow_run chat` CLI over `.gguf` and Hugging Face safetensors.
+namespace marrow_run
+
+layer RunKvInferBackend: marrow_nn.DecoderInferBackend needs { RunGpuSys } {
+    fn device() -> marrow_core.Device {
+        if RunGpuSys.has_metal() != 0i32 && RunGpuSys.has_cuda() == 0i32 {
+            return marrow_core.Device.Metal { index: 0u8 }
+        }
+        marrow_core.Device.Cuda { index: 0u8 }
+    }
+    fn session_create(shape: marrow_nn.DecoderShape, max_seq: u64, mode: marrow_nn.DecodeMode, group_size: u64) -> Result<u64, marrow_core.MarrowError> {
+        let handle = 0u64
+        let code = marrow_nn.decode_mode_code(mode)
+        let rc = RunGpuSys.kv_create(
+            shape.depth, shape.dim, shape.hidden, shape.heads, shape.kv_heads, shape.vocab,
+            shape.eps, shape.theta, max_seq, code, group_size, mut handle,
+        )
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "marrow_run kv_create failed: ${rc}" })
+        }
+        let eff_hd = marrow_nn.DecoderShape.eff_head_dim(shape)
+        if eff_hd > 0u64 && eff_hd * shape.heads != shape.dim {
+            let hrc = RunGpuSys.kv_set_head_dim(handle, eff_hd)
+            if hrc != 0i32 {
+                RunGpuSys.kv_close(handle)
+                return .Err(marrow_core.MarrowError.Io { detail: "marrow_run kv_set_head_dim failed: ${hrc}" })
+            }
+        }
+        if shape.ffn_act != 0u8 || shape.rmsnorm_unit_offset || shape.attn_logit_softcap > 0.0f32 ||
+            shape.final_logit_softcap > 0.0f32 || shape.sliding_window > 0u64 || shape.swa_pattern > 0u64 {
+            let arc = RunGpuSys.kv_set_arch_flags(
+                handle, shape.ffn_act.to_i32(), if shape.rmsnorm_unit_offset { 1i32 } else { 0i32 },
+                shape.attn_logit_softcap, shape.final_logit_softcap, shape.sliding_window, shape.swa_pattern,
+            )
+            if arc != 0i32 {
+                RunGpuSys.kv_close(handle)
+                return .Err(marrow_core.MarrowError.Io { detail: "marrow_run kv_set_arch_flags failed: ${arc}" })
+            }
+        }
+        .Ok(handle)
+    }
+    fn session_set_weight_f32(session: u64, index: u64, data: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_weight_f32(session, index, data, data.len())
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_f32 ${index} failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_weight_bf16(session: u64, index: u64, raw_bf16: [u8], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_weight_bf16(session, index, raw_bf16, rows, cols)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_bf16 ${index} failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_weight_i8(session: u64, index: u64, qdata: [u8], scales: [f32], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_weight_i8(session, index, qdata, qdata.len(), scales, scales.len(), rows, cols)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_i8 ${index} failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_weight_i4(session: u64, index: u64, packed: [u8], scales: [f32], zeros: [f32], rows: u64, cols: u64, group_size: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_weight_i4(session, index, packed, packed.len(), scales, scales.len(), zeros, zeros.len(), rows, cols, group_size)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_weight_i4 ${index} failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_layer_aux(session: u64, layer: u64, aux_kind: u32, data: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_layer_aux(session, layer, aux_kind.to_i32(), data, data.len())
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_layer_aux failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_rope_scaling(session: u64, scale_type: u32, factor: f32, low_freq: f32, high_freq: f32, orig_ctx: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_rope_scaling(session, scale_type.to_i32(), factor, low_freq, high_freq, orig_ctx)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_rope_scaling failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_tied_lm_head(session: u64, tied: bool) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_tied_lm_head(session, if tied { 1i32 } else { 0i32 })
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_tied_lm_head failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_set_kv_dtype(session: u64, kv_dtype: marrow_nn.KvDType) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_set_kv_dtype(session, marrow_nn.kv_dtype_code(kv_dtype))
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_set_kv_dtype failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_finalize(session: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_finalize(session)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_finalize failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_reset(session: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_reset(session)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_reset failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_truncate_kv(session: u64, new_pos: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_truncate(session, new_pos)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_truncate failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_forward_logits(session: u64, tokens: [u32], mut logits_out: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_forward_logits(session, tokens, tokens.len(), mut logits_out)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_forward_logits failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_forward_greedy(session: u64, tokens: [u32]) -> Result<u32, marrow_core.MarrowError> {
+        let tok = 0u32
+        let rc = RunGpuSys.kv_forward_greedy(session, tokens, tokens.len(), mut tok)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_forward_greedy failed: ${rc}" }) }
+        .Ok(tok)
+    }
+    fn session_decode_greedy_steps(session: u64, first_token: u32, n_steps: u64, mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_decode_greedy_steps(session, first_token, n_steps, mut out_tokens)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_decode_greedy_steps failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_verify_greedy(session: u64, tokens: [u32], mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = RunGpuSys.kv_verify_greedy(session, tokens, tokens.len(), mut out_tokens)
+        if rc != 0i32 { return .Err(marrow_core.MarrowError.Io { detail: "kv_verify_greedy failed: ${rc}" }) }
+        .Ok(())
+    }
+    fn session_pos(session: u64) -> u64 { RunGpuSys.kv_pos(session) }
+    fn session_weight_bytes(session: u64) -> u64 { RunGpuSys.kv_weight_bytes(session) }
+    fn session_kv_bytes(session: u64) -> u64 { RunGpuSys.kv_kv_bytes(session) }
+    fn session_close(session: u64) { RunGpuSys.kv_close(session) }
+}
+
+fn parent_dir(path: str) -> str {
+    let pb = std.bytes.of_str(path)
+    let last_sep: i64 = -1i64
+    for i in 0u64..pb.len() {
+        if pb[i] == 47u8 || pb[i] == 92u8 {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep < 0i64 { return "." }
+    if last_sep == 0i64 { return "/" }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..last_sep.to_u64() {
+        out.push_byte(pb[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn ends_with_ci(text: str, suffix: str) -> bool {
+    let tb = std.bytes.of_str(text)
+    let sb = std.bytes.of_str(suffix)
+    if tb.len() < sb.len() { return false }
+    let off = tb.len() - sb.len()
+    for i in 0u64..sb.len() {
+        let c1 = tb[off + i]
+        let c2 = sb[i]
+        let l1 = if c1 >= 65u8 && c1 <= 90u8 { c1 + 32u8 } else { c1 }
+        let l2 = if c2 >= 65u8 && c2 <= 90u8 { c2 + 32u8 } else { c2 }
+        if l1 != l2 { return false }
+    }
+    true
+}
+
+fn parse_f32_simple(text: str) -> Option<f32> {
+    let v = std.num.parse_f64(text) catch { _ => return .None }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) { return .None }
+    .Some(f)
+}
+
+fn contains_str(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return true }
+    if hb.len() < nb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+fn strip_from_stop(text: str, stops: [str]) -> (str, bool) {
+    let hb = std.bytes.of_str(text)
+    for si in 0u64..stops.len() {
+        let needle = stops[si]
+        if needle.is_empty() { continue }
+        let nb = std.bytes.of_str(needle)
+        if hb.len() < nb.len() { continue }
+        let limit = hb.len() - nb.len() + 1u64
+        for i in 0u64..limit {
+            let matched = true
+            for j in 0u64..nb.len() {
+                if hb[i + j] != nb[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let cut = std.bytes.Bytes.new()
+                for k in 0u64..i { cut.push_byte(hb[k]) }
+                return (std.bytes.Bytes.into_str_lossy(move cut), true)
+            }
+        }
+    }
+    (text.clone(), false)
+}
+
+fn wants_json_output(args: [str]) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == "--json" || (args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json") { return true }
+    }
+    false
+}
+
+fn hf_template(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("${path}/tokenizer_config.json") catch { _ => return "" }
+    marrow_tokenizer.parse_tokenizer_config_json(data.view_of()).chat_template
+}
+
+fn gguf_template(data: [u8]) -> str {
+    if gguf.find_kv(data, "tokenizer.chat_template") is .Some(entry) {
+        if entry.to_str(data) is .Some(t) { return t }
+    }
+    ""
+}
+
+fn resolve_chat_format(req: str, model_type: str, hint: str) -> Option<marrow_tokenizer.ChatFormat> {
+    if req == "raw" { return .None }
+    if req != "auto" { return marrow_tokenizer.parse_chat_format(req) }
+    .Some(marrow_tokenizer.detect_chat_format(model_type, hint))
+}
+
+fn render_turn(cf: marrow_tokenizer.ChatFormat, messages: [marrow_tokenizer.ChatMessage], no_think: bool) -> str {
+    let rendered = marrow_tokenizer.format_chat(cf, messages, true)
+    if no_think { return "${rendered}<think>\n\n</think>\n\n" }
+    rendered
+}
+
+// Only take a literal system turn. Never evaluate a template expression.
+fn default_chat_system(req: str, hint: str, system: str) -> str {
+    if !system.is_empty() || req != "auto" { return system.clone() }
+    let normalized = std.text.replace(hint, "\\n", "\n")
+    let parts = std.text.split(normalized, "<|im_start|>system\n")
+    for i in 1u64..parts.len() {
+        let .Some(part) = parts.get_view(i) else { continue }
+        let pair = std.text.split_once(part.clone(), "<|im_end|>") catch { _ => continue }
+        let content = pair.before
+        if content.is_empty() || std.text.contains(content, "' +") || std.text.contains(content, "\" +") ||
+           std.text.contains(content, "{{") || std.text.contains(content, "{%") || std.text.contains(content, "}}") { continue }
+        return content.clone()
+    }
+    ""
+}
+
+fn prompt_format(req: str, model_type: str, hint: str, system: str, prompt: str, no_think: bool) -> Option<marrow_tokenizer.ChatFormat> {
+    if req == "auto" {
+        if hint.is_empty() && system.is_empty() && !no_think { return .None }
+        for marker in ["<|im_start|>", "<|start_header_id|>", "[INST]", "<start_of_turn>", "<|user|>"] {
+            if contains_str(prompt.clone(), marker) { return .None }
+        }
+    }
+    resolve_chat_format(req, model_type, hint)
+}
+
+fn report_format(mut out: std.bytes.Bytes, cfmt: Option<marrow_tokenizer.ChatFormat>, no_think: bool) {
+    let name = if cfmt is .Some(cf) { std.text.show(cf) } else { "raw" }
+    out.push_str(",\"chat_format\":")
+    json_string(mut out, name)
+    out.push_str(",\"no_think\":${no_think}")
+}
+
+fn render_prompt(cfmt: Option<marrow_tokenizer.ChatFormat>, system: str, prompt: str, no_think: bool) -> str {
+    let .Some(cf) = cfmt else { return prompt.clone() }
+    let messages = Vec.new<marrow_tokenizer.ChatMessage>()
+    if !system.is_empty() {
+        messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.System, content: system.clone() })
+    }
+    messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.User, content: prompt.clone() })
+    render_turn(cf, messages.view_of(), no_think)
+}
+
+fn next_chat_turn(mut messages: Vec<marrow_tokenizer.ChatMessage>, cfmt: Option<marrow_tokenizer.ChatFormat>, system: str, no_think: bool) -> Option<str> needs { std.sys.Stdio, DiskFsSys } {
+    while true {
+        std.sys.Stdio.write_out("\n> ") catch { _ => {} }
+        let .Some(line) = read_chat_line() else { return .None }
+        if line == "/quit" || line == "/exit" { return .None }
+        if line == "/reset" || line == "/clear" {
+            messages.clear()
+            std.sys.Stdio.write_out("[cache cleared]\n") catch { _ => {} }
+            continue
+        }
+        if line.is_empty() { continue }
+        let .Some(cf) = cfmt else { return .Some(line) }
+        if messages.is_empty() && !system.is_empty() {
+            messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.System, content: system.clone() })
+        }
+        messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.User, content: line })
+        return .Some(render_turn(cf, messages.view_of(), no_think))
+    }
+    .None
+}
+
+fn parse_decode_mode(q: str, is_gguf: bool) -> Option<marrow_nn.DecodeMode> {
+    if q == "auto" {
+        return .Some(marrow_nn.DecodeMode.Fp16)
+    }
+    if q == "f32" { return .Some(marrow_nn.DecodeMode.F32) }
+    if q == "f16" || q == "fp16" { return .Some(marrow_nn.DecodeMode.Fp16) }
+    if q == "i8" || q == "int8" { return .Some(marrow_nn.DecodeMode.Int8) }
+    if q == "i4" || q == "int4" { return .Some(marrow_nn.DecodeMode.Int4) }
+    let _ = is_gguf
+    .None
+}
+
+@overflow(wrap)
+fn fnv1a_tokens_hex(ids: [i64]) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..ids.len() {
+        let v = ids[i].to_u64()
+        for sh in 0u64..8u64 {
+            let b = (v >> (sh * 8u64)) & 0xFFu64
+            h = (h ^ b) * prime
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(h, 16u64, std.enc.Case.Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_ids_csv(ids: [i64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_i64(ids[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn decode_piece_delta(
+    tok: view marrow_tokenizer.Tokenizer,
+    gen_u: [u32],
+    prev_len: u64,
+) -> (str, u64) {
+    let full = tok.decode_prefix(gen_u, false)
+    let fb = std.bytes.of_str(full)
+    if fb.len() <= prev_len { return ("", prev_len) }
+    let out = std.bytes.Bytes.new()
+    for i in prev_len..fb.len() { out.push_byte(fb[i]) }
+    (std.bytes.Bytes.into_str_lossy(move out), fb.len())
+}
+
+fn generate_turn(
+    mut g: marrow_nn.DecoderGenerator,
+    tok: view marrow_tokenizer.Tokenizer,
+    prompt_ids: [i64],
+    cfg: view marrow_nn.GenerateConfig,
+    stop_strings: [str],
+    stream_out: bool,
+    json_mode: bool,
+) -> (Vec<i64>, str, f64, f64) needs { std.sys.Stdio, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let has_penalty = (cfg.repetition_penalty != 1.0f32 && cfg.repetition_penalty > 0.0f32)
+        || cfg.presence_penalty != 0.0f32
+        || cfg.frequency_penalty != 0.0f32
+    let fast_greedy = cfg.temperature <= 0.0f32 && !has_penalty
+    let vocab = g.plan.shape.vocab
+    let logits = if fast_greedy {
+        Vec.new<f32>()
+    } else {
+        let buf = Vec.with_capacity<f32>(vocab)
+        for _i in 0u64..vocab { buf.push(0.0f32) }
+        buf
+    }
+    let history = Vec.with_capacity<i64>(prompt_ids.len() + cfg.max_new_tokens)
+    for i in 0u64..prompt_ids.len() { history.push(prompt_ids[i]) }
+    let gen_ids = Vec.with_capacity<i64>(cfg.max_new_tokens)
+    let gen_u = Vec.with_capacity<u32>(cfg.max_new_tokens)
+    let rng = marrow_core.PhiloxState { seed: cfg.seed, offset: 0u64 }
+    let emitted_bytes: u64 = 0u64
+    let prefill_ms: f64 = 0.0f64
+    let decode_ns: u64 = 0u64
+    let final_text = ""
+
+    let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+    if fast_greedy && stop_strings.is_empty() && cfg.max_new_tokens > 1u64 {
+        let t0 = std.perf.now_ns()
+        let first_tok = g.step_greedy(prompt_ids)?
+        let t1 = std.perf.now_ns()
+        prefill_ms = (t1 - t0).to_f64() / 1.0e6f64
+        gen_ids.push(first_tok)
+        history.push(first_tok)
+        let stopped = marrow_nn.is_stop_token(first_tok, cfg)
+        if !stopped {
+            gen_u.push(first_tok.to_u32())
+            if stream_out && !json_mode {
+                let (delta, new_len) = decode_piece_delta(tok, gen_u.view_of(), emitted_bytes)
+                emitted_bytes = new_len
+                if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+            }
+        }
+        let chunk_max: u64 = if stream_out && !json_mode { 8u64 } else { 16u64 }
+        while !stopped && gen_ids.len() < cfg.max_new_tokens {
+            let rem = cfg.max_new_tokens - gen_ids.len()
+            let cur_pos = g.pos()
+            let avail = if cur_pos < g.max_seq { g.max_seq - cur_pos } else { 0u64 }
+            if avail == 0u64 { break }
+            let n_steps = rem
+            if n_steps > chunk_max { n_steps = chunk_max }
+            if n_steps > avail { n_steps = avail }
+            let last_tok = gen_ids[gen_ids.len() - 1u64]
+            let ct0 = std.perf.now_ns()
+            let batch_toks = g.decode_greedy_steps(last_tok, n_steps)?
+            let ct1 = std.perf.now_ns()
+            decode_ns += (ct1 - ct0)
+            for bi in 0u64..batch_toks.len() {
+                let next_tok = batch_toks[bi]
+                gen_ids.push(next_tok)
+                history.push(next_tok)
+                if marrow_nn.is_stop_token(next_tok, cfg) {
+                    stopped = true
+                    break
+                }
+                gen_u.push(next_tok.to_u32())
+                if stream_out && !json_mode {
+                    let (delta, new_len) = decode_piece_delta(tok, gen_u.view_of(), emitted_bytes)
+                    emitted_bytes = new_len
+                    if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+                }
+            }
+        }
+        final_text = tok.decode_prefix(gen_u.view_of(), false)
+        dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+        let tps = if dec_steps > 0u64 && decode_ns > 0u64 {
+            dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64)
+        } else {
+            0.0f64
+        }
+        return (gen_ids, final_text, prefill_ms, tps)
+    }
+
+    for step in 0u64..cfg.max_new_tokens {
+        let t0 = std.perf.now_ns()
+        let next_tok: i64 = if fast_greedy {
+            if step == 0u64 {
+                g.step_greedy(prompt_ids)?
+            } else {
+                g.step_greedy([gen_ids[gen_ids.len() - 1u64]])?
+            }
+        } else {
+            let lv = if step == 0u64 {
+                g.step_logits(prompt_ids)?
+            } else {
+                g.step_logits([gen_ids[gen_ids.len() - 1u64]])?
+            }
+            for vi in 0u64..lv.len() { logits[vi] = lv[vi] }
+            marrow_nn.sample_next_token(logits.view_of(), history.view_of(), cfg, mut rng)
+        }
+        let t1 = std.perf.now_ns()
+        if step == 0u64 {
+            prefill_ms = (t1 - t0).to_f64() / 1.0e6f64
+        } else {
+            decode_ns += (t1 - t0)
+        }
+        gen_ids.push(next_tok)
+        history.push(next_tok)
+        if marrow_nn.is_stop_token(next_tok, cfg) {
+            break
+        }
+        gen_u.push(next_tok.to_u32())
+        if stream_out && !json_mode {
+            let (delta, new_len) = decode_piece_delta(tok, gen_u.view_of(), emitted_bytes)
+            emitted_bytes = new_len
+            if !delta.is_empty() {
+                std.sys.Stdio.write_out(delta) catch { _ => {} }
+            }
+        }
+        if !stop_strings.is_empty() {
+            let cur_txt = tok.decode_prefix(gen_u.view_of(), false)
+            let (trimmed, hit) = strip_from_stop(cur_txt, stop_strings)
+            if hit {
+                final_text = trimmed
+                break
+            }
+        }
+    }
+    if final_text.is_empty() {
+        let raw_txt = tok.decode_prefix(gen_u.view_of(), false)
+        let (trimmed, _hit) = strip_from_stop(raw_txt, stop_strings)
+        final_text = trimmed
+    }
+    let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+    let tps = if dec_steps > 0u64 && decode_ns > 0u64 {
+        dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64)
+    } else {
+        0.0f64
+    }
+    (gen_ids, final_text, prefill_ms, tps)
+}
+
+fn parse_kv_dtype(s: str) -> Option<marrow_nn.KvDType> {
+    if s == "f32" || s == "fp32" { return .Some(marrow_nn.KvDType.F32) }
+    if s == "f16" || s == "fp16" { return .Some(marrow_nn.KvDType.Fp16) }
+    if s == "i8" || s == "int8" { return .Some(marrow_nn.KvDType.Int8) }
+    .None
+}
+
+fn kv_dtype_name(code: u8) -> str {
+    if code == 0u8 { return "f32" }
+    if code == 1u8 { return "fp16" }
+    "int8"
+}
+
+fn weight_mode_name(code: u8) -> str {
+    if code == 0u8 { return "f32" }
+    if code == 1u8 { return "fp16" }
+    if code == 2u8 { return "int8" }
+    "int4"
+}
+
+fn resolve_inference_source(req: str) -> Result<str, str> needs { std.sys.Fs, DiskFsSys } {
+    let path = match resolve_model_arg(req) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(msg)
+    }
+    if !ends_with_ci(path.clone(), ".safetensors") { return .Ok(path) }
+    let base = parent_dir(path.clone())
+    if (path == "model.safetensors" || path.ends_with("/model.safetensors") || path.ends_with("\\model.safetensors")) &&
+       (std.sys.Fs.exists("${base}/config.json") catch { _ => false }) {
+        return .Ok(base)
+    }
+    .Err("Standalone safetensors weights lack model metadata. Put the weights in a directory as model.safetensors with the matching config.json, tokenizer.json and tokenizer_config.json and pass that directory.")
+}
+
+fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys } {
+    let model_path = ""
+    let vram_mb: u64 = 0u64
+    let target_seq: u64 = 4096u64
+    let json_mode = wants_json_output(args)
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--vram-mb" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --vram-mb"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --vram-mb"); return 2u8 }
+            vram_mb = v
+            idx += 2u64
+        } else if arg == "--max-seq" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --max-seq"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --max-seq"); return 2u8 }
+            target_seq = v
+            idx += 2u64
+        } else if arg == "--json" {
+            json_mode = true
+            idx += 1u64
+        } else if arg == "--format" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --format"); return 2u8 }
+            if args[idx + 1u64] != "text" && args[idx + 1u64] != "json" { emit_error(json_mode, 2u8, "invalid --format (expected text or json)"); return 2u8 }
+            json_mode = args[idx + 1u64] == "json"
+            idx += 2u64
+        } else if std.text.starts_with(arg, "-") {
+            emit_error(json_mode, 2u8, "unknown option for fit: ${arg}")
+            return 2u8
+        } else {
+            if !model_path.is_empty() { emit_error(json_mode, 2u8, "unexpected extra positional argument: ${arg}"); return 2u8 }
+            model_path = arg
+            idx += 1u64
+        }
+    }
+    if model_path.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run fit <model.gguf|hf_dir> [--vram-mb N] [--max-seq N] [--json]")
+        return 2u8
+    }
+    let fit_resolved = match resolve_inference_source(model_path.clone()) {
+        .Ok(rp) => rp
+        .Err(msg) => {
+            emit_error_with_fix(json_mode, 3u8, msg, "run `marrow_run models` to see available local model names")
+            return 3u8
+        }
+    }
+    model_path = fit_resolved
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    let arch = ""
+    let fshape: marrow_io.FitShape = if is_gguf {
+        let gm = read_gguf_header(model_path.clone()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing GGUF: ${std.text.show(err)}"); return 6u8 }
+        }
+        arch = gm.arch.clone()
+        marrow_io.FitShape {
+            depth: gm.depth, dim: gm.dim, hidden: gm.hidden, heads: gm.heads,
+            kv_heads: gm.kv_heads, head_dim: gm.head_dim, vocab: gm.vocab,
+            tied_lm_head: gm.tied_lm_head, has_qk_norm: gm.has_qk_norm, has_qkv_bias: gm.has_qkv_bias,
+        }
+    } else {
+        let cbytes = std.sys.Fs.read("${model_path}/config.json") catch {
+            err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
+        }
+        let hc = marrow_io.parse_hf_config_json(cbytes.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing config.json: ${std.text.show(err)}"); return 6u8 }
+        }
+        arch = hc.model_type.clone()
+        marrow_io.FitShape {
+            depth: hc.depth, dim: hc.dim, hidden: hc.hidden, heads: hc.heads,
+            kv_heads: hc.kv_heads, head_dim: hc.head_dim, vocab: hc.vocab,
+            tied_lm_head: hc.tie_word_embeddings, has_qk_norm: hc.has_qk_norm, has_qkv_bias: hc.attention_bias,
+        }
+    }
+    let free_b: u64 = 0u64
+    let total_b: u64 = 0u64
+    if vram_mb > 0u64 {
+        free_b = vram_mb * 1024u64 * 1024u64
+        total_b = free_b
+    } else {
+        let _ = RunGpuSys.gpu_init(1i32)
+        let rc = RunGpuSys.gpu_mem_info(mut free_b, mut total_b)
+        if rc != 0i32 || free_b == 0u64 {
+            free_b = 8192u64 * 1024u64 * 1024u64
+            total_b = free_b
+        }
+    }
+    let rec = marrow_io.recommend_fit_plan(fshape, free_b, target_seq)
+    let route = generation_route(arch.clone(), is_gguf)
+    let arch_out = std.bytes.Bytes.new()
+    json_string(mut arch_out, arch.clone())
+    let arch_json = std.bytes.Bytes.into_str_lossy(move arch_out)
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"architecture\":${arch_json},\"generation\":\"${route}\",\"fits\":${rec.fits},\"weight_mode\":\"${weight_mode_name(rec.weight_mode)}\",\"kv_dtype\":\"${kv_dtype_name(rec.kv_dtype)}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"scratch_bytes\":${rec.report.scratch_bytes},\"total_bytes\":${rec.report.total_bytes},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b}}\n") catch { _ => {} }
+    } else {
+        let wmb = rec.report.weight_bytes / (1024u64 * 1024u64)
+        let kmb = rec.report.kv_bytes / (1024u64 * 1024u64)
+        let tmb = rec.report.total_bytes / (1024u64 * 1024u64)
+        let fmb = free_b / (1024u64 * 1024u64)
+        std.sys.Stdio.write_out("fit: arch=${arch} generation=${route} mode=${weight_mode_name(rec.weight_mode)} kv=${kv_dtype_name(rec.kv_dtype)} max_seq=${rec.max_seq} (weights=${wmb}MB kv=${kmb}MB total=${tmb}MB free=${fmb}MB fits=${rec.fits})\n") catch { _ => {} }
+    }
+    0u8
+}
+
+test "automatic chat uses a literal default system turn and preserves an explicit prompt" {
+    let template = "<|im_start|>system\\nAnswer briefly<|im_end|>\\n"
+    let fmt = prompt_format("auto", "llama", template, "", "Hello", false)
+    let system = default_chat_system("auto", template, "")
+    assert system == "Answer briefly"
+    assert default_chat_system("auto", template, "Override") == "Override"
+    let rendered = render_prompt(fmt, system, "Hello", false)
+    assert rendered == "<|im_start|>system\nAnswer briefly<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+    assert prompt_format("auto", "llama", template, "", rendered, false) is .None
+    assert prompt_format("auto", "llama", "", "", "Hello", false) is .None
+    assert prompt_format("raw", "llama", template, "", "Hello", false) is .None
+}
+
+test "Qwen3 no-think closes the reasoning turn before generation" {
+    let fmt = prompt_format("qwen", "qwen3", "", "", "Hanoi", true)
+    let plain = render_prompt(fmt, "", "Hanoi", false)
+    let direct = render_prompt(fmt, "", "Hanoi", true)
+    assert direct == "${plain}<think>\n\n</think>\n\n"
+}
+
+fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
+    let model_path = ""
+    let out_path = ""
+    let mode_req = "i8"
+    let group_size: u64 = 64u64
+    let json_mode = wants_json_output(args)
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--out" || arg == "-o" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --out"); return 2u8 }
+            out_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--mode" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --mode"); return 2u8 }
+            mode_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--group-size" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --group-size"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --group-size"); return 2u8 }
+            group_size = v
+            idx += 2u64
+        } else if arg == "--json" {
+            json_mode = true
+            idx += 1u64
+        } else if arg == "--format" {
+            if idx + 1u64 >= args.len() || (args[idx + 1u64] != "json" && args[idx + 1u64] != "text") { emit_error(json_mode, 2u8, "invalid --format (expected text or json)"); return 2u8 }
+            idx += 2u64
+        } else if std.text.starts_with(arg, "-") {
+            emit_error(json_mode, 2u8, "unknown option for quantize: ${arg}")
+            return 2u8
+        } else {
+            if !model_path.is_empty() { emit_error(json_mode, 2u8, "unexpected extra positional argument: ${arg}"); return 2u8 }
+            model_path = arg
+            idx += 1u64
+        }
+    }
+    if model_path.is_empty() || out_path.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run quantize <in.gguf|in.safetensors> --out <out.safetensors> [--mode i8|i4] [--group-size 64] [--json]")
+        return 2u8
+    }
+    if mode_req != "i8" && mode_req != "int8" && mode_req != "i4" && mode_req != "int4" {
+        emit_error(json_mode, 2u8, "invalid --mode (use i4 or i8)")
+        return 2u8
+    }
+    if group_size == 0u64 || ((mode_req == "i4" || mode_req == "int4") && group_size % 2u64 != 0u64) { emit_error(json_mode, 2u8, "--group-size must be positive and even for INT4"); return 2u8 }
+    model_path = match resolve_model_arg(model_path.clone()) {
+        .Ok(path) => path
+        .Err(msg) => { emit_error_with_fix(json_mode, 3u8, msg, "run marrow_run models"); return 3u8 }
+    }
+    if !ends_with_ci(model_path.clone(), ".gguf") && !ends_with_ci(model_path.clone(), ".safetensors") {
+        let single = "${model_path}/model.safetensors"
+        if !(std.sys.Fs.exists(single.clone()) catch { _ => false }) {
+            emit_error(json_mode, 2u8, "quantize requires a single model.safetensors in the directory. Sharded input is unsupported")
+            return 2u8
+        }
+        model_path = single
+    }
+    if model_path == out_path { emit_error(json_mode, 2u8, "--out must differ from the source model"); return 2u8 }
+    let in_bytes = std.sys.Fs.read(model_path.clone()) catch {
+        err => { emit_error(json_mode, 5u8, "failed reading model: ${std.text.show(err)}"); return 5u8 }
+    }
+    let src_ctx = marrow_core.Context.default(1u64)
+    let out_ctx = marrow_core.Context.default(2u64)
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    let loaded = if is_gguf {
+        marrow_io.read_gguf_all_tensors_f32(mut src_ctx, in_bytes.view_of(), false) catch {
+            err => { emit_error(json_mode, 6u8, "failed reading GGUF tensors: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else {
+        marrow_io.read_safetensors(mut src_ctx, in_bytes.view_of(), false) catch {
+            err => { emit_error(json_mode, 6u8, "failed reading safetensors: ${std.text.show(err)}"); return 6u8 }
+        }
+    }
+    let out_map = Map.new<str, marrow_core.Tensor>()
+    let quantized_count: u64 = 0u64
+    let is_i4 = mode_req == "i4" || mode_req == "int4"
+    let ents = loaded.entries()
+    for ei in 0u64..ents.len() {
+        let name = ents[ei].0.clone()
+        let t = ents[ei].1
+        let meta = src_ctx.resolve_meta(t) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+        let fdata = src_ctx.to_f32_vec(t) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+        let is_emb_or_norm = meta.rank != 2u8 || contains_str(name.clone(), "norm") || contains_str(name.clone(), "emb")
+        if is_emb_or_norm {
+            let sh = Vec.with_capacity<u64>(meta.rank.to_u64())
+            for ri in 0u64..meta.rank.to_u64() { sh.push(meta.shape[ri]) }
+            let nt = out_ctx.from_f32_slice(fdata.view_of(), sh.view_of(), false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            out_map.insert(name, nt)
+        } else if is_i4 && (meta.shape[1u64] % group_size == 0u64) && (meta.shape[1u64] % 2u64 == 0u64) {
+            let qw = marrow_core.quantize_int4_groupwise(fdata.view_of(), meta.shape[0u64], meta.shape[1u64], group_size) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let groups = qw.cols / qw.group_size
+            let qt = out_ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let zt = out_ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            out_map.insert("${name}.qweight", qt)
+            out_map.insert("${name}.scales", st)
+            out_map.insert("${name}.zeros", zt)
+            quantized_count += 1u64
+        } else {
+            let qw = marrow_core.quantize_int8_per_channel(fdata.view_of(), meta.shape[0u64], meta.shape[1u64]) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let qt = out_ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], false) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            out_map.insert("${name}.qweight", qt)
+            out_map.insert("${name}.scales", st)
+            quantized_count += 1u64
+        }
+    }
+    let st_bytes = marrow_io.write_safetensors(out_ctx, out_map) catch {
+        err => { emit_error(json_mode, 7u8, "failed serializing safetensors: ${std.text.show(err)}"); return 7u8 }
+    }
+    let out_len = st_bytes.len()
+    std.sys.Fs.write(out_path.clone(), st_bytes) catch {
+        err => { emit_error(json_mode, 7u8, "failed writing output file: ${std.text.show(err)}"); return 7u8 }
+    }
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"mode\":\"${mode_req}\",\"quantized_tensors\":${quantized_count},\"output_bytes\":${out_len}}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("quantize: wrote ${out_path} (${out_len} bytes, ${quantized_count} quantized tensors, mode=${mode_req})\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+    let model_path = ""
+    let file_path = ""
+    let tok_path = ""
+    let kv_dtype_req = "fp16"
+    let stride: u64 = 128u64
+    let max_tokens: u64 = 256u64
+    let max_seq: u64 = 1024u64
+    let json_mode = wants_json_output(args)
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--file" || arg == "-f" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --file"); return 2u8 }
+            file_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--tokenizer" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --tokenizer"); return 2u8 }
+            tok_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--stride" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --stride"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --stride"); return 2u8 }
+            stride = v
+            idx += 2u64
+        } else if arg == "--max-tokens" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --max-tokens"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --max-tokens"); return 2u8 }
+            max_tokens = v
+            idx += 2u64
+        } else if arg == "--kv-dtype" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-dtype"); return 2u8 }
+            kv_dtype_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--json" {
+            json_mode = true
+            idx += 1u64
+        } else if arg == "--format" {
+            if idx + 1u64 >= args.len() || (args[idx + 1u64] != "json" && args[idx + 1u64] != "text") { emit_error(json_mode, 2u8, "invalid --format (expected text or json)"); return 2u8 }
+            idx += 2u64
+        } else if std.text.starts_with(arg, "-") {
+            emit_error(json_mode, 2u8, "unknown option for perplexity: ${arg}")
+            return 2u8
+        } else {
+            if !model_path.is_empty() { emit_error(json_mode, 2u8, "unexpected extra positional argument: ${arg}"); return 2u8 }
+            model_path = arg
+            idx += 1u64
+        }
+    }
+    if model_path.is_empty() || file_path.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run perplexity <model> --file <text.txt> [--tokenizer PATH] [--stride 128] [--max-tokens 256] [--json]")
+        return 2u8
+    }
+    model_path = match resolve_inference_source(model_path.clone()) {
+        .Ok(path) => path
+        .Err(msg) => { emit_error_with_fix(json_mode, 3u8, msg, "run marrow_run models"); return 3u8 }
+    }
+    if stride == 0u64 { emit_error(json_mode, 2u8, "--stride must be positive"); return 2u8 }
+    let has_cuda = RunGpuSys.gpu_init(1i32) == 0i32
+    if !has_cuda && RunGpuSys.gpu_init(2i32) != 0i32 {
+        emit_error(json_mode, 4u8, "no CUDA or Metal GPU available for perplexity")
+        return 4u8
+    }
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    // Resolve tokenizer.json path, falling back to embedded GGUF tokenizer when absent.
+    let resolved_tok = tok_path.clone()
+    if resolved_tok.is_empty() {
+        let base_dir = if is_gguf { parent_dir(model_path.clone()) } else { model_path.clone() }
+        let cand = "${base_dir}/tokenizer.json"
+        let exists = std.sys.Fs.exists(cand.clone()) catch { _ => false }
+        if exists {
+            resolved_tok = cand
+        }
+    }
+    let gguf_preload: Option<Vec<u8>> = if is_gguf {
+        let gb = std.sys.Fs.read(model_path.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading GGUF: ${std.text.show(err)}"); return 5u8 }
+        }
+        .Some(move gb)
+    } else {
+        .None
+    }
+    let tok = if !resolved_tok.is_empty() {
+        let tok_bytes = std.sys.Fs.read(resolved_tok.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading tokenizer ${resolved_tok}: ${std.text.show(err)}"); return 5u8 }
+        }
+        marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else if gguf_preload is .Some(gb) {
+        load_gguf_tokenizer(gb.view_of()) catch {
+            err => { emit_error_with_fix(json_mode, 6u8, "failed reading GGUF tokenizer: ${std.text.show(err)}", "pass --tokenizer <path/to/tokenizer.json>"); return 6u8 }
+        }
+    } else {
+        emit_error_with_fix(json_mode, 2u8, "tokenizer.json not found", "pass --tokenizer <path/to/tokenizer.json> alongside ${model_path}")
+        return 2u8
+    }
+    let txt_bytes = std.sys.Fs.read(file_path) catch {
+        err => { emit_error(json_mode, 5u8, "failed reading text file: ${std.text.show(err)}"); return 5u8 }
+    }
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move txt_bytes))
+    let ids_u = tok.encode(text, false)
+    let limit = if max_tokens > 0u64 && ids_u.len() > max_tokens { max_tokens } else { ids_u.len() }
+    if limit < 2u64 {
+        emit_error(json_mode, 2u8, "perplexity input needs at least 2 tokens")
+        return 2u8
+    }
+    let .Some(kv_dt) = parse_kv_dtype(kv_dtype_req) else {
+        emit_error(json_mode, 2u8, "invalid --kv-dtype")
+        return 2u8
+    }
+    let load_res = provide { DiskByteSource, RunKvInferBackend } {
+        if gguf_preload is .Some(gb) {
+            marrow_nn.load_gguf_generator_bytes(gb.view_of(), max_seq, marrow_nn.DecodeMode.Fp16, true, kv_dt) catch {
+                err => { emit_error(json_mode, 6u8, "failed loading GGUF: ${std.text.show(err)}"); return 6u8 }
+            }
+        } else {
+            let cb = std.sys.Fs.read("${model_path}/config.json") catch {
+                err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
+            }
+            marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .None, max_seq, marrow_nn.DecodeMode.Fp16, 64u64, kv_dt) catch {
+                err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+            }
+        }
+    }
+    let g = load_res.0
+    let _ = stride
+    let nll_sum: f64 = 0.0f64
+    let scored: u64 = 0u64
+    let vocab = g.plan.shape.vocab
+    provide { RunKvInferBackend } {
+        g.reset() catch { _ => {} }
+        for pos in 0u64..(limit - 1u64) {
+            let cur_tok = ids_u[pos].to_i64()
+            let nxt_tok = ids_u[pos + 1u64].to_u64()
+            let lv = g.step_logits([cur_tok]) catch {
+                err => { g.close() catch { _ => {} }; emit_error(json_mode, 7u8, "perplexity forward failed: ${std.text.show(err)}"); return 7u8 }
+            }
+            let mval: f64 = -1.0e38f64
+            for vi in 0u64..vocab {
+                let x = lv[vi].to_f64()
+                if x > mval { mval = x }
+            }
+            let esum: f64 = 0.0f64
+            for vi in 0u64..vocab {
+                esum += std.f64.exp(lv[vi].to_f64() - mval)
+            }
+            let lse = mval + std.f64.ln(esum)
+            let logp = lv[nxt_tok].to_f64() - lse
+            nll_sum -= logp
+            scored += 1u64
+        }
+        g.close() catch { _ => {} }
+    }
+    let mean_nll = nll_sum / scored.to_f64()
+    let ppl = std.f64.exp(mean_nll)
+    let ps = ""; std.text.push_f64(mut ps, ppl, 4u8)
+    let ns = ""; std.text.push_f64(mut ns, mean_nll, 5u8)
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"tokens_scored\":${scored},\"mean_nll\":${ns},\"perplexity\":${ps}}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("perplexity: ppl=${ps} mean_nll=${ns} tokens=${scored}\n") catch { _ => {} }
+    }
+    0u8
+}
+
+pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys, std.tasks.Tasks } {
+    if subcmd == "fit" {
+        return run_fit_subcommand(args)
+    }
+    if subcmd == "quantize" {
+        return run_quantize_subcommand(args)
+    }
+    if subcmd == "perplexity" {
+        return run_perplexity_subcommand(args)
+    }
+    let model_path = ""
+    let prompt_text = ""
+    let system_text = ""
+    let tok_path = ""
+    let chat_fmt_req = "auto"
+    let device_req = "auto"
+    let quant_req = "auto"
+    let kv_dtype_req = "fp16"
+    let gpu_layers_req = ""
+    let max_tokens: u64 = 128u64
+    let max_seq: u64 = 2048u64
+    let group_size: u64 = 64u64
+    let temp: f32 = 0.0f32
+    let top_k: u64 = 0u64
+    let top_p: f32 = 1.0f32
+    let min_p: f32 = 0.0f32
+    let repeat_penalty: f32 = 1.0f32
+    let repeat_last_n: u64 = 64u64
+    let presence_penalty: f32 = 0.0f32
+    let frequency_penalty: f32 = 0.0f32
+    let seed: u64 = 0u64
+    let stream_out = false
+    let bench_mode = false
+    let json_mode = wants_json_output(args)
+    let deterministic = false
+    let spec_mode = ""
+    let no_think = false
+    let stop_strings = Vec.new<str>()
+
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--prompt" || arg == "-p" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --prompt"); return 2u8 }
+            prompt_text = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--system" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --system"); return 2u8 }
+            system_text = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--tokenizer" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --tokenizer"); return 2u8 }
+            tok_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--chat-format" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --chat-format"); return 2u8 }
+            chat_fmt_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--device" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --device"); return 2u8 }
+            device_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--quant" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --quant"); return 2u8 }
+            quant_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--max-tokens" || arg == "-n" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --max-tokens"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --max-tokens"); return 2u8 }
+            max_tokens = v
+            idx += 2u64
+        } else if arg == "--max-seq" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --max-seq"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --max-seq"); return 2u8 }
+            max_seq = v
+            idx += 2u64
+        } else if arg == "--temp" || arg == "--temperature" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --temp"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --temp"); return 2u8 }
+            temp = v
+            idx += 2u64
+        } else if arg == "--top-k" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --top-k"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --top-k"); return 2u8 }
+            top_k = v
+            idx += 2u64
+        } else if arg == "--top-p" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --top-p"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --top-p"); return 2u8 }
+            top_p = v
+            idx += 2u64
+        } else if arg == "--min-p" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --min-p"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --min-p"); return 2u8 }
+            min_p = v
+            idx += 2u64
+        } else if arg == "--repeat-penalty" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --repeat-penalty"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --repeat-penalty"); return 2u8 }
+            repeat_penalty = v
+            idx += 2u64
+        } else if arg == "--repeat-last-n" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --repeat-last-n"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --repeat-last-n"); return 2u8 }
+            repeat_last_n = v
+            idx += 2u64
+        } else if arg == "--presence-penalty" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --presence-penalty"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --presence-penalty"); return 2u8 }
+            presence_penalty = v
+            idx += 2u64
+        } else if arg == "--frequency-penalty" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --frequency-penalty"); return 2u8 }
+            let .Some(v) = parse_f32_simple(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --frequency-penalty"); return 2u8 }
+            frequency_penalty = v
+            idx += 2u64
+        } else if arg == "--seed" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --seed"); return 2u8 }
+            let .Some(v) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --seed"); return 2u8 }
+            seed = v
+            idx += 2u64
+        } else if arg == "--stop" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --stop"); return 2u8 }
+            stop_strings.push(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if arg == "--stream" {
+            stream_out = true
+            idx += 1u64
+        } else if arg == "--bench" {
+            bench_mode = true
+            idx += 1u64
+        } else if arg == "--json" {
+            json_mode = true
+            idx += 1u64
+        } else if arg == "--format" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --format"); return 2u8 }
+            if args[idx + 1u64] != "text" && args[idx + 1u64] != "json" { emit_error(json_mode, 2u8, "invalid --format (expected text or json)"); return 2u8 }
+            json_mode = args[idx + 1u64] == "json"
+            idx += 2u64
+        } else if arg == "--kv-dtype" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-dtype"); return 2u8 }
+            kv_dtype_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--gpu-layers" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --gpu-layers"); return 2u8 }
+            gpu_layers_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--speculative" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --speculative"); return 2u8 }
+            spec_mode = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--deterministic" {
+            deterministic = true
+            idx += 1u64
+        } else if arg == "--no-think" {
+            no_think = true
+            idx += 1u64
+        } else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_run generate|chat <model.gguf|hf_dir> [--prompt TEXT] [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--bench] [--json]\n") catch { _ => {} }
+            return 0u8
+        } else if std.text.starts_with(arg, "-") {
+            emit_error(json_mode, 2u8, "unknown option for ${subcmd}: ${arg}")
+            return 2u8
+        } else {
+            if !model_path.is_empty() {
+                emit_error(json_mode, 2u8, "unexpected extra positional arg: ${arg}")
+                return 2u8
+            }
+            model_path = arg
+            idx += 1u64
+        }
+    }
+
+    if model_path.is_empty() {
+        emit_error(json_mode, 2u8, "missing model path (.gguf or Hugging Face directory)")
+        return 2u8
+    }
+    if chat_fmt_req != "auto" && marrow_tokenizer.parse_chat_format(chat_fmt_req.clone()) is .None {
+        emit_error(json_mode, 2u8, "invalid --chat-format (see generate --help)")
+        return 2u8
+    }
+    if temp < 0.0f32 || top_p <= 0.0f32 || top_p > 1.0f32 || min_p < 0.0f32 || min_p > 1.0f32 || repeat_penalty <= 0.0f32 {
+        emit_error(json_mode, 2u8, "expected --temp >= 0, 0 < --top-p <= 1, 0 <= --min-p <= 1 and --repeat-penalty > 0")
+        return 2u8
+    }
+    if max_seq == 0u64 || max_tokens == 0u64 {
+        emit_error(json_mode, 2u8, "--max-tokens and --max-seq must be positive")
+        return 2u8
+    }
+    if !spec_mode.is_empty() && spec_mode != "ngram" {
+        emit_error(json_mode, 2u8, "invalid --speculative (expected ngram)")
+        return 2u8
+    }
+    let resolved_model = match resolve_inference_source(model_path.clone()) {
+        .Ok(rp) => rp
+        .Err(msg) => {
+            emit_error_with_fix(json_mode, 3u8, msg, "run `marrow_run models` to see available local model names")
+            return 3u8
+        }
+    }
+    model_path = resolved_model
+    let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+    let garch = model_arch(model_path.clone())
+    if generation_route(garch.clone(), is_gguf) == "unsupported" {
+        emit_error_with_fix(json_mode, 6u8, "unsupported generation architecture '${garch}'", "use a supported decoder such as llama, qwen2 or qwen3. For encoders, export to .pt2")
+        return 6u8
+    }
+    if is_gguf {
+        if garch == "qwen35" || garch == "qwen35moe" {
+            return run_hybrid_subcommand_mode(subcmd == "chat", model_path, args)
+        }
+    }
+    if no_think && (garch != "qwen3" || chat_fmt_req == "raw") {
+        emit_error(json_mode, 2u8, "--no-think requires Qwen3 with chat formatting")
+        return 2u8
+    }
+    let .Some(dmode) = parse_decode_mode(quant_req.clone(), is_gguf) else {
+        emit_error_with_fix(json_mode, 2u8, "invalid --quant value '${quant_req}'", "use --quant auto|f32|f16|i8|i4 or inspect via: marrow_run fit ${model_path} --json")
+        return 2u8
+    }
+    let .Some(kv_dt) = parse_kv_dtype(kv_dtype_req.clone()) else {
+        emit_error_with_fix(json_mode, 2u8, "invalid --kv-dtype value '${kv_dtype_req}'", "use --kv-dtype f32|fp16|int8 or run: marrow_run fit ${model_path} --json")
+        return 2u8
+    }
+
+    let active_dev_name = ""
+    if device_req == "cuda" {
+        if RunGpuSys.gpu_init(1i32) != 0i32 { emit_error(json_mode, 4u8, "CUDA unavailable"); return 4u8 }
+        active_dev_name = "cuda"
+    } else if device_req == "metal" {
+        if RunGpuSys.gpu_init(2i32) != 0i32 { emit_error(json_mode, 4u8, "Metal unavailable"); return 4u8 }
+        active_dev_name = "metal"
+    } else if device_req == "cpu" {
+        active_dev_name = "cpu"
+    } else if device_req == "auto" {
+        if RunGpuSys.gpu_init(1i32) == 0i32 {
+            active_dev_name = "cuda"
+        } else if RunGpuSys.gpu_init(2i32) == 0i32 {
+            active_dev_name = "metal"
+        } else {
+            active_dev_name = "cpu"
+        }
+    } else {
+        emit_error(json_mode, 4u8, "unknown --device ${device_req} (use auto|cuda|metal|cpu)")
+        return 4u8
+    }
+
+    if active_dev_name == "cpu" {
+        if subcmd != "chat" && prompt_text.is_empty() {
+            emit_error(json_mode, 2u8, "generate requires --prompt <text>")
+            return 2u8
+        }
+        let cpu_cfg = marrow_nn.GenerateConfig.default(max_tokens)
+        cpu_cfg.temperature = if deterministic { 0.0f32 } else { temp }
+        cpu_cfg.top_k = if deterministic { 0u64 } else { top_k }
+        cpu_cfg.top_p = if deterministic { 1.0f32 } else { top_p }
+        cpu_cfg.min_p = if deterministic { 0.0f32 } else { min_p }
+        cpu_cfg.repetition_penalty = if deterministic { 1.0f32 } else { repeat_penalty }
+        cpu_cfg.repeat_last_n = repeat_last_n
+        cpu_cfg.presence_penalty = if deterministic { 0.0f32 } else { presence_penalty }
+        cpu_cfg.frequency_penalty = if deterministic { 0.0f32 } else { frequency_penalty }
+        cpu_cfg.seed = if deterministic { 0u64 } else { seed }
+        return run_generate_cpu(
+            model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
+            max_tokens, max_seq, dmode, group_size, cpu_cfg, stop_strings.view_of(),
+            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+        )
+    }
+
+    if !is_gguf && !gpu_layers_req.is_empty() {
+        let cfg_bytes_h = std.sys.Fs.read("${model_path}/config.json") catch {
+            err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
+        }
+        let hcfg_h = marrow_io.parse_hf_config_json(cfg_bytes_h.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing config.json: ${std.text.show(err)}"); return 6u8 }
+        }
+        let req_gl: i64 = if gpu_layers_req == "auto" {
+            -1i64
+        } else {
+            let parsed = std.num.parse_u64(gpu_layers_req.clone()) catch {
+                _ => { emit_error(json_mode, 2u8, "invalid --gpu-layers '${gpu_layers_req}' (use N or auto)"); return 2u8 }
+            }
+            parsed.to_i64()
+        }
+        let free_vram: u64 = 0u64
+        let total_vram: u64 = 0u64
+        let _ = RunGpuSys.gpu_mem_info(mut free_vram, mut total_vram)
+        let budget = if free_vram > 0u64 { free_vram } else { 10u64 * 1024u64 * 1024u64 * 1024u64 }
+        let plan = marrow_nn.plan_layer_offload(
+            hcfg_h.depth, hcfg_h.dim, hcfg_h.hidden, hcfg_h.heads, hcfg_h.kv_heads, hcfg_h.head_dim,
+            hcfg_h.vocab, max_seq, dmode, kv_dt, budget, req_gl,
+        )
+        let hyb_cfg = marrow_nn.GenerateConfig.default(max_tokens)
+        hyb_cfg.temperature = if deterministic { 0.0f32 } else { temp }
+        hyb_cfg.top_k = if deterministic { 0u64 } else { top_k }
+        hyb_cfg.top_p = if deterministic { 1.0f32 } else { top_p }
+        hyb_cfg.min_p = if deterministic { 0.0f32 } else { min_p }
+        hyb_cfg.repetition_penalty = if deterministic { 1.0f32 } else { repeat_penalty }
+        hyb_cfg.repeat_last_n = repeat_last_n
+        hyb_cfg.presence_penalty = if deterministic { 0.0f32 } else { presence_penalty }
+        hyb_cfg.frequency_penalty = if deterministic { 0.0f32 } else { frequency_penalty }
+        hyb_cfg.seed = if deterministic { 0u64 } else { seed }
+        if plan.gpu_layers == 0u64 {
+            return run_generate_cpu(
+                model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
+                max_tokens, max_seq, dmode, group_size, hyb_cfg, stop_strings.view_of(),
+                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+            )
+        }
+        if plan.gpu_layers < plan.depth {
+            if prompt_text.is_empty() {
+                emit_error(json_mode, 2u8, "generate requires --prompt <text>")
+                return 2u8
+            }
+            return run_generate_hybrid_offload(
+                model_path, tok_path, prompt_text, system_text, chat_fmt_req,
+                max_tokens, max_seq, dmode, kv_dt, group_size, plan.gpu_layers, plan.depth,
+                hyb_cfg, stop_strings.view_of(), stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, no_think,
+            )
+        }
+    }
+
+    // Resolve tokenizer.json path, falling back to embedded GGUF tokenizer when absent.
+    let resolved_tok = tok_path.clone()
+    if resolved_tok.is_empty() {
+        let base_dir = if is_gguf { parent_dir(model_path.clone()) } else { model_path.clone() }
+        let cand = "${base_dir}/tokenizer.json"
+        let exists = std.sys.Fs.exists(cand.clone()) catch { _ => false }
+        if exists {
+            resolved_tok = cand
+        }
+    }
+    let gguf_preload: Option<Vec<u8>> = if is_gguf {
+        let gb = std.sys.Fs.read(model_path.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading GGUF: ${std.text.show(err)}"); return 5u8 }
+        }
+        .Some(move gb)
+    } else {
+        .None
+    }
+    let tok = if !resolved_tok.is_empty() {
+        let tok_bytes = std.sys.Fs.read(resolved_tok.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading tokenizer ${resolved_tok}: ${std.text.show(err)}"); return 5u8 }
+        }
+        marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else if gguf_preload is .Some(gb) {
+        load_gguf_tokenizer(gb.view_of()) catch {
+            err => { emit_error_with_fix(json_mode, 6u8, "failed reading GGUF tokenizer: ${std.text.show(err)}", "pass --tokenizer <path/to/tokenizer.json>"); return 6u8 }
+        }
+    } else {
+        emit_error_with_fix(json_mode, 2u8, "tokenizer.json not found", "pass --tokenizer <path/to/tokenizer.json> alongside ${model_path}")
+        return 2u8
+    }
+
+    let t_load0 = std.perf.now_ns()
+    let load_res = provide { DiskByteSource, RunKvInferBackend } {
+        if gguf_preload is .Some(gbytes) {
+            marrow_nn.load_gguf_generator_bytes(gbytes.view_of(), max_seq, dmode, true, kv_dt) catch {
+                err => { emit_error(json_mode, 6u8, "failed loading GGUF: ${std.text.show(err)}"); return 6u8 }
+            }
+        } else {
+            let cfg_bytes = std.sys.Fs.read("${model_path}/config.json") catch {
+                err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
+            }
+            let idx_path = "${model_path}/model.safetensors.index.json"
+            let has_idx = std.sys.Fs.exists(idx_path.clone()) catch { _ => false }
+            if has_idx {
+                let ib = std.sys.Fs.read(idx_path) catch { _ => Vec.new<u8>() }
+                if ib.is_empty() {
+                    marrow_nn.load_hf_generator(model_path.clone(), cfg_bytes.view_of(), .None, max_seq, dmode, group_size, kv_dt) catch {
+                        err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+                    }
+                } else {
+                    marrow_nn.load_hf_generator(model_path.clone(), cfg_bytes.view_of(), .Some(ib.view_of()), max_seq, dmode, group_size, kv_dt) catch {
+                        err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+                    }
+                }
+            } else {
+                marrow_nn.load_hf_generator(model_path.clone(), cfg_bytes.view_of(), .None, max_seq, dmode, group_size, kv_dt) catch {
+                    err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+                }
+            }
+        }
+    }
+    let t_load1 = std.perf.now_ns()
+    let load_ms = (t_load1 - t_load0).to_f64() / 1.0e6f64
+    let g = load_res.0
+    let meta = load_res.1
+
+    let gen_cfg = marrow_nn.GenerateConfig.default(max_tokens)
+    gen_cfg.temperature = if deterministic { 0.0f32 } else { temp }
+    gen_cfg.top_k = if deterministic { 0u64 } else { top_k }
+    gen_cfg.top_p = if deterministic { 1.0f32 } else { top_p }
+    gen_cfg.min_p = if deterministic { 0.0f32 } else { min_p }
+    gen_cfg.repetition_penalty = if deterministic { 1.0f32 } else { repeat_penalty }
+    gen_cfg.repeat_last_n = repeat_last_n
+    gen_cfg.presence_penalty = if deterministic { 0.0f32 } else { presence_penalty }
+    gen_cfg.frequency_penalty = if deterministic { 0.0f32 } else { frequency_penalty }
+    gen_cfg.seed = if deterministic { 0u64 } else { seed }
+    for ei in 0u64..meta.eos_token_ids.len() {
+        if gen_cfg.eos_token_id < 0i64 {
+            gen_cfg.eos_token_id = meta.eos_token_ids[ei]
+        } else {
+            gen_cfg.stop_token_ids.push(meta.eos_token_ids[ei])
+        }
+    }
+
+    let hint = if gguf_preload is .Some(gb) { gguf_template(gb.view_of()) } else { hf_template(model_path.clone()) }
+    let cfmt = resolve_chat_format(chat_fmt_req.clone(), meta.model_type.clone(), hint.clone())
+    provide { RunKvInferBackend } {
+        if subcmd == "chat" {
+            let chat_system = default_chat_system(chat_fmt_req, hint, system_text)
+            let messages = Vec.new<marrow_tokenizer.ChatMessage>()
+            std.sys.Stdio.write_out("marrow chat ready (${meta.model_type}, ${active_dev_name}). Type /reset or /quit.\n") catch { _ => {} }
+            while true {
+                let .Some(rendered) = next_chat_turn(mut messages, cfmt, chat_system.clone(), no_think) else { break }
+                let p_u = tok.encode(rendered, false)
+                let p_ids = Vec.with_capacity<i64>(p_u.len())
+                for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
+                g.reset() catch { _ => {} }
+                let (_gids, reply, _pms, tps) = generate_turn(mut g, tok, p_ids.view_of(), gen_cfg, stop_strings.view_of(), true, false) catch {
+                    err => {
+                        emit_error(false, 7u8, "chat generation failed: ${std.text.show(err)}")
+                        g.close() catch { _ => {} }
+                        return 7u8
+                    }
+                }
+                let ts = ""
+                std.text.push_f64(mut ts, tps, 1u8)
+                std.sys.Stdio.write_out("\n[${ts} tok/s]\n") catch { _ => {} }
+                messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.Assistant, content: reply })
+            }
+            g.close() catch { _ => {} }
+            return 0u8
+        }
+
+        // Single-shot `generate`.
+        if prompt_text.is_empty() {
+            g.close() catch { _ => {} }
+            emit_error(json_mode, 2u8, "generate requires --prompt <text>")
+            return 2u8
+        }
+        let actual_format = prompt_format(chat_fmt_req, meta.model_type.clone(), hint, system_text, prompt_text, no_think)
+        let full_prompt = render_prompt(actual_format, default_chat_system(chat_fmt_req, hint, system_text), prompt_text, no_think)
+        let p_u = tok.encode(full_prompt, false)
+        let p_ids = Vec.with_capacity<i64>(p_u.len())
+        for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
+        let spec_proposed: u64 = 0u64
+        let spec_accepted: u64 = 0u64
+        let (gen_ids, text_out, prefill_ms, tps) = if spec_mode == "ngram" {
+            let eos_list = Vec.new<i64>()
+            if gen_cfg.eos_token_id >= 0i64 { eos_list.push(gen_cfg.eos_token_id) }
+            for ei in 0u64..gen_cfg.stop_token_ids.len() { eos_list.push(gen_cfg.stop_token_ids[ei]) }
+            let ts0 = std.perf.now_ns()
+            let (sg_ids, sstats) = g.generate_speculative_ngram(
+                p_ids.view_of(), max_tokens, eos_list.view_of(), marrow_nn.SpeculativeConfig.default(),
+            ) catch {
+                err => {
+                    emit_error(json_mode, 7u8, "speculative generation failed: ${std.text.show(err)}")
+                    g.close() catch { _ => {} }
+                    return 7u8
+                }
+            }
+            let ts1 = std.perf.now_ns()
+            spec_proposed = sstats.proposed
+            spec_accepted = sstats.accepted
+            let sgu = Vec.with_capacity<u32>(sg_ids.len())
+            for si in 0u64..sg_ids.len() {
+                if !marrow_nn.is_stop_token(sg_ids[si], gen_cfg) {
+                    sgu.push(sg_ids[si].to_u32())
+                }
+            }
+            let stxt = tok.decode_prefix(sgu.view_of(), false)
+            let dt_s = (ts1 - ts0).to_f64() / 1.0e9f64
+            let stps = if dt_s > 0.0f64 { sg_ids.len().to_f64() / dt_s } else { 0.0f64 }
+            (sg_ids, stxt, 0.0f64, stps)
+        } else {
+            generate_turn(mut g, tok, p_ids.view_of(), gen_cfg, stop_strings.view_of(), stream_out, json_mode) catch {
+                err => {
+                    emit_error(json_mode, 7u8, "generation failed: ${std.text.show(err)}")
+                    g.close() catch { _ => {} }
+                    return 7u8
+                }
+            }
+        }
+        if json_mode || bench_mode {
+            let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)
+            let ps = ""; std.text.push_f64(mut ps, prefill_ms, 2u8)
+            let ts = ""; std.text.push_f64(mut ts, tps, 2u8)
+            let rate = if spec_proposed > 0u64 { spec_accepted.to_f64() / spec_proposed.to_f64() } else { 0.0f64 }
+            let rs = ""; std.text.push_f64(mut rs, rate, 4u8)
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"status\":\"ok\",\"device\":")
+            json_string(mut out, active_dev_name)
+            out.push_str(",\"arch\":")
+            json_string(mut out, meta.model_type)
+            report_format(mut out, actual_format, no_think)
+            let dch = RunGpuSys.disk_cache_hits()
+            let tdig = fnv1a_tokens_hex(gen_ids.view_of())
+            out.push_str(",\"load_ms\":${ls},\"prefill_ms\":${ps},\"decode_tok_s\":${ts},\"kv_dtype\":\"${kv_dtype_req}\",\"deterministic\":${deterministic},\"token_digest\":\"${tdig}\",\"weight_bytes\":${meta.weight_bytes},\"kv_bytes\":${meta.kv_bytes},\"disk_cache_hits\":${dch},\"spec_proposed\":${spec_proposed},\"spec_accepted\":${spec_accepted},\"spec_accept_rate\":${rs},\"prompt_tokens\":${p_ids.len()},\"generated_tokens\":${gen_ids.len()},\"token_ids\":[${format_ids_csv(gen_ids.view_of())}],\"text\":")
+            json_string(mut out, text_out)
+            out.push_str("}\n")
+            if stream_out && !json_mode {
+                std.sys.Stdio.write_out("\n") catch { _ => {} }
+            }
+            std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
+        } else if stream_out {
+            std.sys.Stdio.write_out("\n") catch { _ => {} }
+        } else {
+            std.sys.Stdio.write_out("${text_out}\n") catch { _ => {} }
+        }
+        g.close() catch { _ => {} }
+    }
+    0u8
+}

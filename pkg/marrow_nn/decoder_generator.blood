@@ -1,0 +1,759 @@
+/// GPU-resident KV-cache decode loop for Sequential causal decoders (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy, Eq)
+pub enum DecodeMode {
+    F32
+    Fp16
+    Int8
+    Int4
+}
+
+pub fn decode_mode_code(mode: DecodeMode) -> i32 {
+    match mode {
+        DecodeMode.F32 => 0i32
+        DecodeMode.Fp16 => 1i32
+        DecodeMode.Int8 => 2i32
+        DecodeMode.Int4 => 3i32
+    }
+}
+
+@derive(Copy, Eq)
+pub enum KvDType {
+    F32
+    Fp16
+    Int8
+}
+
+pub fn kv_dtype_code(dt: KvDType) -> i32 {
+    match dt {
+        KvDType.F32 => 0i32
+        KvDType.Fp16 => 1i32
+        KvDType.Int8 => 2i32
+    }
+}
+
+pub service DecoderInferBackend {
+    fn device() -> marrow_core.Device;
+    fn session_create(shape: DecoderShape, max_seq: u64, mode: DecodeMode, group_size: u64) -> Result<u64, marrow_core.MarrowError>;
+    fn session_set_weight_f32(session: u64, index: u64, data: [f32]) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_weight_bf16(session: u64, index: u64, raw_bf16: [u8], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_weight_i8(session: u64, index: u64, qdata: [u8], scales: [f32], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_weight_i4(session: u64, index: u64, packed: [u8], scales: [f32], zeros: [f32], rows: u64, cols: u64, group_size: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_layer_aux(session: u64, layer: u64, aux_kind: u32, data: [f32]) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_rope_scaling(session: u64, scale_type: u32, factor: f32, low_freq: f32, high_freq: f32, orig_ctx: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_tied_lm_head(session: u64, tied: bool) -> Result<(), marrow_core.MarrowError>;
+    fn session_set_kv_dtype(session: u64, kv_dtype: KvDType) -> Result<(), marrow_core.MarrowError>;
+    fn session_finalize(session: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_reset(session: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_truncate_kv(session: u64, new_pos: u64) -> Result<(), marrow_core.MarrowError>;
+    fn session_forward_logits(session: u64, tokens: [u32], mut logits_out: [f32]) -> Result<(), marrow_core.MarrowError>;
+    fn session_forward_greedy(session: u64, tokens: [u32]) -> Result<u32, marrow_core.MarrowError>;
+    fn session_decode_greedy_steps(session: u64, first_token: u32, n_steps: u64, mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError>;
+    fn session_verify_greedy(session: u64, tokens: [u32], mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError>;
+    fn session_pos(session: u64) -> u64;
+    fn session_weight_bytes(session: u64) -> u64;
+    fn session_kv_bytes(session: u64) -> u64;
+    fn session_close(session: u64);
+}
+
+pub struct DecoderGenerator {
+    plan: DecoderPlan
+    device: marrow_core.Device
+    session: u64
+    max_seq: u64
+    mode: DecodeMode
+    closed: bool
+    cached_tokens: Vec<i64>
+    prefix_cache_hits: u64
+}
+
+fn check_gen_device(g: DecoderGenerator) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    if g.closed || g.session == 0u64 || g.device != DecoderInferBackend.device() {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "generator is closed or bound to a different device" }
+    }
+}
+
+pub fn DecoderGenerator.pos(g: DecoderGenerator) -> u64 needs { DecoderInferBackend } {
+    if g.closed || g.session == 0u64 { return 0u64 }
+    DecoderInferBackend.session_pos(g.session)
+}
+
+pub fn DecoderGenerator.max_seq(g: DecoderGenerator) -> u64 { g.max_seq }
+
+pub fn DecoderGenerator.weight_bytes(g: DecoderGenerator) -> u64 needs { DecoderInferBackend } {
+    if g.closed || g.session == 0u64 { return 0u64 }
+    DecoderInferBackend.session_weight_bytes(g.session)
+}
+
+pub fn DecoderGenerator.kv_bytes(g: DecoderGenerator) -> u64 needs { DecoderInferBackend } {
+    if g.closed || g.session == 0u64 { return 0u64 }
+    DecoderInferBackend.session_kv_bytes(g.session)
+}
+
+pub fn DecoderGenerator.reset(mut g: DecoderGenerator) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_reset(g.session) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    g.cached_tokens.clear()
+}
+
+pub fn DecoderGenerator.truncate_kv(mut g: DecoderGenerator, new_pos: u64) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_truncate_kv(g.session, new_pos) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    while g.cached_tokens.len() > new_pos {
+        let _ = g.cached_tokens.pop() catch { _ => 0i64 }
+    }
+}
+
+pub fn DecoderGenerator.prefix_hits(g: DecoderGenerator) -> u64 { g.prefix_cache_hits }
+
+/// Compute longest common prefix length between cached KV tokens and a new prompt.
+pub fn compute_lcp(a: [i64], b: [i64]) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let n: u64 = 0u64
+    while n < lim && a[n] == b[n] {
+        n += 1u64
+    }
+    n
+}
+
+/// Reuse cached KV prefix up to LCP(cached_tokens, prompt). Returns number of tokens reused.
+/// Keeps at least 1 token unprefilled so the caller can forward the suffix to obtain logits.
+pub fn DecoderGenerator.prepare_prefix_cache(mut g: DecoderGenerator, prompt: [i64]) -> u64 needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    if prompt.is_empty() {
+        g.reset()?
+        return 0u64
+    }
+    let cur = DecoderInferBackend.session_pos(g.session)
+    let limit = if cur < g.cached_tokens.len() { cur } else { g.cached_tokens.len() }
+    let max_reuse = if prompt.len() > 1u64 { prompt.len() - 1u64 } else { 0u64 }
+    let lim = if limit < max_reuse { limit } else { max_reuse }
+    let lcp: u64 = 0u64
+    while lcp < lim && g.cached_tokens[lcp] == prompt[lcp] {
+        lcp += 1u64
+    }
+    if lcp == 0u64 {
+        g.reset()?
+        return 0u64
+    }
+    g.truncate_kv(lcp)?
+    g.prefix_cache_hits += 1u64
+    lcp
+}
+
+pub fn DecoderGenerator.record_cached_tokens(mut g: DecoderGenerator, tokens: [i64]) {
+    g.cached_tokens.clear()
+    for i in 0u64..tokens.len() {
+        g.cached_tokens.push(tokens[i])
+    }
+}
+
+pub fn DecoderGenerator.close(mut g: DecoderGenerator) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    if g.closed { return () }
+    check_gen_device(g)?
+    DecoderInferBackend.session_close(g.session)
+    g.session = 0u64
+    g.closed = true
+}
+
+fn validate_prompt_slice(tokens: [i64], vocab: u64) -> Vec<u32> fails { marrow_core.MarrowError } {
+    if tokens.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "decoder generation needs at least one token" }
+    }
+    let out = Vec.with_capacity<u32>(tokens.len())
+    for i in 0u64..tokens.len() {
+        out.push(checked_token(tokens, i, vocab)?)
+    }
+    out
+}
+
+/// Prefill or advance the resident KV cache by one or more tokens and return final-position logits `[vocab]`.
+pub fn DecoderGenerator.step_logits(mut g: DecoderGenerator, tokens: [i64]) -> Vec<f32> needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    let ids = validate_prompt_slice(tokens, g.plan.shape.vocab)?
+    let cur = DecoderInferBackend.session_pos(g.session)
+    if cur + ids.len() > g.max_seq {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "sequence length ${cur + ids.len()} exceeds KV cache capacity ${g.max_seq}" }
+    }
+    let logits = Vec.with_capacity<f32>(g.plan.shape.vocab)
+    for _i in 0u64..g.plan.shape.vocab { logits.push(0.0f32) }
+    match DecoderInferBackend.session_forward_logits(g.session, ids.view_of(), mut logits.view_of_mut()) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    logits
+}
+
+/// Prefill or advance the resident KV cache and run greedy argmax on device, returning one token ID.
+pub fn DecoderGenerator.step_greedy(mut g: DecoderGenerator, tokens: [i64]) -> i64 needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    let ids = validate_prompt_slice(tokens, g.plan.shape.vocab)?
+    let cur = DecoderInferBackend.session_pos(g.session)
+    if cur + ids.len() > g.max_seq {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "sequence length ${cur + ids.len()} exceeds KV cache capacity ${g.max_seq}" }
+    }
+    let next = match DecoderInferBackend.session_forward_greedy(g.session, ids.view_of()) {
+        .Ok(tok) => tok
+        .Err(e) => fail e
+    }
+    next.to_i64()
+}
+
+/// Run `n_steps` GPU-resident greedy decode steps starting from `first_token` in one backend batch.
+pub fn DecoderGenerator.decode_greedy_steps(mut g: DecoderGenerator, first_token: i64, n_steps: u64) -> Vec<i64> needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    if n_steps == 0u64 { return Vec.new<i64>() }
+    let first_u32 = checked_token([first_token], 0u64, g.plan.shape.vocab)?
+    let cur = DecoderInferBackend.session_pos(g.session)
+    if cur + n_steps > g.max_seq {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "sequence length ${cur + n_steps} exceeds KV cache capacity ${g.max_seq}" }
+    }
+    let raw = Vec.with_capacity<u32>(n_steps)
+    for _i in 0u64..n_steps { raw.push(0u32) }
+    match DecoderInferBackend.session_decode_greedy_steps(g.session, first_u32, n_steps, mut raw.view_of_mut()) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    let out = Vec.with_capacity<i64>(n_steps)
+    for i in 0u64..n_steps { out.push(raw[i].to_i64()) }
+    out
+}
+
+/// Autoregressive generation reusing preallocated static GPU KV buffers without copying sequence history.
+pub fn DecoderGenerator.generate(mut g: DecoderGenerator, prompt: [i64], config: GenerateConfig) -> Vec<i64> needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    let ids = validate_prompt_slice(prompt, g.plan.shape.vocab)?
+    if ids.len() > g.max_seq || config.max_new_tokens > g.max_seq - ids.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "prompt + max_new_tokens exceeds KV cache capacity ${g.max_seq}" }
+    }
+    g.reset()?
+    let tokens = Vec.with_capacity<i64>(prompt.len() + config.max_new_tokens)
+    for i in 0u64..prompt.len() { tokens.push(prompt[i]) }
+    if config.max_new_tokens == 0u64 { return tokens }
+
+    let has_penalty = (config.repetition_penalty != 1.0f32 && config.repetition_penalty > 0.0f32)
+        || config.presence_penalty != 0.0f32
+        || config.frequency_penalty != 0.0f32
+    let fast_greedy = config.temperature <= 0.0f32 && !has_penalty
+    let has_stop = config.eos_token_id >= 0i64 || !config.stop_token_ids.is_empty()
+    if fast_greedy && !has_stop && config.max_new_tokens > 1u64 {
+        let first_next = match DecoderInferBackend.session_forward_greedy(g.session, ids.view_of()) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        tokens.push(first_next.to_i64())
+        let rem = config.max_new_tokens - 1u64
+        let raw = Vec.with_capacity<u32>(rem)
+        for _i in 0u64..rem { raw.push(0u32) }
+        match DecoderInferBackend.session_decode_greedy_steps(g.session, first_next, rem, mut raw.view_of_mut()) {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+        for i in 0u64..rem { tokens.push(raw[i].to_i64()) }
+        return tokens
+    }
+    let rng = marrow_core.PhiloxState { seed: config.seed, offset: 0u64 }
+    let logits = if fast_greedy {
+        Vec.new<f32>()
+    } else {
+        let buf = Vec.with_capacity<f32>(g.plan.shape.vocab)
+        for _i in 0u64..g.plan.shape.vocab { buf.push(0.0f32) }
+        buf
+    }
+
+    let one = [0u32]
+    for step in 0u64..config.max_new_tokens {
+        let next: i64 = if fast_greedy {
+            let tok = if step == 0u64 {
+                match DecoderInferBackend.session_forward_greedy(g.session, ids.view_of()) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            } else {
+                one[0u64] = tokens[tokens.len() - 1u64].to_u32()
+                match DecoderInferBackend.session_forward_greedy(g.session, one) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
+            tok.to_i64()
+        } else {
+            if step == 0u64 {
+                match DecoderInferBackend.session_forward_logits(g.session, ids.view_of(), mut logits.view_of_mut()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            } else {
+                one[0u64] = tokens[tokens.len() - 1u64].to_u32()
+                match DecoderInferBackend.session_forward_logits(g.session, one, mut logits.view_of_mut()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            }
+            sample_next_token(logits.view_of(), tokens.view_of(), config, mut rng)
+        }
+        tokens.push(next)
+        if is_stop_token(next, config) { break }
+    }
+    tokens
+}
+
+/// Streaming autoregressive generation invoking `on_token(next_id)` after each step.
+/// Stops when `is_stop_token(next_id, config)` is true or `on_token` returns `false`.
+pub fn DecoderGenerator.generate_stream(
+    mut g: DecoderGenerator,
+    prompt: [i64],
+    config: view GenerateConfig,
+    reset_cache: bool,
+    on_token: fn(i64) -> bool,
+) -> Vec<i64> needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    let ids = validate_prompt_slice(prompt, g.plan.shape.vocab)?
+    let cur_pos = if reset_cache { 0u64 } else { DecoderInferBackend.session_pos(g.session) }
+    if cur_pos + ids.len() > g.max_seq || config.max_new_tokens > g.max_seq - (cur_pos + ids.len()) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "prompt + max_new_tokens exceeds KV cache capacity ${g.max_seq}" }
+    }
+    if reset_cache {
+        g.reset()?
+    }
+    let tokens = Vec.with_capacity<i64>(prompt.len() + config.max_new_tokens)
+    for i in 0u64..prompt.len() { tokens.push(prompt[i]) }
+    if config.max_new_tokens == 0u64 { return tokens }
+
+    let has_penalty = (config.repetition_penalty != 1.0f32 && config.repetition_penalty > 0.0f32)
+        || config.presence_penalty != 0.0f32
+        || config.frequency_penalty != 0.0f32
+    let fast_greedy = config.temperature <= 0.0f32 && !has_penalty
+    let rng = marrow_core.PhiloxState { seed: config.seed, offset: 0u64 }
+    let logits = if fast_greedy {
+        Vec.new<f32>()
+    } else {
+        let buf = Vec.with_capacity<f32>(g.plan.shape.vocab)
+        for _i in 0u64..g.plan.shape.vocab { buf.push(0.0f32) }
+        buf
+    }
+
+    let one = [0u32]
+    for step in 0u64..config.max_new_tokens {
+        let next: i64 = if fast_greedy {
+            let tok = if step == 0u64 {
+                match DecoderInferBackend.session_forward_greedy(g.session, ids.view_of()) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            } else {
+                one[0u64] = tokens[tokens.len() - 1u64].to_u32()
+                match DecoderInferBackend.session_forward_greedy(g.session, one) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
+            tok.to_i64()
+        } else {
+            if step == 0u64 {
+                match DecoderInferBackend.session_forward_logits(g.session, ids.view_of(), mut logits.view_of_mut()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            } else {
+                one[0u64] = tokens[tokens.len() - 1u64].to_u32()
+                match DecoderInferBackend.session_forward_logits(g.session, one, mut logits.view_of_mut()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            }
+            sample_next_token(logits.view_of(), tokens.view_of(), config, mut rng)
+        }
+        tokens.push(next)
+        if is_stop_token(next, config) { break }
+        if !on_token(next) { break }
+    }
+    tokens
+}
+
+pub fn is_decoder_proj_weight(index: u64, n_weights: u64) -> bool {
+    if index == 0u64 || index + 2u64 == n_weights { return false }
+    if index + 1u64 == n_weights { return true }
+    let rel = (index - 1u64) % 9u64
+    rel != 0u64 && rel != 5u64
+}
+
+fn upload_generator_weights(mut g: DecoderGenerator, ctx: marrow_core.Context, group_size: u64) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let n = g.plan.weights.len()
+    for i in 0u64..n {
+        let data = ctx.to_f32_vec(g.plan.weights[i])?
+        let is_proj = is_decoder_proj_weight(i, n)
+        if is_proj && g.mode == DecodeMode.Int8 {
+            let meta = ctx.resolve_meta(g.plan.weights[i])?
+            let qw = marrow_core.quantize_int8_per_channel(data.view_of(), meta.shape[0u64], meta.shape[1u64])?
+            match DecoderInferBackend.session_set_weight_i8(g.session, i, qw.qdata.view_of(), qw.scales.view_of(), qw.rows, qw.cols) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        } else if is_proj && g.mode == DecodeMode.Int4 {
+            let meta = ctx.resolve_meta(g.plan.weights[i])?
+            let qw = marrow_core.quantize_int4_groupwise(data.view_of(), meta.shape[0u64], meta.shape[1u64], group_size)?
+            match DecoderInferBackend.session_set_weight_i4(
+                g.session, i, qw.packed.view_of(), qw.scales.view_of(), qw.zeros.view_of(),
+                qw.rows, qw.cols, qw.group_size,
+            ) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        } else {
+            match DecoderInferBackend.session_set_weight_f32(g.session, i, data.view_of()) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+    match DecoderInferBackend.session_finalize(g.session) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Create a GPU-resident KV-cache generator in F32, FP16, INT8 per-channel, or INT4 group-wise mode.
+pub fn Sequential.generator_with_mode(
+    seq: Sequential,
+    ctx: marrow_core.Context,
+    reg: ModuleRegistry,
+    max_seq: u64,
+    mode: DecodeMode,
+    group_size: u64,
+) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let plan = seq.decoder_infer_plan(ctx, reg, max_seq)?
+    let gs = if mode == DecodeMode.Int4 { group_size } else { 0u64 }
+    let session = match DecoderInferBackend.session_create(plan.shape, max_seq, mode, gs) {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+    let g = DecoderGenerator {
+        plan: move plan,
+        device: DecoderInferBackend.device(),
+        session: session,
+        max_seq: max_seq,
+        mode: mode,
+        closed: false,
+        cached_tokens: Vec.new<i64>(),
+        prefix_cache_hits: 0u64,
+    }
+    upload_generator_weights(mut g, ctx, gs) catch {
+        e => {
+            g.close()?
+            fail e
+        }
+    }
+    g
+}
+
+/// Create a GPU-resident KV-cache generator for a validated eval-mode Sequential causal decoder.
+pub fn Sequential.generator(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, max_seq: u64, fp16: bool) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let mode = if fp16 { DecodeMode.Fp16 } else { DecodeMode.F32 }
+    seq.generator_with_mode(ctx, reg, max_seq, mode, 0u64)?
+}
+
+/// Create a GPU-resident INT8 per-channel quantized KV-cache generator.
+pub fn Sequential.generator_int8(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, max_seq: u64) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    seq.generator_with_mode(ctx, reg, max_seq, DecodeMode.Int8, 0u64)?
+}
+
+/// Create a GPU-resident INT4 group-wise quantized KV-cache generator.
+pub fn Sequential.generator_int4(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, max_seq: u64, group_size: u64) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    seq.generator_with_mode(ctx, reg, max_seq, DecodeMode.Int4, group_size)?
+}
+
+/// Canonical tensor key name for each decoder weight index (`0..3+9*depth`).
+pub fn decoder_weight_key(index: u64, n_weights: u64) -> str {
+    if index == 0u64 { return "tok_emb" }
+    if index + 2u64 == n_weights { return "norm_final" }
+    if index + 1u64 == n_weights { return "lm_head" }
+    let layer = (index - 1u64) / 9u64
+    let rel = (index - 1u64) % 9u64
+    if rel == 0u64 { return "layers.${layer}.norm1" }
+    if rel == 1u64 { return "layers.${layer}.attn.wq" }
+    if rel == 2u64 { return "layers.${layer}.attn.wk" }
+    if rel == 3u64 { return "layers.${layer}.attn.wv" }
+    if rel == 4u64 { return "layers.${layer}.attn.wo" }
+    if rel == 5u64 { return "layers.${layer}.norm2" }
+    if rel == 6u64 { return "layers.${layer}.ffn.w_gate" }
+    if rel == 7u64 { return "layers.${layer}.ffn.w_up" }
+    "layers.${layer}.ffn.w_down"
+}
+
+/// Pack a validated eval-mode Sequential causal decoder into a quantized state dict ready for `marrow_io.write_safetensors`.
+/// Projections are stored as compact `I8` (Int8) or `U8` (Int4) + `scales` (+ `zeros`); embeddings and norms stay `F32`.
+pub fn Sequential.pack_quantized_state(
+    seq: Sequential,
+    mut out_ctx: marrow_core.Context,
+    src_ctx: marrow_core.Context,
+    reg: ModuleRegistry,
+    mode: DecodeMode,
+    group_size: u64,
+) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let plan = seq.decoder_infer_plan(src_ctx, reg, 1u64)?
+    let n = plan.weights.len()
+    let state = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..n {
+        let key = decoder_weight_key(i, n)
+        let raw = src_ctx.to_f32_vec(plan.weights[i])?
+        let meta = src_ctx.resolve_meta(plan.weights[i])?
+        let is_proj = is_decoder_proj_weight(i, n)
+        if is_proj && mode == DecodeMode.Int8 {
+            let qw = marrow_core.quantize_int8_per_channel(raw.view_of(), meta.shape[0u64], meta.shape[1u64])?
+            let qt = out_ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, true)?
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], true)?
+            state.insert("${key}.qweight", qt)
+            state.insert("${key}.scales", st)
+        } else if is_proj && mode == DecodeMode.Int4 {
+            let qw = marrow_core.quantize_int4_groupwise(raw.view_of(), meta.shape[0u64], meta.shape[1u64], group_size)?
+            let groups = qw.cols / qw.group_size
+            let qt = out_ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, true)?
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], true)?
+            let zt = out_ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], true)?
+            state.insert("${key}.qweight", qt)
+            state.insert("${key}.scales", st)
+            state.insert("${key}.zeros", zt)
+        } else if meta.rank == 1u8 {
+            let t = out_ctx.from_f32_slice(raw.view_of(), [meta.shape[0u64]], true)?
+            state.insert(key, t)
+        } else {
+            let t = out_ctx.from_f32_slice(raw.view_of(), [meta.shape[0u64], meta.shape[1u64]], true)?
+            state.insert(key, t)
+        }
+    }
+    state
+}
+
+fn upload_quantized_state_weights(
+    mut g: DecoderGenerator,
+    ctx: marrow_core.Context,
+    state: Map<str, marrow_core.Tensor>,
+    group_size: u64,
+) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let n = 3u64 + 9u64 * g.plan.shape.depth
+    for i in 0u64..n {
+        let key = decoder_weight_key(i, n)
+        let is_proj = is_decoder_proj_weight(i, n)
+        if is_proj && g.mode == DecodeMode.Int8 {
+            let qt = state.get("${key}.qweight") catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}.qweight in quantized state" }
+            }
+            let st = state.get("${key}.scales") catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}.scales in quantized state" }
+            }
+            let qm = ctx.resolve_meta(qt)?
+            let sm = ctx.resolve_meta(st)?
+            if qm.rank != 2u8 || qm.dtype != marrow_core.DType.I8 || sm.rank != 1u8 || sm.shape[0u64] != qm.shape[0u64] {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid INT8 tensor layout for ${key}" }
+            }
+            let qbytes = ctx.to_raw_bytes(qt)?
+            let scales = ctx.to_f32_vec(st)?
+            match DecoderInferBackend.session_set_weight_i8(g.session, i, qbytes.view_of(), scales.view_of(), qm.shape[0u64], qm.shape[1u64]) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        } else if is_proj && g.mode == DecodeMode.Int4 {
+            let qt = state.get("${key}.qweight") catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}.qweight in quantized state" }
+            }
+            let st = state.get("${key}.scales") catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}.scales in quantized state" }
+            }
+            let zt = state.get("${key}.zeros") catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}.zeros in quantized state" }
+            }
+            let qm = ctx.resolve_meta(qt)?
+            let sm = ctx.resolve_meta(st)?
+            let zm = ctx.resolve_meta(zt)?
+            if qm.rank != 2u8 || qm.dtype != marrow_core.DType.U8 || sm.rank != 2u8 || zm.rank != 2u8 ||
+                sm.shape[0u64] != qm.shape[0u64] || zm.shape[0u64] != qm.shape[0u64] ||
+                sm.shape[1u64] != zm.shape[1u64] || sm.shape[1u64] == 0u64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid INT4 tensor layout for ${key}" }
+            }
+            let rows = qm.shape[0u64]
+            let cols = qm.shape[1u64] * 2u64
+            let gs = cols / sm.shape[1u64]
+            if group_size != 0u64 && gs != group_size {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "INT4 group_size mismatch for ${key}" }
+            }
+            let packed = ctx.to_raw_bytes(qt)?
+            let scales = ctx.to_f32_vec(st)?
+            let zeros = ctx.to_f32_vec(zt)?
+            match DecoderInferBackend.session_set_weight_i4(g.session, i, packed.view_of(), scales.view_of(), zeros.view_of(), rows, cols, gs) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        } else {
+            let t = state.get(key.clone()) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key} in quantized state" }
+            }
+            let data = ctx.to_f32_vec(t)?
+            match DecoderInferBackend.session_set_weight_f32(g.session, i, data.view_of()) {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+    match DecoderInferBackend.session_finalize(g.session) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Create a GPU-resident KV-cache generator directly from a quantized state dict (e.g. `marrow_io.read_safetensors`),
+/// uploading compact `I8`/`U8` projections straight into GPU VRAM without materializing `F32` projection weights.
+pub fn DecoderGenerator.from_quantized_state(
+    ctx: marrow_core.Context,
+    state: Map<str, marrow_core.Tensor>,
+    shape: DecoderShape,
+    max_seq: u64,
+    mode: DecodeMode,
+    group_size: u64,
+) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let gs = if mode == DecodeMode.Int4 { group_size } else { 0u64 }
+    let session = match DecoderInferBackend.session_create(shape, max_seq, mode, gs) {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+    let g = DecoderGenerator {
+        plan: DecoderPlan { shape: shape, weights: Vec.new<marrow_core.Tensor>() },
+        device: DecoderInferBackend.device(),
+        session: session,
+        max_seq: max_seq,
+        mode: mode,
+        closed: false,
+        cached_tokens: Vec.new<i64>(),
+        prefix_cache_hits: 0u64,
+    }
+    upload_quantized_state_weights(mut g, ctx, state, gs) catch {
+        e => {
+            g.close()?
+            fail e
+        }
+    }
+    g
+}
+
+/// Create an empty GPU-resident KV-cache session ready for streaming weight/aux uploads.
+pub fn DecoderGenerator.from_shape_empty(
+    shape: DecoderShape,
+    max_seq: u64,
+    mode: DecodeMode,
+    group_size: u64,
+) -> DecoderGenerator needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let gs = if mode == DecodeMode.Int4 { group_size } else { 0u64 }
+    let session = match DecoderInferBackend.session_create(shape, max_seq, mode, gs) {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+    if shape.tied_lm_head {
+        match DecoderInferBackend.session_set_tied_lm_head(session, true) {
+            .Ok(_) => ()
+            .Err(e) => { DecoderInferBackend.session_close(session); fail e }
+        }
+    }
+    if shape.rope_scale_type != 0u8 {
+        match DecoderInferBackend.session_set_rope_scaling(
+            session,
+            shape.rope_scale_type.to_u32(),
+            shape.rope_factor,
+            shape.rope_low_freq_factor,
+            shape.rope_high_freq_factor,
+            shape.rope_orig_ctx,
+        ) {
+            .Ok(_) => ()
+            .Err(e) => { DecoderInferBackend.session_close(session); fail e }
+        }
+    }
+    DecoderGenerator {
+        plan: DecoderPlan { shape: shape, weights: Vec.new<marrow_core.Tensor>() },
+        device: DecoderInferBackend.device(),
+        session: session,
+        max_seq: max_seq,
+        mode: mode,
+        closed: false,
+        cached_tokens: Vec.new<i64>(),
+        prefix_cache_hits: 0u64,
+    }
+}
+
+pub fn DecoderGenerator.set_weight_f32(g: DecoderGenerator, index: u64, data: [f32]) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_weight_f32(g.session, index, data) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.set_weight_bf16(g: DecoderGenerator, index: u64, raw_bf16: [u8], rows: u64, cols: u64) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_weight_bf16(g.session, index, raw_bf16, rows, cols) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.set_weight_i4(g: DecoderGenerator, index: u64, packed: [u8], scales: [f32], zeros: [f32], rows: u64, cols: u64, group_size: u64) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_weight_i4(g.session, index, packed, scales, zeros, rows, cols, group_size) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.set_weight_i8(g: DecoderGenerator, index: u64, qdata: [u8], scales: [f32], rows: u64, cols: u64) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_weight_i8(g.session, index, qdata, scales, rows, cols) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.set_layer_aux(g: DecoderGenerator, layer: u64, aux_kind: u32, data: [f32]) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_layer_aux(g.session, layer, aux_kind, data) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.set_kv_dtype(g: DecoderGenerator, kv_dtype: KvDType) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_set_kv_dtype(g.session, kv_dtype) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn DecoderGenerator.finalize(g: DecoderGenerator) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    match DecoderInferBackend.session_finalize(g.session) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// One-shot GPU-resident generation with guaranteed session cleanup.
+pub fn Sequential.generate_gpu(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, prompt: [i64], config: GenerateConfig, fp16: bool) -> Vec<i64> needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    if prompt.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "generate_gpu needs at least one prompt token" }
+    }
+    let max_seq = prompt.len() + config.max_new_tokens
+    let g = seq.generator(ctx, reg, max_seq, fp16)?
+    let out = g.generate(prompt, config) catch {
+        e => {
+            g.close()?
+            fail e
+        }
+    }
+    g.close()?
+    out
+}

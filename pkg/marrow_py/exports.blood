@@ -449,3 +449,40 @@ pub fn marrow_tokenize_decode_json(
     }
     0i32
 }
+
+/// Returns packed marrow version code `major*10000 + minor*100 + patch`.
+@export("marrow_version_code")
+pub fn marrow_version_code() -> u32 {
+    201u32
+}
+
+/// Estimate total decoder weight + KV memory in bytes (F32/FP16/INT8/INT4 modes).
+@export("marrow_fit_estimate_bytes")
+pub fn marrow_fit_estimate_bytes(
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    vocab: u64,
+    max_seq: u64,
+    weight_bytes_per_elem: u64,
+    kv_bytes_per_elem: u64,
+) -> u64 {
+    let kv_dim = kv_heads * head_dim
+    let layer_elems = dim * dim + 2u64 * dim * kv_dim + dim * dim + 3u64 * dim * hidden
+    let total_params = 2u64 * vocab * dim + depth * layer_elems
+    let w_bytes = total_params * weight_bytes_per_elem
+    let kv_bytes = 2u64 * depth * kv_heads * max_seq * head_dim * kv_bytes_per_elem
+    w_bytes + kv_bytes
+}
+
+/// Convert raw FP8 E4M3FN bytes into F32 values.
+@export("marrow_f8e4m3_to_f32_slice")
+pub fn marrow_f8e4m3_to_f32_slice(src: [u8], mut out: [f32]) -> i32 {
+    if out.len() < src.len() { return 1i32 }
+    for idx in 0u64..src.len() {
+        out[idx] = marrow_core.f8e4m3_to_f32(src[idx])
+    }
+    0i32
+}

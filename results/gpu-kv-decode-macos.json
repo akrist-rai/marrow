@@ -1,0 +1,73 @@
+{
+  "backend": "metal",
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "verify_cpu_and_leak": "VERIFY_OK backend=metal max_diff_f32=0.0000004 max_diff_fp16=0.0005074 live_allocs=0",
+  "pytorch_parity": {
+    "tokens_exact": true,
+    "max_logit_diff": 2.1606683731079102e-07,
+    "num_tokens": 32
+  },
+  "benchmarks": {
+    "llama_4l_d512": {
+      "marrow_f32": {
+        "mode": "f32",
+        "weight_bytes": 61097984,
+        "kv_bytes": 786432,
+        "prefill_ms": 1.8793,
+        "decode_ms": 101.8013,
+        "decode_tok_s": 1247.53,
+        "hash": 684059790
+      },
+      "pytorch_mps_f32": {
+        "prefill_ms": 1.2623,
+        "decode_ms": 101.913,
+        "decode_tok_s": 1246.16
+      },
+      "marrow_fp16": {
+        "mode": "fp16",
+        "weight_bytes": 34752512,
+        "kv_bytes": 786432,
+        "prefill_ms": 1.992,
+        "decode_ms": 73.5085,
+        "decode_tok_s": 1727.69,
+        "hash": 684059790
+      },
+      "pytorch_mps_fp16": {
+        "prefill_ms": 1.112,
+        "decode_ms": 88.9868,
+        "decode_tok_s": 1427.18
+      }
+    },
+    "llama_8l_d768": {
+      "marrow_f32": {
+        "mode": "f32",
+        "weight_bytes": 251710464,
+        "kv_bytes": 3145728,
+        "prefill_ms": 5.9196,
+        "decode_ms": 292.302,
+        "decode_tok_s": 434.48,
+        "hash": 141983708
+      },
+      "pytorch_mps_f32": {
+        "prefill_ms": 3.8593,
+        "decode_ms": 300.2216,
+        "decode_tok_s": 423.02
+      },
+      "marrow_fp16": {
+        "mode": "fp16",
+        "weight_bytes": 138464256,
+        "kv_bytes": 3145728,
+        "prefill_ms": 5.9906,
+        "decode_ms": 184.4219,
+        "decode_tok_s": 688.64,
+        "hash": 141983708
+      },
+      "pytorch_mps_fp16": {
+        "prefill_ms": 2.4373,
+        "decode_ms": 195.7323,
+        "decode_tok_s": 648.85
+      }
+    }
+  }
+}

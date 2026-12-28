@@ -58,16 +58,111 @@ test "qa_reg #28 set_lr scales per-group param_lrs proportionally across all 6 o
 }
 
 test "qa_reg open_q4 RMSprop centered=true constant gradient produces finite non-NaN params" {
-    let ctx = marrow_core.Context.default(540u64)
-    let p = ctx.from_f32_slice([2.0f32, -3.0, 0.5, 4.0], [4u64], true) catch { _ => { assert(false); return } }
-    let opt = RMSprop.new(ctx, [p], 0.01f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, true) catch { _ => { assert(false); return } }
-    let const_g = ctx.from_f32_slice([1.0f32, 1.0, 1.0, 1.0], [4u64], false) catch { _ => { assert(false); return } }
-    ctx.set_grad(p, const_g) catch { _ => { assert(false); return } }
-    for _step in 0u64..200u64 {
-        opt.step(mut ctx) catch { _ => { assert(false); return } }
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(540u64)
+        let p = ctx.from_f32_slice([2.0f32, -3.0, 0.5, 4.0], [4u64], true) catch { _ => { assert(false); return } }
+        let opt = RMSprop.new(ctx, [p], 0.01f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, true) catch { _ => { assert(false); return } }
+        let const_g = ctx.from_f32_slice([1.0f32, 1.0, 1.0, 1.0], [4u64], false) catch { _ => { assert(false); return } }
+        ctx.set_grad(p, const_g) catch { _ => { assert(false); return } }
+        for _step in 0u64..200u64 {
+            opt.step(mut ctx) catch { _ => { assert(false); return } }
+        }
+        let pv = ctx.to_f32_vec(p) catch { _ => { assert(false); return } }
+        for i in 0u64..4u64 {
+            assert(pv[i] == pv[i] && std.f32.abs(pv[i]) < 100.0f32)
+        }
     }
-    let pv = ctx.to_f32_vec(p) catch { _ => { assert(false); return } }
-    for i in 0u64..4u64 {
-        assert(pv[i] == pv[i] && std.f32.abs(pv[i]) < 100.0f32)
+}
+
+test "wave_e0 set_lr zero preserves per-group ratios" {
+    let ctx = marrow_core.Context.default(603u64)
+    let p1 = ctx.ones_f32([2u64], true) catch { _ => { assert(false); return } }
+    let p2 = ctx.ones_f32([2u64], true) catch { _ => { assert(false); return } }
+    let groups = [
+        ParamGroup { params: [p1], lr: 0.1f32, weight_decay: 0.0f32 },
+        ParamGroup { params: [p2], lr: 0.01f32, weight_decay: 0.0f32 },
+    ]
+    let opt_adamw = AdamW.from_param_groups(ctx, groups, 0.9f32, 0.999f32, 1e-8f32, true) catch { _ => { assert(false); return } }
+    opt_adamw.set_lr(0.0f32)
+    opt_adamw.set_lr(0.05f32)
+    assert(std.f32.abs(opt_adamw.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_adamw.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_sgd = SGD.from_param_groups(groups, 0.9f32, 0.0f32, false)
+    opt_sgd.set_lr(0.0f32)
+    opt_sgd.set_lr(0.05f32)
+    assert(std.f32.abs(opt_sgd.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_sgd.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_muon = Muon.from_param_groups(ctx, groups, 0.95f32) catch { _ => { assert(false); return } }
+    opt_muon.set_lr(0.0f32)
+    opt_muon.set_lr(0.05f32)
+    assert(std.f32.abs(opt_muon.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_muon.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+}
+
+test "wave_e1 RMSprop Adagrad Adafactor set_lr zero preserves ratios and backward_step" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(705u64)
+        let tape = marrow_autograd.Tape.new()
+        let p1 = ctx.from_f32_slice([2.0f32, -1.0], [2u64], true) catch { _ => { assert(false); return } }
+        let p2 = ctx.from_f32_slice([1.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(p1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(p2, true) catch { _ => { assert(false); return } }
+        let groups = [
+            ParamGroup { params: [p1], lr: 0.1f32, weight_decay: 0.0f32 },
+            ParamGroup { params: [p2], lr: 0.01f32, weight_decay: 0.0f32 },
+        ]
+        let r = RMSprop.new(ctx, [p1, p2], 0.1f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+        r.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+        r.set_lr(0.0f32)
+        r.set_lr(0.05f32)
+        assert(std.f32.abs(r.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+        let ag = Adagrad.new(ctx, [p1, p2], 0.1f32, 0.0f32, 0.0f32, 1e-8f32) catch { _ => { assert(false); return } }
+        ag.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+        ag.set_lr(0.0f32)
+        ag.set_lr(0.05f32)
+        assert(std.f32.abs(ag.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+        let af = Adafactor.from_param_groups(ctx, groups) catch { _ => { assert(false); return } }
+        af.set_lr(0.0f32)
+        af.set_lr(0.05f32)
+        assert(std.f32.abs(af.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+        let s0 = marrow_autograd.ag_mul(mut ctx, mut tape, p1, p1) catch { _ => { assert(false); return } }
+        let l0 = marrow_autograd.ag_mean_all(mut ctx, mut tape, s0) catch { _ => { assert(false); return } }
+        let v0 = r.backward_step(mut ctx, mut tape, l0) catch { _ => { assert(false); return } }
+        let s1 = marrow_autograd.ag_mul(mut ctx, mut tape, p1, p1) catch { _ => { assert(false); return } }
+        let l1 = marrow_autograd.ag_mean_all(mut ctx, mut tape, s1) catch { _ => { assert(false); return } }
+        let v1 = ag.backward_step(mut ctx, mut tape, l1) catch { _ => { assert(false); return } }
+        let s2 = marrow_autograd.ag_mul(mut ctx, mut tape, p1, p1) catch { _ => { assert(false); return } }
+        let l2 = marrow_autograd.ag_mean_all(mut ctx, mut tape, s2) catch { _ => { assert(false); return } }
+        let v2 = af.backward_step(mut ctx, mut tape, l2) catch { _ => { assert(false); return } }
+        assert(v1 < v0 && v2 < v1)
+    }
+}
+
+test "wave_e2 WSD and WarmupCosine schedulers plus GradScaler backend unscale" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let lr0 = wsd_lr(0.1f32, 0.01f32, 0u64, 2u64, 4u64, 4u64)
+        let lr_mid = wsd_lr(0.1f32, 0.01f32, 3u64, 2u64, 4u64, 4u64)
+        let lr_end = wsd_lr(0.1f32, 0.01f32, 10u64, 2u64, 4u64, 4u64)
+        assert(std.f32.abs(lr0 - 0.05f32) < 1.0e-5f32)
+        assert(std.f32.abs(lr_mid - 0.1f32) < 1.0e-5f32)
+        assert(std.f32.abs(lr_end - 0.01f32) < 1.0e-5f32)
+        assert(warmup_cosine_lr(0.1f32, 0.01f32, 0u64, 2u64, 10u64) < 0.1f32)
+
+        let ctx = marrow_core.Context.default(804u64)
+        let w = ctx.from_f32_slice([1.0f32, 2.0f32], [2u64], true) catch { _ => { assert(false); return } }
+        let g = ctx.from_f32_slice([8.0f32, 16.0f32], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(w, g) catch { _ => { assert(false); return } }
+        let scaler = GradScaler.new(true)
+        scaler.scale = 4.0f32
+        let ok = scaler.unscale_and_check_backend(mut ctx, [w]) catch { _ => { assert(false); return } }
+        assert(ok)
+        let .Some(ug) = (ctx.get_grad(w) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let uv = ctx.to_f32_vec(ug) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(uv[0u64] - 2.0f32) < 1.0e-5f32 && std.f32.abs(uv[1u64] - 4.0f32) < 1.0e-5f32)
     }
 }

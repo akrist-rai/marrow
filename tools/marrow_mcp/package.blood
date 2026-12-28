@@ -1,0 +1,29 @@
+/// Zero-Python native MCP stdio server (`build/marrow_mcp.exe`): no `.Net`, no `.Process`, `0 unsafe`.
+Package {
+    name: "marrow_mcp"
+    version: "0.3.0"
+    entry: "marrow_mcp.main"
+    caps: [.Stdio, .Fs, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: ["marrow_fs_*", "marrow_run_*"]
+        windows: Link {
+            c_sources: ["mcp_shim.c"]
+        }
+        linux: Link {
+            c_sources: ["mcp_shim.c"]
+            libs: ["dl", "m"]
+        }
+        macos: Link {
+            c_sources: ["mcp_metal_shim.m"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: ["Foundation", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph", "Accelerate"]
+        }
+    }
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_io" }
+        Dep { name: "marrow_tokenizer" }
+        Dep { name: "marrow_grammar" }
+    ]
+}

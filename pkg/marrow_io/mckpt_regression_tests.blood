@@ -1,0 +1,19 @@
+namespace marrow_io
+
+test "mckpt metadata rejects invalid field types without defaulting to step zero" {
+    for extra in [
+        "\"step\":\"twelve\"",
+        "\"epoch\":-1",
+        "\"lr\":\"high\"",
+        "\"grad_scaler\":false",
+        "\"philox_seed\":{}",
+        "\"philox_offset\":null",
+        "\"scheduler_state\":false",
+        "\"scheduler_state\":{\"name\":4}",
+        "\"scheduler_state\":{\"last_step\":\"one\"}",
+    ] {
+        let text = "{\"format\":\"mckpt\",\"version\":1,$extra}"
+        let parsed = try parse_checkpoint_meta_json(std.bytes.of_str(text))
+        assert parsed.is_err()
+    }
+}

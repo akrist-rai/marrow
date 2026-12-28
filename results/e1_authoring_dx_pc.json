@@ -1,0 +1,12 @@
+{
+  "platform": "win32",
+  "skill": {
+    "required_symbols": 20,
+    "ok": true
+  },
+  "gpu_e1_probe": {
+    "passed": true,
+    "output": "GPU_E1_OK cnn=0.9021->0.0973 leak=0 zoo=6/6"
+  },
+  "status": "pass"
+}

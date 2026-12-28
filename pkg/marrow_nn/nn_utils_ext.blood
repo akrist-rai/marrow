@@ -3,47 +3,108 @@ namespace marrow_nn
 
 pub struct EMA {
     pub decay: f32
-    pub shadow: Vec<Vec<f32>>
-    pub backup: Vec<Vec<f32>>
+    pub shadow_tensors: Vec<marrow_core.Tensor>
+    pub backup_tensors: Vec<Option<marrow_core.Tensor>>
 }
 
-pub fn EMA.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], decay: f32) -> EMA fails { marrow_core.MarrowError } {
-    let shadow = Vec.with_capacity<Vec<f32>>(params.len())
-    let backup = Vec.with_capacity<Vec<f32>>(params.len())
+pub fn EMA.new(mut ctx: marrow_core.Context, params: [marrow_core.Tensor], decay: f32) -> EMA needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let shadow_tensors = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let backup_tensors = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
-        shadow.push(ctx.to_f32_vec(params[i])?)
-        backup.push(Vec.new<f32>())
-    }
-    EMA { decay: decay, shadow: shadow, backup: backup }
-}
-
-pub fn EMA.update(mut ema: EMA, ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
-    let d = ema.decay.to_f64()
-    let one_m_d = 1.0f64 - d
-    for i in 0u64..params.len() {
-        let pv = ctx.to_f32_vec(params[i])?
-        let n = pv.len()
-        let next_s = Vec.with_capacity<f32>(n)
-        for j in 0u64..n {
-            next_s.push((d * ema.shadow[i][j].to_f64() + one_m_d * pv[j].to_f64()).to_f32())
+        let pm = ctx.resolve_meta(params[i])?
+        let copy = if marrow_core.dev_is_gpu(pm.device) {
+            ctx.dev_clone_tensor(params[i])?
+        } else {
+            ctx.clone_tensor(params[i])?
         }
-        ema.shadow[i] = move next_s
+        ctx.set_requires_grad(copy, false)?
+        ctx.pin(copy)?
+        shadow_tensors.push(copy)
+        backup_tensors.push(.None)
     }
+    EMA { decay: decay, shadow_tensors: shadow_tensors, backup_tensors: backup_tensors }
 }
 
-pub fn EMA.apply_shadow(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
+pub fn EMA.update(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let d = ema.decay
+    let one_m_d = 1.0f32 - d
     for i in 0u64..params.len() {
-        ema.backup[i] = ctx.to_f32_vec(params[i])?
-        ctx.write_f32_inplace(params[i], ema.shadow[i].view_of())?
-    }
-}
-
-pub fn EMA.restore(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
-    for i in 0u64..params.len() {
-        if !ema.backup[i].is_empty() {
-            ctx.write_f32_inplace(params[i], ema.backup[i].view_of())?
+        let s = ema.shadow_tensors[i]
+        let p = params[i]
+        let sm = ctx.resolve_meta(s)?
+        if marrow_core.dev_is_gpu(sm.device) {
+            let mark = ctx.begin_scope()
+            defer ctx.end_scope_backend(mark)
+            let scaled_s = ctx.mul_scalar(s, d)?
+            let scaled_p = ctx.mul_scalar(p, one_m_d)?
+            let next_s = ctx.add(scaled_s, scaled_p)?
+            ctx.dev_copy_into_inplace(s, next_s)?
+        } else {
+            let sv = ctx.to_f32_vec(s)?
+            let pv = ctx.to_f32_vec(p)?
+            let next_s = Vec.with_capacity<f32>(pv.len())
+            for j in 0u64..pv.len() {
+                next_s.push((d.to_f64() * sv[j].to_f64() + one_m_d.to_f64() * pv[j].to_f64()).to_f32())
+            }
+            ctx.write_f32_inplace(s, next_s.view_of())?
         }
     }
+}
+
+pub fn EMA.apply_shadow(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..params.len() {
+        let p = params[i]
+        let s = ema.shadow_tensors[i]
+        let pm = ctx.resolve_meta(p)?
+        if ema.backup_tensors[i] is .Some(old_b) {
+            ctx.unpin_and_release(old_b)?
+        }
+        let bak = if marrow_core.dev_is_gpu(pm.device) {
+            ctx.dev_clone_tensor(p)?
+        } else {
+            ctx.clone_tensor(p)?
+        }
+        ctx.pin(bak)?
+        ema.backup_tensors[i] = .Some(bak)
+        if marrow_core.dev_is_gpu(pm.device) {
+            ctx.dev_copy_into_inplace(p, s)?
+        } else {
+            ctx.write_f32_inplace(p, ctx.to_f32_vec(s)?.view_of())?
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
+pub fn EMA.restore(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..params.len() {
+        if ema.backup_tensors[i] is .Some(bak) {
+            let p = params[i]
+            let pm = ctx.resolve_meta(p)?
+            if marrow_core.dev_is_gpu(pm.device) {
+                ctx.dev_copy_into_inplace(p, bak)?
+            } else {
+                ctx.write_f32_inplace(p, ctx.to_f32_vec(bak)?.view_of())?
+            }
+            ctx.unpin_and_release(bak)?
+            ema.backup_tensors[i] = .None
+        }
+    }
+    ctx.drain_external_frees_backend()
+}
+
+pub fn EMA.release(mut ema: EMA, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..ema.shadow_tensors.len() {
+        ctx.unpin_and_release(ema.shadow_tensors[i])?
+    }
+    for i in 0u64..ema.backup_tensors.len() {
+        if ema.backup_tensors[i] is .Some(bak) {
+            ctx.unpin_and_release(bak)?
+            ema.backup_tensors[i] = .None
+        }
+    }
+    ema.shadow_tensors.clear()
+    ema.backup_tensors.clear()
+    ctx.drain_external_frees_backend()
 }
 
 priv fn parse_einops_side(side: str) -> Vec<Vec<str>> {
@@ -98,7 +159,7 @@ pub fn einops_rearrange(
     x: marrow_core.Tensor,
     pattern: str,
     axes: Map<str, u64>,
-) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let split = std.text.split_once(pattern, "->") catch {
         NotFound => fail marrow_core.MarrowError.ShapeMismatch { detail: "einops pattern missing '->'" }
     }
@@ -176,7 +237,7 @@ pub fn einops_reduce(
     pattern: str,
     reduction: str,
     axes: Map<str, u64>,
-) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let split = std.text.split_once(pattern, "->") catch {
         NotFound => fail marrow_core.MarrowError.ShapeMismatch { detail: "einops pattern missing '->'" }
     }

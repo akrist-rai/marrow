@@ -1,0 +1,398 @@
+{
+  "bge_small_en_v1_5_f32": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "model": "bge_small_en_v1_5",
+    "precision": "f32",
+    "warmup": 10,
+    "iters": 30,
+    "runs": [
+      {
+        "cosine_sim": 0.9999999999992554,
+        "relative_l2": 1.2228048965034698e-06,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 3.3085,
+        "host_cv_pct": 2.6087,
+        "peak_rss_bytes": 800964608
+      },
+      {
+        "cosine_sim": 0.9999999999990833,
+        "relative_l2": 1.3651210498675986e-06,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 2.879,
+        "host_cv_pct": 2.8887,
+        "peak_rss_bytes": 765411328
+      },
+      {
+        "cosine_sim": 0.9999999999990833,
+        "relative_l2": 1.3651210498675986e-06,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.0455,
+        "host_cv_pct": 4.65,
+        "peak_rss_bytes": 765427712
+      },
+      {
+        "cosine_sim": 0.9999999999992554,
+        "relative_l2": 1.2228048965034698e-06,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 3.808,
+        "host_cv_pct": 6.529,
+        "peak_rss_bytes": 801030144
+      },
+      {
+        "cosine_sim": 0.9999999999990833,
+        "relative_l2": 1.3651210498675986e-06,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.508,
+        "host_cv_pct": 3.3778,
+        "peak_rss_bytes": 765427712
+      },
+      {
+        "cosine_sim": 0.9999999999992554,
+        "relative_l2": 1.2228048965034698e-06,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 4.1875,
+        "host_cv_pct": 5.3531,
+        "peak_rss_bytes": 801046528
+      },
+      {
+        "cosine_sim": 0.9999999999992554,
+        "relative_l2": 1.2228048965034698e-06,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 3.7105,
+        "host_cv_pct": 2.9239,
+        "peak_rss_bytes": 801062912
+      },
+      {
+        "cosine_sim": 0.9999999999990833,
+        "relative_l2": 1.3651210498675986e-06,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 2.858,
+        "host_cv_pct": 2.9007,
+        "peak_rss_bytes": 765394944
+      }
+    ],
+    "mpsgraph": {
+      "median_ms": 3.7592499999999998,
+      "median_peak_rss_bytes": 801038336.0,
+      "noisy": false
+    },
+    "metal4": {
+      "median_ms": 2.96225,
+      "median_peak_rss_bytes": 765419520.0,
+      "noisy": false
+    }
+  },
+  "bge_small_en_v1_5_fp16": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "model": "bge_small_en_v1_5",
+    "precision": "fp16",
+    "warmup": 10,
+    "iters": 30,
+    "runs": [
+      {
+        "cosine_sim": 0.9999995943600749,
+        "relative_l2": 0.001079705588496602,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 2.0936,
+        "host_cv_pct": 1.357,
+        "peak_rss_bytes": 641875968
+      },
+      {
+        "cosine_sim": 0.9999991351746326,
+        "relative_l2": 0.001361627556222877,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 1.421,
+        "host_cv_pct": 9.1335,
+        "peak_rss_bytes": 614187008
+      },
+      {
+        "cosine_sim": 0.9999991351746326,
+        "relative_l2": 0.001361627556222877,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 1.4275,
+        "host_cv_pct": 2.4271,
+        "peak_rss_bytes": 614203392
+      },
+      {
+        "cosine_sim": 0.9999995943600749,
+        "relative_l2": 0.001079705588496602,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 2.08,
+        "host_cv_pct": 1.6722,
+        "peak_rss_bytes": 641859584
+      },
+      {
+        "cosine_sim": 0.9999991351746326,
+        "relative_l2": 0.001361627556222877,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 1.4409,
+        "host_cv_pct": 2.0206,
+        "peak_rss_bytes": 614252544
+      },
+      {
+        "cosine_sim": 0.9999995943600749,
+        "relative_l2": 0.001079705588496602,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 2.081,
+        "host_cv_pct": 1.251,
+        "peak_rss_bytes": 641875968
+      },
+      {
+        "cosine_sim": 0.9999995943600749,
+        "relative_l2": 0.001079705588496602,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 2.0715,
+        "host_cv_pct": 1.1302,
+        "peak_rss_bytes": 641843200
+      },
+      {
+        "cosine_sim": 0.9999991351746326,
+        "relative_l2": 0.001361627556222877,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 1.434,
+        "host_cv_pct": 9.2994,
+        "peak_rss_bytes": 614252544
+      }
+    ],
+    "mpsgraph": {
+      "median_ms": 2.0805,
+      "median_peak_rss_bytes": 641867776.0,
+      "noisy": false
+    },
+    "metal4": {
+      "median_ms": 1.43075,
+      "median_peak_rss_bytes": 614227968.0,
+      "noisy": false
+    }
+  },
+  "llama_85m_prefill_f32": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "model": "llama_85m_prefill",
+    "precision": "f32",
+    "warmup": 10,
+    "iters": 30,
+    "runs": [
+      {
+        "cosine_sim": 0.9999999999997707,
+        "relative_l2": 6.455722800844456e-07,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 14.066,
+        "host_cv_pct": 10.0097,
+        "peak_rss_bytes": 2219769856
+      },
+      {
+        "cosine_sim": 0.9999999999997692,
+        "relative_l2": 6.487744553500568e-07,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 13.2915,
+        "host_cv_pct": 11.6612,
+        "peak_rss_bytes": 2200895488
+      },
+      {
+        "cosine_sim": 0.9999999999997692,
+        "relative_l2": 6.487744553500568e-07,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 13.7375,
+        "host_cv_pct": 8.6308,
+        "peak_rss_bytes": 2200911872
+      },
+      {
+        "cosine_sim": 0.9999999999997707,
+        "relative_l2": 6.455722800844456e-07,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 13.6135,
+        "host_cv_pct": 3.2536,
+        "peak_rss_bytes": 2219704320
+      },
+      {
+        "cosine_sim": 0.9999999999997692,
+        "relative_l2": 6.487744553500568e-07,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 12.4925,
+        "host_cv_pct": 8.9813,
+        "peak_rss_bytes": 2200928256
+      },
+      {
+        "cosine_sim": 0.9999999999997707,
+        "relative_l2": 6.455722800844456e-07,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 13.87,
+        "host_cv_pct": 4.2992,
+        "peak_rss_bytes": 2219425792
+      },
+      {
+        "cosine_sim": 0.9999999999997707,
+        "relative_l2": 6.455722800844456e-07,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 13.6295,
+        "host_cv_pct": 7.5019,
+        "peak_rss_bytes": 2219393024
+      },
+      {
+        "cosine_sim": 0.9999999999997692,
+        "relative_l2": 6.487744553500568e-07,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 12.4655,
+        "host_cv_pct": 10.9586,
+        "peak_rss_bytes": 2200879104
+      }
+    ],
+    "mpsgraph": {
+      "median_ms": 13.749749999999999,
+      "median_peak_rss_bytes": 2219565056.0,
+      "noisy": true
+    },
+    "metal4": {
+      "median_ms": 12.892,
+      "median_peak_rss_bytes": 2200903680.0,
+      "noisy": true
+    }
+  },
+  "llama_85m_prefill_fp16": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "model": "llama_85m_prefill",
+    "precision": "fp16",
+    "warmup": 10,
+    "iters": 30,
+    "runs": [
+      {
+        "cosine_sim": 0.9999993524537778,
+        "relative_l2": 0.0011380238999693412,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 4.525,
+        "host_cv_pct": 1.7596,
+        "peak_rss_bytes": 2003107840
+      },
+      {
+        "cosine_sim": 0.9999993193156321,
+        "relative_l2": 0.0011667781630599033,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.642,
+        "host_cv_pct": 3.9571,
+        "peak_rss_bytes": 1980694528
+      },
+      {
+        "cosine_sim": 0.9999993193156321,
+        "relative_l2": 0.0011667781630599033,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.7845,
+        "host_cv_pct": 5.0568,
+        "peak_rss_bytes": 1980694528
+      },
+      {
+        "cosine_sim": 0.9999993524537778,
+        "relative_l2": 0.0011380238999693412,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 4.392,
+        "host_cv_pct": 2.352,
+        "peak_rss_bytes": 2003320832
+      },
+      {
+        "cosine_sim": 0.9999993193156321,
+        "relative_l2": 0.0011667781630599033,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.805,
+        "host_cv_pct": 5.351,
+        "peak_rss_bytes": 1980792832
+      },
+      {
+        "cosine_sim": 0.9999993524537778,
+        "relative_l2": 0.0011380238999693412,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 4.4045,
+        "host_cv_pct": 3.4097,
+        "peak_rss_bytes": 2003402752
+      },
+      {
+        "cosine_sim": 0.9999993524537778,
+        "relative_l2": 0.0011380238999693412,
+        "parity_pass": true,
+        "mpp": false,
+        "packed": null,
+        "host_med_ms": 4.452,
+        "host_cv_pct": 3.5361,
+        "peak_rss_bytes": 2003435520
+      },
+      {
+        "cosine_sim": 0.9999993193156321,
+        "relative_l2": 0.0011667781630599033,
+        "parity_pass": true,
+        "mpp": true,
+        "packed": null,
+        "host_med_ms": 3.674,
+        "host_cv_pct": 4.9981,
+        "peak_rss_bytes": 1980776448
+      }
+    ],
+    "mpsgraph": {
+      "median_ms": 4.42825,
+      "median_peak_rss_bytes": 2003361792.0,
+      "noisy": false
+    },
+    "metal4": {
+      "median_ms": 3.72925,
+      "median_peak_rss_bytes": 1980735488.0,
+      "noisy": false
+    }
+  }
+}

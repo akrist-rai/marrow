@@ -1,0 +1,108 @@
+{
+  "backend": "metal",
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "gemm_parity": {
+    "backend": "metal",
+    "max_diff_i8": "0.0000014",
+    "max_diff_i4": "0.0000014"
+  },
+  "decode_parity": {
+    "i8_exact_diff": "0.0000002",
+    "i8_cos_vs_f32": "0.999990",
+    "i8_rel_l2": "0.004397",
+    "i4_exact_diff": "0.0000004",
+    "i4_cos_vs_f32": "0.998029",
+    "i4_rel_l2": "0.063184",
+    "bytes_f32": "1313280",
+    "bytes_fp16": "690688",
+    "bytes_i8": "388096",
+    "bytes_i4": "262656"
+  },
+  "benchmarks": {
+    "llama_8l_d768": {
+      "f32": {
+        "weight_bytes": 251710464,
+        "kv_bytes": 3145728,
+        "prefill_ms": 5.9615,
+        "decode_ms": 296.1901,
+        "decode_tok_s": 428.78,
+        "hash": 141983708,
+        "mem_vs_fp16": 1.818,
+        "speed_vs_fp16": 0.627
+      },
+      "fp16": {
+        "weight_bytes": 138464256,
+        "kv_bytes": 3145728,
+        "prefill_ms": 6.091,
+        "decode_ms": 185.623,
+        "decode_tok_s": 684.18,
+        "hash": 141983708,
+        "mem_vs_fp16": 1.0,
+        "speed_vs_fp16": 1.0
+      },
+      "int8": {
+        "weight_bytes": 82095104,
+        "kv_bytes": 3145728,
+        "prefill_ms": 5.9627,
+        "decode_ms": 131.6022,
+        "decode_tok_s": 965.03,
+        "hash": 141983708,
+        "mem_vs_fp16": 0.593,
+        "speed_vs_fp16": 1.41
+      },
+      "int4_g64": {
+        "weight_bytes": 60607488,
+        "kv_bytes": 3145728,
+        "prefill_ms": 8.9692,
+        "decode_ms": 120.5202,
+        "decode_tok_s": 1053.77,
+        "hash": 969068132,
+        "mem_vs_fp16": 0.438,
+        "speed_vs_fp16": 1.54
+      }
+    },
+    "llama_12l_d1024": {
+      "f32": {
+        "weight_bytes": 608276480,
+        "kv_bytes": 4718592,
+        "prefill_ms": 14.2107,
+        "decode_ms": 657.7872,
+        "decode_tok_s": 193.07,
+        "hash": 674967917,
+        "mem_vs_fp16": 1.895,
+        "speed_vs_fp16": 0.57
+      },
+      "fp16": {
+        "weight_bytes": 320966656,
+        "kv_bytes": 4718592,
+        "prefill_ms": 14.595,
+        "decode_ms": 375.1157,
+        "decode_tok_s": 338.56,
+        "hash": 674967917,
+        "mem_vs_fp16": 1.0,
+        "speed_vs_fp16": 1.0
+      },
+      "int8": {
+        "weight_bytes": 177786880,
+        "kv_bytes": 4718592,
+        "prefill_ms": 14.6768,
+        "decode_ms": 244.654,
+        "decode_tok_s": 519.1,
+        "hash": 769806273,
+        "mem_vs_fp16": 0.554,
+        "speed_vs_fp16": 1.533
+      },
+      "int4_g64": {
+        "weight_bytes": 123441152,
+        "kv_bytes": 4718592,
+        "prefill_ms": 24.2516,
+        "decode_ms": 207.0083,
+        "decode_tok_s": 613.5,
+        "hash": 877146979,
+        "mem_vs_fp16": 0.385,
+        "speed_vs_fp16": 1.812
+      }
+    }
+  }
+}

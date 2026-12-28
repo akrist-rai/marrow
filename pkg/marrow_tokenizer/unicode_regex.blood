@@ -8,100 +8,537 @@ priv fn push_scalar_bytes(mut out: std.bytes.Bytes, cp: u32) {
 /// Decomposes common Latin-1 / Latin Extended / Vietnamese precomposed characters into base + combining mark(s).
 priv fn decompose_scalar_nfd(cp: u32, mut out: Vec<u32>) {
     match cp {
-        // Latin-1 uppercase & lowercase grave/acute/circumflex/tilde/diaeresis/ring
-        0x00C0u32 => { out.push(0x41u32); out.push(0x0300u32) }
-        0x00C1u32 => { out.push(0x41u32); out.push(0x0301u32) }
-        0x00C2u32 => { out.push(0x41u32); out.push(0x0302u32) }
-        0x00C3u32 => { out.push(0x41u32); out.push(0x0303u32) }
-        0x00C4u32 => { out.push(0x41u32); out.push(0x0308u32) }
-        0x00C5u32 => { out.push(0x41u32); out.push(0x030Au32) }
-        0x00C7u32 => { out.push(0x43u32); out.push(0x0327u32) }
-        0x00C8u32 => { out.push(0x45u32); out.push(0x0300u32) }
-        0x00C9u32 => { out.push(0x45u32); out.push(0x0301u32) }
-        0x00CAu32 => { out.push(0x45u32); out.push(0x0302u32) }
-        0x00CBu32 => { out.push(0x45u32); out.push(0x0308u32) }
-        0x00CCu32 => { out.push(0x49u32); out.push(0x0300u32) }
-        0x00CDu32 => { out.push(0x49u32); out.push(0x0301u32) }
-        0x00CEu32 => { out.push(0x49u32); out.push(0x0302u32) }
-        0x00CFu32 => { out.push(0x49u32); out.push(0x0308u32) }
-        0x00D1u32 => { out.push(0x4Eu32); out.push(0x0303u32) }
-        0x00D2u32 => { out.push(0x4Fu32); out.push(0x0300u32) }
-        0x00D3u32 => { out.push(0x4Fu32); out.push(0x0301u32) }
-        0x00D4u32 => { out.push(0x4Fu32); out.push(0x0302u32) }
-        0x00D5u32 => { out.push(0x4Fu32); out.push(0x0303u32) }
-        0x00D6u32 => { out.push(0x4Fu32); out.push(0x0308u32) }
-        0x00D9u32 => { out.push(0x55u32); out.push(0x0300u32) }
-        0x00DAu32 => { out.push(0x55u32); out.push(0x0301u32) }
-        0x00DBu32 => { out.push(0x55u32); out.push(0x0302u32) }
-        0x00DCu32 => { out.push(0x55u32); out.push(0x0308u32) }
-        0x00DDu32 => { out.push(0x59u32); out.push(0x0301u32) }
-        0x00E0u32 => { out.push(0x61u32); out.push(0x0300u32) }
-        0x00E1u32 => { out.push(0x61u32); out.push(0x0301u32) }
-        0x00E2u32 => { out.push(0x61u32); out.push(0x0302u32) }
-        0x00E3u32 => { out.push(0x61u32); out.push(0x0303u32) }
-        0x00E4u32 => { out.push(0x61u32); out.push(0x0308u32) }
-        0x00E5u32 => { out.push(0x61u32); out.push(0x030Au32) }
-        0x00E7u32 => { out.push(0x63u32); out.push(0x0327u32) }
-        0x00E8u32 => { out.push(0x65u32); out.push(0x0300u32) }
-        0x00E9u32 => { out.push(0x65u32); out.push(0x0301u32) }
-        0x00EAu32 => { out.push(0x65u32); out.push(0x0302u32) }
-        0x00EBu32 => { out.push(0x65u32); out.push(0x0308u32) }
-        0x00ECu32 => { out.push(0x69u32); out.push(0x0300u32) }
-        0x00EDu32 => { out.push(0x69u32); out.push(0x0301u32) }
-        0x00EEu32 => { out.push(0x69u32); out.push(0x0302u32) }
-        0x00EFu32 => { out.push(0x69u32); out.push(0x0308u32) }
-        0x00F1u32 => { out.push(0x6Eu32); out.push(0x0303u32) }
-        0x00F2u32 => { out.push(0x6Fu32); out.push(0x0300u32) }
-        0x00F3u32 => { out.push(0x6Fu32); out.push(0x0301u32) }
-        0x00F4u32 => { out.push(0x6Fu32); out.push(0x0302u32) }
-        0x00F5u32 => { out.push(0x6Fu32); out.push(0x0303u32) }
-        0x00F6u32 => { out.push(0x6Fu32); out.push(0x0308u32) }
-        0x00F9u32 => { out.push(0x75u32); out.push(0x0300u32) }
-        0x00FAu32 => { out.push(0x75u32); out.push(0x0301u32) }
-        0x00FBu32 => { out.push(0x75u32); out.push(0x0302u32) }
-        0x00FCu32 => { out.push(0x75u32); out.push(0x0308u32) }
-        0x00FDu32 => { out.push(0x79u32); out.push(0x0301u32) }
-        0x00FFu32 => { out.push(0x79u32); out.push(0x0308u32) }
-        // Vietnamese base vowels with breve/horn/dot/hook/tilde
-        0x0102u32 => { out.push(0x41u32); out.push(0x0306u32) }
-        0x0103u32 => { out.push(0x61u32); out.push(0x0306u32) }
-        0x01A0u32 => { out.push(0x4Fu32); out.push(0x031Bu32) }
-        0x01A1u32 => { out.push(0x6Fu32); out.push(0x031Bu32) }
-        0x01AFu32 => { out.push(0x55u32); out.push(0x031Bu32) }
-        0x01B0u32 => { out.push(0x75u32); out.push(0x031Bu32) }
-        // Compatibility ligatures / non-breaking space
+        0x00C0u32 => { out.push(0x0041u32); out.push(0x0300u32) }
+        0x00C1u32 => { out.push(0x0041u32); out.push(0x0301u32) }
+        0x00C2u32 => { out.push(0x0041u32); out.push(0x0302u32) }
+        0x00C3u32 => { out.push(0x0041u32); out.push(0x0303u32) }
+        0x00C4u32 => { out.push(0x0041u32); out.push(0x0308u32) }
+        0x00C5u32 => { out.push(0x0041u32); out.push(0x030Au32) }
+        0x00C7u32 => { out.push(0x0043u32); out.push(0x0327u32) }
+        0x00C8u32 => { out.push(0x0045u32); out.push(0x0300u32) }
+        0x00C9u32 => { out.push(0x0045u32); out.push(0x0301u32) }
+        0x00CAu32 => { out.push(0x0045u32); out.push(0x0302u32) }
+        0x00CBu32 => { out.push(0x0045u32); out.push(0x0308u32) }
+        0x00CCu32 => { out.push(0x0049u32); out.push(0x0300u32) }
+        0x00CDu32 => { out.push(0x0049u32); out.push(0x0301u32) }
+        0x00CEu32 => { out.push(0x0049u32); out.push(0x0302u32) }
+        0x00CFu32 => { out.push(0x0049u32); out.push(0x0308u32) }
+        0x00D1u32 => { out.push(0x004Eu32); out.push(0x0303u32) }
+        0x00D2u32 => { out.push(0x004Fu32); out.push(0x0300u32) }
+        0x00D3u32 => { out.push(0x004Fu32); out.push(0x0301u32) }
+        0x00D4u32 => { out.push(0x004Fu32); out.push(0x0302u32) }
+        0x00D5u32 => { out.push(0x004Fu32); out.push(0x0303u32) }
+        0x00D6u32 => { out.push(0x004Fu32); out.push(0x0308u32) }
+        0x00D9u32 => { out.push(0x0055u32); out.push(0x0300u32) }
+        0x00DAu32 => { out.push(0x0055u32); out.push(0x0301u32) }
+        0x00DBu32 => { out.push(0x0055u32); out.push(0x0302u32) }
+        0x00DCu32 => { out.push(0x0055u32); out.push(0x0308u32) }
+        0x00DDu32 => { out.push(0x0059u32); out.push(0x0301u32) }
+        0x00E0u32 => { out.push(0x0061u32); out.push(0x0300u32) }
+        0x00E1u32 => { out.push(0x0061u32); out.push(0x0301u32) }
+        0x00E2u32 => { out.push(0x0061u32); out.push(0x0302u32) }
+        0x00E3u32 => { out.push(0x0061u32); out.push(0x0303u32) }
+        0x00E4u32 => { out.push(0x0061u32); out.push(0x0308u32) }
+        0x00E5u32 => { out.push(0x0061u32); out.push(0x030Au32) }
+        0x00E7u32 => { out.push(0x0063u32); out.push(0x0327u32) }
+        0x00E8u32 => { out.push(0x0065u32); out.push(0x0300u32) }
+        0x00E9u32 => { out.push(0x0065u32); out.push(0x0301u32) }
+        0x00EAu32 => { out.push(0x0065u32); out.push(0x0302u32) }
+        0x00EBu32 => { out.push(0x0065u32); out.push(0x0308u32) }
+        0x00ECu32 => { out.push(0x0069u32); out.push(0x0300u32) }
+        0x00EDu32 => { out.push(0x0069u32); out.push(0x0301u32) }
+        0x00EEu32 => { out.push(0x0069u32); out.push(0x0302u32) }
+        0x00EFu32 => { out.push(0x0069u32); out.push(0x0308u32) }
+        0x00F1u32 => { out.push(0x006Eu32); out.push(0x0303u32) }
+        0x00F2u32 => { out.push(0x006Fu32); out.push(0x0300u32) }
+        0x00F3u32 => { out.push(0x006Fu32); out.push(0x0301u32) }
+        0x00F4u32 => { out.push(0x006Fu32); out.push(0x0302u32) }
+        0x00F5u32 => { out.push(0x006Fu32); out.push(0x0303u32) }
+        0x00F6u32 => { out.push(0x006Fu32); out.push(0x0308u32) }
+        0x00F9u32 => { out.push(0x0075u32); out.push(0x0300u32) }
+        0x00FAu32 => { out.push(0x0075u32); out.push(0x0301u32) }
+        0x00FBu32 => { out.push(0x0075u32); out.push(0x0302u32) }
+        0x00FCu32 => { out.push(0x0075u32); out.push(0x0308u32) }
+        0x00FDu32 => { out.push(0x0079u32); out.push(0x0301u32) }
+        0x00FFu32 => { out.push(0x0079u32); out.push(0x0308u32) }
+        0x0100u32 => { out.push(0x0041u32); out.push(0x0304u32) }
+        0x0101u32 => { out.push(0x0061u32); out.push(0x0304u32) }
+        0x0102u32 => { out.push(0x0041u32); out.push(0x0306u32) }
+        0x0103u32 => { out.push(0x0061u32); out.push(0x0306u32) }
+        0x0104u32 => { out.push(0x0041u32); out.push(0x0328u32) }
+        0x0105u32 => { out.push(0x0061u32); out.push(0x0328u32) }
+        0x0106u32 => { out.push(0x0043u32); out.push(0x0301u32) }
+        0x0107u32 => { out.push(0x0063u32); out.push(0x0301u32) }
+        0x0108u32 => { out.push(0x0043u32); out.push(0x0302u32) }
+        0x0109u32 => { out.push(0x0063u32); out.push(0x0302u32) }
+        0x010Au32 => { out.push(0x0043u32); out.push(0x0307u32) }
+        0x010Bu32 => { out.push(0x0063u32); out.push(0x0307u32) }
+        0x010Cu32 => { out.push(0x0043u32); out.push(0x030Cu32) }
+        0x010Du32 => { out.push(0x0063u32); out.push(0x030Cu32) }
+        0x010Eu32 => { out.push(0x0044u32); out.push(0x030Cu32) }
+        0x010Fu32 => { out.push(0x0064u32); out.push(0x030Cu32) }
+        0x0112u32 => { out.push(0x0045u32); out.push(0x0304u32) }
+        0x0113u32 => { out.push(0x0065u32); out.push(0x0304u32) }
+        0x0114u32 => { out.push(0x0045u32); out.push(0x0306u32) }
+        0x0115u32 => { out.push(0x0065u32); out.push(0x0306u32) }
+        0x0116u32 => { out.push(0x0045u32); out.push(0x0307u32) }
+        0x0117u32 => { out.push(0x0065u32); out.push(0x0307u32) }
+        0x0118u32 => { out.push(0x0045u32); out.push(0x0328u32) }
+        0x0119u32 => { out.push(0x0065u32); out.push(0x0328u32) }
+        0x011Au32 => { out.push(0x0045u32); out.push(0x030Cu32) }
+        0x011Bu32 => { out.push(0x0065u32); out.push(0x030Cu32) }
+        0x011Cu32 => { out.push(0x0047u32); out.push(0x0302u32) }
+        0x011Du32 => { out.push(0x0067u32); out.push(0x0302u32) }
+        0x011Eu32 => { out.push(0x0047u32); out.push(0x0306u32) }
+        0x011Fu32 => { out.push(0x0067u32); out.push(0x0306u32) }
+        0x0120u32 => { out.push(0x0047u32); out.push(0x0307u32) }
+        0x0121u32 => { out.push(0x0067u32); out.push(0x0307u32) }
+        0x0122u32 => { out.push(0x0047u32); out.push(0x0327u32) }
+        0x0123u32 => { out.push(0x0067u32); out.push(0x0327u32) }
+        0x0124u32 => { out.push(0x0048u32); out.push(0x0302u32) }
+        0x0125u32 => { out.push(0x0068u32); out.push(0x0302u32) }
+        0x0128u32 => { out.push(0x0049u32); out.push(0x0303u32) }
+        0x0129u32 => { out.push(0x0069u32); out.push(0x0303u32) }
+        0x012Au32 => { out.push(0x0049u32); out.push(0x0304u32) }
+        0x012Bu32 => { out.push(0x0069u32); out.push(0x0304u32) }
+        0x012Cu32 => { out.push(0x0049u32); out.push(0x0306u32) }
+        0x012Du32 => { out.push(0x0069u32); out.push(0x0306u32) }
+        0x012Eu32 => { out.push(0x0049u32); out.push(0x0328u32) }
+        0x012Fu32 => { out.push(0x0069u32); out.push(0x0328u32) }
+        0x0130u32 => { out.push(0x0049u32); out.push(0x0307u32) }
+        0x0134u32 => { out.push(0x004Au32); out.push(0x0302u32) }
+        0x0135u32 => { out.push(0x006Au32); out.push(0x0302u32) }
+        0x0136u32 => { out.push(0x004Bu32); out.push(0x0327u32) }
+        0x0137u32 => { out.push(0x006Bu32); out.push(0x0327u32) }
+        0x0139u32 => { out.push(0x004Cu32); out.push(0x0301u32) }
+        0x013Au32 => { out.push(0x006Cu32); out.push(0x0301u32) }
+        0x013Bu32 => { out.push(0x004Cu32); out.push(0x0327u32) }
+        0x013Cu32 => { out.push(0x006Cu32); out.push(0x0327u32) }
+        0x013Du32 => { out.push(0x004Cu32); out.push(0x030Cu32) }
+        0x013Eu32 => { out.push(0x006Cu32); out.push(0x030Cu32) }
+        0x0143u32 => { out.push(0x004Eu32); out.push(0x0301u32) }
+        0x0144u32 => { out.push(0x006Eu32); out.push(0x0301u32) }
+        0x0145u32 => { out.push(0x004Eu32); out.push(0x0327u32) }
+        0x0146u32 => { out.push(0x006Eu32); out.push(0x0327u32) }
+        0x0147u32 => { out.push(0x004Eu32); out.push(0x030Cu32) }
+        0x0148u32 => { out.push(0x006Eu32); out.push(0x030Cu32) }
+        0x014Cu32 => { out.push(0x004Fu32); out.push(0x0304u32) }
+        0x014Du32 => { out.push(0x006Fu32); out.push(0x0304u32) }
+        0x014Eu32 => { out.push(0x004Fu32); out.push(0x0306u32) }
+        0x014Fu32 => { out.push(0x006Fu32); out.push(0x0306u32) }
+        0x0150u32 => { out.push(0x004Fu32); out.push(0x030Bu32) }
+        0x0151u32 => { out.push(0x006Fu32); out.push(0x030Bu32) }
+        0x0154u32 => { out.push(0x0052u32); out.push(0x0301u32) }
+        0x0155u32 => { out.push(0x0072u32); out.push(0x0301u32) }
+        0x0156u32 => { out.push(0x0052u32); out.push(0x0327u32) }
+        0x0157u32 => { out.push(0x0072u32); out.push(0x0327u32) }
+        0x0158u32 => { out.push(0x0052u32); out.push(0x030Cu32) }
+        0x0159u32 => { out.push(0x0072u32); out.push(0x030Cu32) }
+        0x015Au32 => { out.push(0x0053u32); out.push(0x0301u32) }
+        0x015Bu32 => { out.push(0x0073u32); out.push(0x0301u32) }
+        0x015Cu32 => { out.push(0x0053u32); out.push(0x0302u32) }
+        0x015Du32 => { out.push(0x0073u32); out.push(0x0302u32) }
+        0x015Eu32 => { out.push(0x0053u32); out.push(0x0327u32) }
+        0x015Fu32 => { out.push(0x0073u32); out.push(0x0327u32) }
+        0x0160u32 => { out.push(0x0053u32); out.push(0x030Cu32) }
+        0x0161u32 => { out.push(0x0073u32); out.push(0x030Cu32) }
+        0x0162u32 => { out.push(0x0054u32); out.push(0x0327u32) }
+        0x0163u32 => { out.push(0x0074u32); out.push(0x0327u32) }
+        0x0164u32 => { out.push(0x0054u32); out.push(0x030Cu32) }
+        0x0165u32 => { out.push(0x0074u32); out.push(0x030Cu32) }
+        0x0168u32 => { out.push(0x0055u32); out.push(0x0303u32) }
+        0x0169u32 => { out.push(0x0075u32); out.push(0x0303u32) }
+        0x016Au32 => { out.push(0x0055u32); out.push(0x0304u32) }
+        0x016Bu32 => { out.push(0x0075u32); out.push(0x0304u32) }
+        0x016Cu32 => { out.push(0x0055u32); out.push(0x0306u32) }
+        0x016Du32 => { out.push(0x0075u32); out.push(0x0306u32) }
+        0x016Eu32 => { out.push(0x0055u32); out.push(0x030Au32) }
+        0x016Fu32 => { out.push(0x0075u32); out.push(0x030Au32) }
+        0x0170u32 => { out.push(0x0055u32); out.push(0x030Bu32) }
+        0x0171u32 => { out.push(0x0075u32); out.push(0x030Bu32) }
+        0x0172u32 => { out.push(0x0055u32); out.push(0x0328u32) }
+        0x0173u32 => { out.push(0x0075u32); out.push(0x0328u32) }
+        0x0174u32 => { out.push(0x0057u32); out.push(0x0302u32) }
+        0x0175u32 => { out.push(0x0077u32); out.push(0x0302u32) }
+        0x0176u32 => { out.push(0x0059u32); out.push(0x0302u32) }
+        0x0177u32 => { out.push(0x0079u32); out.push(0x0302u32) }
+        0x0178u32 => { out.push(0x0059u32); out.push(0x0308u32) }
+        0x0179u32 => { out.push(0x005Au32); out.push(0x0301u32) }
+        0x017Au32 => { out.push(0x007Au32); out.push(0x0301u32) }
+        0x017Bu32 => { out.push(0x005Au32); out.push(0x0307u32) }
+        0x017Cu32 => { out.push(0x007Au32); out.push(0x0307u32) }
+        0x017Du32 => { out.push(0x005Au32); out.push(0x030Cu32) }
+        0x017Eu32 => { out.push(0x007Au32); out.push(0x030Cu32) }
+        0x01A0u32 => { out.push(0x004Fu32); out.push(0x031Bu32) }
+        0x01A1u32 => { out.push(0x006Fu32); out.push(0x031Bu32) }
+        0x01AFu32 => { out.push(0x0055u32); out.push(0x031Bu32) }
+        0x01B0u32 => { out.push(0x0075u32); out.push(0x031Bu32) }
+        0x01CDu32 => { out.push(0x0041u32); out.push(0x030Cu32) }
+        0x01CEu32 => { out.push(0x0061u32); out.push(0x030Cu32) }
+        0x01CFu32 => { out.push(0x0049u32); out.push(0x030Cu32) }
+        0x01D0u32 => { out.push(0x0069u32); out.push(0x030Cu32) }
+        0x01D1u32 => { out.push(0x004Fu32); out.push(0x030Cu32) }
+        0x01D2u32 => { out.push(0x006Fu32); out.push(0x030Cu32) }
+        0x01D3u32 => { out.push(0x0055u32); out.push(0x030Cu32) }
+        0x01D4u32 => { out.push(0x0075u32); out.push(0x030Cu32) }
+        0x01D5u32 => { out.push(0x0055u32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x01D6u32 => { out.push(0x0075u32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x01D7u32 => { out.push(0x0055u32); out.push(0x0308u32); out.push(0x0301u32) }
+        0x01D8u32 => { out.push(0x0075u32); out.push(0x0308u32); out.push(0x0301u32) }
+        0x01D9u32 => { out.push(0x0055u32); out.push(0x0308u32); out.push(0x030Cu32) }
+        0x01DAu32 => { out.push(0x0075u32); out.push(0x0308u32); out.push(0x030Cu32) }
+        0x01DBu32 => { out.push(0x0055u32); out.push(0x0308u32); out.push(0x0300u32) }
+        0x01DCu32 => { out.push(0x0075u32); out.push(0x0308u32); out.push(0x0300u32) }
+        0x01DEu32 => { out.push(0x0041u32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x01DFu32 => { out.push(0x0061u32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x01E0u32 => { out.push(0x0041u32); out.push(0x0307u32); out.push(0x0304u32) }
+        0x01E1u32 => { out.push(0x0061u32); out.push(0x0307u32); out.push(0x0304u32) }
+        0x01E2u32 => { out.push(0x00C6u32); out.push(0x0304u32) }
+        0x01E3u32 => { out.push(0x00E6u32); out.push(0x0304u32) }
+        0x01E6u32 => { out.push(0x0047u32); out.push(0x030Cu32) }
+        0x01E7u32 => { out.push(0x0067u32); out.push(0x030Cu32) }
+        0x01E8u32 => { out.push(0x004Bu32); out.push(0x030Cu32) }
+        0x01E9u32 => { out.push(0x006Bu32); out.push(0x030Cu32) }
+        0x01EAu32 => { out.push(0x004Fu32); out.push(0x0328u32) }
+        0x01EBu32 => { out.push(0x006Fu32); out.push(0x0328u32) }
+        0x01ECu32 => { out.push(0x004Fu32); out.push(0x0328u32); out.push(0x0304u32) }
+        0x01EDu32 => { out.push(0x006Fu32); out.push(0x0328u32); out.push(0x0304u32) }
+        0x01EEu32 => { out.push(0x01B7u32); out.push(0x030Cu32) }
+        0x01EFu32 => { out.push(0x0292u32); out.push(0x030Cu32) }
+        0x01F0u32 => { out.push(0x006Au32); out.push(0x030Cu32) }
+        0x01F4u32 => { out.push(0x0047u32); out.push(0x0301u32) }
+        0x01F5u32 => { out.push(0x0067u32); out.push(0x0301u32) }
+        0x01F8u32 => { out.push(0x004Eu32); out.push(0x0300u32) }
+        0x01F9u32 => { out.push(0x006Eu32); out.push(0x0300u32) }
+        0x01FAu32 => { out.push(0x0041u32); out.push(0x030Au32); out.push(0x0301u32) }
+        0x01FBu32 => { out.push(0x0061u32); out.push(0x030Au32); out.push(0x0301u32) }
+        0x01FCu32 => { out.push(0x00C6u32); out.push(0x0301u32) }
+        0x01FDu32 => { out.push(0x00E6u32); out.push(0x0301u32) }
+        0x01FEu32 => { out.push(0x00D8u32); out.push(0x0301u32) }
+        0x01FFu32 => { out.push(0x00F8u32); out.push(0x0301u32) }
+        0x0200u32 => { out.push(0x0041u32); out.push(0x030Fu32) }
+        0x0201u32 => { out.push(0x0061u32); out.push(0x030Fu32) }
+        0x0202u32 => { out.push(0x0041u32); out.push(0x0311u32) }
+        0x0203u32 => { out.push(0x0061u32); out.push(0x0311u32) }
+        0x0204u32 => { out.push(0x0045u32); out.push(0x030Fu32) }
+        0x0205u32 => { out.push(0x0065u32); out.push(0x030Fu32) }
+        0x0206u32 => { out.push(0x0045u32); out.push(0x0311u32) }
+        0x0207u32 => { out.push(0x0065u32); out.push(0x0311u32) }
+        0x0208u32 => { out.push(0x0049u32); out.push(0x030Fu32) }
+        0x0209u32 => { out.push(0x0069u32); out.push(0x030Fu32) }
+        0x020Au32 => { out.push(0x0049u32); out.push(0x0311u32) }
+        0x020Bu32 => { out.push(0x0069u32); out.push(0x0311u32) }
+        0x020Cu32 => { out.push(0x004Fu32); out.push(0x030Fu32) }
+        0x020Du32 => { out.push(0x006Fu32); out.push(0x030Fu32) }
+        0x020Eu32 => { out.push(0x004Fu32); out.push(0x0311u32) }
+        0x020Fu32 => { out.push(0x006Fu32); out.push(0x0311u32) }
+        0x0210u32 => { out.push(0x0052u32); out.push(0x030Fu32) }
+        0x0211u32 => { out.push(0x0072u32); out.push(0x030Fu32) }
+        0x0212u32 => { out.push(0x0052u32); out.push(0x0311u32) }
+        0x0213u32 => { out.push(0x0072u32); out.push(0x0311u32) }
+        0x0214u32 => { out.push(0x0055u32); out.push(0x030Fu32) }
+        0x0215u32 => { out.push(0x0075u32); out.push(0x030Fu32) }
+        0x0216u32 => { out.push(0x0055u32); out.push(0x0311u32) }
+        0x0217u32 => { out.push(0x0075u32); out.push(0x0311u32) }
+        0x0218u32 => { out.push(0x0053u32); out.push(0x0326u32) }
+        0x0219u32 => { out.push(0x0073u32); out.push(0x0326u32) }
+        0x021Au32 => { out.push(0x0054u32); out.push(0x0326u32) }
+        0x021Bu32 => { out.push(0x0074u32); out.push(0x0326u32) }
+        0x021Eu32 => { out.push(0x0048u32); out.push(0x030Cu32) }
+        0x021Fu32 => { out.push(0x0068u32); out.push(0x030Cu32) }
+        0x0226u32 => { out.push(0x0041u32); out.push(0x0307u32) }
+        0x0227u32 => { out.push(0x0061u32); out.push(0x0307u32) }
+        0x0228u32 => { out.push(0x0045u32); out.push(0x0327u32) }
+        0x0229u32 => { out.push(0x0065u32); out.push(0x0327u32) }
+        0x022Au32 => { out.push(0x004Fu32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x022Bu32 => { out.push(0x006Fu32); out.push(0x0308u32); out.push(0x0304u32) }
+        0x022Cu32 => { out.push(0x004Fu32); out.push(0x0303u32); out.push(0x0304u32) }
+        0x022Du32 => { out.push(0x006Fu32); out.push(0x0303u32); out.push(0x0304u32) }
+        0x022Eu32 => { out.push(0x004Fu32); out.push(0x0307u32) }
+        0x022Fu32 => { out.push(0x006Fu32); out.push(0x0307u32) }
+        0x0230u32 => { out.push(0x004Fu32); out.push(0x0307u32); out.push(0x0304u32) }
+        0x0231u32 => { out.push(0x006Fu32); out.push(0x0307u32); out.push(0x0304u32) }
+        0x0232u32 => { out.push(0x0059u32); out.push(0x0304u32) }
+        0x0233u32 => { out.push(0x0079u32); out.push(0x0304u32) }
+        0x1E00u32 => { out.push(0x0041u32); out.push(0x0325u32) }
+        0x1E01u32 => { out.push(0x0061u32); out.push(0x0325u32) }
+        0x1E02u32 => { out.push(0x0042u32); out.push(0x0307u32) }
+        0x1E03u32 => { out.push(0x0062u32); out.push(0x0307u32) }
+        0x1E04u32 => { out.push(0x0042u32); out.push(0x0323u32) }
+        0x1E05u32 => { out.push(0x0062u32); out.push(0x0323u32) }
+        0x1E06u32 => { out.push(0x0042u32); out.push(0x0331u32) }
+        0x1E07u32 => { out.push(0x0062u32); out.push(0x0331u32) }
+        0x1E08u32 => { out.push(0x0043u32); out.push(0x0327u32); out.push(0x0301u32) }
+        0x1E09u32 => { out.push(0x0063u32); out.push(0x0327u32); out.push(0x0301u32) }
+        0x1E0Au32 => { out.push(0x0044u32); out.push(0x0307u32) }
+        0x1E0Bu32 => { out.push(0x0064u32); out.push(0x0307u32) }
+        0x1E0Cu32 => { out.push(0x0044u32); out.push(0x0323u32) }
+        0x1E0Du32 => { out.push(0x0064u32); out.push(0x0323u32) }
+        0x1E0Eu32 => { out.push(0x0044u32); out.push(0x0331u32) }
+        0x1E0Fu32 => { out.push(0x0064u32); out.push(0x0331u32) }
+        0x1E10u32 => { out.push(0x0044u32); out.push(0x0327u32) }
+        0x1E11u32 => { out.push(0x0064u32); out.push(0x0327u32) }
+        0x1E12u32 => { out.push(0x0044u32); out.push(0x032Du32) }
+        0x1E13u32 => { out.push(0x0064u32); out.push(0x032Du32) }
+        0x1E14u32 => { out.push(0x0045u32); out.push(0x0304u32); out.push(0x0300u32) }
+        0x1E15u32 => { out.push(0x0065u32); out.push(0x0304u32); out.push(0x0300u32) }
+        0x1E16u32 => { out.push(0x0045u32); out.push(0x0304u32); out.push(0x0301u32) }
+        0x1E17u32 => { out.push(0x0065u32); out.push(0x0304u32); out.push(0x0301u32) }
+        0x1E18u32 => { out.push(0x0045u32); out.push(0x032Du32) }
+        0x1E19u32 => { out.push(0x0065u32); out.push(0x032Du32) }
+        0x1E1Au32 => { out.push(0x0045u32); out.push(0x0330u32) }
+        0x1E1Bu32 => { out.push(0x0065u32); out.push(0x0330u32) }
+        0x1E1Cu32 => { out.push(0x0045u32); out.push(0x0327u32); out.push(0x0306u32) }
+        0x1E1Du32 => { out.push(0x0065u32); out.push(0x0327u32); out.push(0x0306u32) }
+        0x1E1Eu32 => { out.push(0x0046u32); out.push(0x0307u32) }
+        0x1E1Fu32 => { out.push(0x0066u32); out.push(0x0307u32) }
+        0x1E20u32 => { out.push(0x0047u32); out.push(0x0304u32) }
+        0x1E21u32 => { out.push(0x0067u32); out.push(0x0304u32) }
+        0x1E22u32 => { out.push(0x0048u32); out.push(0x0307u32) }
+        0x1E23u32 => { out.push(0x0068u32); out.push(0x0307u32) }
+        0x1E24u32 => { out.push(0x0048u32); out.push(0x0323u32) }
+        0x1E25u32 => { out.push(0x0068u32); out.push(0x0323u32) }
+        0x1E26u32 => { out.push(0x0048u32); out.push(0x0308u32) }
+        0x1E27u32 => { out.push(0x0068u32); out.push(0x0308u32) }
+        0x1E28u32 => { out.push(0x0048u32); out.push(0x0327u32) }
+        0x1E29u32 => { out.push(0x0068u32); out.push(0x0327u32) }
+        0x1E2Au32 => { out.push(0x0048u32); out.push(0x032Eu32) }
+        0x1E2Bu32 => { out.push(0x0068u32); out.push(0x032Eu32) }
+        0x1E2Cu32 => { out.push(0x0049u32); out.push(0x0330u32) }
+        0x1E2Du32 => { out.push(0x0069u32); out.push(0x0330u32) }
+        0x1E2Eu32 => { out.push(0x0049u32); out.push(0x0308u32); out.push(0x0301u32) }
+        0x1E2Fu32 => { out.push(0x0069u32); out.push(0x0308u32); out.push(0x0301u32) }
+        0x1E30u32 => { out.push(0x004Bu32); out.push(0x0301u32) }
+        0x1E31u32 => { out.push(0x006Bu32); out.push(0x0301u32) }
+        0x1E32u32 => { out.push(0x004Bu32); out.push(0x0323u32) }
+        0x1E33u32 => { out.push(0x006Bu32); out.push(0x0323u32) }
+        0x1E34u32 => { out.push(0x004Bu32); out.push(0x0331u32) }
+        0x1E35u32 => { out.push(0x006Bu32); out.push(0x0331u32) }
+        0x1E36u32 => { out.push(0x004Cu32); out.push(0x0323u32) }
+        0x1E37u32 => { out.push(0x006Cu32); out.push(0x0323u32) }
+        0x1E38u32 => { out.push(0x004Cu32); out.push(0x0323u32); out.push(0x0304u32) }
+        0x1E39u32 => { out.push(0x006Cu32); out.push(0x0323u32); out.push(0x0304u32) }
+        0x1E3Au32 => { out.push(0x004Cu32); out.push(0x0331u32) }
+        0x1E3Bu32 => { out.push(0x006Cu32); out.push(0x0331u32) }
+        0x1E3Cu32 => { out.push(0x004Cu32); out.push(0x032Du32) }
+        0x1E3Du32 => { out.push(0x006Cu32); out.push(0x032Du32) }
+        0x1E3Eu32 => { out.push(0x004Du32); out.push(0x0301u32) }
+        0x1E3Fu32 => { out.push(0x006Du32); out.push(0x0301u32) }
+        0x1E40u32 => { out.push(0x004Du32); out.push(0x0307u32) }
+        0x1E41u32 => { out.push(0x006Du32); out.push(0x0307u32) }
+        0x1E42u32 => { out.push(0x004Du32); out.push(0x0323u32) }
+        0x1E43u32 => { out.push(0x006Du32); out.push(0x0323u32) }
+        0x1E44u32 => { out.push(0x004Eu32); out.push(0x0307u32) }
+        0x1E45u32 => { out.push(0x006Eu32); out.push(0x0307u32) }
+        0x1E46u32 => { out.push(0x004Eu32); out.push(0x0323u32) }
+        0x1E47u32 => { out.push(0x006Eu32); out.push(0x0323u32) }
+        0x1E48u32 => { out.push(0x004Eu32); out.push(0x0331u32) }
+        0x1E49u32 => { out.push(0x006Eu32); out.push(0x0331u32) }
+        0x1E4Au32 => { out.push(0x004Eu32); out.push(0x032Du32) }
+        0x1E4Bu32 => { out.push(0x006Eu32); out.push(0x032Du32) }
+        0x1E4Cu32 => { out.push(0x004Fu32); out.push(0x0303u32); out.push(0x0301u32) }
+        0x1E4Du32 => { out.push(0x006Fu32); out.push(0x0303u32); out.push(0x0301u32) }
+        0x1E4Eu32 => { out.push(0x004Fu32); out.push(0x0303u32); out.push(0x0308u32) }
+        0x1E4Fu32 => { out.push(0x006Fu32); out.push(0x0303u32); out.push(0x0308u32) }
+        0x1E50u32 => { out.push(0x004Fu32); out.push(0x0304u32); out.push(0x0300u32) }
+        0x1E51u32 => { out.push(0x006Fu32); out.push(0x0304u32); out.push(0x0300u32) }
+        0x1E52u32 => { out.push(0x004Fu32); out.push(0x0304u32); out.push(0x0301u32) }
+        0x1E53u32 => { out.push(0x006Fu32); out.push(0x0304u32); out.push(0x0301u32) }
+        0x1E54u32 => { out.push(0x0050u32); out.push(0x0301u32) }
+        0x1E55u32 => { out.push(0x0070u32); out.push(0x0301u32) }
+        0x1E56u32 => { out.push(0x0050u32); out.push(0x0307u32) }
+        0x1E57u32 => { out.push(0x0070u32); out.push(0x0307u32) }
+        0x1E58u32 => { out.push(0x0052u32); out.push(0x0307u32) }
+        0x1E59u32 => { out.push(0x0072u32); out.push(0x0307u32) }
+        0x1E5Au32 => { out.push(0x0052u32); out.push(0x0323u32) }
+        0x1E5Bu32 => { out.push(0x0072u32); out.push(0x0323u32) }
+        0x1E5Cu32 => { out.push(0x0052u32); out.push(0x0323u32); out.push(0x0304u32) }
+        0x1E5Du32 => { out.push(0x0072u32); out.push(0x0323u32); out.push(0x0304u32) }
+        0x1E5Eu32 => { out.push(0x0052u32); out.push(0x0331u32) }
+        0x1E5Fu32 => { out.push(0x0072u32); out.push(0x0331u32) }
+        0x1E60u32 => { out.push(0x0053u32); out.push(0x0307u32) }
+        0x1E61u32 => { out.push(0x0073u32); out.push(0x0307u32) }
+        0x1E62u32 => { out.push(0x0053u32); out.push(0x0323u32) }
+        0x1E63u32 => { out.push(0x0073u32); out.push(0x0323u32) }
+        0x1E64u32 => { out.push(0x0053u32); out.push(0x0301u32); out.push(0x0307u32) }
+        0x1E65u32 => { out.push(0x0073u32); out.push(0x0301u32); out.push(0x0307u32) }
+        0x1E66u32 => { out.push(0x0053u32); out.push(0x030Cu32); out.push(0x0307u32) }
+        0x1E67u32 => { out.push(0x0073u32); out.push(0x030Cu32); out.push(0x0307u32) }
+        0x1E68u32 => { out.push(0x0053u32); out.push(0x0323u32); out.push(0x0307u32) }
+        0x1E69u32 => { out.push(0x0073u32); out.push(0x0323u32); out.push(0x0307u32) }
+        0x1E6Au32 => { out.push(0x0054u32); out.push(0x0307u32) }
+        0x1E6Bu32 => { out.push(0x0074u32); out.push(0x0307u32) }
+        0x1E6Cu32 => { out.push(0x0054u32); out.push(0x0323u32) }
+        0x1E6Du32 => { out.push(0x0074u32); out.push(0x0323u32) }
+        0x1E6Eu32 => { out.push(0x0054u32); out.push(0x0331u32) }
+        0x1E6Fu32 => { out.push(0x0074u32); out.push(0x0331u32) }
+        0x1E70u32 => { out.push(0x0054u32); out.push(0x032Du32) }
+        0x1E71u32 => { out.push(0x0074u32); out.push(0x032Du32) }
+        0x1E72u32 => { out.push(0x0055u32); out.push(0x0324u32) }
+        0x1E73u32 => { out.push(0x0075u32); out.push(0x0324u32) }
+        0x1E74u32 => { out.push(0x0055u32); out.push(0x0330u32) }
+        0x1E75u32 => { out.push(0x0075u32); out.push(0x0330u32) }
+        0x1E76u32 => { out.push(0x0055u32); out.push(0x032Du32) }
+        0x1E77u32 => { out.push(0x0075u32); out.push(0x032Du32) }
+        0x1E78u32 => { out.push(0x0055u32); out.push(0x0303u32); out.push(0x0301u32) }
+        0x1E79u32 => { out.push(0x0075u32); out.push(0x0303u32); out.push(0x0301u32) }
+        0x1E7Au32 => { out.push(0x0055u32); out.push(0x0304u32); out.push(0x0308u32) }
+        0x1E7Bu32 => { out.push(0x0075u32); out.push(0x0304u32); out.push(0x0308u32) }
+        0x1E7Cu32 => { out.push(0x0056u32); out.push(0x0303u32) }
+        0x1E7Du32 => { out.push(0x0076u32); out.push(0x0303u32) }
+        0x1E7Eu32 => { out.push(0x0056u32); out.push(0x0323u32) }
+        0x1E7Fu32 => { out.push(0x0076u32); out.push(0x0323u32) }
+        0x1E80u32 => { out.push(0x0057u32); out.push(0x0300u32) }
+        0x1E81u32 => { out.push(0x0077u32); out.push(0x0300u32) }
+        0x1E82u32 => { out.push(0x0057u32); out.push(0x0301u32) }
+        0x1E83u32 => { out.push(0x0077u32); out.push(0x0301u32) }
+        0x1E84u32 => { out.push(0x0057u32); out.push(0x0308u32) }
+        0x1E85u32 => { out.push(0x0077u32); out.push(0x0308u32) }
+        0x1E86u32 => { out.push(0x0057u32); out.push(0x0307u32) }
+        0x1E87u32 => { out.push(0x0077u32); out.push(0x0307u32) }
+        0x1E88u32 => { out.push(0x0057u32); out.push(0x0323u32) }
+        0x1E89u32 => { out.push(0x0077u32); out.push(0x0323u32) }
+        0x1E8Au32 => { out.push(0x0058u32); out.push(0x0307u32) }
+        0x1E8Bu32 => { out.push(0x0078u32); out.push(0x0307u32) }
+        0x1E8Cu32 => { out.push(0x0058u32); out.push(0x0308u32) }
+        0x1E8Du32 => { out.push(0x0078u32); out.push(0x0308u32) }
+        0x1E8Eu32 => { out.push(0x0059u32); out.push(0x0307u32) }
+        0x1E8Fu32 => { out.push(0x0079u32); out.push(0x0307u32) }
+        0x1E90u32 => { out.push(0x005Au32); out.push(0x0302u32) }
+        0x1E91u32 => { out.push(0x007Au32); out.push(0x0302u32) }
+        0x1E92u32 => { out.push(0x005Au32); out.push(0x0323u32) }
+        0x1E93u32 => { out.push(0x007Au32); out.push(0x0323u32) }
+        0x1E94u32 => { out.push(0x005Au32); out.push(0x0331u32) }
+        0x1E95u32 => { out.push(0x007Au32); out.push(0x0331u32) }
+        0x1E96u32 => { out.push(0x0068u32); out.push(0x0331u32) }
+        0x1E97u32 => { out.push(0x0074u32); out.push(0x0308u32) }
+        0x1E98u32 => { out.push(0x0077u32); out.push(0x030Au32) }
+        0x1E99u32 => { out.push(0x0079u32); out.push(0x030Au32) }
+        0x1E9Bu32 => { out.push(0x017Fu32); out.push(0x0307u32) }
+        0x1EA0u32 => { out.push(0x0041u32); out.push(0x0323u32) }
+        0x1EA1u32 => { out.push(0x0061u32); out.push(0x0323u32) }
+        0x1EA2u32 => { out.push(0x0041u32); out.push(0x0309u32) }
+        0x1EA3u32 => { out.push(0x0061u32); out.push(0x0309u32) }
+        0x1EA4u32 => { out.push(0x0041u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EA5u32 => { out.push(0x0061u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EA6u32 => { out.push(0x0041u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EA7u32 => { out.push(0x0061u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EA8u32 => { out.push(0x0041u32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1EA9u32 => { out.push(0x0061u32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1EAAu32 => { out.push(0x0041u32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1EABu32 => { out.push(0x0061u32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1EACu32 => { out.push(0x0041u32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EADu32 => { out.push(0x0061u32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EAEu32 => { out.push(0x0041u32); out.push(0x0306u32); out.push(0x0301u32) }
+        0x1EAFu32 => { out.push(0x0061u32); out.push(0x0306u32); out.push(0x0301u32) }
+        0x1EB0u32 => { out.push(0x0041u32); out.push(0x0306u32); out.push(0x0300u32) }
+        0x1EB1u32 => { out.push(0x0061u32); out.push(0x0306u32); out.push(0x0300u32) }
+        0x1EB2u32 => { out.push(0x0041u32); out.push(0x0306u32); out.push(0x0309u32) }
+        0x1EB3u32 => { out.push(0x0061u32); out.push(0x0306u32); out.push(0x0309u32) }
+        0x1EB4u32 => { out.push(0x0041u32); out.push(0x0306u32); out.push(0x0303u32) }
+        0x1EB5u32 => { out.push(0x0061u32); out.push(0x0306u32); out.push(0x0303u32) }
+        0x1EB6u32 => { out.push(0x0041u32); out.push(0x0323u32); out.push(0x0306u32) }
+        0x1EB7u32 => { out.push(0x0061u32); out.push(0x0323u32); out.push(0x0306u32) }
+        0x1EB8u32 => { out.push(0x0045u32); out.push(0x0323u32) }
+        0x1EB9u32 => { out.push(0x0065u32); out.push(0x0323u32) }
+        0x1EBAu32 => { out.push(0x0045u32); out.push(0x0309u32) }
+        0x1EBBu32 => { out.push(0x0065u32); out.push(0x0309u32) }
+        0x1EBCu32 => { out.push(0x0045u32); out.push(0x0303u32) }
+        0x1EBDu32 => { out.push(0x0065u32); out.push(0x0303u32) }
+        0x1EBEu32 => { out.push(0x0045u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EBFu32 => { out.push(0x0065u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EC0u32 => { out.push(0x0045u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EC1u32 => { out.push(0x0065u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EC2u32 => { out.push(0x0045u32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1EC3u32 => { out.push(0x0065u32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1EC4u32 => { out.push(0x0045u32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1EC5u32 => { out.push(0x0065u32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1EC6u32 => { out.push(0x0045u32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EC7u32 => { out.push(0x0065u32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EC8u32 => { out.push(0x0049u32); out.push(0x0309u32) }
+        0x1EC9u32 => { out.push(0x0069u32); out.push(0x0309u32) }
+        0x1ECAu32 => { out.push(0x0049u32); out.push(0x0323u32) }
+        0x1ECBu32 => { out.push(0x0069u32); out.push(0x0323u32) }
+        0x1ECCu32 => { out.push(0x004Fu32); out.push(0x0323u32) }
+        0x1ECDu32 => { out.push(0x006Fu32); out.push(0x0323u32) }
+        0x1ECEu32 => { out.push(0x004Fu32); out.push(0x0309u32) }
+        0x1ECFu32 => { out.push(0x006Fu32); out.push(0x0309u32) }
+        0x1ED0u32 => { out.push(0x004Fu32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1ED1u32 => { out.push(0x006Fu32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1ED2u32 => { out.push(0x004Fu32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1ED3u32 => { out.push(0x006Fu32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1ED4u32 => { out.push(0x004Fu32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1ED5u32 => { out.push(0x006Fu32); out.push(0x0302u32); out.push(0x0309u32) }
+        0x1ED6u32 => { out.push(0x004Fu32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1ED7u32 => { out.push(0x006Fu32); out.push(0x0302u32); out.push(0x0303u32) }
+        0x1ED8u32 => { out.push(0x004Fu32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1ED9u32 => { out.push(0x006Fu32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EDAu32 => { out.push(0x004Fu32); out.push(0x031Bu32); out.push(0x0301u32) }
+        0x1EDBu32 => { out.push(0x006Fu32); out.push(0x031Bu32); out.push(0x0301u32) }
+        0x1EDCu32 => { out.push(0x004Fu32); out.push(0x031Bu32); out.push(0x0300u32) }
+        0x1EDDu32 => { out.push(0x006Fu32); out.push(0x031Bu32); out.push(0x0300u32) }
+        0x1EDEu32 => { out.push(0x004Fu32); out.push(0x031Bu32); out.push(0x0309u32) }
+        0x1EDFu32 => { out.push(0x006Fu32); out.push(0x031Bu32); out.push(0x0309u32) }
+        0x1EE0u32 => { out.push(0x004Fu32); out.push(0x031Bu32); out.push(0x0303u32) }
+        0x1EE1u32 => { out.push(0x006Fu32); out.push(0x031Bu32); out.push(0x0303u32) }
+        0x1EE2u32 => { out.push(0x004Fu32); out.push(0x031Bu32); out.push(0x0323u32) }
+        0x1EE3u32 => { out.push(0x006Fu32); out.push(0x031Bu32); out.push(0x0323u32) }
+        0x1EE4u32 => { out.push(0x0055u32); out.push(0x0323u32) }
+        0x1EE5u32 => { out.push(0x0075u32); out.push(0x0323u32) }
+        0x1EE6u32 => { out.push(0x0055u32); out.push(0x0309u32) }
+        0x1EE7u32 => { out.push(0x0075u32); out.push(0x0309u32) }
+        0x1EE8u32 => { out.push(0x0055u32); out.push(0x031Bu32); out.push(0x0301u32) }
+        0x1EE9u32 => { out.push(0x0075u32); out.push(0x031Bu32); out.push(0x0301u32) }
+        0x1EEAu32 => { out.push(0x0055u32); out.push(0x031Bu32); out.push(0x0300u32) }
+        0x1EEBu32 => { out.push(0x0075u32); out.push(0x031Bu32); out.push(0x0300u32) }
+        0x1EECu32 => { out.push(0x0055u32); out.push(0x031Bu32); out.push(0x0309u32) }
+        0x1EEDu32 => { out.push(0x0075u32); out.push(0x031Bu32); out.push(0x0309u32) }
+        0x1EEEu32 => { out.push(0x0055u32); out.push(0x031Bu32); out.push(0x0303u32) }
+        0x1EEFu32 => { out.push(0x0075u32); out.push(0x031Bu32); out.push(0x0303u32) }
+        0x1EF0u32 => { out.push(0x0055u32); out.push(0x031Bu32); out.push(0x0323u32) }
+        0x1EF1u32 => { out.push(0x0075u32); out.push(0x031Bu32); out.push(0x0323u32) }
+        0x1EF2u32 => { out.push(0x0059u32); out.push(0x0300u32) }
+        0x1EF3u32 => { out.push(0x0079u32); out.push(0x0300u32) }
+        0x1EF4u32 => { out.push(0x0059u32); out.push(0x0323u32) }
+        0x1EF5u32 => { out.push(0x0079u32); out.push(0x0323u32) }
+        0x1EF6u32 => { out.push(0x0059u32); out.push(0x0309u32) }
+        0x1EF7u32 => { out.push(0x0079u32); out.push(0x0309u32) }
+        0x1EF8u32 => { out.push(0x0059u32); out.push(0x0303u32) }
+        0x1EF9u32 => { out.push(0x0079u32); out.push(0x0303u32) }
         0x00A0u32 => out.push(0x20u32)
         0xFB01u32 => { out.push(0x66u32); out.push(0x69u32) }
         0xFB02u32 => { out.push(0x66u32); out.push(0x6Cu32) }
-        // Vietnamese precomposed block samples (U+1EA0..U+1EC7)
-        0x1EA1u32 => { out.push(0x61u32); out.push(0x0323u32) }
-        0x1EA3u32 => { out.push(0x61u32); out.push(0x0309u32) }
-        0x1EA5u32 => { out.push(0x61u32); out.push(0x0302u32); out.push(0x0301u32) }
-        0x1EA7u32 => { out.push(0x61u32); out.push(0x0302u32); out.push(0x0300u32) }
-        0x1EBFu32 => { out.push(0x65u32); out.push(0x0302u32); out.push(0x0301u32) }
-        0x1EC1u32 => { out.push(0x65u32); out.push(0x0302u32); out.push(0x0300u32) }
-        0x1EC7u32 => { out.push(0x65u32); out.push(0x0323u32); out.push(0x0302u32) }
-        0x1ED1u32 => { out.push(0x6Fu32); out.push(0x0302u32); out.push(0x0301u32) }
-        0x1ED3u32 => { out.push(0x6Fu32); out.push(0x0302u32); out.push(0x0300u32) }
-        0x1ED9u32 => { out.push(0x6Fu32); out.push(0x0323u32); out.push(0x0302u32) }
-        0x1EE7u32 => { out.push(0x75u32); out.push(0x0309u32) }
         _ => out.push(cp)
     }
 }
 
 priv fn combining_class(cp: u32) -> u8 {
     match cp {
-        0x031Bu32 => 216u8
-        0x0323u32 => 220u8
-        0x0327u32 => 202u8
         0x0300u32 => 230u8
         0x0301u32 => 230u8
         0x0302u32 => 230u8
         0x0303u32 => 230u8
+        0x0304u32 => 230u8
         0x0306u32 => 230u8
+        0x0307u32 => 230u8
         0x0308u32 => 230u8
         0x0309u32 => 230u8
         0x030Au32 => 230u8
+        0x030Bu32 => 230u8
+        0x030Cu32 => 230u8
+        0x030Fu32 => 230u8
+        0x0311u32 => 230u8
+        0x031Bu32 => 216u8
+        0x0323u32 => 220u8
+        0x0324u32 => 220u8
+        0x0325u32 => 220u8
+        0x0326u32 => 220u8
+        0x0327u32 => 202u8
+        0x0328u32 => 202u8
+        0x032Du32 => 220u8
+        0x032Eu32 => 220u8
+        0x0330u32 => 220u8
+        0x0331u32 => 220u8
         _ => 0u8
     }
 }
@@ -109,71 +546,284 @@ priv fn combining_class(cp: u32) -> u8 {
 priv fn compose_pair_nfc(base: u32, mark: u32) -> Option<u32> {
     if mark == 0x0300u32 {
         return match base {
-            0x41u32 => .Some(0x00C0u32), 0x45u32 => .Some(0x00C8u32), 0x49u32 => .Some(0x00CCu32),
-            0x4Fu32 => .Some(0x00D2u32), 0x55u32 => .Some(0x00D9u32),
-            0x61u32 => .Some(0x00E0u32), 0x65u32 => .Some(0x00E8u32), 0x69u32 => .Some(0x00ECu32),
-            0x6Fu32 => .Some(0x00F2u32), 0x75u32 => .Some(0x00F9u32),
-            0x00E2u32 => .Some(0x1EA7u32), 0x00EAu32 => .Some(0x1EC1u32), 0x00F4u32 => .Some(0x1ED3u32),
+            0x0041u32 => .Some(0x00C0u32), 0x0045u32 => .Some(0x00C8u32), 0x0049u32 => .Some(0x00CCu32), 0x004Eu32 => .Some(0x01F8u32),
+            0x004Fu32 => .Some(0x00D2u32), 0x0055u32 => .Some(0x00D9u32), 0x0057u32 => .Some(0x1E80u32), 0x0059u32 => .Some(0x1EF2u32),
+            0x0061u32 => .Some(0x00E0u32), 0x0065u32 => .Some(0x00E8u32), 0x0069u32 => .Some(0x00ECu32), 0x006Eu32 => .Some(0x01F9u32),
+            0x006Fu32 => .Some(0x00F2u32), 0x0075u32 => .Some(0x00F9u32), 0x0077u32 => .Some(0x1E81u32), 0x0079u32 => .Some(0x1EF3u32),
+            0x00C2u32 => .Some(0x1EA6u32), 0x00CAu32 => .Some(0x1EC0u32), 0x00D4u32 => .Some(0x1ED2u32), 0x00DCu32 => .Some(0x01DBu32),
+            0x00E2u32 => .Some(0x1EA7u32), 0x00EAu32 => .Some(0x1EC1u32), 0x00F4u32 => .Some(0x1ED3u32), 0x00FCu32 => .Some(0x01DCu32),
+            0x0102u32 => .Some(0x1EB0u32), 0x0103u32 => .Some(0x1EB1u32), 0x0112u32 => .Some(0x1E14u32), 0x0113u32 => .Some(0x1E15u32),
+            0x014Cu32 => .Some(0x1E50u32), 0x014Du32 => .Some(0x1E51u32), 0x01A0u32 => .Some(0x1EDCu32), 0x01A1u32 => .Some(0x1EDDu32),
+            0x01AFu32 => .Some(0x1EEAu32), 0x01B0u32 => .Some(0x1EEBu32),
             _ => .None
         }
     }
     if mark == 0x0301u32 {
         return match base {
-            0x41u32 => .Some(0x00C1u32), 0x45u32 => .Some(0x00C9u32), 0x49u32 => .Some(0x00CDu32),
-            0x4Fu32 => .Some(0x00D3u32), 0x55u32 => .Some(0x00DAu32), 0x59u32 => .Some(0x00DDu32),
-            0x61u32 => .Some(0x00E1u32), 0x65u32 => .Some(0x00E9u32), 0x69u32 => .Some(0x00EDu32),
-            0x6Fu32 => .Some(0x00F3u32), 0x75u32 => .Some(0x00FAu32), 0x79u32 => .Some(0x00FDu32),
-            0x00E2u32 => .Some(0x1EA5u32), 0x00EAu32 => .Some(0x1EBFu32), 0x00F4u32 => .Some(0x1ED1u32),
+            0x0041u32 => .Some(0x00C1u32), 0x0043u32 => .Some(0x0106u32), 0x0045u32 => .Some(0x00C9u32), 0x0047u32 => .Some(0x01F4u32),
+            0x0049u32 => .Some(0x00CDu32), 0x004Bu32 => .Some(0x1E30u32), 0x004Cu32 => .Some(0x0139u32), 0x004Du32 => .Some(0x1E3Eu32),
+            0x004Eu32 => .Some(0x0143u32), 0x004Fu32 => .Some(0x00D3u32), 0x0050u32 => .Some(0x1E54u32), 0x0052u32 => .Some(0x0154u32),
+            0x0053u32 => .Some(0x015Au32), 0x0055u32 => .Some(0x00DAu32), 0x0057u32 => .Some(0x1E82u32), 0x0059u32 => .Some(0x00DDu32),
+            0x005Au32 => .Some(0x0179u32), 0x0061u32 => .Some(0x00E1u32), 0x0063u32 => .Some(0x0107u32), 0x0065u32 => .Some(0x00E9u32),
+            0x0067u32 => .Some(0x01F5u32), 0x0069u32 => .Some(0x00EDu32), 0x006Bu32 => .Some(0x1E31u32), 0x006Cu32 => .Some(0x013Au32),
+            0x006Du32 => .Some(0x1E3Fu32), 0x006Eu32 => .Some(0x0144u32), 0x006Fu32 => .Some(0x00F3u32), 0x0070u32 => .Some(0x1E55u32),
+            0x0072u32 => .Some(0x0155u32), 0x0073u32 => .Some(0x015Bu32), 0x0075u32 => .Some(0x00FAu32), 0x0077u32 => .Some(0x1E83u32),
+            0x0079u32 => .Some(0x00FDu32), 0x007Au32 => .Some(0x017Au32), 0x00C2u32 => .Some(0x1EA4u32), 0x00C5u32 => .Some(0x01FAu32),
+            0x00C6u32 => .Some(0x01FCu32), 0x00C7u32 => .Some(0x1E08u32), 0x00CAu32 => .Some(0x1EBEu32), 0x00CFu32 => .Some(0x1E2Eu32),
+            0x00D4u32 => .Some(0x1ED0u32), 0x00D5u32 => .Some(0x1E4Cu32), 0x00D8u32 => .Some(0x01FEu32), 0x00DCu32 => .Some(0x01D7u32),
+            0x00E2u32 => .Some(0x1EA5u32), 0x00E5u32 => .Some(0x01FBu32), 0x00E6u32 => .Some(0x01FDu32), 0x00E7u32 => .Some(0x1E09u32),
+            0x00EAu32 => .Some(0x1EBFu32), 0x00EFu32 => .Some(0x1E2Fu32), 0x00F4u32 => .Some(0x1ED1u32), 0x00F5u32 => .Some(0x1E4Du32),
+            0x00F8u32 => .Some(0x01FFu32), 0x00FCu32 => .Some(0x01D8u32), 0x0102u32 => .Some(0x1EAEu32), 0x0103u32 => .Some(0x1EAFu32),
+            0x0112u32 => .Some(0x1E16u32), 0x0113u32 => .Some(0x1E17u32), 0x014Cu32 => .Some(0x1E52u32), 0x014Du32 => .Some(0x1E53u32),
+            0x0168u32 => .Some(0x1E78u32), 0x0169u32 => .Some(0x1E79u32), 0x01A0u32 => .Some(0x1EDAu32), 0x01A1u32 => .Some(0x1EDBu32),
+            0x01AFu32 => .Some(0x1EE8u32), 0x01B0u32 => .Some(0x1EE9u32), 0x1E60u32 => .Some(0x1E64u32), 0x1E61u32 => .Some(0x1E65u32),
             _ => .None
         }
     }
     if mark == 0x0302u32 {
         return match base {
-            0x41u32 => .Some(0x00C2u32), 0x45u32 => .Some(0x00CAu32), 0x49u32 => .Some(0x00CEu32),
-            0x4Fu32 => .Some(0x00D4u32), 0x55u32 => .Some(0x00DBu32),
-            0x61u32 => .Some(0x00E2u32), 0x65u32 => .Some(0x00EAu32), 0x69u32 => .Some(0x00EEu32),
-            0x6Fu32 => .Some(0x00F4u32), 0x75u32 => .Some(0x00FBu32),
-            0x1EA1u32 => .Some(0x1EADu32), 0x1EC7u32 => .Some(0x1EC7u32),
+            0x0041u32 => .Some(0x00C2u32), 0x0043u32 => .Some(0x0108u32), 0x0045u32 => .Some(0x00CAu32), 0x0047u32 => .Some(0x011Cu32),
+            0x0048u32 => .Some(0x0124u32), 0x0049u32 => .Some(0x00CEu32), 0x004Au32 => .Some(0x0134u32), 0x004Fu32 => .Some(0x00D4u32),
+            0x0053u32 => .Some(0x015Cu32), 0x0055u32 => .Some(0x00DBu32), 0x0057u32 => .Some(0x0174u32), 0x0059u32 => .Some(0x0176u32),
+            0x005Au32 => .Some(0x1E90u32), 0x0061u32 => .Some(0x00E2u32), 0x0063u32 => .Some(0x0109u32), 0x0065u32 => .Some(0x00EAu32),
+            0x0067u32 => .Some(0x011Du32), 0x0068u32 => .Some(0x0125u32), 0x0069u32 => .Some(0x00EEu32), 0x006Au32 => .Some(0x0135u32),
+            0x006Fu32 => .Some(0x00F4u32), 0x0073u32 => .Some(0x015Du32), 0x0075u32 => .Some(0x00FBu32), 0x0077u32 => .Some(0x0175u32),
+            0x0079u32 => .Some(0x0177u32), 0x007Au32 => .Some(0x1E91u32), 0x00C0u32 => .Some(0x1EA6u32), 0x00C1u32 => .Some(0x1EA4u32),
+            0x00C3u32 => .Some(0x1EAAu32), 0x00C8u32 => .Some(0x1EC0u32), 0x00C9u32 => .Some(0x1EBEu32), 0x00D2u32 => .Some(0x1ED2u32),
+            0x00D3u32 => .Some(0x1ED0u32), 0x00D5u32 => .Some(0x1ED6u32), 0x00E0u32 => .Some(0x1EA7u32), 0x00E1u32 => .Some(0x1EA5u32),
+            0x00E3u32 => .Some(0x1EABu32), 0x00E8u32 => .Some(0x1EC1u32), 0x00E9u32 => .Some(0x1EBFu32), 0x00F2u32 => .Some(0x1ED3u32),
+            0x00F3u32 => .Some(0x1ED1u32), 0x00F5u32 => .Some(0x1ED7u32), 0x1EA0u32 => .Some(0x1EACu32), 0x1EA1u32 => .Some(0x1EADu32),
+            0x1EA2u32 => .Some(0x1EA8u32), 0x1EA3u32 => .Some(0x1EA9u32), 0x1EB8u32 => .Some(0x1EC6u32), 0x1EB9u32 => .Some(0x1EC7u32),
+            0x1EBAu32 => .Some(0x1EC2u32), 0x1EBBu32 => .Some(0x1EC3u32), 0x1EBCu32 => .Some(0x1EC4u32), 0x1EBDu32 => .Some(0x1EC5u32),
+            0x1ECCu32 => .Some(0x1ED8u32), 0x1ECDu32 => .Some(0x1ED9u32), 0x1ECEu32 => .Some(0x1ED4u32), 0x1ECFu32 => .Some(0x1ED5u32),
             _ => .None
         }
     }
     if mark == 0x0303u32 {
         return match base {
-            0x41u32 => .Some(0x00C3u32), 0x4Eu32 => .Some(0x00D1u32), 0x4Fu32 => .Some(0x00D5u32),
-            0x61u32 => .Some(0x00E3u32), 0x6Eu32 => .Some(0x00F1u32), 0x6Fu32 => .Some(0x00F5u32),
+            0x0041u32 => .Some(0x00C3u32), 0x0045u32 => .Some(0x1EBCu32), 0x0049u32 => .Some(0x0128u32), 0x004Eu32 => .Some(0x00D1u32),
+            0x004Fu32 => .Some(0x00D5u32), 0x0055u32 => .Some(0x0168u32), 0x0056u32 => .Some(0x1E7Cu32), 0x0059u32 => .Some(0x1EF8u32),
+            0x0061u32 => .Some(0x00E3u32), 0x0065u32 => .Some(0x1EBDu32), 0x0069u32 => .Some(0x0129u32), 0x006Eu32 => .Some(0x00F1u32),
+            0x006Fu32 => .Some(0x00F5u32), 0x0075u32 => .Some(0x0169u32), 0x0076u32 => .Some(0x1E7Du32), 0x0079u32 => .Some(0x1EF9u32),
+            0x00C2u32 => .Some(0x1EAAu32), 0x00CAu32 => .Some(0x1EC4u32), 0x00D3u32 => .Some(0x1E4Cu32), 0x00D4u32 => .Some(0x1ED6u32),
+            0x00D6u32 => .Some(0x1E4Eu32), 0x00DAu32 => .Some(0x1E78u32), 0x00E2u32 => .Some(0x1EABu32), 0x00EAu32 => .Some(0x1EC5u32),
+            0x00F3u32 => .Some(0x1E4Du32), 0x00F4u32 => .Some(0x1ED7u32), 0x00F6u32 => .Some(0x1E4Fu32), 0x00FAu32 => .Some(0x1E79u32),
+            0x0102u32 => .Some(0x1EB4u32), 0x0103u32 => .Some(0x1EB5u32), 0x014Cu32 => .Some(0x022Cu32), 0x014Du32 => .Some(0x022Du32),
+            0x01A0u32 => .Some(0x1EE0u32), 0x01A1u32 => .Some(0x1EE1u32), 0x01AFu32 => .Some(0x1EEEu32), 0x01B0u32 => .Some(0x1EEFu32),
+            _ => .None
+        }
+    }
+    if mark == 0x0304u32 {
+        return match base {
+            0x0041u32 => .Some(0x0100u32), 0x0045u32 => .Some(0x0112u32), 0x0047u32 => .Some(0x1E20u32), 0x0049u32 => .Some(0x012Au32),
+            0x004Fu32 => .Some(0x014Cu32), 0x0055u32 => .Some(0x016Au32), 0x0059u32 => .Some(0x0232u32), 0x0061u32 => .Some(0x0101u32),
+            0x0065u32 => .Some(0x0113u32), 0x0067u32 => .Some(0x1E21u32), 0x0069u32 => .Some(0x012Bu32), 0x006Fu32 => .Some(0x014Du32),
+            0x0075u32 => .Some(0x016Bu32), 0x0079u32 => .Some(0x0233u32), 0x00C4u32 => .Some(0x01DEu32), 0x00C6u32 => .Some(0x01E2u32),
+            0x00C8u32 => .Some(0x1E14u32), 0x00C9u32 => .Some(0x1E16u32), 0x00D2u32 => .Some(0x1E50u32), 0x00D3u32 => .Some(0x1E52u32),
+            0x00D5u32 => .Some(0x022Cu32), 0x00D6u32 => .Some(0x022Au32), 0x00DCu32 => .Some(0x1E7Au32), 0x00E4u32 => .Some(0x01DFu32),
+            0x00E6u32 => .Some(0x01E3u32), 0x00E8u32 => .Some(0x1E15u32), 0x00E9u32 => .Some(0x1E17u32), 0x00F2u32 => .Some(0x1E51u32),
+            0x00F3u32 => .Some(0x1E53u32), 0x00F5u32 => .Some(0x022Du32), 0x00F6u32 => .Some(0x022Bu32), 0x00FCu32 => .Some(0x1E7Bu32),
+            0x01EAu32 => .Some(0x01ECu32), 0x01EBu32 => .Some(0x01EDu32), 0x0226u32 => .Some(0x01E0u32), 0x0227u32 => .Some(0x01E1u32),
+            0x022Eu32 => .Some(0x0230u32), 0x022Fu32 => .Some(0x0231u32), 0x1E36u32 => .Some(0x1E38u32), 0x1E37u32 => .Some(0x1E39u32),
+            0x1E5Au32 => .Some(0x1E5Cu32), 0x1E5Bu32 => .Some(0x1E5Du32),
+            _ => .None
+        }
+    }
+    if mark == 0x0306u32 {
+        return match base {
+            0x0041u32 => .Some(0x0102u32), 0x0045u32 => .Some(0x0114u32), 0x0047u32 => .Some(0x011Eu32), 0x0049u32 => .Some(0x012Cu32),
+            0x004Fu32 => .Some(0x014Eu32), 0x0055u32 => .Some(0x016Cu32), 0x0061u32 => .Some(0x0103u32), 0x0065u32 => .Some(0x0115u32),
+            0x0067u32 => .Some(0x011Fu32), 0x0069u32 => .Some(0x012Du32), 0x006Fu32 => .Some(0x014Fu32), 0x0075u32 => .Some(0x016Du32),
+            0x00C0u32 => .Some(0x1EB0u32), 0x00C1u32 => .Some(0x1EAEu32), 0x00C3u32 => .Some(0x1EB4u32), 0x00E0u32 => .Some(0x1EB1u32),
+            0x00E1u32 => .Some(0x1EAFu32), 0x00E3u32 => .Some(0x1EB5u32), 0x0228u32 => .Some(0x1E1Cu32), 0x0229u32 => .Some(0x1E1Du32),
+            0x1EA0u32 => .Some(0x1EB6u32), 0x1EA1u32 => .Some(0x1EB7u32), 0x1EA2u32 => .Some(0x1EB2u32), 0x1EA3u32 => .Some(0x1EB3u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0307u32 {
+        return match base {
+            0x0041u32 => .Some(0x0226u32), 0x0042u32 => .Some(0x1E02u32), 0x0043u32 => .Some(0x010Au32), 0x0044u32 => .Some(0x1E0Au32),
+            0x0045u32 => .Some(0x0116u32), 0x0046u32 => .Some(0x1E1Eu32), 0x0047u32 => .Some(0x0120u32), 0x0048u32 => .Some(0x1E22u32),
+            0x0049u32 => .Some(0x0130u32), 0x004Du32 => .Some(0x1E40u32), 0x004Eu32 => .Some(0x1E44u32), 0x004Fu32 => .Some(0x022Eu32),
+            0x0050u32 => .Some(0x1E56u32), 0x0052u32 => .Some(0x1E58u32), 0x0053u32 => .Some(0x1E60u32), 0x0054u32 => .Some(0x1E6Au32),
+            0x0057u32 => .Some(0x1E86u32), 0x0058u32 => .Some(0x1E8Au32), 0x0059u32 => .Some(0x1E8Eu32), 0x005Au32 => .Some(0x017Bu32),
+            0x0061u32 => .Some(0x0227u32), 0x0062u32 => .Some(0x1E03u32), 0x0063u32 => .Some(0x010Bu32), 0x0064u32 => .Some(0x1E0Bu32),
+            0x0065u32 => .Some(0x0117u32), 0x0066u32 => .Some(0x1E1Fu32), 0x0067u32 => .Some(0x0121u32), 0x0068u32 => .Some(0x1E23u32),
+            0x006Du32 => .Some(0x1E41u32), 0x006Eu32 => .Some(0x1E45u32), 0x006Fu32 => .Some(0x022Fu32), 0x0070u32 => .Some(0x1E57u32),
+            0x0072u32 => .Some(0x1E59u32), 0x0073u32 => .Some(0x1E61u32), 0x0074u32 => .Some(0x1E6Bu32), 0x0077u32 => .Some(0x1E87u32),
+            0x0078u32 => .Some(0x1E8Bu32), 0x0079u32 => .Some(0x1E8Fu32), 0x007Au32 => .Some(0x017Cu32), 0x0100u32 => .Some(0x01E0u32),
+            0x0101u32 => .Some(0x01E1u32), 0x014Cu32 => .Some(0x0230u32), 0x014Du32 => .Some(0x0231u32), 0x015Au32 => .Some(0x1E64u32),
+            0x015Bu32 => .Some(0x1E65u32), 0x0160u32 => .Some(0x1E66u32), 0x0161u32 => .Some(0x1E67u32), 0x017Fu32 => .Some(0x1E9Bu32),
+            0x1E62u32 => .Some(0x1E68u32), 0x1E63u32 => .Some(0x1E69u32),
             _ => .None
         }
     }
     if mark == 0x0308u32 {
         return match base {
-            0x41u32 => .Some(0x00C4u32), 0x45u32 => .Some(0x00CBu32), 0x49u32 => .Some(0x00CFu32),
-            0x4Fu32 => .Some(0x00D6u32), 0x55u32 => .Some(0x00DCu32),
-            0x61u32 => .Some(0x00E4u32), 0x65u32 => .Some(0x00EBu32), 0x69u32 => .Some(0x00EFu32),
-            0x6Fu32 => .Some(0x00F6u32), 0x75u32 => .Some(0x00FCu32), 0x79u32 => .Some(0x00FFu32),
+            0x0041u32 => .Some(0x00C4u32), 0x0045u32 => .Some(0x00CBu32), 0x0048u32 => .Some(0x1E26u32), 0x0049u32 => .Some(0x00CFu32),
+            0x004Fu32 => .Some(0x00D6u32), 0x0055u32 => .Some(0x00DCu32), 0x0057u32 => .Some(0x1E84u32), 0x0058u32 => .Some(0x1E8Cu32),
+            0x0059u32 => .Some(0x0178u32), 0x0061u32 => .Some(0x00E4u32), 0x0065u32 => .Some(0x00EBu32), 0x0068u32 => .Some(0x1E27u32),
+            0x0069u32 => .Some(0x00EFu32), 0x006Fu32 => .Some(0x00F6u32), 0x0074u32 => .Some(0x1E97u32), 0x0075u32 => .Some(0x00FCu32),
+            0x0077u32 => .Some(0x1E85u32), 0x0078u32 => .Some(0x1E8Du32), 0x0079u32 => .Some(0x00FFu32), 0x00CDu32 => .Some(0x1E2Eu32),
+            0x00D5u32 => .Some(0x1E4Eu32), 0x00D9u32 => .Some(0x01DBu32), 0x00DAu32 => .Some(0x01D7u32), 0x00EDu32 => .Some(0x1E2Fu32),
+            0x00F5u32 => .Some(0x1E4Fu32), 0x00F9u32 => .Some(0x01DCu32), 0x00FAu32 => .Some(0x01D8u32), 0x0100u32 => .Some(0x01DEu32),
+            0x0101u32 => .Some(0x01DFu32), 0x014Cu32 => .Some(0x022Au32), 0x014Du32 => .Some(0x022Bu32), 0x016Au32 => .Some(0x1E7Au32),
+            0x016Bu32 => .Some(0x1E7Bu32), 0x01D3u32 => .Some(0x01D9u32), 0x01D4u32 => .Some(0x01DAu32),
             _ => .None
         }
     }
-    if mark == 0x0306u32 {
-        return match base { 0x41u32 => .Some(0x0102u32), 0x61u32 => .Some(0x0103u32), _ => .None }
-    }
     if mark == 0x0309u32 {
-        return match base { 0x61u32 => .Some(0x1EA3u32), 0x75u32 => .Some(0x1EE7u32), _ => .None }
+        return match base {
+            0x0041u32 => .Some(0x1EA2u32), 0x0045u32 => .Some(0x1EBAu32), 0x0049u32 => .Some(0x1EC8u32), 0x004Fu32 => .Some(0x1ECEu32),
+            0x0055u32 => .Some(0x1EE6u32), 0x0059u32 => .Some(0x1EF6u32), 0x0061u32 => .Some(0x1EA3u32), 0x0065u32 => .Some(0x1EBBu32),
+            0x0069u32 => .Some(0x1EC9u32), 0x006Fu32 => .Some(0x1ECFu32), 0x0075u32 => .Some(0x1EE7u32), 0x0079u32 => .Some(0x1EF7u32),
+            0x00C2u32 => .Some(0x1EA8u32), 0x00CAu32 => .Some(0x1EC2u32), 0x00D4u32 => .Some(0x1ED4u32), 0x00E2u32 => .Some(0x1EA9u32),
+            0x00EAu32 => .Some(0x1EC3u32), 0x00F4u32 => .Some(0x1ED5u32), 0x0102u32 => .Some(0x1EB2u32), 0x0103u32 => .Some(0x1EB3u32),
+            0x01A0u32 => .Some(0x1EDEu32), 0x01A1u32 => .Some(0x1EDFu32), 0x01AFu32 => .Some(0x1EECu32), 0x01B0u32 => .Some(0x1EEDu32),
+            _ => .None
+        }
     }
     if mark == 0x030Au32 {
-        return match base { 0x41u32 => .Some(0x00C5u32), 0x61u32 => .Some(0x00E5u32), _ => .None }
+        return match base {
+            0x0041u32 => .Some(0x00C5u32), 0x0055u32 => .Some(0x016Eu32), 0x0061u32 => .Some(0x00E5u32), 0x0075u32 => .Some(0x016Fu32),
+            0x0077u32 => .Some(0x1E98u32), 0x0079u32 => .Some(0x1E99u32), 0x00C1u32 => .Some(0x01FAu32), 0x00E1u32 => .Some(0x01FBu32),
+            _ => .None
+        }
+    }
+    if mark == 0x030Bu32 {
+        return match base {
+            0x004Fu32 => .Some(0x0150u32), 0x0055u32 => .Some(0x0170u32), 0x006Fu32 => .Some(0x0151u32), 0x0075u32 => .Some(0x0171u32),
+            _ => .None
+        }
+    }
+    if mark == 0x030Cu32 {
+        return match base {
+            0x0041u32 => .Some(0x01CDu32), 0x0043u32 => .Some(0x010Cu32), 0x0044u32 => .Some(0x010Eu32), 0x0045u32 => .Some(0x011Au32),
+            0x0047u32 => .Some(0x01E6u32), 0x0048u32 => .Some(0x021Eu32), 0x0049u32 => .Some(0x01CFu32), 0x004Bu32 => .Some(0x01E8u32),
+            0x004Cu32 => .Some(0x013Du32), 0x004Eu32 => .Some(0x0147u32), 0x004Fu32 => .Some(0x01D1u32), 0x0052u32 => .Some(0x0158u32),
+            0x0053u32 => .Some(0x0160u32), 0x0054u32 => .Some(0x0164u32), 0x0055u32 => .Some(0x01D3u32), 0x005Au32 => .Some(0x017Du32),
+            0x0061u32 => .Some(0x01CEu32), 0x0063u32 => .Some(0x010Du32), 0x0064u32 => .Some(0x010Fu32), 0x0065u32 => .Some(0x011Bu32),
+            0x0067u32 => .Some(0x01E7u32), 0x0068u32 => .Some(0x021Fu32), 0x0069u32 => .Some(0x01D0u32), 0x006Au32 => .Some(0x01F0u32),
+            0x006Bu32 => .Some(0x01E9u32), 0x006Cu32 => .Some(0x013Eu32), 0x006Eu32 => .Some(0x0148u32), 0x006Fu32 => .Some(0x01D2u32),
+            0x0072u32 => .Some(0x0159u32), 0x0073u32 => .Some(0x0161u32), 0x0074u32 => .Some(0x0165u32), 0x0075u32 => .Some(0x01D4u32),
+            0x007Au32 => .Some(0x017Eu32), 0x00DCu32 => .Some(0x01D9u32), 0x00FCu32 => .Some(0x01DAu32), 0x01B7u32 => .Some(0x01EEu32),
+            0x0292u32 => .Some(0x01EFu32), 0x1E60u32 => .Some(0x1E66u32), 0x1E61u32 => .Some(0x1E67u32),
+            _ => .None
+        }
+    }
+    if mark == 0x030Fu32 {
+        return match base {
+            0x0041u32 => .Some(0x0200u32), 0x0045u32 => .Some(0x0204u32), 0x0049u32 => .Some(0x0208u32), 0x004Fu32 => .Some(0x020Cu32),
+            0x0052u32 => .Some(0x0210u32), 0x0055u32 => .Some(0x0214u32), 0x0061u32 => .Some(0x0201u32), 0x0065u32 => .Some(0x0205u32),
+            0x0069u32 => .Some(0x0209u32), 0x006Fu32 => .Some(0x020Du32), 0x0072u32 => .Some(0x0211u32), 0x0075u32 => .Some(0x0215u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0311u32 {
+        return match base {
+            0x0041u32 => .Some(0x0202u32), 0x0045u32 => .Some(0x0206u32), 0x0049u32 => .Some(0x020Au32), 0x004Fu32 => .Some(0x020Eu32),
+            0x0052u32 => .Some(0x0212u32), 0x0055u32 => .Some(0x0216u32), 0x0061u32 => .Some(0x0203u32), 0x0065u32 => .Some(0x0207u32),
+            0x0069u32 => .Some(0x020Bu32), 0x006Fu32 => .Some(0x020Fu32), 0x0072u32 => .Some(0x0213u32), 0x0075u32 => .Some(0x0217u32),
+            _ => .None
+        }
     }
     if mark == 0x031Bu32 {
         return match base {
-            0x4Fu32 => .Some(0x01A0u32), 0x6Fu32 => .Some(0x01A1u32),
-            0x55u32 => .Some(0x01AFu32), 0x75u32 => .Some(0x01B0u32),
+            0x004Fu32 => .Some(0x01A0u32), 0x0055u32 => .Some(0x01AFu32), 0x006Fu32 => .Some(0x01A1u32), 0x0075u32 => .Some(0x01B0u32),
+            0x00D2u32 => .Some(0x1EDCu32), 0x00D3u32 => .Some(0x1EDAu32), 0x00D5u32 => .Some(0x1EE0u32), 0x00D9u32 => .Some(0x1EEAu32),
+            0x00DAu32 => .Some(0x1EE8u32), 0x00F2u32 => .Some(0x1EDDu32), 0x00F3u32 => .Some(0x1EDBu32), 0x00F5u32 => .Some(0x1EE1u32),
+            0x00F9u32 => .Some(0x1EEBu32), 0x00FAu32 => .Some(0x1EE9u32), 0x0168u32 => .Some(0x1EEEu32), 0x0169u32 => .Some(0x1EEFu32),
+            0x1ECCu32 => .Some(0x1EE2u32), 0x1ECDu32 => .Some(0x1EE3u32), 0x1ECEu32 => .Some(0x1EDEu32), 0x1ECFu32 => .Some(0x1EDFu32),
+            0x1EE4u32 => .Some(0x1EF0u32), 0x1EE5u32 => .Some(0x1EF1u32), 0x1EE6u32 => .Some(0x1EECu32), 0x1EE7u32 => .Some(0x1EEDu32),
             _ => .None
         }
     }
     if mark == 0x0323u32 {
-        return match base { 0x61u32 => .Some(0x1EA1u32), _ => .None }
+        return match base {
+            0x0041u32 => .Some(0x1EA0u32), 0x0042u32 => .Some(0x1E04u32), 0x0044u32 => .Some(0x1E0Cu32), 0x0045u32 => .Some(0x1EB8u32),
+            0x0048u32 => .Some(0x1E24u32), 0x0049u32 => .Some(0x1ECAu32), 0x004Bu32 => .Some(0x1E32u32), 0x004Cu32 => .Some(0x1E36u32),
+            0x004Du32 => .Some(0x1E42u32), 0x004Eu32 => .Some(0x1E46u32), 0x004Fu32 => .Some(0x1ECCu32), 0x0052u32 => .Some(0x1E5Au32),
+            0x0053u32 => .Some(0x1E62u32), 0x0054u32 => .Some(0x1E6Cu32), 0x0055u32 => .Some(0x1EE4u32), 0x0056u32 => .Some(0x1E7Eu32),
+            0x0057u32 => .Some(0x1E88u32), 0x0059u32 => .Some(0x1EF4u32), 0x005Au32 => .Some(0x1E92u32), 0x0061u32 => .Some(0x1EA1u32),
+            0x0062u32 => .Some(0x1E05u32), 0x0064u32 => .Some(0x1E0Du32), 0x0065u32 => .Some(0x1EB9u32), 0x0068u32 => .Some(0x1E25u32),
+            0x0069u32 => .Some(0x1ECBu32), 0x006Bu32 => .Some(0x1E33u32), 0x006Cu32 => .Some(0x1E37u32), 0x006Du32 => .Some(0x1E43u32),
+            0x006Eu32 => .Some(0x1E47u32), 0x006Fu32 => .Some(0x1ECDu32), 0x0072u32 => .Some(0x1E5Bu32), 0x0073u32 => .Some(0x1E63u32),
+            0x0074u32 => .Some(0x1E6Du32), 0x0075u32 => .Some(0x1EE5u32), 0x0076u32 => .Some(0x1E7Fu32), 0x0077u32 => .Some(0x1E89u32),
+            0x0079u32 => .Some(0x1EF5u32), 0x007Au32 => .Some(0x1E93u32), 0x00C2u32 => .Some(0x1EACu32), 0x00CAu32 => .Some(0x1EC6u32),
+            0x00D4u32 => .Some(0x1ED8u32), 0x00E2u32 => .Some(0x1EADu32), 0x00EAu32 => .Some(0x1EC7u32), 0x00F4u32 => .Some(0x1ED9u32),
+            0x0102u32 => .Some(0x1EB6u32), 0x0103u32 => .Some(0x1EB7u32), 0x01A0u32 => .Some(0x1EE2u32), 0x01A1u32 => .Some(0x1EE3u32),
+            0x01AFu32 => .Some(0x1EF0u32), 0x01B0u32 => .Some(0x1EF1u32), 0x1E60u32 => .Some(0x1E68u32), 0x1E61u32 => .Some(0x1E69u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0324u32 {
+        return match base {
+            0x0055u32 => .Some(0x1E72u32), 0x0075u32 => .Some(0x1E73u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0325u32 {
+        return match base {
+            0x0041u32 => .Some(0x1E00u32), 0x0061u32 => .Some(0x1E01u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0326u32 {
+        return match base {
+            0x0053u32 => .Some(0x0218u32), 0x0054u32 => .Some(0x021Au32), 0x0073u32 => .Some(0x0219u32), 0x0074u32 => .Some(0x021Bu32),
+            _ => .None
+        }
     }
     if mark == 0x0327u32 {
-        return match base { 0x43u32 => .Some(0x00C7u32), 0x63u32 => .Some(0x00E7u32), _ => .None }
+        return match base {
+            0x0043u32 => .Some(0x00C7u32), 0x0044u32 => .Some(0x1E10u32), 0x0045u32 => .Some(0x0228u32), 0x0047u32 => .Some(0x0122u32),
+            0x0048u32 => .Some(0x1E28u32), 0x004Bu32 => .Some(0x0136u32), 0x004Cu32 => .Some(0x013Bu32), 0x004Eu32 => .Some(0x0145u32),
+            0x0052u32 => .Some(0x0156u32), 0x0053u32 => .Some(0x015Eu32), 0x0054u32 => .Some(0x0162u32), 0x0063u32 => .Some(0x00E7u32),
+            0x0064u32 => .Some(0x1E11u32), 0x0065u32 => .Some(0x0229u32), 0x0067u32 => .Some(0x0123u32), 0x0068u32 => .Some(0x1E29u32),
+            0x006Bu32 => .Some(0x0137u32), 0x006Cu32 => .Some(0x013Cu32), 0x006Eu32 => .Some(0x0146u32), 0x0072u32 => .Some(0x0157u32),
+            0x0073u32 => .Some(0x015Fu32), 0x0074u32 => .Some(0x0163u32), 0x0106u32 => .Some(0x1E08u32), 0x0107u32 => .Some(0x1E09u32),
+            0x0114u32 => .Some(0x1E1Cu32), 0x0115u32 => .Some(0x1E1Du32),
+            _ => .None
+        }
+    }
+    if mark == 0x0328u32 {
+        return match base {
+            0x0041u32 => .Some(0x0104u32), 0x0045u32 => .Some(0x0118u32), 0x0049u32 => .Some(0x012Eu32), 0x004Fu32 => .Some(0x01EAu32),
+            0x0055u32 => .Some(0x0172u32), 0x0061u32 => .Some(0x0105u32), 0x0065u32 => .Some(0x0119u32), 0x0069u32 => .Some(0x012Fu32),
+            0x006Fu32 => .Some(0x01EBu32), 0x0075u32 => .Some(0x0173u32), 0x014Cu32 => .Some(0x01ECu32), 0x014Du32 => .Some(0x01EDu32),
+            _ => .None
+        }
+    }
+    if mark == 0x032Du32 {
+        return match base {
+            0x0044u32 => .Some(0x1E12u32), 0x0045u32 => .Some(0x1E18u32), 0x004Cu32 => .Some(0x1E3Cu32), 0x004Eu32 => .Some(0x1E4Au32),
+            0x0054u32 => .Some(0x1E70u32), 0x0055u32 => .Some(0x1E76u32), 0x0064u32 => .Some(0x1E13u32), 0x0065u32 => .Some(0x1E19u32),
+            0x006Cu32 => .Some(0x1E3Du32), 0x006Eu32 => .Some(0x1E4Bu32), 0x0074u32 => .Some(0x1E71u32), 0x0075u32 => .Some(0x1E77u32),
+            _ => .None
+        }
+    }
+    if mark == 0x032Eu32 {
+        return match base {
+            0x0048u32 => .Some(0x1E2Au32), 0x0068u32 => .Some(0x1E2Bu32),
+            _ => .None
+        }
+    }
+    if mark == 0x0330u32 {
+        return match base {
+            0x0045u32 => .Some(0x1E1Au32), 0x0049u32 => .Some(0x1E2Cu32), 0x0055u32 => .Some(0x1E74u32), 0x0065u32 => .Some(0x1E1Bu32),
+            0x0069u32 => .Some(0x1E2Du32), 0x0075u32 => .Some(0x1E75u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0331u32 {
+        return match base {
+            0x0042u32 => .Some(0x1E06u32), 0x0044u32 => .Some(0x1E0Eu32), 0x004Bu32 => .Some(0x1E34u32), 0x004Cu32 => .Some(0x1E3Au32),
+            0x004Eu32 => .Some(0x1E48u32), 0x0052u32 => .Some(0x1E5Eu32), 0x0054u32 => .Some(0x1E6Eu32), 0x005Au32 => .Some(0x1E94u32),
+            0x0062u32 => .Some(0x1E07u32), 0x0064u32 => .Some(0x1E0Fu32), 0x0068u32 => .Some(0x1E96u32), 0x006Bu32 => .Some(0x1E35u32),
+            0x006Cu32 => .Some(0x1E3Bu32), 0x006Eu32 => .Some(0x1E49u32), 0x0072u32 => .Some(0x1E5Fu32), 0x0074u32 => .Some(0x1E6Fu32),
+            0x007Au32 => .Some(0x1E95u32),
+            _ => .None
+        }
     }
     .None
 }
@@ -245,30 +895,101 @@ pub fn normalize_nfc(input: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+pub fn is_cjk_cp(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) ||
+    (cp >= 0x3400u32 && cp <= 0x4DBFu32) ||
+    (cp >= 0x20000u32 && cp <= 0x2A6DFu32) ||
+    (cp >= 0x2A700u32 && cp <= 0x2B73Fu32) ||
+    (cp >= 0x2B740u32 && cp <= 0x2B81Fu32) ||
+    (cp >= 0x2B820u32 && cp <= 0x2CEAFu32) ||
+    (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+    (cp >= 0x2F800u32 && cp <= 0x2FA1Fu32) ||
+    (cp >= 0x3040u32 && cp <= 0x30FFu32)
+}
+
+pub fn strip_combining_marks(input: str) -> str {
+    let nfd = normalize_nfd(input)
+    let out = std.bytes.Bytes.with_capacity(nfd.len())
+    let pos: u64 = 0u64
+    while pos < nfd.len() {
+        let (cp, width) = decode_utf8_scalar_at(nfd, pos)
+        let is_mark = (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+            (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) || (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+            (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        if !is_mark {
+            out.push_str_range(nfd, pos, width)
+        }
+        pos += width
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn bert_normalize_text(input: str, clean_text: bool, handle_cjk: bool, strip_accents: bool, lowercase: bool) -> str {
+    let s = input.clone()
+    if clean_text || handle_cjk {
+        let out = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+        let pos: u64 = 0u64
+        while pos < s.len() {
+            let (cp, width) = decode_utf8_scalar_at(s, pos)
+            if clean_text && (cp == 0u32 || cp == 0xFFFDu32 || (cp < 32u32 && cp != 9u32 && cp != 10u32 && cp != 13u32)) {
+                pos += width
+                continue
+            }
+            if clean_text && is_bert_whitespace(cp) {
+                out.push_byte(32u8)
+            } else if handle_cjk && is_cjk_cp(cp) {
+                out.push_byte(32u8)
+                out.push_str_range(s, pos, width)
+                out.push_byte(32u8)
+            } else {
+                out.push_str_range(s, pos, width)
+            }
+            pos += width
+        }
+        s = std.bytes.Bytes.into_str_lossy(move out)
+    }
+    if lowercase { s = std.text.lower(s) }
+    if strip_accents { s = strip_combining_marks(s) }
+    s
+}
+
 priv fn is_unicode_letter_cp(cp: u32) -> bool {
     if cp < 128u32 {
         return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
     }
-    // Common Latin/Cyrillic/Greek/CJK letter ranges excluding combining marks.
-    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return false }
-    if cp >= 0x00C0u32 && cp <= 0x02AFu32 { return true }
-    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
-    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return true }
-    if cp >= 0x3040u32 && cp <= 0x9FFFu32 { return true }
-    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
-    cp >= 128u32
+    if cp >= 0x0370u32 && cp <= 0x03FFu32 { return true } // Greek
+    if cp >= 0x0400u32 && cp <= 0x04FFu32 { return true } // Cyrillic
+    if cp >= 0xAC00u32 && cp <= 0xD7A3u32 { return true } // Hangul syllables
+    if cp >= 0x1100u32 && cp <= 0x11FFu32 { return true } // Hangul Jamo
+    if is_cjk_cp(cp) { return true }                      // CJK + Hiragana + Katakana
+    if cp < 0x00C0u32 || cp == 0x00D7u32 || cp == 0x00F7u32 { return false }
+    if cp >= 0x02B0u32 && cp <= 0x036Fu32 {
+        return (cp >= 0x02B0u32 && cp <= 0x02C1u32) || (cp >= 0x02C6u32 && cp <= 0x02D1u32) || (cp >= 0x02E0u32 && cp <= 0x02E4u32) || cp == 0x02ECu32 || cp == 0x02EEu32
+    }
+    if cp >= 0x2000u32 && cp <= 0x2BFFu32 {
+        return cp == 0x2071u32 || cp == 0x207Fu32 || (cp >= 0x2090u32 && cp <= 0x209Cu32)
+    }
+    if cp >= 0x3000u32 && cp <= 0x303Fu32 {
+        return (cp >= 0x3005u32 && cp <= 0x3007u32) || (cp >= 0x3031u32 && cp <= 0x3035u32) || (cp >= 0x303Bu32 && cp <= 0x303Cu32)
+    }
+    if cp >= 0xFE00u32 && cp <= 0xFE6Fu32 { return false }
+    if cp >= 0xFF00u32 && cp <= 0xFFEFu32 {
+        return (cp >= 0xFF21u32 && cp <= 0xFF3Au32) || (cp >= 0xFF41u32 && cp <= 0xFF5Au32) || (cp >= 0xFF66u32 && cp <= 0xFFDCu32)
+    }
+    if cp >= 0x1F000u32 { return false }
+    true
 }
 
 priv fn is_unicode_digit_cp(cp: u32) -> bool {
-    cp >= 48u32 && cp <= 57u32
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
 }
 
 priv fn is_unicode_ws_cp(cp: u32) -> bool {
-    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32 || cp == 0x00A0u32
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32 || cp == 0x00A0u32 || cp == 0x3000u32
 }
 
-/// Splits text using GPT-4 (`cl100k_base`) / Llama 3 / Qwen2 regex semantics:
-/// contractions, optional-space letters, 1..3 digit chunks, punctuation runs + optional newlines, whitespace runs.
+/// Splits text using GPT-4 (`cl100k_base`) / Llama 3 / Qwen2/3 regex semantics:
+/// contractions, optional non-newline prefix + letters, 1..K digit chunks, punctuation runs + optional newlines, whitespace runs.
 pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
     let pieces = Vec.new<str>()
     let len = text.len()
@@ -276,7 +997,7 @@ pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
     while pos < len {
         let start = pos
         let (cp0, w0) = decode_utf8_scalar_at(text, pos)
-        // Contractions (case-insensitive): 's, 't, 're, 've, 'm, 'll, 'd
+        // 1. Contractions (case-insensitive): 's, 't, 're, 've, 'm, 'll, 'd
         if cp0 == 39u32 && pos + 1u64 < len {
             let b1 = std.text.byte(text, pos + 1u64)
             let l1 = if b1 >= 65u8 && b1 <= 90u8 { b1 + 32u8 } else { b1 }
@@ -295,8 +1016,17 @@ pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
                 }
             }
         }
-        // Optional non-newline prefix char (space) followed by letters
-        if cp0 == 32u32 && pos + w0 < len {
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if is_unicode_letter_cp(cp0) {
+            pos += w0
+            while pos < len {
+                let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_letter_cp(cx) { pos += wx } else { break }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if cp0 != 10u32 && cp0 != 13u32 && !is_unicode_digit_cp(cp0) && pos + w0 < len {
             let (cp1, w1) = decode_utf8_scalar_at(text, pos + w0)
             if is_unicode_letter_cp(cp1) {
                 pos += w0 + w1
@@ -307,7 +1037,22 @@ pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
                 pieces.push(str_sub(text, start, pos))
                 continue
             }
-            if !is_unicode_ws_cp(cp1) && !is_unicode_digit_cp(cp1) {
+        }
+        // 3. \p{N}{1,max_digits}
+        if is_unicode_digit_cp(cp0) {
+            let count: u64 = 1u64
+            pos += w0
+            while pos < len && (max_digits == 0u64 || count < max_digits) {
+                let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_digit_cp(cx) { pos += wx; count += 1u64 } else { break }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        if cp0 == 32u32 && pos + w0 < len {
+            let (cp1, w1) = decode_utf8_scalar_at(text, pos + w0)
+            if !is_unicode_ws_cp(cp1) && !is_unicode_letter_cp(cp1) && !is_unicode_digit_cp(cp1) {
                 pos += w0 + w1
                 while pos < len {
                     let (cx, wx) = decode_utf8_scalar_at(text, pos)
@@ -321,49 +1066,43 @@ pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
                 continue
             }
         }
-        if is_unicode_letter_cp(cp0) {
+        if !is_unicode_ws_cp(cp0) && !is_unicode_letter_cp(cp0) && !is_unicode_digit_cp(cp0) {
             pos += w0
             while pos < len {
                 let (cx, wx) = decode_utf8_scalar_at(text, pos)
-                if is_unicode_letter_cp(cx) { pos += wx } else { break }
+                if !is_unicode_ws_cp(cx) && !is_unicode_letter_cp(cx) && !is_unicode_digit_cp(cx) { pos += wx } else { break }
             }
-            pieces.push(str_sub(text, start, pos))
-            continue
-        }
-        if is_unicode_digit_cp(cp0) {
-            let count: u64 = 1u64
-            pos += w0
-            while pos < len && (max_digits == 0u64 || count < max_digits) {
-                let (cx, wx) = decode_utf8_scalar_at(text, pos)
-                if is_unicode_digit_cp(cx) { pos += wx; count += 1u64 } else { break }
-            }
-            pieces.push(str_sub(text, start, pos))
-            continue
-        }
-        if is_unicode_ws_cp(cp0) {
-            pos += w0
             while pos < len {
-                let (cx, wx) = decode_utf8_scalar_at(text, pos)
-                if is_unicode_ws_cp(cx) { pos += wx } else { break }
-            }
-            if pos < len && (pos - start) > 1u64 && std.text.byte(text, pos - 1u64) == 32u8 {
-                let (cn, _wn) = decode_utf8_scalar_at(text, pos)
-                if is_unicode_letter_cp(cn) || !is_unicode_digit_cp(cn) {
-                    pos -= 1u64
-                }
+                let bx = std.text.byte(text, pos)
+                if bx == 10u8 || bx == 13u8 { pos += 1u64 } else { break }
             }
             pieces.push(str_sub(text, start, pos))
             continue
         }
-        // Punctuation run + trailing newlines
-        pos += w0
+        // 5. `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`
+        let last_nl_end: u64 = 0u64
+        let prev_ws_pos: u64 = start
+        let ws_count: u64 = 0u64
         while pos < len {
             let (cx, wx) = decode_utf8_scalar_at(text, pos)
-            if !is_unicode_ws_cp(cx) && !is_unicode_letter_cp(cx) && !is_unicode_digit_cp(cx) { pos += wx } else { break }
+            if is_unicode_ws_cp(cx) {
+                prev_ws_pos = pos
+                pos += wx
+                ws_count += 1u64
+                if cx == 10u32 || cx == 13u32 {
+                    last_nl_end = pos
+                }
+            } else {
+                break
+            }
         }
-        while pos < len {
-            let bx = std.text.byte(text, pos)
-            if bx == 10u8 || bx == 13u8 { pos += 1u64 } else { break }
+        if last_nl_end > start {
+            pos = last_nl_end
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if pos < len && ws_count > 1u64 {
+            pos = prev_ws_pos
         }
         pieces.push(str_sub(text, start, pos))
     }
@@ -415,8 +1154,8 @@ priv fn match_simple_atom(text: str, pos: u64, pat: str) -> u64 {
 /// Applies HuggingFace `Split` regex pre-tokenization (`Isolated`, `Removed`, `MergedWithPrevious`, `MergedWithNext`, `invert`).
 pub fn apply_split_regex(text: str, pattern: str, behavior: str, invert: bool) -> Vec<str> {
     let is_llm_pat = std.text.contains(pattern, "\\p{L}") || std.text.contains(pattern, "'s|") || std.text.contains(pattern, "(?i:'s")
-    if is_llm_pat && invert {
-        let max_d = if std.text.contains(pattern, "{1,3}") { 3u64 } else { 0u64 }
+    if is_llm_pat && (invert || behavior == "Isolated") {
+        let max_d = if std.text.contains(pattern, "{1,3}") { 3u64 } else if std.text.contains(pattern, "\\p{N}") { 1u64 } else { 0u64 }
         return split_cl100k_llama3(text, max_d)
     }
     // Check simple alternation `a|b|...`.

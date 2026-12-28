@@ -1,0 +1,262 @@
+/// Streaming/packed SFT datasets, chat JSONL parser with assistant-only `-100` masks, and binary shards.
+namespace marrow_data
+
+pub struct ChatSftSample {
+    pub input_ids: Vec<i64>
+    pub targets: Vec<i64>
+}
+
+/// Parses JSONL lines containing `{"text":...}`, `{"prompt":...,"completion":...}`,
+/// or `{"messages":[{"role":...,"content":...}]}` into shifted `(input_ids, targets)` pairs.
+/// Prompt / non-assistant labels are masked with `-100i64`.
+pub fn parse_sft_jsonl_samples(
+    data: [u8],
+    tok: marrow_tokenizer.Tokenizer,
+    max_seq_len: u64,
+    add_eos: bool,
+    eos_id: i64,
+) -> Vec<ChatSftSample> fails { marrow_core.MarrowError } {
+    let samples = Vec.new<ChatSftSample>()
+    let len = data.len()
+    let pos: u64 = 0u64
+    let cap = if max_seq_len == 0u64 { 2048u64 } else { max_seq_len }
+    while pos < len {
+        let start = pos
+        while pos < len && data[pos] != 10u8 && data[pos] != 13u8 { pos += 1u64 }
+        if pos > start {
+            let line = data[start..pos]
+            let doc = std.json.Doc.parse_bytes(line) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid sft jsonl line" }
+            }
+            let root = doc.root()
+            let seq = Vec.new<i64>()
+            let labels = Vec.new<i64>()
+            if root.get("messages") is .Some(msgs) {
+                let it = msgs.elems()
+                while it.next(msgs) is .Some(msg) {
+                    let role = match msg.get("role") {
+                        .Some(rn) => match rn.as_str() { .Some(rs) => rs, .None => "user" }
+                        .None => "user"
+                    }
+                    let content = match msg.get("content") {
+                        .Some(cn) => match cn.as_str() { .Some(cs) => cs, .None => "" }
+                        .None => ""
+                    }
+                    let hdr = "<|im_start|>${role}\n"
+                    let h_ids = tok.encode(hdr, false)
+                    for hi in 0u64..h_ids.len() {
+                        seq.push(h_ids[hi].to_i64())
+                        labels.push(-100i64)
+                    }
+                    let c_ids = tok.encode(content, false)
+                    let is_asst = role == "assistant"
+                    for ci in 0u64..c_ids.len() {
+                        seq.push(c_ids[ci].to_i64())
+                        labels.push(if is_asst { c_ids[ci].to_i64() } else { -100i64 })
+                    }
+                    let end_ids = tok.encode("<|im_end|>\n", false)
+                    for ei in 0u64..end_ids.len() {
+                        seq.push(end_ids[ei].to_i64())
+                        labels.push(if is_asst && ei == 0u64 { end_ids[ei].to_i64() } else { -100i64 })
+                    }
+                }
+            } else if root.get("prompt") is .Some(pn) {
+                let prompt = match pn.as_str() { .Some(ps) => ps, .None => "" }
+                let completion = match root.get("completion") {
+                    .Some(cn) => match cn.as_str() { .Some(cs) => cs, .None => "" }
+                    .None => ""
+                }
+                let p_ids = tok.encode(prompt, false)
+                for pi in 0u64..p_ids.len() {
+                    seq.push(p_ids[pi].to_i64())
+                    labels.push(-100i64)
+                }
+                let c_ids = tok.encode(completion, false)
+                for ci in 0u64..c_ids.len() {
+                    seq.push(c_ids[ci].to_i64())
+                    labels.push(c_ids[ci].to_i64())
+                }
+                if add_eos && eos_id >= 0i64 {
+                    seq.push(eos_id)
+                    labels.push(eos_id)
+                }
+            } else if root.get("text") is .Some(tn) {
+                let text = match tn.as_str() { .Some(ts) => ts, .None => "" }
+                let t_ids = tok.encode(text, false)
+                for ti in 0u64..t_ids.len() {
+                    seq.push(t_ids[ti].to_i64())
+                    labels.push(t_ids[ti].to_i64())
+                }
+                if add_eos && eos_id >= 0i64 {
+                    seq.push(eos_id)
+                    labels.push(eos_id)
+                }
+            }
+            if seq.len() >= 2u64 {
+                let max_t = if seq.len() > cap + 1u64 { cap + 1u64 } else { seq.len() }
+                let inp = Vec.with_capacity<i64>(max_t - 1u64)
+                let tgt = Vec.with_capacity<i64>(max_t - 1u64)
+                for i in 0u64..(max_t - 1u64) {
+                    inp.push(seq[i])
+                    tgt.push(labels[i + 1u64])
+                }
+                samples.push(ChatSftSample { input_ids: move inp, targets: move tgt })
+            }
+        }
+        while pos < len && (data[pos] == 10u8 || data[pos] == 13u8) { pos += 1u64 }
+    }
+    samples
+}
+
+pub struct PackedTokenDataset {
+    pub seq_len: u64
+    pub chunks_in: Vec<Vec<i64>>
+    pub chunks_tgt: Vec<Vec<i64>>
+}
+
+/// Packs multiple SFT samples end-to-end into fixed `seq_len` chunks preserving `-100` masks.
+pub fn pack_sft_samples(samples: [ChatSftSample], seq_len: u64, pad_id: i64, sep_eos_id: i64) -> PackedTokenDataset {
+    let chunks_in = Vec.new<Vec<i64>>()
+    let chunks_tgt = Vec.new<Vec<i64>>()
+    let cur_in = Vec.with_capacity<i64>(seq_len)
+    let cur_tgt = Vec.with_capacity<i64>(seq_len)
+    for si in 0u64..samples.len() {
+        let s = samples[si]
+        if si > 0u64 && sep_eos_id >= 0i64 && !cur_in.is_empty() {
+            cur_in.push(sep_eos_id)
+            cur_tgt.push(-100i64)
+            if cur_in.len() == seq_len {
+                chunks_in.push(move cur_in)
+                chunks_tgt.push(move cur_tgt)
+                cur_in = Vec.with_capacity<i64>(seq_len)
+                cur_tgt = Vec.with_capacity<i64>(seq_len)
+            }
+        }
+        for ti in 0u64..s.input_ids.len() {
+            cur_in.push(s.input_ids[ti])
+            cur_tgt.push(s.targets[ti])
+            if cur_in.len() == seq_len {
+                chunks_in.push(move cur_in)
+                chunks_tgt.push(move cur_tgt)
+                cur_in = Vec.with_capacity<i64>(seq_len)
+                cur_tgt = Vec.with_capacity<i64>(seq_len)
+            }
+        }
+    }
+    if !cur_in.is_empty() {
+        while cur_in.len() < seq_len {
+            cur_in.push(pad_id)
+            cur_tgt.push(-100i64)
+        }
+        chunks_in.push(move cur_in)
+        chunks_tgt.push(move cur_tgt)
+    }
+    PackedTokenDataset { seq_len: seq_len, chunks_in: move chunks_in, chunks_tgt: move chunks_tgt }
+}
+
+pub fn PackedTokenDataset.len(ds: PackedTokenDataset) -> u64 {
+    ds.chunks_in.len()
+}
+
+/// Dynamic batch padding returning `(input_ids, targets, attention_mask, batch, max_len)`.
+pub fn collate_padded_tokens(
+    samples: [ChatSftSample],
+    pad_id: i64,
+    max_seq_len: u64,
+) -> (Vec<i64>, Vec<i64>, Vec<f32>, u64, u64) {
+    let batch = samples.len()
+    let max_l: u64 = 0u64
+    for i in 0u64..batch {
+        let l = samples[i].input_ids.len()
+        if l > max_l { max_l = l }
+    }
+    if max_seq_len > 0u64 && max_l > max_seq_len {
+        max_l = max_seq_len
+    }
+    let inp = Vec.with_capacity<i64>(batch * max_l)
+    let tgt = Vec.with_capacity<i64>(batch * max_l)
+    let mask = Vec.with_capacity<f32>(batch * max_l)
+    for i in 0u64..batch {
+        let s = samples[i]
+        let take = if s.input_ids.len() < max_l { s.input_ids.len() } else { max_l }
+        for j in 0u64..take {
+            inp.push(s.input_ids[j])
+            tgt.push(s.targets[j])
+            mask.push(1.0f32)
+        }
+        for _j in take..max_l {
+            inp.push(pad_id)
+            tgt.push(-100i64)
+            mask.push(0.0f32)
+        }
+    }
+    (move inp, move tgt, move mask, batch, max_l)
+}
+
+pub struct IndexedJsonlIndex {
+    pub path: str
+    pub offsets: Vec<u64>
+    pub lengths: Vec<u64>
+}
+
+pub fn IndexedJsonlIndex.build(data: [u8], move path: str) -> IndexedJsonlIndex {
+    let offsets = Vec.new<u64>()
+    let lengths = Vec.new<u64>()
+    let len = data.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let start = pos
+        while pos < len && data[pos] != 10u8 && data[pos] != 13u8 { pos += 1u64 }
+        if pos > start {
+            offsets.push(start)
+            lengths.push(pos - start)
+        }
+        while pos < len && (data[pos] == 10u8 || data[pos] == 13u8) { pos += 1u64 }
+    }
+    IndexedJsonlIndex { path: move path, offsets: move offsets, lengths: move lengths }
+}
+
+pub fn IndexedJsonlIndex.len(idx: IndexedJsonlIndex) -> u64 { idx.offsets.len() }
+
+pub fn IndexedJsonlIndex.read_line(idx: IndexedJsonlIndex, line_no: u64) -> Vec<u8> needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
+    if line_no >= idx.offsets.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: line_no.to_i64(), size: idx.offsets.len() }
+    }
+    let blen = idx.lengths[line_no]
+    let buf = Vec.with_capacity<u8>(blen)
+    for _i in 0u64..blen { buf.push(0u8) }
+    if !marrow_io.ByteSource.pread_bytes(idx.path, idx.offsets[line_no], mut buf.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed streaming jsonl line ${line_no}" }
+    }
+    buf
+}
+
+pub struct BinShardReader {
+    pub path: str
+    pub total_tokens: u64
+}
+
+pub fn BinShardReader.open(move path: str) -> BinShardReader needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
+    let fsize = marrow_io.ByteSource.file_size(path)
+    if (fsize % 4u64) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "binary u32 token shard size not divisible by 4" }
+    }
+    BinShardReader { path: move path, total_tokens: fsize / 4u64 }
+}
+
+pub fn BinShardReader.read_slice_i64(reader: BinShardReader, token_offset: u64, count: u64) -> Vec<i64> needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
+    if token_offset + count > reader.total_tokens {
+        fail marrow_core.MarrowError.OutOfBounds { index: (token_offset + count).to_i64(), size: reader.total_tokens }
+    }
+    let byte_len = count * 4u64
+    let raw = Vec.with_capacity<u8>(byte_len)
+    for _i in 0u64..byte_len { raw.push(0u8) }
+    if !marrow_io.ByteSource.pread_bytes(reader.path, token_offset * 4u64, mut raw.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed reading token shard slice" }
+    }
+    let out = Vec.with_capacity<i64>(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u32_le(raw.view_of(), i * 4u64).to_i64())
+    }
+    out
+}

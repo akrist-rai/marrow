@@ -9,6 +9,11 @@ pub service Backend {
     fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64);
     fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]);
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]);
+    fn dev_alloc(device: Device, byte_len: u64) -> Result<u64, MarrowError>;
+    fn dev_free(device: Device, ptr_raw: u64, byte_len: u64);
+    fn dev_transfer(device: Device, kind: u8, dst_ptr: u64, src_ptr: u64, host_in: [u8], mut host_out: [u8], byte_len: u64) -> Result<(), MarrowError>;
+    fn dev_exec(device: Device, op_id: u16, dtype: DType, ptrs: [u64], ints: [i64], floats: [f32]) -> Result<(), MarrowError>;
+    fn dev_sync(device: Device) -> Result<(), MarrowError>;
 }
 
 pub layer Backend.CpuSimd: Backend {
@@ -225,6 +230,64 @@ pub layer Backend.CpuSimd: Backend {
             // Cache-blocked i-p-j microkernel with f32x8 inner vectorization.
             let bm: u64 = 32u64
             let bk: u64 = 32u64
+            // Hold eight output rows in registers for each K panel. All eight
+            // rows use the same contiguous vector from the right-hand matrix.
+            if m % 8u64 == 0u64 && n >= 8u64 {
+                let p0 = 0u64
+                while p0 < k {
+                    let end = if p0 + bk < k { p0 + bk } else { k }
+                    let row = 0u64
+                    while row < m {
+                        let dst = row * ldc
+                        let src = row * lda
+                        let j = 0u64
+                        while j + 8u64 <= n {
+                            let r0 = std.simd.f32x8.load_slice(c, dst + j)
+                            let r1 = std.simd.f32x8.load_slice(c, dst + ldc + j)
+                            let r2 = std.simd.f32x8.load_slice(c, dst + 2u64 * ldc + j)
+                            let r3 = std.simd.f32x8.load_slice(c, dst + 3u64 * ldc + j)
+                            let r4 = std.simd.f32x8.load_slice(c, dst + 4u64 * ldc + j)
+                            let r5 = std.simd.f32x8.load_slice(c, dst + 5u64 * ldc + j)
+                            let r6 = std.simd.f32x8.load_slice(c, dst + 6u64 * ldc + j)
+                            let r7 = std.simd.f32x8.load_slice(c, dst + 7u64 * ldc + j)
+                            for p in p0..end {
+                                let rhs = std.simd.f32x8.load_slice(b, p * ldb + j)
+                                let base = src + p
+                                r0 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base]), rhs, r0)
+                                r1 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + lda]), rhs, r1)
+                                r2 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 2u64 * lda]), rhs, r2)
+                                r3 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 3u64 * lda]), rhs, r3)
+                                r4 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 4u64 * lda]), rhs, r4)
+                                r5 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 5u64 * lda]), rhs, r5)
+                                r6 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 6u64 * lda]), rhs, r6)
+                                r7 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 7u64 * lda]), rhs, r7)
+                            }
+                            std.simd.f32x8.store_slice(r0, mut c, dst + j)
+                            std.simd.f32x8.store_slice(r1, mut c, dst + ldc + j)
+                            std.simd.f32x8.store_slice(r2, mut c, dst + 2u64 * ldc + j)
+                            std.simd.f32x8.store_slice(r3, mut c, dst + 3u64 * ldc + j)
+                            std.simd.f32x8.store_slice(r4, mut c, dst + 4u64 * ldc + j)
+                            std.simd.f32x8.store_slice(r5, mut c, dst + 5u64 * ldc + j)
+                            std.simd.f32x8.store_slice(r6, mut c, dst + 6u64 * ldc + j)
+                            std.simd.f32x8.store_slice(r7, mut c, dst + 7u64 * ldc + j)
+                            j += 8u64
+                        }
+                        for i in row..(row + 8u64) {
+                            for col in j..n {
+                                let idx = i * ldc + col
+                                let sum = c[idx]
+                                for p in p0..end {
+                                    sum += (alpha * a[i * lda + p]) * b[p * ldb + col]
+                                }
+                                c[idx] = sum
+                            }
+                        }
+                        row += 8u64
+                    }
+                    p0 += bk
+                }
+                return ()
+            }
             let i0: u64 = 0u64
             while i0 < m {
                 let i_end = if i0 + bm < m { i0 + bm } else { m }
@@ -262,6 +325,91 @@ pub layer Backend.CpuSimd: Backend {
             return ()
         }
         if !trans_a && trans_b {
+            // Reuse each input vector across output columns and each weight vector across rows.
+            // Keep the same per-dot FMA and horizontal reduction order as the fallback.
+            if m % 4u64 == 0u64 && n % 4u64 == 0u64 && k % 8u64 == 0u64 {
+                let row = 0u64
+                while row < m {
+                    let input0 = (row + 0u64) * lda
+                    let input1 = (row + 1u64) * lda
+                    let input2 = (row + 2u64) * lda
+                    let input3 = (row + 3u64) * lda
+                    let col = 0u64
+                    while col < n {
+                        let weight0 = (col + 0u64) * ldb
+                        let weight1 = (col + 1u64) * ldb
+                        let weight2 = (col + 2u64) * ldb
+                        let weight3 = (col + 3u64) * ldb
+                        let dot00 = std.simd.f32x8.splat(0.0f32)
+                        let dot01 = std.simd.f32x8.splat(0.0f32)
+                        let dot02 = std.simd.f32x8.splat(0.0f32)
+                        let dot03 = std.simd.f32x8.splat(0.0f32)
+                        let dot10 = std.simd.f32x8.splat(0.0f32)
+                        let dot11 = std.simd.f32x8.splat(0.0f32)
+                        let dot12 = std.simd.f32x8.splat(0.0f32)
+                        let dot13 = std.simd.f32x8.splat(0.0f32)
+                        let dot20 = std.simd.f32x8.splat(0.0f32)
+                        let dot21 = std.simd.f32x8.splat(0.0f32)
+                        let dot22 = std.simd.f32x8.splat(0.0f32)
+                        let dot23 = std.simd.f32x8.splat(0.0f32)
+                        let dot30 = std.simd.f32x8.splat(0.0f32)
+                        let dot31 = std.simd.f32x8.splat(0.0f32)
+                        let dot32 = std.simd.f32x8.splat(0.0f32)
+                        let dot33 = std.simd.f32x8.splat(0.0f32)
+                        let offset = 0u64
+                        while offset < k {
+                            let rhs0 = std.simd.f32x8.load_slice(b, weight0 + offset)
+                            let rhs1 = std.simd.f32x8.load_slice(b, weight1 + offset)
+                            let rhs2 = std.simd.f32x8.load_slice(b, weight2 + offset)
+                            let rhs3 = std.simd.f32x8.load_slice(b, weight3 + offset)
+                            let lhs0 = std.simd.f32x8.load_slice(a, input0 + offset)
+                            dot00 = std.simd.f32x8.fma(lhs0, rhs0, dot00)
+                            dot01 = std.simd.f32x8.fma(lhs0, rhs1, dot01)
+                            dot02 = std.simd.f32x8.fma(lhs0, rhs2, dot02)
+                            dot03 = std.simd.f32x8.fma(lhs0, rhs3, dot03)
+                            let lhs1 = std.simd.f32x8.load_slice(a, input1 + offset)
+                            dot10 = std.simd.f32x8.fma(lhs1, rhs0, dot10)
+                            dot11 = std.simd.f32x8.fma(lhs1, rhs1, dot11)
+                            dot12 = std.simd.f32x8.fma(lhs1, rhs2, dot12)
+                            dot13 = std.simd.f32x8.fma(lhs1, rhs3, dot13)
+                            let lhs2 = std.simd.f32x8.load_slice(a, input2 + offset)
+                            dot20 = std.simd.f32x8.fma(lhs2, rhs0, dot20)
+                            dot21 = std.simd.f32x8.fma(lhs2, rhs1, dot21)
+                            dot22 = std.simd.f32x8.fma(lhs2, rhs2, dot22)
+                            dot23 = std.simd.f32x8.fma(lhs2, rhs3, dot23)
+                            let lhs3 = std.simd.f32x8.load_slice(a, input3 + offset)
+                            dot30 = std.simd.f32x8.fma(lhs3, rhs0, dot30)
+                            dot31 = std.simd.f32x8.fma(lhs3, rhs1, dot31)
+                            dot32 = std.simd.f32x8.fma(lhs3, rhs2, dot32)
+                            dot33 = std.simd.f32x8.fma(lhs3, rhs3, dot33)
+                            offset += 8u64
+                        }
+                        let dst0 = (row + 0u64) * ldc + col
+                        c[dst0 + 0u64] = c[dst0 + 0u64] + alpha * std.simd.f32x8.reduce_add(dot00)
+                        c[dst0 + 1u64] = c[dst0 + 1u64] + alpha * std.simd.f32x8.reduce_add(dot01)
+                        c[dst0 + 2u64] = c[dst0 + 2u64] + alpha * std.simd.f32x8.reduce_add(dot02)
+                        c[dst0 + 3u64] = c[dst0 + 3u64] + alpha * std.simd.f32x8.reduce_add(dot03)
+                        let dst1 = (row + 1u64) * ldc + col
+                        c[dst1 + 0u64] = c[dst1 + 0u64] + alpha * std.simd.f32x8.reduce_add(dot10)
+                        c[dst1 + 1u64] = c[dst1 + 1u64] + alpha * std.simd.f32x8.reduce_add(dot11)
+                        c[dst1 + 2u64] = c[dst1 + 2u64] + alpha * std.simd.f32x8.reduce_add(dot12)
+                        c[dst1 + 3u64] = c[dst1 + 3u64] + alpha * std.simd.f32x8.reduce_add(dot13)
+                        let dst2 = (row + 2u64) * ldc + col
+                        c[dst2 + 0u64] = c[dst2 + 0u64] + alpha * std.simd.f32x8.reduce_add(dot20)
+                        c[dst2 + 1u64] = c[dst2 + 1u64] + alpha * std.simd.f32x8.reduce_add(dot21)
+                        c[dst2 + 2u64] = c[dst2 + 2u64] + alpha * std.simd.f32x8.reduce_add(dot22)
+                        c[dst2 + 3u64] = c[dst2 + 3u64] + alpha * std.simd.f32x8.reduce_add(dot23)
+                        let dst3 = (row + 3u64) * ldc + col
+                        c[dst3 + 0u64] = c[dst3 + 0u64] + alpha * std.simd.f32x8.reduce_add(dot30)
+                        c[dst3 + 1u64] = c[dst3 + 1u64] + alpha * std.simd.f32x8.reduce_add(dot31)
+                        c[dst3 + 2u64] = c[dst3 + 2u64] + alpha * std.simd.f32x8.reduce_add(dot32)
+                        c[dst3 + 3u64] = c[dst3 + 3u64] + alpha * std.simd.f32x8.reduce_add(dot33)
+                        col += 4u64
+                    }
+                    row += 4u64
+                }
+                return ()
+            }
             // Fast dot-product path for linear (x @ W^T) using f32x8 reduction.
             for i in 0u64..m {
                 let a_row = i * lda
@@ -479,5 +627,19 @@ pub layer Backend.CpuSimd: Backend {
                 }
             }
         }
+    }
+
+    fn dev_alloc(device: Device, _byte_len: u64) -> Result<u64, MarrowError> {
+        .Err(MarrowError.UnsupportedOp { name: "dev_alloc unsupported on CPU backend (${std.text.show(device)})" })
+    }
+    fn dev_free(_device: Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn dev_transfer(device: Device, _kind: u8, _dst_ptr: u64, _src_ptr: u64, _host_in: [u8], mut _host_out: [u8], _byte_len: u64) -> Result<(), MarrowError> {
+        .Err(MarrowError.UnsupportedOp { name: "dev_transfer unsupported on CPU backend (${std.text.show(device)})" })
+    }
+    fn dev_exec(device: Device, op_id: u16, _dtype: DType, _ptrs: [u64], _ints: [i64], _floats: [f32]) -> Result<(), MarrowError> {
+        .Err(MarrowError.UnsupportedOp { name: "dev_exec op=${op_id} unsupported on CPU backend (${std.text.show(device)})" })
+    }
+    fn dev_sync(_device: Device) -> Result<(), MarrowError> {
+        .Ok(())
     }
 }

@@ -1,0 +1,193 @@
+{
+  "baseline_ref": "c2a2aa5",
+  "system": "Darwin",
+  "architecture": "arm64",
+  "backend": "CpuSimd F32",
+  "cold_runs_per_binary": 5,
+  "binaries": {
+    "before": {
+      "bytes": 1279653,
+      "sha256": "02686c84f4ded24d52fc6332db4f0791929914033e8ffe5024fc1fe202d8046d"
+    },
+    "after": {
+      "bytes": 1312786,
+      "sha256": "4a1e86e3f04a0d1e9673ad8f8b14db2c046b9d4d3d992dfe7078525e0907ef4b"
+    }
+  },
+  "models": {
+    "bge_small_en_v1_5": {
+      "model_sha256": "e5464f37cc383f8fde0c407e14f269ea98f0a3f93bba0d6e02680b590d1db171",
+      "input_sha256": "be44402988deee4cbf21f81821feba7531509f769581525ba34f189aea1dc957",
+      "output_sha256": "d90849a08745eff5c62a35e5c66cbde688828788913758e16431f474926792ef",
+      "cosine_vs_pytorch_f32": 0.9999999999995306,
+      "all_outputs_identical": true,
+      "before": {
+        "host_med_ms": 474.1977,
+        "host_min_ms": 473.9652,
+        "host_p95_ms": 475.0937,
+        "host_cv_pct": 0.11,
+        "cold_ms": [
+          473.978583002463,
+          475.1679160108324,
+          474.1976670047734,
+          473.96516700973734,
+          474.7969589952845
+        ],
+        "peak_rss_mib": 468.703125,
+        "native_bench": {
+          "load_ms": 91.635,
+          "warmup": 10,
+          "iters": 30,
+          "median_ms": 366.668,
+          "mean_ms": 366.665,
+          "min_ms": 366.154,
+          "nodes": 252
+        }
+      },
+      "after": {
+        "host_med_ms": 219.2426,
+        "host_min_ms": 216.7099,
+        "host_p95_ms": 221.5136,
+        "host_cv_pct": 0.87,
+        "cold_ms": [
+          219.012916990323,
+          220.73037500376813,
+          221.7094170046039,
+          219.24258401850238,
+          216.70987500692718
+        ],
+        "peak_rss_mib": 468.734375,
+        "native_bench": {
+          "load_ms": 77.685,
+          "warmup": 10,
+          "iters": 30,
+          "median_ms": 121.857,
+          "mean_ms": 121.847,
+          "min_ms": 121.589,
+          "nodes": 252
+        }
+      },
+      "first_attempt": {
+        "before": {
+          "host_med_ms": 471.466,
+          "host_min_ms": 469.736,
+          "host_p95_ms": 476.25,
+          "host_cv_pct": 0.59,
+          "cold_ms": [
+            477.03645800356753,
+            471.14624999812804,
+            469.7359590209089,
+            471.4660419849679,
+            473.1041670020204
+          ],
+          "peak_rss_mib": 468.703125,
+          "native_bench": {
+            "load_ms": 91.534,
+            "warmup": 10,
+            "iters": 30,
+            "median_ms": 366.702,
+            "mean_ms": 366.723,
+            "min_ms": 366.244,
+            "nodes": 252
+          }
+        },
+        "after": {
+          "host_med_ms": 217.0815,
+          "host_min_ms": 214.368,
+          "host_p95_ms": 505.4111,
+          "host_cv_pct": 55.76,
+          "cold_ms": [
+            576.9480000017211,
+            219.2634170060046,
+            214.36804201221094,
+            217.08145801676437,
+            216.62916700006463
+          ],
+          "peak_rss_mib": 468.734375,
+          "native_bench": {
+            "load_ms": 83.484,
+            "warmup": 10,
+            "iters": 30,
+            "median_ms": 121.822,
+            "mean_ms": 122.338,
+            "min_ms": 121.575,
+            "nodes": 252
+          }
+        }
+      },
+      "retried": true
+    },
+    "llama_85m_prefill": {
+      "model_sha256": "81192346dd68ab01d1a6fc9670179893fce4e86e99cab454064debaf9550d5fd",
+      "input_sha256": "00ff5054e2919b24e3fc774affc5dd09e47920cd087e30d667ea4a10aaacc6b9",
+      "output_sha256": "c50d3b97e98b185b1f5b2a981d01e735f3da647f4560399684becb399a6443d6",
+      "cosine_vs_pytorch_f32": 0.9999999999996992,
+      "all_outputs_identical": true,
+      "before": {
+        "host_med_ms": 1879.231,
+        "host_min_ms": 1870.7029,
+        "host_p95_ms": 1902.8238,
+        "host_cv_pct": 0.75,
+        "cold_ms": [
+          1905.5659580044448,
+          1891.85541702318,
+          1875.2737909962889,
+          1879.230958991684,
+          1870.7029159995727
+        ],
+        "peak_rss_mib": 1683.25
+      },
+      "after": {
+        "host_med_ms": 702.4127,
+        "host_min_ms": 695.0577,
+        "host_p95_ms": 705.543,
+        "host_cv_pct": 0.6,
+        "cold_ms": [
+          705.736917007016,
+          702.4126669857651,
+          704.7674579953309,
+          695.0577499810606,
+          701.0252919862978
+        ],
+        "peak_rss_mib": 1683.25
+      },
+      "retried": false
+    },
+    "resnet18_224": {
+      "model_sha256": "ff52dcd56e2822488262080db16a92c53a920f5c863bee3498cd23314589b3c2",
+      "input_sha256": "54166580a455f5af86345d32300bad4ad71c639c7bce6a1bc954fcb1d67136e2",
+      "output_sha256": "703611e3c7b1170b0dce8531e7d12b7d1c4a6d8a36fbdc28bbf9d5d8f3804548",
+      "cosine_vs_pytorch_f32": 0.9999999999999865,
+      "all_outputs_identical": true,
+      "before": {
+        "host_med_ms": 289.7991,
+        "host_min_ms": 288.7237,
+        "host_p95_ms": 292.1267,
+        "host_cv_pct": 0.57,
+        "cold_ms": [
+          292.17620799317956,
+          291.9287499971688,
+          289.7991249919869,
+          288.8713749998715,
+          288.723666977603
+        ],
+        "peak_rss_mib": 191.625
+      },
+      "after": {
+        "host_med_ms": 158.2123,
+        "host_min_ms": 156.125,
+        "host_p95_ms": 158.5278,
+        "host_cv_pct": 0.77,
+        "cold_ms": [
+          158.21233301539905,
+          156.12500000861473,
+          158.45229098340496,
+          156.30275002331473,
+          158.5467080003582
+        ],
+        "peak_rss_mib": 193.359375
+      },
+      "retried": false
+    }
+  }
+}

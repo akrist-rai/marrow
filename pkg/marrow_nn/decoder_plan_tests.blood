@@ -1,0 +1,139 @@
+namespace marrow_nn
+
+fn plan_model(mut ctx: marrow_core.Context, mut reg: ModuleRegistry) -> Sequential needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    Sequential.build(mut ctx, mut reg, "decoder", 8u64, [
+        .Embedding { vocab: 16u64 },
+        .CausalBlock { hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+        .RMSNorm,
+        .Projection { width: 16u64 },
+    ])?
+}
+
+fn rejects_plan(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, batch: u64, len: u64) -> bool {
+    let _plan = seq.decoder_plan(ctx, reg, batch, len) catch { _ => { return true } }
+    false
+}
+
+test "decoder plan checks topology, trainability, aliases, dimensions and registration" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(17u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let seq = plan_model(mut ctx, mut reg)?
+        let plan = seq.decoder_plan(ctx, reg, 2u64, 4u64)?
+        assert(plan.shape.dim == 8u64 && plan.shape.hidden == 12u64 && plan.shape.depth == 1u64)
+        assert(plan.weights.len() == 12u64)
+        assert(ctx.resolve_meta(plan.weights[3u64])?.shape[0u64] == 4u64)
+        assert(rejects_plan(seq, ctx, reg, 0u64, 4u64))
+        assert(rejects_plan(seq, ctx, reg, 2u64, 0u64))
+        assert(rejects_plan(seq, ctx, reg, 2147483647u64, 4u64))
+        reg.eval(seq.mod_id)
+        assert(rejects_plan(seq, ctx, reg, 1u64, 2u64))
+        reg.train(seq.mod_id)
+        ctx.set_requires_grad(plan.weights[3u64], false)?
+        assert(rejects_plan(seq, ctx, reg, 1u64, 2u64))
+        ctx.set_requires_grad(plan.weights[3u64], true)?
+        assert(!rejects_plan(seq, ctx, reg, 1u64, 2u64))
+        let .Some(head_id) = seq.layers[3u64].module_id() else { assert(false); return }
+        let head = Linear { mod_id: head_id, weight: plan.weights[0u64], bias: .None }
+        seq.layers[3u64] = Layer.Linear { inner: head }
+        assert(rejects_plan(seq, ctx, reg, 1u64, 2u64))
+    } catch { _ => { assert(false) } }
+    }
+}
+
+test "decoder plan rejects bias and incompatible causal blocks" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(18u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let biased = Sequential.build(mut ctx, mut reg, "biased", 8u64, [
+            .Embedding { vocab: 8u64 }, .CausalBlock { hidden: 8u64, heads: 2u64, kv_heads: 1u64 },
+            .RMSNorm, .Linear { width: 8u64 },
+        ])?
+        assert(rejects_plan(biased, ctx, reg, 1u64, 4u64))
+        let split = Sequential.build(mut ctx, mut reg, "split", 8u64, [
+            .Embedding { vocab: 8u64 }, .CausalBlock { hidden: 8u64, heads: 2u64, kv_heads: 1u64 },
+            .CausalBlock { hidden: 8u64, heads: 4u64, kv_heads: 1u64 },
+            .RMSNorm, .Projection { width: 8u64 },
+        ])?
+        assert(rejects_plan(split, ctx, reg, 1u64, 4u64))
+    } catch { _ => { assert(false) } }
+    }
+}
+
+test "decoder validates token IDs before narrowing to u32" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(19u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let seq = plan_model(mut ctx, mut reg)?
+        let shape = seq.decoder_plan(ctx, reg, 1u64, 2u64)?.shape
+        let valid = validated_ids([0i64, 15i64], shape)?
+        assert(valid[0u64] == 0u32 && valid[1u64] == 15u32)
+        let out = [-1i64, 16i64, 4294967297i64]
+        for i in 0u64..out.len() {
+            let ok = try {
+                let _data = validated_ids([1i64, out[i]], shape)?
+                false
+            } catch { _ => true }
+            assert(ok)
+        }
+        let short = try {
+            let _data = validated_ids([1i64], shape)?
+            false
+        } catch { _ => true }
+        assert(short)
+    } catch { _ => { assert(false) } }
+    }
+}
+
+test "language model windows never shift labels across rows" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(19u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let seq = plan_model(mut ctx, mut reg)?
+        let shape = seq.decoder_plan(ctx, reg, 2u64, 2u64)?.shape
+        let (x, y) = split_windows([1i64, 2i64, 3i64, 10i64, 11i64, 12i64], shape)?
+        assert(x.len() == 4u64 && y.len() == 4u64)
+        assert(x[0u64] == 1u32 && x[1u64] == 2u32 && x[2u64] == 10u32 && x[3u64] == 11u32)
+        assert(y[0u64] == 2u32 && y[1u64] == 3u32 && y[2u64] == 11u32 && y[3u64] == 12u32)
+        let short = try {
+            let _pair = split_windows([1i64, 2i64, 3i64, 4i64, 5i64], shape)?
+            false
+        } catch { _ => true }
+        let bad_label = try {
+            let _pair = split_windows([1i64, 2i64, 3i64, 4i64, 5i64, 4294967297i64], shape)?
+            false
+        } catch { _ => true }
+        assert(short && bad_label)
+    } catch { _ => { assert(false) } }
+    }
+}
+
+test "decoder infer plan requires eval mode and allows frozen weights" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(23u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let seq = plan_model(mut ctx, mut reg)?
+        let rejected_train = try {
+            let _p = seq.decoder_infer_plan(ctx, reg, 32u64)?
+            false
+        } catch { _ => true }
+        assert(rejected_train)
+        reg.eval(seq.mod_id)
+        let plan = seq.decoder_infer_plan(ctx, reg, 32u64)?
+        assert(plan.shape.depth == 1u64 && plan.shape.seq_len == 32u64 && plan.weights.len() == 12u64)
+        ctx.set_requires_grad(plan.weights[1u64], false)?
+        let frozen = seq.decoder_infer_plan(ctx, reg, 32u64)?
+        assert(frozen.weights.len() == 12u64)
+        let bad_zero = try {
+            let _p = seq.decoder_infer_plan(ctx, reg, 0u64)?
+            false
+        } catch { _ => true }
+        assert(bad_zero)
+    } catch { _ => { assert(false) } }
+    }
+}

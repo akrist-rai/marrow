@@ -1,0 +1,349 @@
+/// Pure-Blood Hugging Face config, sharded safetensors index, and streaming safetensors loader (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+pub struct HfConfig {
+    pub model_type: str
+    pub depth: u64
+    pub dim: u64
+    pub hidden: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub vocab: u64
+    pub max_pos_emb: u64
+    pub eps: f32
+    pub rope_theta: f32
+    pub attention_bias: bool
+    pub tie_word_embeddings: bool
+    pub has_qk_norm: bool
+    pub rope_scale_type: u8
+    pub rope_factor: f32
+    pub rope_low_freq_factor: f32
+    pub rope_high_freq_factor: f32
+    pub rope_orig_ctx: u64
+    pub bos_token_id: i64
+    pub eos_token_id: i64
+    pub eos_token_ids: Vec<i64>
+    pub ffn_act: u8
+    pub rmsnorm_unit_offset: bool
+    pub attn_logit_softcap: f32
+    pub final_logit_softcap: f32
+    pub sliding_window: u64
+    pub swa_pattern: u64
+    pub num_experts: u64
+    pub num_experts_per_tok: u64
+    pub moe_intermediate: u64
+    pub hybrid_state_dim: u64
+}
+
+fn json_u64(obj: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if obj.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+fn json_i64(obj: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    if obj.get(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+fn json_f64(obj: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    if obj.get(key) is .Some(v) {
+        if v.as_f64() is .Some(x) { return x }
+        if v.as_i64() is .Some(n) { return n.to_f64() }
+        if v.as_u64() is .Some(u) { return u.to_f64() }
+    }
+    fallback
+}
+
+fn json_bool(obj: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if obj.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+fn json_str(obj: std.json.DocNode, key: str, fallback: str) -> str {
+    if obj.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+/// Parses a Hugging Face `config.json` into `HfConfig` (supports Llama, Qwen2, Qwen3, Mistral, Gemma).
+pub fn parse_hf_config_json(json_bytes: [u8]) -> HfConfig fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(json_bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid Hugging Face config.json" }
+    }
+    let root = doc.root()
+    let model_type = json_str(root, "model_type", "llama")
+    let dim = json_u64(root, "hidden_size", 0u64)
+    let hidden = json_u64(root, "intermediate_size", 0u64)
+    let depth = json_u64(root, "num_hidden_layers", 0u64)
+    let heads = json_u64(root, "num_attention_heads", 0u64)
+    let kv_heads = json_u64(root, "num_key_value_heads", heads)
+    if dim == 0u64 || hidden == 0u64 || depth == 0u64 || heads == 0u64 || kv_heads == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "config.json missing required model dimensions" }
+    }
+    let head_dim = json_u64(root, "head_dim", dim / heads)
+    let vocab = json_u64(root, "vocab_size", 0u64)
+    let max_pos_emb = json_u64(root, "max_position_embeddings", 2048u64)
+    let eps = json_f64(root, "rms_norm_eps", 1.0e-5f64).to_f32()
+    let rope_theta = json_f64(root, "rope_theta", 10000.0f64).to_f32()
+    let attention_bias = json_bool(root, "attention_bias", model_type == "qwen2")
+    let tie_word_embeddings = json_bool(root, "tie_word_embeddings", false)
+    let has_qk_norm = model_type == "qwen3" || model_type == "gemma3"
+
+    let rope_scale_type: u8 = 0u8
+    let rope_factor: f32 = 1.0f32
+    let rope_low_freq: f32 = 1.0f32
+    let rope_high_freq: f32 = 4.0f32
+    let rope_orig_ctx: u64 = 0u64
+    if root.get("rope_scaling") is .Some(rs) {
+        let rt = json_str(rs, "rope_type", json_str(rs, "type", ""))
+        if rt == "linear" {
+            rope_scale_type = 1u8
+        } else if rt == "llama3" {
+            rope_scale_type = 2u8
+        } else if rt == "yarn" {
+            rope_scale_type = 3u8
+        }
+        if rope_scale_type != 0u8 {
+            rope_factor = json_f64(rs, "factor", 1.0f64).to_f32()
+            rope_low_freq = json_f64(rs, "low_freq_factor", 1.0f64).to_f32()
+            rope_high_freq = json_f64(rs, "high_freq_factor", 4.0f64).to_f32()
+            rope_orig_ctx = json_u64(rs, "original_max_position_embeddings", 0u64)
+        }
+    }
+
+    let bos_token_id = json_i64(root, "bos_token_id", -1i64)
+    let eos_token_id: i64 = -1i64
+    let eos_token_ids = Vec.new<i64>()
+    if root.get("eos_token_id") is .Some(ev) {
+        if ev.as_i64() is .Some(ei) {
+            eos_token_id = ei
+            if ei >= 0i64 { eos_token_ids.push(ei) }
+        } else {
+            let eit = ev.elems()
+            while eit.next(ev) is .Some(elem_e) {
+                if elem_e.as_i64() is .Some(ei2) {
+                    if eos_token_id < 0i64 { eos_token_id = ei2 }
+                    if ei2 >= 0i64 { eos_token_ids.push(ei2) }
+                }
+            }
+        }
+    }
+
+    let act_name = json_str(root, "hidden_activation", json_str(root, "hidden_act", "silu"))
+    let ffn_act: u8 = if act_name == "gelu_pytorch_tanh" || act_name == "geglu" || act_name == "gelu" || act_name == "gelu_new" {
+        1u8
+    } else {
+        0u8
+    }
+    let is_gemma = model_type == "gemma" || model_type == "gemma2" || model_type == "gemma3"
+    let rmsnorm_unit_offset = is_gemma
+    let attn_logit_softcap = json_f64(root, "attn_logit_softcapping", 0.0f64).to_f32()
+    let final_logit_softcap = json_f64(root, "final_logit_softcapping", 0.0f64).to_f32()
+    let sliding_window = json_u64(root, "sliding_window", 0u64)
+    let swa_pattern = json_u64(root, "sliding_window_pattern", json_u64(root, "_sliding_window_pattern", 0u64))
+    let num_experts = json_u64(root, "num_local_experts", json_u64(root, "num_experts", 0u64))
+    let num_experts_per_tok = json_u64(root, "num_experts_per_tok", 0u64)
+    let moe_intermediate = json_u64(root, "moe_intermediate_size", 0u64)
+    let hybrid_state_dim = json_u64(root, "state_size", json_u64(root, "ssm_state_size", 0u64))
+
+    HfConfig {
+        model_type: model_type,
+        depth: depth,
+        dim: dim,
+        hidden: hidden,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+        vocab: vocab,
+        max_pos_emb: max_pos_emb,
+        eps: eps,
+        rope_theta: rope_theta,
+        attention_bias: attention_bias,
+        tie_word_embeddings: tie_word_embeddings,
+        has_qk_norm: has_qk_norm,
+        rope_scale_type: rope_scale_type,
+        rope_factor: rope_factor,
+        rope_low_freq_factor: rope_low_freq,
+        rope_high_freq_factor: rope_high_freq,
+        rope_orig_ctx: rope_orig_ctx,
+        bos_token_id: bos_token_id,
+        eos_token_id: eos_token_id,
+        eos_token_ids: move eos_token_ids,
+        ffn_act: ffn_act,
+        rmsnorm_unit_offset: rmsnorm_unit_offset,
+        attn_logit_softcap: attn_logit_softcap,
+        final_logit_softcap: final_logit_softcap,
+        sliding_window: sliding_window,
+        swa_pattern: swa_pattern,
+        num_experts: num_experts,
+        num_experts_per_tok: num_experts_per_tok,
+        moe_intermediate: moe_intermediate,
+        hybrid_state_dim: hybrid_state_dim,
+    }
+}
+
+/// Parses a sharded Hugging Face `model.safetensors.index.json` `weight_map` (`tensor_name -> shard_filename`).
+pub fn parse_safetensors_index_json(json_bytes: [u8]) -> Map<str, str> fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(json_bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors index json" }
+    }
+    let out = Map.new<str, str>()
+    let .Some(wm) = doc.root().get("weight_map") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors index missing weight_map" }
+    }
+    let it = wm.fields()
+    while it.next(wm) is .Some(field) {
+        if field.value.as_str() is .Some(shard_name) {
+            out.insert(field.key_str(), shard_name)
+        }
+    }
+    out
+}
+
+/// Reads only the JSON header prefix of a safetensors file via `ByteSource` (zero full-file RAM load).
+pub fn inspect_safetensors_streaming(file_path: str) -> (Vec<SafeTensorEntry>, u64) needs { ByteSource } fails { marrow_core.MarrowError } {
+    let fsize = ByteSource.file_size(file_path)
+    if fsize < 8u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors file too small" }
+    }
+    let len_buf = Vec.with_capacity<u8>(8u64)
+    for _i in 0u64..8u64 { len_buf.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, 0u64, mut len_buf.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed reading safetensors header length" }
+    }
+    let header_len = std.bytes.load_u64_le(len_buf.view_of(), 0u64)
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES || fsize - 8u64 < header_len {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors header length" }
+    }
+    let data_start = 8u64 + header_len
+    let payload_len = fsize - data_start
+    let header_bytes = Vec.with_capacity<u8>(header_len)
+    for _i in 0u64..header_len { header_bytes.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, 8u64, mut header_bytes.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed reading safetensors header json" }
+    }
+    let doc = std.json.Doc.parse_bytes(header_bytes.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors header json" }
+    }
+    let root = doc.root()
+    let entries = Vec.new<SafeTensorEntry>()
+    let fields_it = root.fields()
+    while fields_it.next(root) is .Some(field) {
+        if field.key_eq("__metadata__") { continue }
+        let val = field.value
+        let .Some(dt_node) = val.get("dtype") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing dtype in safetensors entry" }
+        }
+        let .Some(dt_str) = dt_node.as_str() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "dtype must be string" }
+        }
+        let .Some(dt) = marrow_core.DType.from_safetensors_name(dt_str) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported safetensors dtype" }
+        }
+        let .Some(sh_node) = val.get("shape") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing shape in safetensors entry" }
+        }
+        let shape = marrow_core.zero_shape()
+        let rank: u64 = 0u64
+        let sh_it = sh_node.elems()
+        while sh_it.next(sh_node) is .Some(dim_node) {
+            if rank >= marrow_core.MAX_RANK {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "safetensors rank exceeds MAX_RANK" }
+            }
+            let .Some(dim_val) = dim_node.as_u64() else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "shape dimension must be u64" }
+            }
+            shape[rank] = dim_val
+            rank += 1u64
+        }
+        let .Some(off_node) = val.get("data_offsets") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing data_offsets in safetensors entry" }
+        }
+        let off_it = off_node.elems()
+        let .Some(b_node) = off_it.next(off_node) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing begin" }
+        }
+        let .Some(e_node) = off_it.next(off_node) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing end" }
+        }
+        let .Some(begin) = b_node.as_u64() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets begin must be u64" }
+        }
+        let .Some(end) = e_node.as_u64() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets end must be u64" }
+        }
+        if begin > end || end > payload_len {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors data_offsets out of bounds" }
+        }
+        let expected_bytes = marrow_core.compute_numel(shape, rank.to_u8()) * dt.byte_size()
+        if end - begin != expected_bytes {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors byte length mismatch" }
+        }
+        entries.push(SafeTensorEntry {
+            name: field.key_str(),
+            dtype: dt,
+            shape: shape,
+            rank: rank.to_u8(),
+            begin: begin,
+            end: end,
+        })
+    }
+    (entries, data_start)
+}
+
+/// Streams a single tensor's raw bytes directly from disk at `data_start + entry.begin`.
+pub fn stream_safetensors_raw_bytes(
+    file_path: str,
+    data_start: u64,
+    entry: view SafeTensorEntry,
+) -> Vec<u8> needs { ByteSource } fails { marrow_core.MarrowError } {
+    let n = entry.end - entry.begin
+    let buf = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n { buf.push(0u8) }
+    if !ByteSource.pread_bytes(file_path, data_start + entry.begin, mut buf.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed streaming safetensors tensor ${entry.name}" }
+    }
+    buf
+}
+
+/// Streams a single F32/F16/BF16 safetensors tensor directly into a host `Vec<f32>`.
+pub fn stream_safetensors_f32(
+    file_path: str,
+    data_start: u64,
+    entry: view SafeTensorEntry,
+) -> Vec<f32> needs { ByteSource } fails { marrow_core.MarrowError } {
+    let numel = marrow_core.compute_numel(entry.shape, entry.rank)
+    if entry.dtype == marrow_core.DType.F32 {
+        let out = Vec.with_capacity<f32>(numel)
+        for _i in 0u64..numel { out.push(0.0f32) }
+        if !ByteSource.pread_f32(file_path, data_start + entry.begin, mut out.view_of_mut()) {
+            fail marrow_core.MarrowError.Io { detail: "failed streaming safetensors f32 ${entry.name}" }
+        }
+        return out
+    }
+    let raw = stream_safetensors_raw_bytes(file_path, data_start, entry)?
+    let out = Vec.with_capacity<f32>(numel)
+    if entry.dtype == marrow_core.DType.Bf16 {
+        for i in 0u64..numel {
+            let bits = std.bytes.load_u16_le(raw.view_of(), i * 2u64)
+            out.push(std.f32.from_bits(bits.to_u32() << 16u32))
+        }
+        return out
+    }
+    if entry.dtype == marrow_core.DType.F16 {
+        for i in 0u64..numel {
+            let bits = std.bytes.load_u16_le(raw.view_of(), i * 2u64)
+            out.push(std.f16.to_f32(std.f16.from_bits(bits)))
+        }
+        return out
+    }
+    fail marrow_core.MarrowError.UnsupportedOp { name: "stream_safetensors_f32 unsupported dtype for ${entry.name}" }
+}

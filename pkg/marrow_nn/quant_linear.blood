@@ -1,0 +1,165 @@
+/// Weight-only quantized Linear modules (`QuantLinearInt8`, `QuantLinearInt4`) on CPU SIMD (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+pub struct QuantLinearInt8 {
+    pub weight: marrow_core.QuantInt8Weight
+    pub bias: Option<Vec<f32>>
+}
+
+pub struct QuantLinearInt4 {
+    pub weight: marrow_core.QuantInt4Weight
+    pub bias: Option<Vec<f32>>
+}
+
+pub fn QuantLinearInt8.from_weight(move weight: marrow_core.QuantInt8Weight, move bias: Option<Vec<f32>>) -> QuantLinearInt8 fails { marrow_core.MarrowError } {
+    if bias is .Some(b) {
+        if b.len() != weight.rows {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt8 bias length mismatch" }
+        }
+    }
+    QuantLinearInt8 { weight: move weight, bias: move bias }
+}
+
+pub fn QuantLinearInt8.from_linear(ctx: marrow_core.Context, linear: Linear) -> QuantLinearInt8 fails { marrow_core.MarrowError } {
+    let wm = ctx.resolve_meta(linear.weight)?
+    if wm.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt8 expects 2D linear weight" }
+    }
+    let w_data = ctx.to_f32_vec(linear.weight)?
+    let qw = marrow_core.quantize_int8_per_channel(w_data.view_of(), wm.shape[0u64], wm.shape[1u64])?
+    let b_opt: Option<Vec<f32>> = match linear.bias {
+        .Some(bt) => .Some(ctx.to_f32_vec(bt)?)
+        .None => .None
+    }
+    QuantLinearInt8 { weight: move qw, bias: move b_opt }
+}
+
+pub fn QuantLinearInt8.byte_size(q: QuantLinearInt8) -> u64 {
+    let b = match q.bias {
+        .Some(v) => v.len() * 4u64
+        .None => 0u64
+    }
+    q.weight.byte_size() + b
+}
+
+/// Forward `[..., K] -> [..., N]` using pure-Blood SIMD INT8 weight-only GEMM.
+pub fn QuantLinearInt8.forward(q: QuantLinearInt8, mut ctx: marrow_core.Context, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    if xm.rank == 0u8 || xm.shape[xm.rank.to_u64() - 1u64] != q.weight.cols {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt8 input width mismatch" }
+    }
+    let x_data = ctx.to_f32_vec(x)?
+    let m = x_data.len() / q.weight.cols
+    let n = q.weight.rows
+    let (out_data, bucket) = ctx.pop_f32_buf(m * n)
+    marrow_core.quant_gemm_i8_simd_f32(
+        x_data.view_of(), q.weight.qdata.view_of(), q.weight.scales.view_of(),
+        m, n, q.weight.cols, mut out_data.view_of_mut(),
+    )?
+    if q.bias is .Some(b) {
+        for r in 0u64..m {
+            let base = r * n
+            for c in 0u64..n { out_data[base + c] = out_data[base + c] + b[c] }
+        }
+    }
+    let out_shape = xm.shape
+    out_shape[xm.rank.to_u64() - 1u64] = n
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, xm.rank, false)
+}
+
+pub fn QuantLinearInt4.from_weight(move weight: marrow_core.QuantInt4Weight, move bias: Option<Vec<f32>>) -> QuantLinearInt4 fails { marrow_core.MarrowError } {
+    if bias is .Some(b) {
+        if b.len() != weight.rows {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt4 bias length mismatch" }
+        }
+    }
+    QuantLinearInt4 { weight: move weight, bias: move bias }
+}
+
+pub fn QuantLinearInt4.from_linear(ctx: marrow_core.Context, linear: Linear, group_size: u64) -> QuantLinearInt4 fails { marrow_core.MarrowError } {
+    let wm = ctx.resolve_meta(linear.weight)?
+    if wm.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt4 expects 2D linear weight" }
+    }
+    let w_data = ctx.to_f32_vec(linear.weight)?
+    let qw = marrow_core.quantize_int4_groupwise(w_data.view_of(), wm.shape[0u64], wm.shape[1u64], group_size)?
+    let b_opt: Option<Vec<f32>> = match linear.bias {
+        .Some(bt) => .Some(ctx.to_f32_vec(bt)?)
+        .None => .None
+    }
+    QuantLinearInt4 { weight: move qw, bias: move b_opt }
+}
+
+pub fn QuantLinearInt4.byte_size(q: QuantLinearInt4) -> u64 {
+    let b = match q.bias {
+        .Some(v) => v.len() * 4u64
+        .None => 0u64
+    }
+    q.weight.byte_size() + b
+}
+
+/// Forward `[..., K] -> [..., N]` using pure-Blood SIMD INT4 group-wise weight-only GEMM.
+pub fn QuantLinearInt4.forward(q: QuantLinearInt4, mut ctx: marrow_core.Context, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    if xm.rank == 0u8 || xm.shape[xm.rank.to_u64() - 1u64] != q.weight.cols {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "QuantLinearInt4 input width mismatch" }
+    }
+    let x_data = ctx.to_f32_vec(x)?
+    let m = x_data.len() / q.weight.cols
+    let n = q.weight.rows
+    let (out_data, bucket) = ctx.pop_f32_buf(m * n)
+    marrow_core.quant_gemm_i4_simd_f32(
+        x_data.view_of(), q.weight.packed.view_of(), q.weight.scales.view_of(), q.weight.zeros.view_of(),
+        m, n, q.weight.cols, q.weight.group_size, mut out_data.view_of_mut(),
+    )?
+    if q.bias is .Some(b) {
+        for r in 0u64..m {
+            let base = r * n
+            for c in 0u64..n { out_data[base + c] = out_data[base + c] + b[c] }
+        }
+    }
+    let out_shape = xm.shape
+    out_shape[xm.rank.to_u64() - 1u64] = n
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, xm.rank, false)
+}
+
+/// Build an F32 Sequential clone whose projection weights equal dequantized INT8/INT4 values,
+/// providing an exact bit-level reference for end-to-end quantized decode verification.
+pub fn Sequential.dequantized_reference(
+    seq: Sequential,
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    src_ctx: marrow_core.Context,
+    src_reg: ModuleRegistry,
+    mode: DecodeMode,
+    group_size: u64,
+) -> Sequential needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let plan = seq.decoder_infer_plan(src_ctx, src_reg, 1u64)?
+    let s = plan.shape
+    let clone = Sequential.build(mut ctx, mut reg, "dequant_ref", s.dim, [
+        .Embedding { vocab: s.vocab },
+        .CausalStack { depth: s.depth, hidden: s.hidden, heads: s.heads, kv_heads: s.kv_heads },
+        .RMSNorm,
+        .Projection { width: s.vocab },
+    ])?
+    reg.eval(clone.mod_id)
+    let dst_plan = clone.decoder_infer_plan(ctx, reg, 1u64)?
+    for i in 0u64..plan.weights.len() {
+        let raw = src_ctx.to_f32_vec(plan.weights[i])?
+        let is_proj = is_decoder_proj_weight(i, plan.weights.len())
+        if is_proj && mode == DecodeMode.Int8 {
+            let meta = src_ctx.resolve_meta(plan.weights[i])?
+            let qw = marrow_core.quantize_int8_per_channel(raw.view_of(), meta.shape[0u64], meta.shape[1u64])?
+            let deq = marrow_core.dequantize_int8_per_channel(qw)
+            ctx.write_f32_inplace(dst_plan.weights[i], deq.view_of())?
+        } else if is_proj && mode == DecodeMode.Int4 {
+            let meta = src_ctx.resolve_meta(plan.weights[i])?
+            let qw = marrow_core.quantize_int4_groupwise(raw.view_of(), meta.shape[0u64], meta.shape[1u64], group_size)?
+            let deq = marrow_core.dequantize_int4_groupwise(qw)
+            ctx.write_f32_inplace(dst_plan.weights[i], deq.view_of())?
+        } else {
+            ctx.write_f32_inplace(dst_plan.weights[i], raw.view_of())?
+        }
+    }
+    clone
+}

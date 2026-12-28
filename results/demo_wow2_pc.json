@@ -1,0 +1,49 @@
+{
+  "platform": "windows",
+  "demo": "wow2_qlora_merge_serve",
+  "model_kind": "Qwen3-0.6B",
+  "hidden_size": 1024,
+  "steps": 12,
+  "seq_len": 64,
+  "rank": 8,
+  "marrow_finetune": {
+    "status": "ok",
+    "cmd": "finetune",
+    "device": "cuda",
+    "qlora": true,
+    "grad_checkpoint": true,
+    "steps": 12,
+    "trainable_params": 392,
+    "first_loss": 6.5868,
+    "last_loss": 0.48233,
+    "tok_s": 106.02,
+    "peak_vram_bytes": 4728291328,
+    "adapter_dir": "<temp>/adapter",
+    "cold_plus_train_ms": 13579.7,
+    "telemetry_bytes": 1562
+  },
+  "pytorch_rival": {
+    "status": "unavailable",
+    "reason": "no GPU torch backend (cuda/mps)"
+  },
+  "merge_lora": {
+    "status": "ok",
+    "cmd": "merge-lora",
+    "merged_layers": 196,
+    "out_dir": "<temp>/merged",
+    "merge_ms": 8797.3
+  },
+  "marrow_serve": {
+    "quant": "i4",
+    "paged_batch": true,
+    "sse_8_clients_ms": 422.32,
+    "sse_8_total_chunks": 91,
+    "single_ttft_ms": 71.95,
+    "single_chunks": 8,
+    "single_decode_tok_s": 179.02,
+    "tool_calls_status": 200,
+    "tool_calls_present": true,
+    "embedding_dim": 1024,
+    "embedding_norm": 1.0
+  }
+}

@@ -1,0 +1,1183 @@
+/// Incremental pushdown JSON Schema automaton with 256-prop bitset, \uXXXX, union/anyOf/oneOf, pattern, and zero-alloc probe (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+@derive(Copy, Eq)
+pub enum FrameKind {
+    ExpectValue
+    InObjectStart
+    InObjectNextKey
+    InObjectKey
+    InObjectAfterKey
+    InObjectColon
+    InObjectAfterValue
+    InArrayStart
+    InArrayAfterValue
+    InString
+    InStringEscape
+    InStringUnicode
+    InEnumString
+    InNumberSign
+    InNumberInt0
+    InNumberInt
+    InNumberFracStart
+    InNumberFrac
+    InNumberExpStart
+    InNumberExpSign
+    InNumberExp
+    InLiteral
+    Done
+}
+
+@derive(Copy, Eq)
+pub struct GrammarFrame {
+    pub kind: FrameKind
+    pub schema_idx: u64
+    pub lit_kind: u8
+    pub lit_pos: u8
+    pub seen_bits: [u64; 4]
+    pub active_prop: i64
+    pub is_integer: bool
+    pub str_len: u64
+    pub arr_count: u64
+}
+
+pub struct SingleBranch {
+    pub stack: Vec<GrammarFrame>
+    pub key_buf: Vec<u8>
+    pub alive: bool
+}
+
+pub struct GrammarState {
+    pub stack: Vec<GrammarFrame>
+    pub key_buf: Vec<u8>
+    pub failed: bool
+    pub first_byte_mask: [u64; 4]
+    pub union_active: bool
+    pub branches: Vec<SingleBranch>
+}
+
+pub struct ProbeScratch {
+    pub stack: Vec<GrammarFrame>
+    pub key_buf: Vec<u8>
+    pub failed: bool
+    pub union_active: bool
+    pub branches: Vec<SingleBranch>
+}
+
+pub fn ProbeScratch.new() -> ProbeScratch {
+    ProbeScratch {
+        stack: Vec.with_capacity<GrammarFrame>(32u64),
+        key_buf: Vec.with_capacity<u8>(64u64),
+        failed: false,
+        union_active: false,
+        branches: Vec.new<SingleBranch>(),
+    }
+}
+
+fn mask_clear() -> [u64; 4] {
+    [0u64, 0u64, 0u64, 0u64]
+}
+
+fn mask_set_byte(mut m: [u64; 4], b: u8) {
+    let idx = (b / 64u8).to_u64()
+    let bit = (b % 64u8).to_u64()
+    m[idx] = m[idx] | (1u64 << bit)
+}
+
+pub fn mask_has_byte(m: [u64; 4], b: u8) -> bool {
+    let idx = (b / 64u8).to_u64()
+    let bit = (b % 64u8).to_u64()
+    ((m[idx] >> bit) & 1u64) != 0u64
+}
+
+fn mask_or(mut dst: [u64; 4], src: [u64; 4]) -> [u64; 4] {
+    dst[0u64] = dst[0u64] | src[0u64]
+    dst[1u64] = dst[1u64] | src[1u64]
+    dst[2u64] = dst[2u64] | src[2u64]
+    dst[3u64] = dst[3u64] | src[3u64]
+    dst
+}
+
+fn mask_add_ws(mut m: [u64; 4]) {
+    mask_set_byte(mut m, 32u8)
+    mask_set_byte(mut m, 9u8)
+    mask_set_byte(mut m, 10u8)
+    mask_set_byte(mut m, 13u8)
+}
+
+fn mask_add_digits(mut m: [u64; 4]) {
+    for b in 48u8..58u8 {
+        mask_set_byte(mut m, b)
+    }
+}
+
+fn mask_add_hex(mut m: [u64; 4]) {
+    mask_add_digits(mut m)
+    for b in 65u8..71u8 { mask_set_byte(mut m, b) }
+    for b in 97u8..103u8 { mask_set_byte(mut m, b) }
+}
+
+fn mask_add_str_chars(mut m: [u64; 4]) {
+    for b in 32u8..127u8 { mask_set_byte(mut m, b) }
+    for b in 128u8..255u8 { mask_set_byte(mut m, b) }
+    mask_set_byte(mut m, 255u8)
+}
+
+fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn seen_get(bits: [u64; 4], idx: u64) -> bool {
+    if idx >= 256u64 { return false }
+    ((bits[idx / 64u64] >> (idx % 64u64)) & 1u64) != 0u64
+}
+
+fn seen_set(bits: [u64; 4], idx: u64) -> [u64; 4] {
+    let out = bits
+    if idx < 256u64 {
+        let w = idx / 64u64
+        out[w] = out[w] | (1u64 << (idx % 64u64))
+    }
+    out
+}
+
+fn make_frame(kind: FrameKind, schema_idx: u64) -> GrammarFrame {
+    GrammarFrame {
+        kind: kind,
+        schema_idx: schema_idx,
+        lit_kind: 0u8,
+        lit_pos: 0u8,
+        seen_bits: mask_clear(),
+        active_prop: -1i64,
+        is_integer: false,
+        str_len: 0u64,
+        arr_count: 0u64,
+    }
+}
+
+fn literal_bytes(lit_kind: u8) -> str {
+    if lit_kind == 0u8 { return "true" }
+    if lit_kind == 1u8 { return "false" }
+    "null"
+}
+
+fn all_required_seen(node: view SchemaNode, seen_bits: [u64; 4]) -> bool {
+    let lim = if node.props.len() < 256u64 { node.props.len() } else { 256u64 }
+    for i in 0u64..lim {
+        if node.props[i].required && !seen_get(seen_bits, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn key_matches_prefix(buf: [u8], target: str) -> bool {
+    let tb = std.bytes.of_str(target)
+    if buf.len() > tb.len() { return false }
+    for i in 0u64..buf.len() {
+        if buf[i] != tb[i] { return false }
+    }
+    true
+}
+
+fn key_matches_exact(buf: [u8], target: str) -> bool {
+    let tb = std.bytes.of_str(target)
+    if buf.len() != tb.len() { return false }
+    for i in 0u64..buf.len() {
+        if buf[i] != tb[i] { return false }
+    }
+    true
+}
+
+fn find_prop_exact(node: view SchemaNode, buf: [u8]) -> i64 {
+    for i in 0u64..node.props.len() {
+        if key_matches_exact(buf, node.props[i].name) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+fn can_complete_any_unseen_prop(node: view SchemaNode, seen_bits: [u64; 4], prefix: [u8], next_b: u8) -> bool {
+    let lim = node.props.len()
+    for i in 0u64..lim {
+        if seen_get(seen_bits, i) { continue }
+        let tb = std.bytes.of_str(node.props[i].name)
+        if prefix.len() > tb.len() { continue }
+        let ok = true
+        for j in 0u64..prefix.len() {
+            if prefix[j] != tb[j] { ok = false; break }
+        }
+        if !ok { continue }
+        if next_b == 34u8 {
+            if prefix.len() == tb.len() { return true }
+        } else if prefix.len() < tb.len() && tb[prefix.len()] == next_b {
+            return true
+        }
+    }
+    false
+}
+
+fn can_complete_any_enum(node: view SchemaNode, prefix: [u8], next_b: u8) -> bool {
+    for i in 0u64..node.enum_values.len() {
+        let tb = std.bytes.of_str(node.enum_values[i])
+        if prefix.len() > tb.len() { continue }
+        let ok = true
+        for j in 0u64..prefix.len() {
+            if prefix[j] != tb[j] { ok = false; break }
+        }
+        if !ok { continue }
+        if next_b == 34u8 {
+            if prefix.len() == tb.len() { return true }
+        } else if prefix.len() < tb.len() && tb[prefix.len()] == next_b {
+            return true
+        }
+    }
+    false
+}
+
+fn has_unseen_prop(node: view SchemaNode, seen_bits: [u64; 4]) -> bool {
+    if node.allow_additional { return true }
+    for i in 0u64..node.props.len() {
+        if !seen_get(seen_bits, i) { return true }
+    }
+    false
+}
+
+// --- Pure-Blood incremental regex subset matcher (`pattern`) ---
+fn match_atom_byte(pat: [u8], ppos: u64, b: u8) -> (bool, u64) {
+    if ppos >= pat.len() { return (false, ppos) }
+    let ch = pat[ppos]
+    if ch == 46u8 { return (true, ppos + 1u64) } // '.'
+    if ch == 92u8 && ppos + 1u64 < pat.len() {
+        let e = pat[ppos + 1u64]
+        if e == 100u8 { return (b >= 48u8 && b <= 57u8, ppos + 2u64) } // \d
+        if e == 119u8 { return (is_word_byte(b), ppos + 2u64) } // \w
+        if e == 115u8 { return (is_ws(b), ppos + 2u64) } // \s
+        return (b == e, ppos + 2u64)
+    }
+    if ch == 91u8 { // [...]
+        let i = ppos + 1u64
+        let neg = false
+        if i < pat.len() && pat[i] == 94u8 { neg = true; i += 1u64 }
+        let matched = false
+        while i < pat.len() && pat[i] != 93u8 {
+            if i + 2u64 < pat.len() && pat[i + 1u64] == 45u8 && pat[i + 2u64] != 93u8 {
+                if b >= pat[i] && b <= pat[i + 2u64] { matched = true }
+                i += 3u64
+            } else {
+                if pat[i] == 92u8 && i + 1u64 < pat.len() {
+                    let e = pat[i + 1u64]
+                    if e == 100u8 { if b >= 48u8 && b <= 57u8 { matched = true } }
+                    else if e == 119u8 { if is_word_byte(b) { matched = true } }
+                    else if b == e { matched = true }
+                    i += 2u64
+                } else {
+                    if b == pat[i] { matched = true }
+                    i += 1u64
+                }
+            }
+        }
+        let end_i = if i < pat.len() && pat[i] == 93u8 { i + 1u64 } else { i }
+        return (if neg { !matched } else { matched }, end_i)
+    }
+    (b == ch, ppos + 1u64)
+}
+
+fn atom_end_pos(pat: [u8], ppos: u64) -> u64 {
+    if ppos >= pat.len() { return ppos }
+    let ch = pat[ppos]
+    if ch == 92u8 && ppos + 1u64 < pat.len() { return ppos + 2u64 }
+    if ch == 91u8 {
+        let i = ppos + 1u64
+        if i < pat.len() && pat[i] == 94u8 { i += 1u64 }
+        while i < pat.len() && pat[i] != 93u8 {
+            if pat[i] == 92u8 && i + 1u64 < pat.len() { i += 2u64 } else { i += 1u64 }
+        }
+        return if i < pat.len() { i + 1u64 } else { i }
+    }
+    ppos + 1u64
+}
+
+fn parse_quantifier(pat: [u8], qpos: u64) -> (u64, i64, u64) {
+    // Returns (min_rep, max_rep (-1 = inf), next_pos)
+    if qpos >= pat.len() { return (1u64, 1i64, qpos) }
+    let ch = pat[qpos]
+    if ch == 42u8 { return (0u64, -1i64, qpos + 1u64) } // *
+    if ch == 43u8 { return (1u64, -1i64, qpos + 1u64) } // +
+    if ch == 63u8 { return (0u64, 1i64, qpos + 1u64) }  // ?
+    if ch == 123u8 { // {m} or {m,n}
+        let i = qpos + 1u64
+        let m: u64 = 0u64
+        let has_m = false
+        while i < pat.len() && pat[i] >= 48u8 && pat[i] <= 57u8 {
+            m = m * 10u64 + (pat[i] - 48u8).to_u64()
+            has_m = true
+            i += 1u64
+        }
+        if has_m && i < pat.len() && pat[i] == 125u8 {
+            return (m, m.to_i64(), i + 1u64)
+        }
+        if has_m && i < pat.len() && pat[i] == 44u8 {
+            i += 1u64
+            let n: u64 = 0u64
+            let has_n = false
+            while i < pat.len() && pat[i] >= 48u8 && pat[i] <= 57u8 {
+                n = n * 10u64 + (pat[i] - 48u8).to_u64()
+                has_n = true
+                i += 1u64
+            }
+            if i < pat.len() && pat[i] == 125u8 {
+                return (m, if has_n { n.to_i64() } else { -1i64 }, i + 1u64)
+            }
+        }
+    }
+    (1u64, 1i64, qpos)
+}
+
+fn regex_match_rec(pat: [u8], ppos: u64, txt: [u8], tpos: u64, allow_partial: bool, depth: u64) -> bool {
+    if depth > 96u64 { return true }
+    let pp = ppos
+    if pp < pat.len() && pat[pp] == 94u8 { pp += 1u64 }
+    if pp >= pat.len() { return allow_partial || tpos == txt.len() }
+    if pat[pp] == 36u8 && pp + 1u64 >= pat.len() { return tpos == txt.len() }
+    if allow_partial && tpos == txt.len() { return true }
+
+    let a_end = atom_end_pos(pat, pp)
+    let (min_r, max_r, next_p) = parse_quantifier(pat, a_end)
+    let count: u64 = 0u64
+    let cur_t = tpos
+    while max_r < 0i64 || count < max_r.to_u64() {
+        if allow_partial && cur_t == txt.len() { return true }
+        if cur_t >= txt.len() { break }
+        let (ok, _ae) = match_atom_byte(pat, pp, txt[cur_t])
+        if !ok { break }
+        cur_t += 1u64
+        count += 1u64
+    }
+    if allow_partial && cur_t == txt.len() { return true }
+    let c = count
+    while true {
+        if c >= min_r {
+            if regex_match_rec(pat, next_p, txt, tpos + c, allow_partial, depth + 1u64) {
+                return true
+            }
+        }
+        if c == 0u64 { break }
+        c -= 1u64
+    }
+    false
+}
+
+fn pattern_matches(pattern: str, txt: [u8], allow_partial: bool) -> bool {
+    if pattern.is_empty() { return true }
+    let pb = std.bytes.of_str(pattern)
+    // Top-level alternation split on unescaped '|' outside '[...]'.
+    let start: u64 = 0u64
+    let in_cls = false
+    for i in 0u64..pb.len() {
+        let ch = pb[i]
+        if ch == 92u8 { continue }
+        if ch == 91u8 { in_cls = true }
+        else if ch == 93u8 { in_cls = false }
+        else if ch == 124u8 && !in_cls {
+            if regex_match_rec(pb[start..i], 0u64, txt, 0u64, allow_partial, 0u64) { return true }
+            start = i + 1u64
+        }
+    }
+    regex_match_rec(pb[start..pb.len()], 0u64, txt, 0u64, allow_partial, 0u64)
+}
+
+fn add_value_start_bytes(schema: view GrammarSchema, node: view SchemaNode, mut m: [u64; 4], depth: u64) {
+    if depth > 8u64 {
+        mask_set_byte(mut m, 123u8); mask_set_byte(mut m, 91u8); mask_set_byte(mut m, 34u8)
+        mask_set_byte(mut m, 45u8); mask_add_digits(mut m)
+        mask_set_byte(mut m, 116u8); mask_set_byte(mut m, 102u8); mask_set_byte(mut m, 110u8)
+        return ()
+    }
+    match node.kind {
+        SchemaKind.Object => mask_set_byte(mut m, 123u8)
+        SchemaKind.Array => mask_set_byte(mut m, 91u8)
+        SchemaKind.String | SchemaKind.EnumStr => mask_set_byte(mut m, 34u8)
+        SchemaKind.Integer | SchemaKind.Number => {
+            mask_set_byte(mut m, 45u8)
+            mask_add_digits(mut m)
+        }
+        SchemaKind.Bool => {
+            mask_set_byte(mut m, 116u8)
+            mask_set_byte(mut m, 102u8)
+        }
+        SchemaKind.Null => mask_set_byte(mut m, 110u8)
+        SchemaKind.Union => {
+            for bi in 0u64..node.union_branches.len() {
+                add_value_start_bytes(schema, schema.nodes[node.union_branches[bi]], mut m, depth + 1u64)
+            }
+        }
+        SchemaKind.Any => {
+            mask_set_byte(mut m, 123u8)
+            mask_set_byte(mut m, 91u8)
+            mask_set_byte(mut m, 34u8)
+            mask_set_byte(mut m, 45u8)
+            mask_add_digits(mut m)
+            mask_set_byte(mut m, 116u8)
+            mask_set_byte(mut m, 102u8)
+            mask_set_byte(mut m, 110u8)
+        }
+    }
+}
+
+fn add_delimiter_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame], mut m: [u64; 4]) {
+    if stack.len() <= 1u64 {
+        mask_add_ws(mut m)
+        return ()
+    }
+    let parent = stack[stack.len() - 2u64]
+    let pnode = schema.nodes[parent.schema_idx]
+    mask_add_ws(mut m)
+    if parent.kind == FrameKind.InObjectAfterValue {
+        if has_unseen_prop(pnode, parent.seen_bits) { mask_set_byte(mut m, 44u8) }
+        if all_required_seen(pnode, parent.seen_bits) { mask_set_byte(mut m, 125u8) }
+    } else if parent.kind == FrameKind.InArrayAfterValue {
+        if pnode.max_items < 0i64 || parent.arr_count < pnode.max_items.to_u64() {
+            mask_set_byte(mut m, 44u8)
+        }
+        if pnode.min_items < 0i64 || parent.arr_count >= pnode.min_items.to_u64() {
+            mask_set_byte(mut m, 93u8)
+        }
+    }
+}
+
+fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame], key_buf: [u8]) -> [u64; 4] {
+    let m = mask_clear()
+    if stack.is_empty() { return m }
+    let top = stack[stack.len() - 1u64]
+    let node = schema.nodes[top.schema_idx]
+    match top.kind {
+        FrameKind.ExpectValue => {
+            add_value_start_bytes(schema, node, mut m, 0u64)
+        }
+        FrameKind.InObjectStart => {
+            if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 34u8) }
+            if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
+        }
+        FrameKind.InObjectNextKey => {
+            mask_set_byte(mut m, 34u8)
+        }
+        FrameKind.InObjectKey => {
+            if !node.allow_additional {
+                for i in 0u64..node.props.len() {
+                    if seen_get(top.seen_bits, i) { continue }
+                    let tb = std.bytes.of_str(node.props[i].name)
+                    if key_matches_prefix(key_buf, node.props[i].name) {
+                        if key_buf.len() == tb.len() { mask_set_byte(mut m, 34u8) }
+                        else { mask_set_byte(mut m, tb[key_buf.len()]) }
+                    }
+                }
+            } else {
+                mask_add_str_chars(mut m)
+            }
+        }
+        FrameKind.InObjectAfterKey => { mask_set_byte(mut m, 58u8) }
+        FrameKind.InObjectColon => {
+            if top.active_prop >= 0i64 {
+                let pn = schema.nodes[node.props[top.active_prop.to_u64()].schema_idx]
+                add_value_start_bytes(schema, pn, mut m, 0u64)
+            } else {
+                add_value_start_bytes(schema, SchemaNode.empty(SchemaKind.Any), mut m, 0u64)
+            }
+        }
+        FrameKind.InObjectAfterValue => {
+            if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 44u8) }
+            if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
+        }
+        FrameKind.InArrayStart => {
+            if node.min_items <= 0i64 { mask_set_byte(mut m, 93u8) }
+            if node.max_items != 0i64 {
+                add_value_start_bytes(schema, schema.nodes[node.item_idx], mut m, 0u64)
+            }
+        }
+        FrameKind.InArrayAfterValue => {
+            if node.max_items < 0i64 || top.arr_count < node.max_items.to_u64() { mask_set_byte(mut m, 44u8) }
+            if node.min_items < 0i64 || top.arr_count >= node.min_items.to_u64() { mask_set_byte(mut m, 93u8) }
+        }
+        FrameKind.InString => {
+            mask_add_str_chars(mut m)
+        }
+        FrameKind.InStringEscape => {
+            mask_set_byte(mut m, 34u8); mask_set_byte(mut m, 92u8); mask_set_byte(mut m, 47u8)
+            mask_set_byte(mut m, 98u8); mask_set_byte(mut m, 102u8); mask_set_byte(mut m, 110u8)
+            mask_set_byte(mut m, 114u8); mask_set_byte(mut m, 116u8); mask_set_byte(mut m, 117u8)
+        }
+        FrameKind.InStringUnicode => {
+            mask_add_hex(mut m)
+        }
+        FrameKind.InEnumString => {
+            for i in 0u64..node.enum_values.len() {
+                let tb = std.bytes.of_str(node.enum_values[i])
+                if key_matches_prefix(key_buf, node.enum_values[i]) {
+                    if key_buf.len() == tb.len() { mask_set_byte(mut m, 34u8) }
+                    else { mask_set_byte(mut m, tb[key_buf.len()]) }
+                }
+            }
+        }
+        FrameKind.InLiteral => {
+            let lb = std.bytes.of_str(literal_bytes(top.lit_kind))
+            if top.lit_pos.to_u64() < lb.len() { mask_set_byte(mut m, lb[top.lit_pos.to_u64()]) }
+        }
+        FrameKind.InNumberSign => { mask_add_digits(mut m) }
+        FrameKind.InNumberInt0 => {
+            if !top.is_integer { mask_set_byte(mut m, 46u8); mask_set_byte(mut m, 101u8); mask_set_byte(mut m, 69u8) }
+            add_delimiter_mask_raw(schema, stack, mut m)
+        }
+        FrameKind.InNumberInt => {
+            mask_add_digits(mut m)
+            if !top.is_integer { mask_set_byte(mut m, 46u8); mask_set_byte(mut m, 101u8); mask_set_byte(mut m, 69u8) }
+            add_delimiter_mask_raw(schema, stack, mut m)
+        }
+        FrameKind.InNumberFracStart => { mask_add_digits(mut m) }
+        FrameKind.InNumberFrac => {
+            mask_add_digits(mut m); mask_set_byte(mut m, 101u8); mask_set_byte(mut m, 69u8)
+            add_delimiter_mask_raw(schema, stack, mut m)
+        }
+        FrameKind.InNumberExpStart => { mask_set_byte(mut m, 43u8); mask_set_byte(mut m, 45u8); mask_add_digits(mut m) }
+        FrameKind.InNumberExpSign => { mask_add_digits(mut m) }
+        FrameKind.InNumberExp => { mask_add_digits(mut m); add_delimiter_mask_raw(schema, stack, mut m) }
+        FrameKind.Done => { mask_add_ws(mut m) }
+    }
+    m
+}
+
+pub fn compute_first_byte_mask(schema: view GrammarSchema, st: view GrammarState) -> [u64; 4] {
+    if st.failed { return mask_clear() }
+    if st.union_active {
+        let m = mask_clear()
+        for bi in 0u64..st.branches.len() {
+            if st.branches[bi].alive {
+                m = mask_or(mut m, compute_first_byte_mask_raw(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of()))
+            }
+        }
+        return m
+    }
+    compute_first_byte_mask_raw(schema, st.stack.view_of(), st.key_buf.view_of())
+}
+
+pub fn GrammarState.new(schema: view GrammarSchema) -> GrammarState {
+    let stack = Vec.new<GrammarFrame>()
+    stack.push(make_frame(FrameKind.Done, schema.root))
+    stack.push(make_frame(FrameKind.ExpectValue, schema.root))
+    let st = GrammarState {
+        stack: move stack,
+        key_buf: Vec.new<u8>(),
+        failed: false,
+        first_byte_mask: mask_clear(),
+        union_active: false,
+        branches: Vec.new<SingleBranch>(),
+    }
+    st.first_byte_mask = compute_first_byte_mask(schema, st)
+    st
+}
+
+fn clone_frames(src: [GrammarFrame]) -> Vec<GrammarFrame> {
+    let out = Vec.with_capacity<GrammarFrame>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn GrammarState.clone_state(st: view GrammarState) -> GrammarState {
+    let nb = Vec.with_capacity<SingleBranch>(st.branches.len())
+    for i in 0u64..st.branches.len() {
+        nb.push(SingleBranch {
+            stack: clone_frames(st.branches[i].stack.view_of()),
+            key_buf: clone_bytes(st.branches[i].key_buf.view_of()),
+            alive: st.branches[i].alive,
+        })
+    }
+    GrammarState {
+        stack: clone_frames(st.stack.view_of()),
+        key_buf: clone_bytes(st.key_buf.view_of()),
+        failed: st.failed,
+        first_byte_mask: st.first_byte_mask,
+        union_active: st.union_active,
+        branches: move nb,
+    }
+}
+
+fn stack_is_complete(stack: [GrammarFrame]) -> bool {
+    if stack.is_empty() { return false }
+    if stack.len() == 1u64 { return stack[0u64].kind == FrameKind.Done }
+    if stack.len() == 2u64 {
+        let tk = stack[1u64].kind
+        return tk == FrameKind.InNumberInt0 || tk == FrameKind.InNumberInt ||
+            tk == FrameKind.InNumberFrac || tk == FrameKind.InNumberExp
+    }
+    false
+}
+
+pub fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool {
+    let _ = schema
+    if st.failed { return false }
+    if st.union_active {
+        for i in 0u64..st.branches.len() {
+            if st.branches[i].alive && stack_is_complete(st.branches[i].stack.view_of()) {
+                return true
+            }
+        }
+        return false
+    }
+    stack_is_complete(st.stack.view_of())
+}
+
+fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_buf: Vec<u8>, b: u8) -> bool {
+    if stack.is_empty() { return false }
+    let top_idx = stack.len() - 1u64
+    let top = stack[top_idx]
+    let node = schema.nodes[top.schema_idx]
+
+    match top.kind {
+        FrameKind.Done => { return is_ws(b) }
+        FrameKind.ExpectValue => {
+            if is_ws(b) { return true }
+            let allow_obj = node.kind == SchemaKind.Object || node.kind == SchemaKind.Any
+            let allow_arr = node.kind == SchemaKind.Array || node.kind == SchemaKind.Any
+            let allow_str = node.kind == SchemaKind.String || node.kind == SchemaKind.Any
+            let allow_enum = node.kind == SchemaKind.EnumStr
+            let allow_num = node.kind == SchemaKind.Number || node.kind == SchemaKind.Any
+            let allow_int = node.kind == SchemaKind.Integer
+            let allow_bool = node.kind == SchemaKind.Bool || node.kind == SchemaKind.Any
+            let allow_null = node.kind == SchemaKind.Null || node.kind == SchemaKind.Any
+
+            if b == 123u8 && allow_obj { stack[top_idx] = make_frame(FrameKind.InObjectStart, top.schema_idx); return true }
+            if b == 91u8 && allow_arr { stack[top_idx] = make_frame(FrameKind.InArrayStart, top.schema_idx); return true }
+            if b == 34u8 && allow_enum {
+                key_buf.clear()
+                stack[top_idx] = make_frame(FrameKind.InEnumString, top.schema_idx)
+                return true
+            }
+            if b == 34u8 && allow_str {
+                if !node.pattern.is_empty() { key_buf.clear() }
+                stack[top_idx] = make_frame(FrameKind.InString, top.schema_idx)
+                return true
+            }
+            if b == 45u8 && (allow_num || allow_int) {
+                let f = make_frame(FrameKind.InNumberSign, top.schema_idx)
+                f.is_integer = allow_int
+                stack[top_idx] = f
+                return true
+            }
+            if b == 48u8 && (allow_num || allow_int) {
+                let f = make_frame(FrameKind.InNumberInt0, top.schema_idx)
+                f.is_integer = allow_int
+                stack[top_idx] = f
+                return true
+            }
+            if b >= 49u8 && b <= 57u8 && (allow_num || allow_int) {
+                let f = make_frame(FrameKind.InNumberInt, top.schema_idx)
+                f.is_integer = allow_int
+                stack[top_idx] = f
+                return true
+            }
+            if b == 116u8 && allow_bool {
+                let f = make_frame(FrameKind.InLiteral, top.schema_idx)
+                f.lit_kind = 0u8; f.lit_pos = 1u8
+                stack[top_idx] = f
+                return true
+            }
+            if b == 102u8 && allow_bool {
+                let f = make_frame(FrameKind.InLiteral, top.schema_idx)
+                f.lit_kind = 1u8; f.lit_pos = 1u8
+                stack[top_idx] = f
+                return true
+            }
+            if b == 110u8 && allow_null {
+                let f = make_frame(FrameKind.InLiteral, top.schema_idx)
+                f.lit_kind = 2u8; f.lit_pos = 1u8
+                stack[top_idx] = f
+                return true
+            }
+            return false
+        }
+        FrameKind.InObjectStart => {
+            if is_ws(b) { return true }
+            if b == 125u8 && all_required_seen(node, top.seen_bits) {
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            if b == 34u8 && has_unseen_prop(node, top.seen_bits) {
+                key_buf.clear()
+                let f = make_frame(FrameKind.InObjectKey, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                stack[top_idx] = f
+                return true
+            }
+            return false
+        }
+        FrameKind.InObjectNextKey => {
+            if is_ws(b) { return true }
+            if b == 34u8 && has_unseen_prop(node, top.seen_bits) {
+                key_buf.clear()
+                let f = make_frame(FrameKind.InObjectKey, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                stack[top_idx] = f
+                return true
+            }
+            return false
+        }
+        FrameKind.InObjectKey => {
+            if !node.allow_additional {
+                if !can_complete_any_unseen_prop(node, top.seen_bits, key_buf.view_of(), b) { return false }
+            }
+            if b == 34u8 {
+                let pidx = find_prop_exact(node, key_buf.view_of())
+                if pidx < 0i64 && !node.allow_additional { return false }
+                if pidx >= 0i64 && seen_get(top.seen_bits, pidx.to_u64()) { return false }
+                let f = make_frame(FrameKind.InObjectAfterKey, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                f.active_prop = pidx
+                stack[top_idx] = f
+                key_buf.clear()
+                return true
+            }
+            if b < 32u8 { return false }
+            key_buf.push(b)
+            return true
+        }
+        FrameKind.InObjectAfterKey => {
+            if is_ws(b) { return true }
+            if b == 58u8 {
+                let f = make_frame(FrameKind.InObjectColon, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                f.active_prop = top.active_prop
+                stack[top_idx] = f
+                return true
+            }
+            return false
+        }
+        FrameKind.InObjectColon => {
+            if is_ws(b) { return true }
+            let val_schema_idx = if top.active_prop >= 0i64 {
+                node.props[top.active_prop.to_u64()].schema_idx
+            } else {
+                node.item_idx
+            }
+            let new_seen = if top.active_prop >= 0i64 {
+                seen_set(top.seen_bits, top.active_prop.to_u64())
+            } else {
+                top.seen_bits
+            }
+            let parent_next = make_frame(FrameKind.InObjectAfterValue, top.schema_idx)
+            parent_next.seen_bits = new_seen
+            stack[top_idx] = parent_next
+            stack.push(make_frame(FrameKind.ExpectValue, val_schema_idx))
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+        FrameKind.InObjectAfterValue => {
+            if is_ws(b) { return true }
+            if b == 44u8 && has_unseen_prop(node, top.seen_bits) {
+                let f = make_frame(FrameKind.InObjectNextKey, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                stack[top_idx] = f
+                return true
+            }
+            if b == 125u8 && all_required_seen(node, top.seen_bits) {
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            return false
+        }
+        FrameKind.InArrayStart => {
+            if is_ws(b) { return true }
+            if b == 93u8 {
+                if node.min_items > 0i64 { return false }
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            if node.max_items == 0i64 { return false }
+            let f = make_frame(FrameKind.InArrayAfterValue, top.schema_idx)
+            f.arr_count = 1u64
+            stack[top_idx] = f
+            stack.push(make_frame(FrameKind.ExpectValue, node.item_idx))
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+        FrameKind.InArrayAfterValue => {
+            if is_ws(b) { return true }
+            if b == 44u8 {
+                if node.max_items >= 0i64 && top.arr_count >= node.max_items.to_u64() { return false }
+                let f = top
+                f.arr_count = top.arr_count + 1u64
+                stack[top_idx] = f
+                stack.push(make_frame(FrameKind.ExpectValue, node.item_idx))
+                return true
+            }
+            if b == 93u8 {
+                if node.min_items >= 0i64 && top.arr_count < node.min_items.to_u64() { return false }
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            return false
+        }
+        FrameKind.InString => {
+            if b == 34u8 {
+                if node.min_len >= 0i64 && top.str_len < node.min_len.to_u64() { return false }
+                if !node.pattern.is_empty() {
+                    if !pattern_matches(node.pattern, key_buf.view_of(), false) { return false }
+                    key_buf.clear()
+                }
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            if b == 92u8 {
+                if node.max_len >= 0i64 && top.str_len >= node.max_len.to_u64() { return false }
+                let f = make_frame(FrameKind.InStringEscape, top.schema_idx)
+                f.str_len = top.str_len + 1u64
+                stack[top_idx] = f
+                return true
+            }
+            if b < 32u8 { return false }
+            if node.max_len >= 0i64 && top.str_len >= node.max_len.to_u64() { return false }
+            if !node.pattern.is_empty() {
+                key_buf.push(b)
+                if !pattern_matches(node.pattern, key_buf.view_of(), true) { return false }
+            }
+            let f = top
+            f.str_len = top.str_len + 1u64
+            stack[top_idx] = f
+            return true
+        }
+        FrameKind.InStringEscape => {
+            if b == 117u8 { // \uXXXX
+                let f = make_frame(FrameKind.InStringUnicode, top.schema_idx)
+                f.lit_pos = 0u8
+                f.str_len = top.str_len
+                stack[top_idx] = f
+                return true
+            }
+            if b == 34u8 || b == 92u8 || b == 47u8 || b == 98u8 || b == 102u8 || b == 110u8 || b == 114u8 || b == 116u8 {
+                let f = make_frame(FrameKind.InString, top.schema_idx)
+                f.str_len = top.str_len
+                stack[top_idx] = f
+                return true
+            }
+            return false
+        }
+        FrameKind.InStringUnicode => {
+            if !is_hex_byte(b) { return false }
+            let np = top.lit_pos + 1u8
+            if np >= 4u8 {
+                let f = make_frame(FrameKind.InString, top.schema_idx)
+                f.str_len = top.str_len
+                stack[top_idx] = f
+            } else {
+                let f = top
+                f.lit_pos = np
+                stack[top_idx] = f
+            }
+            return true
+        }
+        FrameKind.InEnumString => {
+            if !can_complete_any_enum(node, key_buf.view_of(), b) { return false }
+            if b == 34u8 {
+                key_buf.clear()
+                let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                return true
+            }
+            key_buf.push(b)
+            return true
+        }
+        FrameKind.InLiteral => {
+            let lb = std.bytes.of_str(literal_bytes(top.lit_kind))
+            if top.lit_pos.to_u64() < lb.len() && lb[top.lit_pos.to_u64()] == b {
+                let np = top.lit_pos + 1u8
+                if np.to_u64() == lb.len() {
+                    let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+                } else {
+                    let f = top; f.lit_pos = np; stack[top_idx] = f
+                }
+                return true
+            }
+            return false
+        }
+        FrameKind.InNumberSign => {
+            if b == 48u8 {
+                let f = make_frame(FrameKind.InNumberInt0, top.schema_idx); f.is_integer = top.is_integer
+                stack[top_idx] = f; return true
+            }
+            if b >= 49u8 && b <= 57u8 {
+                let f = make_frame(FrameKind.InNumberInt, top.schema_idx); f.is_integer = top.is_integer
+                stack[top_idx] = f; return true
+            }
+            return false
+        }
+        FrameKind.InNumberInt0 => {
+            if !top.is_integer && b == 46u8 { stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
+            if !top.is_integer && (b == 101u8 || b == 69u8) { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+        FrameKind.InNumberInt => {
+            if b >= 48u8 && b <= 57u8 { return true }
+            if !top.is_integer && b == 46u8 { stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
+            if !top.is_integer && (b == 101u8 || b == 69u8) { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+        FrameKind.InNumberFracStart => {
+            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberFrac, top.schema_idx); return true }
+            return false
+        }
+        FrameKind.InNumberFrac => {
+            if b >= 48u8 && b <= 57u8 { return true }
+            if b == 101u8 || b == 69u8 { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+        FrameKind.InNumberExpStart => {
+            if b == 43u8 || b == 45u8 { stack[top_idx] = make_frame(FrameKind.InNumberExpSign, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
+            return false
+        }
+        FrameKind.InNumberExpSign => {
+            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
+            return false
+        }
+        FrameKind.InNumberExp => {
+            if b >= 48u8 && b <= 57u8 { return true }
+            let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
+            return step_raw(schema, mut stack, mut key_buf, b)
+        }
+    }
+}
+
+fn try_expand_union_at_top(schema: view GrammarSchema, stack: [GrammarFrame], key_buf: [u8], b: u8) -> (bool, Vec<SingleBranch>) {
+    let empty = Vec.new<SingleBranch>()
+    if stack.is_empty() { return (false, move empty) }
+    let top = stack[stack.len() - 1u64]
+    if top.kind == FrameKind.ExpectValue {
+        let node = schema.nodes[top.schema_idx]
+        if node.kind == SchemaKind.Union && !node.union_branches.is_empty() {
+            if is_ws(b) { return (false, move empty) }
+            let bs = Vec.with_capacity<SingleBranch>(node.union_branches.len())
+            for bi in 0u64..node.union_branches.len() {
+                let bstack = clone_frames(stack)
+                bstack[bstack.len() - 1u64] = make_frame(FrameKind.ExpectValue, node.union_branches[bi])
+                let bkey = clone_bytes(key_buf)
+                let alive = step_raw(schema, mut bstack, mut bkey, b)
+                if alive {
+                    bs.push(SingleBranch { stack: move bstack, key_buf: move bkey, alive: true })
+                }
+            }
+            return (true, move bs)
+        }
+    }
+    if top.kind == FrameKind.InObjectColon {
+        let node = schema.nodes[top.schema_idx]
+        let val_idx = if top.active_prop >= 0i64 { node.props[top.active_prop.to_u64()].schema_idx } else { node.item_idx }
+        let vnode = schema.nodes[val_idx]
+        if vnode.kind == SchemaKind.Union && !vnode.union_branches.is_empty() && !is_ws(b) {
+            let bs = Vec.with_capacity<SingleBranch>(vnode.union_branches.len())
+            let new_seen = if top.active_prop >= 0i64 { seen_set(top.seen_bits, top.active_prop.to_u64()) } else { top.seen_bits }
+            for bi in 0u64..vnode.union_branches.len() {
+                let bstack = clone_frames(stack)
+                let pn = make_frame(FrameKind.InObjectAfterValue, top.schema_idx)
+                pn.seen_bits = new_seen
+                bstack[bstack.len() - 1u64] = pn
+                bstack.push(make_frame(FrameKind.ExpectValue, vnode.union_branches[bi]))
+                let bkey = clone_bytes(key_buf)
+                if step_raw(schema, mut bstack, mut bkey, b) {
+                    bs.push(SingleBranch { stack: move bstack, key_buf: move bkey, alive: true })
+                }
+            }
+            return (true, move bs)
+        }
+    }
+    (false, move empty)
+}
+
+fn step_byte_internal(schema: view GrammarSchema, mut st: GrammarState, b: u8) -> bool {
+    if st.failed { return false }
+    if st.union_active {
+        let alive_n: u64 = 0u64
+        let last_idx: u64 = 0u64
+        for bi in 0u64..st.branches.len() {
+            if !st.branches[bi].alive { continue }
+            let ok = step_raw(schema, mut st.branches[bi].stack, mut st.branches[bi].key_buf, b)
+            st.branches[bi].alive = ok
+            if ok { alive_n += 1u64; last_idx = bi }
+        }
+        if alive_n == 0u64 { st.failed = true; return false }
+        if alive_n == 1u64 {
+            st.stack = clone_frames(st.branches[last_idx].stack.view_of())
+            st.key_buf = clone_bytes(st.branches[last_idx].key_buf.view_of())
+            st.branches.clear()
+            st.union_active = false
+        }
+        return true
+    }
+    let (expanded, bs) = try_expand_union_at_top(schema, st.stack.view_of(), st.key_buf.view_of(), b)
+    if expanded {
+        if bs.is_empty() { st.failed = true; return false }
+        if bs.len() == 1u64 {
+            st.stack = clone_frames(bs[0u64].stack.view_of())
+            st.key_buf = clone_bytes(bs[0u64].key_buf.view_of())
+            return true
+        }
+        st.branches = move bs
+        st.union_active = true
+        return true
+    }
+    if st.stack.is_empty() { st.failed = true; return false }
+    if is_ws(b) && st.stack[st.stack.len() - 1u64].kind == FrameKind.ExpectValue {
+        return true
+    }
+    if !step_raw(schema, mut st.stack, mut st.key_buf, b) {
+        st.failed = true
+        return false
+    }
+    true
+}
+
+pub fn GrammarState.accept_byte(mut st: GrammarState, schema: view GrammarSchema, b: u8) -> bool {
+    let ok = step_byte_internal(schema, mut st, b)
+    if ok {
+        st.first_byte_mask = compute_first_byte_mask(schema, st)
+    } else {
+        st.first_byte_mask = mask_clear()
+    }
+    ok
+}
+
+pub fn GrammarState.accept_bytes(mut st: GrammarState, schema: view GrammarSchema, bs: [u8]) -> bool {
+    for i in 0u64..bs.len() {
+        if !step_byte_internal(schema, mut st, bs[i]) {
+            st.first_byte_mask = mask_clear()
+            return false
+        }
+    }
+    st.first_byte_mask = compute_first_byte_mask(schema, st)
+    true
+}
+
+fn load_scratch(mut sc: ProbeScratch, st: view GrammarState) {
+    sc.stack.clear()
+    for i in 0u64..st.stack.len() { sc.stack.push(st.stack[i]) }
+    sc.key_buf.clear()
+    for i in 0u64..st.key_buf.len() { sc.key_buf.push(st.key_buf[i]) }
+    sc.failed = st.failed
+    sc.union_active = st.union_active
+    sc.branches.clear()
+    for i in 0u64..st.branches.len() {
+        sc.branches.push(SingleBranch {
+            stack: clone_frames(st.branches[i].stack.view_of()),
+            key_buf: clone_bytes(st.branches[i].key_buf.view_of()),
+            alive: st.branches[i].alive,
+        })
+    }
+}
+
+pub fn can_accept_piece_scratch(mut sc: ProbeScratch, schema: view GrammarSchema, st: view GrammarState, piece: [u8]) -> bool {
+    if piece.is_empty() || st.failed { return false }
+    if !mask_has_byte(st.first_byte_mask, piece[0u64]) { return false }
+    if !st.union_active && !st.stack.is_empty() {
+        let top = st.stack[st.stack.len() - 1u64]
+        let node = schema.nodes[top.schema_idx]
+        if top.kind == FrameKind.InString && node.pattern.is_empty() && node.max_len < 0i64 && node.min_len < 0i64 {
+            // Zero-copy fast path for unconstrained strings.
+            let mode: u8 = 0u8 // 0=InString, 1=Escape, 2=Unicode
+            let uni_n: u8 = 0u8
+            for i in 0u64..piece.len() {
+                let b = piece[i]
+                if mode == 0u8 {
+                    if b == 34u8 {
+                        // Closing quote exits InString -> fall back to full check if more bytes follow.
+                        if i + 1u64 == piece.len() { return true }
+                        return st.can_accept_piece(schema, piece)
+                    } else if b == 92u8 { mode = 1u8 }
+                    else if b < 32u8 { return false }
+                } else if mode == 1u8 {
+                    if b == 117u8 { mode = 2u8; uni_n = 0u8 }
+                    else if b == 34u8 || b == 92u8 || b == 47u8 || b == 98u8 || b == 102u8 || b == 110u8 || b == 114u8 || b == 116u8 { mode = 0u8 }
+                    else { return false }
+                } else {
+                    if !is_hex_byte(b) { return false }
+                    uni_n += 1u8
+                    if uni_n >= 4u8 { mode = 0u8 }
+                }
+            }
+            return true
+        }
+    }
+    load_scratch(mut sc, st)
+    if !sc.union_active {
+        let (exp, bs) = try_expand_union_at_top(schema, sc.stack.view_of(), sc.key_buf.view_of(), piece[0u64])
+        if exp {
+            if bs.is_empty() { return false }
+            let any_ok = false
+            for bi in 0u64..bs.len() {
+                let ok = true
+                for i in 1u64..piece.len() {
+                    if !step_raw(schema, mut bs[bi].stack, mut bs[bi].key_buf, piece[i]) { ok = false; break }
+                }
+                if ok { any_ok = true; break }
+            }
+            return any_ok
+        }
+        for i in 0u64..piece.len() {
+            if !step_raw(schema, mut sc.stack, mut sc.key_buf, piece[i]) { return false }
+        }
+        return true
+    }
+    let any_ok = false
+    for bi in 0u64..sc.branches.len() {
+        if !sc.branches[bi].alive { continue }
+        let ok = true
+        for i in 0u64..piece.len() {
+            if !step_raw(schema, mut sc.branches[bi].stack, mut sc.branches[bi].key_buf, piece[i]) { ok = false; break }
+        }
+        if ok { any_ok = true; break }
+    }
+    any_ok
+}
+
+pub fn GrammarState.can_accept_piece(st: view GrammarState, schema: view GrammarSchema, piece: [u8]) -> bool {
+    if piece.is_empty() { return false }
+    if !mask_has_byte(st.first_byte_mask, piece[0u64]) { return false }
+    let probe = st.clone_state()
+    for i in 0u64..piece.len() {
+        if !step_byte_internal(schema, mut probe, piece[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Mask invalid vocabulary logits to `-1e30` using O(1) first-byte bitmask precheck and reusable scratch.
+pub fn mask_logits(
+    schema: view GrammarSchema,
+    st: view GrammarState,
+    pieces: [str],
+    mut logits: [f32],
+) -> u64 {
+    let n = if pieces.len() < logits.len() { pieces.len() } else { logits.len() }
+    let allowed: u64 = 0u64
+    let kept = Vec.with_capacity<u8>(n)
+    let sc = ProbeScratch.new()
+    for i in 0u64..n {
+        let pb = std.bytes.of_str(pieces[i])
+        let ok = can_accept_piece_scratch(mut sc, schema, st, pb)
+        if ok { kept.push(1u8); allowed += 1u64 } else { kept.push(0u8) }
+    }
+    if allowed == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        if kept[i] == 0u8 { logits[i] = -1.0e30f32 }
+    }
+    allowed
+}
