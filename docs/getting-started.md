@@ -22,21 +22,21 @@ No source rewrite is needed.
 
 ## Run a prebuilt executable
 
-For v0.3.2 on Ubuntu 24.04, select `marrow_run-linux-x86_64-compat`. The original Linux binary needs glibc 2.42 or later. Check your system with `getconf GNU_LIBC_VERSION`.
+The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
-1. Download your platform's executable and its matching `.sha256` file from [v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2).
+1. Download your platform's executable and its matching `.sha256` file from [v0.3.3](https://github.com/codepawl/marrow/releases/tag/v0.3.3).
 2. Verify the SHA-256 digest before running the executable.
 3. On macOS or Linux, mark the file executable with `chmod +x`.
-4. Run the executable with `--version`. It prints `marrow_run 0.3.2`.
+4. Run the executable with `--version`. It prints `marrow_run 0.3.3`.
 
 The release includes the standalone runner. Build from source for CUDA kernels, the HTTP server, the model hub, MCP or benchmarking.
 
 ## Build from source
 
-1. Clone the default branch for the Windows CUDA path fix.
+1. Clone the release tag.
 
 ```bash
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
@@ -70,7 +70,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.2`. If you import the six core packages individually, pin each one to `--tag=v0.3.2`.
+Use Blood `0.0.25` with marrow `v0.3.3`. If you import the six core packages individually, pin each one to `--tag=v0.3.3`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

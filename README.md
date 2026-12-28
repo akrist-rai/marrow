@@ -32,20 +32,20 @@ All 7 pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow
 
 ## Install
 
-Download [marrow_run v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2) for Windows x64, Linux x64 or macOS arm64. Verify the executable against its `.sha256` file. Run `marrow_run --version` after renaming the download to `marrow_run` or `marrow_run.exe`.
+Download [marrow_run v0.3.3](https://github.com/codepawl/marrow/releases/tag/v0.3.3) for Windows x64, Linux x64 or macOS arm64. Verify the executable against its `.sha256` file. Run `marrow_run --version` after renaming the download to `marrow_run` or `marrow_run.exe`.
 
-On Ubuntu 24.04, use [the v0.3.2 Linux compatibility build](https://github.com/codepawl/marrow/releases/download/v0.3.2/marrow_run-linux-x86_64-compat). The original Linux binary requires glibc 2.42.
+The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
 For CUDA or all five tools, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
 
 ### Clone and build
 
-The commands below use `main`, which handles Windows CUDA builds with spaces in temporary paths.
+The installer now supports Windows temporary folders with spaces in their names.
 
 macOS / Linux:
 
 ```bash
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ./scripts/install.sh
 ```
@@ -53,7 +53,7 @@ cd marrow
 Windows (PowerShell 5.1+):
 
 ```powershell
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
@@ -73,7 +73,7 @@ marrow_run chat qwen3.5-35b-a3b --no-think
 
 ### Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.2`. If you import the six core packages individually, pin each one to `--tag=v0.3.2`.
+Use Blood `0.0.25` with marrow `v0.3.3`. If you import the six core packages individually, pin each one to `--tag=v0.3.3`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -285,6 +285,6 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
 - [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
-- [Changelog](CHANGELOG.md): release notes for `v0.3.2` and earlier versions.
+- [Changelog](CHANGELOG.md): release notes for `v0.3.3` and earlier versions.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.
