@@ -253,6 +253,102 @@ fn parse_value_info_name(data: [u8], start: u64, end: u64) -> str fails { marrow
     ""
 }
 
+// Skip large graph initializers without decoding or copying their payloads.
+fn pb_next_message(mut c: PbCursor, field: u64) -> (bool, u64, u64) fails { marrow_core.MarrowError } {
+    while c.pos < c.end {
+        let tag = pb_read_varint(mut c)?
+        let wire = tag & 7u64
+        if tag >> 3u64 == field && wire == 2u64 {
+            let (s, e) = pb_read_len_span(mut c)?
+            return (true, s, e)
+        }
+        pb_skip(mut c, wire)?
+    }
+    (false, 0u64, 0u64)
+}
+
+fn check_onnx_input_shape(
+    data: [u8], start: u64, end: u64, input: view OnnxTensor, mut symbols: Map<str, u64>,
+) fails { marrow_core.MarrowError } {
+    // ValueInfoProto.type -> TypeProto.tensor_type -> TensorShapeProto.
+    let cursor = PbCursor { data: data, pos: start, end: end }
+    for field in [2u64, 1u64, 2u64] {
+        let (found, s, e) = pb_next_message(mut cursor, field)?
+        if !found { return () }
+        cursor.pos = s
+        cursor.end = e
+    }
+    let axis = 0u64
+    while cursor.pos < cursor.end {
+        let (found, s, e) = pb_next_message(mut cursor, 1u64)?
+        if !found { break }
+        if axis >= input.dims.len() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX input ${input.name} is missing axis ${axis}" }
+        }
+        let dim = PbCursor { data: data, pos: s, end: e }
+        let actual = input.dims[axis]
+        while dim.pos < dim.end {
+            let tag = pb_read_varint(mut dim)?
+            if tag == 8u64 {
+                let expected = pb_read_varint(mut dim)?
+                if actual != expected {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX input ${input.name} axis ${axis}: expected ${expected}, got ${actual}" }
+                }
+            } else if tag == 18u64 {
+                let (ss, se) = pb_read_len_span(mut dim)?
+                let symbol = pb_slice_str(data, ss, se)
+                if symbol.is_empty() { continue }
+                if symbols.lookup(symbol.clone()) is .Some(bound) {
+                    if actual != bound {
+                        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX input ${input.name} axis ${axis}: expected ${symbol}=${bound}, got ${actual}" }
+                    }
+                } else {
+                    symbols.insert(move symbol, actual)
+                }
+            } else {
+                pb_skip(mut dim, tag & 7u64)?
+            }
+        }
+        axis += 1u64
+    }
+    if axis != input.dims.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX input ${input.name}: expected rank ${axis}, got ${input.dims.len()}" }
+    }
+}
+
+/// Validate fixed and shared symbolic dimensions once before timing a loaded ONNX graph.
+pub fn check_onnx_inputs(bytes: [u8], inputs: [OnnxTensor]) fails { marrow_core.MarrowError } {
+    let model = PbCursor { data: bytes, pos: 0u64, end: bytes.len() }
+    let (found, gs, ge) = pb_next_message(mut model, 7u64)?
+    if !found { fail marrow_core.MarrowError.InvalidArchive { detail: "missing ONNX graph" } }
+    let graph = PbCursor { data: bytes, pos: gs, end: ge }
+    let symbols = Map.new<str, u64>()
+    while graph.pos < graph.end {
+        let (has_input, s, e) = pb_next_message(mut graph, 11u64)?
+        if !has_input { break }
+        let name = parse_value_info_name(bytes, s, e)?
+        for i in 0u64..inputs.len() {
+            if inputs[i].name == name {
+                check_onnx_input_shape(bytes, s, e, inputs[i], mut symbols)?
+                break
+            }
+        }
+    }
+}
+
+test "onnx input signature allows dynamic batch and rejects a wrong fixed width" {
+    // ModelProto with one float input x shaped [B, 3].
+    let model = [58u8, 24, 18, 0, 90, 20, 10, 1, 120, 18, 15, 10, 13, 8, 1, 18, 9, 10, 3, 18, 1, 66, 10, 2, 8, 3]
+    let valid = onnx_test_operand("x", [4u64, 3u64], [])
+    check_onnx_inputs(model, [valid]) catch { _ => { assert(false); return } }
+    let invalid = onnx_test_operand("x", [4u64, 5u64], [])
+    check_onnx_inputs(model, [invalid]) catch {
+        marrow_core.MarrowError.ShapeMismatch { detail } => return
+        _ => { assert(false); return }
+    }
+    assert(false)
+}
+
 fn parse_opset_version(data: [u8], start: u64, end: u64) -> i64 fails { marrow_core.MarrowError } {
     let c = PbCursor { data: data, pos: start, end: end }
     let ver: i64 = 0i64
@@ -774,15 +870,34 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
         let op = node.op_type.clone()
         let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
         if op == "Gemm" || op == "MatMul" {
+            if node.inputs.len() < 2u64 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} requires inputs A and B" }
+            }
             let ta = attr_i(node, "transA", 0i64) != 0i64
             let tb = attr_i(node, "transB", 0i64) != 0i64
             let alpha = attr_f(node, "alpha", 1.0f32)
             let beta = attr_f(node, "beta", 1.0f32)
             let a = env.get(node.inputs[0u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing input A" } }
             let b = env.get(node.inputs[1u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing input B" } }
+            if a.dims.len() != 2u64 || b.dims.len() != 2u64 {
+                if op == "Gemm" {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Gemm expects two matrices" }
+                }
+                // MatMul follows NumPy vector promotion and leading-axis broadcasting.
+                let ctx = marrow_core.Context.default(0u64)
+                let lhs = ctx.from_f32_slice(a.data.view_of(), a.dims.view_of(), false)?
+                let rhs = ctx.from_f32_slice(b.data.view_of(), b.dims.view_of(), false)?
+                let product = ctx.matmul(lhs, rhs)?
+                env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, product)?)
+                continue
+            }
             let m = if ta { a.dims[1u64] } else { a.dims[0u64] }
             let k = if ta { a.dims[0u64] } else { a.dims[1u64] }
             let n = if tb { b.dims[0u64] } else { b.dims[1u64] }
+            let rhs_k = if tb { b.dims[1u64] } else { b.dims[0u64] }
+            if k != rhs_k || a.data.len() != m * k || b.data.len() != k * n {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op}: incompatible matrices or data lengths" }
+            }
             let lda = a.dims[1u64]
             let ldb = b.dims[1u64]
             let out_d = Vec.with_capacity<f32>(m * n)
@@ -815,7 +930,7 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
                 if da != db && da != 1u64 && db != 1u64 {
                     fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op} broadcast mismatch" }
                 }
-                dims.push(if da >= db { da } else { db })
+                dims.push(if da == 1u64 { db } else { da })
                 a_pad.push(da)
                 b_pad.push(db)
             }
@@ -1128,6 +1243,83 @@ pub fn run_onnx_device(
     ctx.end_scope_backend(mark)
     ctx.drain_external_frees_backend()
     outs
+}
+
+fn onnx_test_operand(name: str, shape: [u64], values: [f32]) -> OnnxTensor {
+    let data = Vec.with_capacity<f32>(values.len())
+    for i in 0u64..values.len() { data.push(values[i]) }
+    OnnxTensor { name: name.clone(), dims: onnx_shape_to_u64(shape), data: move data }
+}
+
+fn onnx_test_product(op: str, operands: [OnnxTensor]) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let inputs = Vec.new<str>()
+    for i in 0u64..operands.len() { inputs.push(operands[i].name.clone()) }
+    let outputs = Vec.new<str>()
+    outputs.push("y")
+    let nodes = Vec.new<OnnxNode>()
+    nodes.push(OnnxNode { op_type: op.clone(), inputs: inputs.clone(), outputs: outputs.clone(), attrs: Vec.new<OnnxAttr>() })
+    let prog = OnnxProgram {
+        ir_version: 8i64, opset: 17i64, input_names: inputs, output_names: outputs,
+        initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: nodes
+    }
+    run_onnx_f32(prog, operands)?
+}
+
+test "onnx MatMul broadcasts shared weights across batches and keeps leading axes" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [2u64, 3u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32])
+        let b = onnx_test_operand("b", [2u64, 1u64], [2.0f32, -1.0f32])
+        let out = onnx_test_product("MatMul", [a, b]) catch { _ => { assert(false); return } }
+        assert(out[0u64].dims.len() == 3u64)
+        assert(out[0u64].dims[0u64] == 2u64 && out[0u64].dims[1u64] == 3u64 && out[0u64].dims[2u64] == 1u64)
+        let expected = [0.0f32, 2.0f32, 4.0f32, 6.0f32, 8.0f32, 10.0f32]
+        assert(out[0u64].data.len() == expected.len())
+        for i in 0u64..expected.len() { assert(out[0u64].data[i] == expected[i]) }
+    }
+}
+
+test "onnx MatMul selects the corresponding batch and squeezes vector axes" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [2u64], [2.0f32, 3.0f32])
+        let b = onnx_test_operand("b", [2u64, 2u64, 1u64], [1.0f32, 2.0f32, 4.0f32, -1.0f32])
+        let out = onnx_test_product("MatMul", [a, b]) catch { _ => { assert(false); return } }
+        assert(out[0u64].dims.len() == 2u64 && out[0u64].dims[0u64] == 2u64 && out[0u64].dims[1u64] == 1u64)
+        assert(out[0u64].data[0u64] == 8.0f32 && out[0u64].data[1u64] == 5.0f32)
+    }
+}
+
+test "onnx MatMul keeps a zero batch when broadcasting shared weights" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [0u64, 2u64, 2u64], [])
+        let b = onnx_test_operand("b", [2u64, 1u64], [1.0f32, 2.0f32])
+        let out = onnx_test_product("MatMul", [a, b]) catch { _ => { assert(false); return } }
+        assert(out[0u64].dims.len() == 3u64 && out[0u64].dims[0u64] == 0u64)
+        assert(out[0u64].data.is_empty())
+    }
+}
+
+test "onnx MatMul rejects scalar operands" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [], [1.0f32])
+        let b = onnx_test_operand("b", [1u64], [2.0f32])
+        let _out = onnx_test_product("MatMul", [a, b]) catch {
+            marrow_core.MarrowError.ShapeMismatch { detail } => return
+            _ => { assert(false); return }
+        }
+        assert(false)
+    }
+}
+
+test "onnx MatMul rejects incompatible contraction dimensions" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [1u64, 2u64], [1.0f32, 2.0f32])
+        let b = onnx_test_operand("b", [3u64, 1u64], [1.0f32, 2.0f32, 3.0f32])
+        let _out = onnx_test_product("MatMul", [a, b]) catch {
+            marrow_core.MarrowError.ShapeMismatch { detail } => return
+            _ => { assert(false); return }
+        }
+        assert(false)
+    }
 }
 
 test "onnx HardSwish and HardSigmoid saturate and use distinct slopes" {

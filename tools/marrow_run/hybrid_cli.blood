@@ -685,9 +685,9 @@ fn run_hybrid_subcommand_mode(
             emit_error(json_mode, 2u8, "GGUF has no embedded vocab; pass --tokenizer or --tokens")
             return 2u8
         }
-        let t = marrow_tokenizer.Tokenizer.from_gguf_vocab(
+        let t = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
             gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
-            gt.model_type, gt.bos_token_id, gt.eos_token_id,
+            gt.tokenizer_kind(hdr.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
         )
         .Some(move t)
     } else {

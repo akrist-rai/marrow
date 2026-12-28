@@ -184,6 +184,7 @@ struct ActiveGen {
     want_logprobs: bool
     logprobs_entries: Vec<str>
     emitted_bytes: u64
+    grammar_bytes: u64
     cached_n: u64
     ttft_ms: f64
     start_ns: u64
@@ -254,15 +255,6 @@ fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-fn decode_piece_delta(tok: view marrow_tokenizer.Tokenizer, gen_u: [u32], prev_len: u64) -> (str, u64) {
-    let full = tok.decode(gen_u, false)
-    let fb = std.bytes.of_str(full)
-    if fb.len() <= prev_len { return ("", fb.len()) }
-    let out = std.bytes.Bytes.new()
-    for i in prev_len..fb.len() { out.push_byte(fb[i]) }
-    (std.bytes.Bytes.into_str_lossy(move out), fb.len())
-}
-
 fn parse_u64_arg(s: str) -> u64 {
     std.num.parse_u64(s) catch { _ => 0u64 }
 }
@@ -276,28 +268,6 @@ fn compute_token_logprob(logits: [f32], chosen: u64) -> f64 {
     for i in 0u64..n { sum_exp += std.f64.exp((logits[i] - mx).to_f64()) }
     let lse = mx.to_f64() + std.f64.ln(if sum_exp > 1.0e-30f64 { sum_exp } else { 1.0e-30f64 })
     logits[chosen].to_f64() - lse
-}
-
-fn find_stop_cut(text: str, stops: [str]) -> Option<u64> {
-    let tb = std.bytes.of_str(text)
-    for si in 0u64..stops.len() {
-        let sb = std.bytes.of_str(stops[si])
-        if sb.is_empty() || tb.len() < sb.len() { continue }
-        for i in 0u64..(tb.len() - sb.len() + 1u64) {
-            let ok = true
-            for j in 0u64..sb.len() { if tb[i + j] != sb[j] { ok = false; break } }
-            if ok { return .Some(i) }
-        }
-    }
-    .None
-}
-
-fn truncate_str_bytes(s: str, max_bytes: u64) -> str {
-    let sb = std.bytes.of_str(s)
-    if sb.len() <= max_bytes { return s.clone() }
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..max_bytes { out.push_byte(sb[i]) }
-    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str, call_seq: u64) -> str {
@@ -506,7 +476,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 embedded_template = gt.chat_template.clone()
                 .Ok(marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
                     gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
-                    gt.model_type, gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+                    gt.tokenizer_kind(gb.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
                 ))
             } else {
                 .Err("tokenizer.json missing and GGUF has no embedded vocab")
@@ -925,6 +895,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         want_logprobs: creq.logprobs,
                                         logprobs_entries: Vec.new<str>(),
                                         emitted_bytes: 0u64,
+                                        grammar_bytes: 0u64,
                                         cached_n: cached_n,
                                         ttft_ms: 0.0f64,
                                         start_ns: std.perf.now_ns(),
@@ -1050,42 +1021,44 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
 
                         gens[gi].history.push(next_tok)
                         tokens_generated_total += 1u64
-                        let done = false
-                        if marrow_nn.is_stop_token(next_tok, gens[gi].gcfg) {
+                        let done = marrow_nn.is_stop_token(next_tok, gens[gi].gcfg)
+                        if done {
                             gens[gi].finish_reason = "stop"
-                            done = true
                         } else {
                             gens[gi].gen_u.push(next_tok.to_u32())
-                            let (delta, new_len) = decode_piece_delta(tok, gens[gi].gen_u.view_of(), gens[gi].emitted_bytes)
-                            gens[gi].emitted_bytes = new_len
+                            done = gens[gi].gen_u.len() >= gens[gi].gcfg.max_new_tokens
+                        }
+
+                        let text_out = ""
+                        if done || gens[gi].stream_sse || gens[gi].use_grammar || !gens[gi].stop_strs.is_empty() {
+                            let full = tok.decode_prefix(gens[gi].gen_u.view_of(), false)
+                            // A pending stop prefix must still advance the grammar.
+                            if gens[gi].use_grammar {
+                                let (piece, _) = marrow_serve.completion_delta(full, gens[gi].grammar_bytes, [], true)
+                                gens[gi].grammar_bytes = std.bytes.of_str(full).len()
+                                let _ = gens[gi].gstate.accept_bytes(gens[gi].schema, std.bytes.of_str(piece))
+                                if gens[gi].gstate.is_complete(gens[gi].schema) {
+                                    gens[gi].finish_reason = "stop"
+                                    done = true
+                                }
+                            }
+                            let (delta, stopped) = marrow_serve.completion_delta(full, gens[gi].emitted_bytes, gens[gi].stop_strs.view_of(), done)
+                            if stopped {
+                                gens[gi].finish_reason = "stop"
+                                done = true
+                            }
                             if gens[gi].stream_sse && !delta.is_empty() {
-                                let ev = marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_json(meta.model_type.clone(), delta.clone()))
+                                let ev = marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_json(meta.model_type.clone(), delta))
                                 if !send_raw_ok(gens[gi].raw_fd, ev) {
-                                    // Client disconnected: cancel immediately and free KV slot!
                                     close_raw_fd(gens[gi].raw_fd)
                                     let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
                                     gens[gi].active = false
                                     handled += 1u64
                                     continue
                                 }
-                            }
-                            if gens[gi].use_grammar {
-                                let _ = gens[gi].gstate.accept_bytes(gens[gi].schema, std.bytes.of_str(delta))
-                                if gens[gi].gstate.is_complete(gens[gi].schema) {
-                                    gens[gi].finish_reason = "stop"
-                                    done = true
-                                }
-                            }
-                            if !done && !gens[gi].stop_strs.is_empty() {
-                                let full_now = tok.decode(gens[gi].gen_u.view_of(), false)
-                                if find_stop_cut(full_now, gens[gi].stop_strs.view_of()).is_some() {
-                                    gens[gi].finish_reason = "stop"
-                                    done = true
-                                }
-                            }
-                            if !done && gens[gi].gen_u.len() >= gens[gi].gcfg.max_new_tokens {
-                                gens[gi].finish_reason = "length"
-                                done = true
+                                gens[gi].emitted_bytes += std.bytes.of_str(delta).len()
+                            } else if done {
+                                text_out = delta
                             }
                         }
 
@@ -1093,15 +1066,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             // Cache the prompt in the radix tree for future requests.
                             radix.insert(gens[gi].prompt_ids.view_of(), gens[gi].slot)
                             if gens[gi].stream_sse {
-                                let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_done())
+                                let terminal = marrow_serve.build_sse_finish(meta.model_type.clone(), gens[gi].finish_reason.clone())
+                                let _ = send_raw_ok(gens[gi].raw_fd, terminal)
                                 close_raw_fd(gens[gi].raw_fd)
                             } else {
-                                let text_out = tok.decode(gens[gi].gen_u.view_of(), false)
-                                if !gens[gi].stop_strs.is_empty() {
-                                    if find_stop_cut(text_out.clone(), gens[gi].stop_strs.view_of()) is .Some(cut) {
-                                        text_out = truncate_str_bytes(text_out, cut)
-                                    }
-                                }
                                 call_seq += 1u64
                                 let body = format_final_completion_json(meta.model_type.clone(), gens[gi], text_out, call_seq)
                                 let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, gens[gi].keep_alive))

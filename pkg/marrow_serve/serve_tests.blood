@@ -65,6 +65,48 @@ test "serve_health_models_and_chat" {
     }
 }
 
+test "chat_trims_stop_before_returning_text" {
+    provide { MockServeEngine } {
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Capital?\"}],\"stop\":\"ari\"}"
+        let raw = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\n\r\n${body}"
+        let req = parse_http_request(std.bytes.of_str(raw)).get()?
+        let response = dispatch_http(req)
+        assert(str_has(response, "\"content\":\"P\""))
+        assert(str_has(response, "\"finish_reason\":\"stop\""))
+    }
+}
+
+test "streaming_stop_waits_for_the_complete_match" {
+    let (a, a_stop) = completion_delta("The capital of France", 0u64, ["France is"], false)
+    assert(a == "The capital of " && !a_stop)
+    let emitted = std.bytes.of_str(a).len()
+    let (b, b_stop) = completion_delta("The capital of France is", emitted, ["France is"], false)
+    assert(b == "" && b_stop)
+    let (c, c_stop) = completion_delta("The capital of France.", emitted, ["France is"], false)
+    assert(c == "France." && !c_stop)
+    let (d, d_stop) = completion_delta("The capital of France", emitted, ["France is"], true)
+    assert(d == "France" && !d_stop)
+    let (e, e_stop) = completion_delta("Paris", 0u64, ["is", "", "ari"], true)
+    assert(e == "P" && e_stop)
+}
+
+test "streaming_stop_handles_utf8_and_overlapping_markers" {
+    let (a, a_stop) = completion_delta("Hà Nội, Vi", 0u64, ["Nội, Việt"], false)
+    assert(a == "Hà " && !a_stop)
+    let (b, b_stop) = completion_delta("Hà Nội, Việt Nam", std.bytes.of_str(a).len(), ["Nội, Việt"], false)
+    assert(b == "" && b_stop)
+    let (c, c_stop) = completion_delta("abc", 0u64, ["abcd", "bc"], false)
+    assert(c == "a" && c_stop)
+}
+
+test "streaming_finish_reports_reason_before_done" {
+    let chunk = format_sse_chunk_json("llama", "Hà Nội")
+    assert(str_has(chunk, "\"delta\":{\"content\":\"Hà Nội\"},\"finish_reason\":null"))
+    let terminal = build_sse_finish("llama", "stop")
+    assert(str_has(terminal, "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+    assert(str_has(build_sse_finish("llama", "length"), "\"finish_reason\":\"length\""))
+}
+
 test "chat_rejects_empty_or_missing_messages" {
     provide { MockServeEngine } {
         for body in ["{}", "{\"model\":\"a\"}", "{\"messages\":[]}", "{\"stream\":true,\"messages\":[]}"] {

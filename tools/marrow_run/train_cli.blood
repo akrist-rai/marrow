@@ -520,6 +520,11 @@ fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         emit_error(json_mode, 2u8, "usage: marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [options]")
         return 2u8
     }
+    let conflict = training_path_error(data_path, telemetry_path, out_dir, "", model_dir)
+    if !conflict.is_empty() {
+        emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for inputs, adapter files and telemetry.")
+        return 2u8
+    }
     if !alpha_set { alpha = rank.to_f32() * 2.0f32 }
     let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
     if device_req != "auto" && dev_name != device_req {
@@ -731,6 +736,20 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         if a == "--bf16" { use_bf16 = true; idx += 1u64; continue }
         if a == "--fp16" { use_fp16 = true; idx += 1u64; continue }
         idx += 1u64
+    }
+    let conflict = training_path_error(data_path, telemetry_path, save_ckpt, resume_dir, "")
+    if !conflict.is_empty() {
+        emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for --data, checkpoint files and --telemetry.")
+        return 2u8
+    }
+    for dir in [resume_dir.clone(), save_ckpt.clone()] {
+        if dir.is_empty() { continue }
+        if std.sys.Fs.exists("$dir/.marrow-saving") catch { _ => false } {
+            let code = if dir == resume_dir { 6u8 } else { 8u8 }
+            emit_error_with_fix(json_mode, code, "Active or interrupted checkpoint write at $dir/.marrow-saving",
+                "Wait for the writer to finish. If it stopped, keep the original intact. Copy the five checkpoint files outside .marrow-saving to a new folder and retry --resume there. If validation fails, use a previous checkpoint.")
+            return code
+        }
     }
     let stream = training_stream(data_path, seq_len, if arch == "small" { 128u64 } else { 64u64 }) catch {
         err => { emit_error(json_mode, 5u8, "training data $data_path: ${std.text.show(err)}"); return 5u8 }

@@ -382,7 +382,18 @@ pub fn Pt2Program.load_streaming(mut ctx: marrow_core.Context, file_path: str, p
     build_pt2_from_model_bytes(move prefix, model_bytes.view_of(), move weights)?
 }
 
+pub struct Pt2AxisGuard {
+    input: u64
+    axis: u64
+    symbol: str
+    minimum: u64
+    maximum: u64
+    reference_input: u64
+    reference_axis: u64
+}
+
 pub struct Pt2Program {
+    pub axis_guards: Vec<Pt2AxisGuard>
     pub archive_prefix: str
     pub input_specs: Vec<Pt2InputSpecKind>
     pub output_names: Vec<str>
@@ -1084,6 +1095,51 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
     build_pt2_from_model_bytes(move prefix, model_bytes.view_of(), move weights)?
 }
 
+// torch.export serializes a dimension as a SymPy expression with an example
+// hint. Bind direct symbols only. A hint is not a static extent.
+fn pt2_axis_symbol(dimension: std.json.DocNode) -> str {
+    let value = if dimension.get("as_sym_int") is .Some(inner) { inner } else { dimension }
+    let .Some(expression) = value.get("as_expr") else { return "" }
+    let .Some(encoded) = expression.get("expr_str") else { return "" }
+    let .Some(text) = encoded.as_str() else { return "" }
+    if !std.text.starts_with(text, "Symbol('") { return "" }
+    let parts = std.text.split(text, "'")
+    if parts.len() < 3u64 { return "" }
+    if parts.get_view(1u64) is .Some(name) { return name.to_owned() }
+    ""
+}
+
+fn pt2_axis_guard(root: std.json.DocNode, dimension: std.json.DocNode, input: u64, axis: u64, guards: [Pt2AxisGuard]) -> Option<Pt2AxisGuard> {
+    let name = pt2_axis_symbol(dimension)
+    if name.is_empty() { return .None }
+    let minimum = 0u64
+    let maximum = PT2_NO_SLOT
+    if root.get("range_constraints") is .Some(ranges) {
+        if ranges.get(name.clone()) is .Some(bounds) {
+            if bounds.get("min_val") is .Some(lower) {
+                // Export permits singleton/empty inputs for the default small bounds.
+                if lower.as_u64() is .Some(n) { if n > 2u64 { minimum = n } }
+            }
+            if bounds.get("max_val") is .Some(upper) {
+                if upper.as_u64() is .Some(n) { maximum = n }
+            }
+        }
+    }
+    let reference_input = input
+    let reference_axis = axis
+    for i in 0u64..guards.len() {
+        if guards[i].symbol == name {
+            reference_input = guards[i].input
+            reference_axis = guards[i].axis
+            break
+        }
+    }
+    .Some(Pt2AxisGuard {
+        input: input, axis: axis, symbol: name, minimum: minimum, maximum: maximum,
+        reference_input: reference_input, reference_axis: reference_axis,
+    })
+}
+
 fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights: Map<str, marrow_core.Tensor>) -> Pt2Program fails { marrow_core.MarrowError } {
     let doc = std.json.Doc.parse_bytes(model_bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model.json" }
@@ -1223,6 +1279,7 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
     }
 
     let user_input_expects = Vec.new<Pt2InputExpect>()
+    let axis_guards = Vec.new<Pt2AxisGuard>()
     for i in 0u64..input_specs.len() {
         if input_specs.get_view(i) is .Some(spec) {
             match spec {
@@ -1242,6 +1299,9 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
                                     has_shape = true
                                     let sit = sz_arr.elems()
                                     while sit.next(sz_arr) is .Some(dim_node) {
+                                        if pt2_axis_guard(doc.root(), dim_node, user_input_expects.len(), exp_shape.len(), axis_guards.view_of()) is .Some(guard) {
+                                            axis_guards.push(guard)
+                                        }
                                         if dim_node.get("as_int") is .Some(ai) {
                                             if ai.as_u64() is .Some(dv) { exp_shape.push(.Some(dv)) }
                                             else { exp_shape.push(.None) }
@@ -1289,6 +1349,7 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
     )
 
     Pt2Program {
+        axis_guards: axis_guards,
         archive_prefix: prefix,
         input_specs: input_specs,
         output_names: output_names,
@@ -3891,6 +3952,7 @@ pub struct SlotShape {
 }
 
 pub fn Pt2Program.trace_slot_shapes(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<SlotShape> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    prog.validate_dynamic_inputs(ctx, user_inputs)?
     if user_inputs.len() < prog.user_input_slots.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "fewer user_inputs than pt2 signature expects" }
     }
@@ -4038,6 +4100,29 @@ pub fn plan_static_arena(
     (total_bytes, offsets)
 }
 
+pub fn Pt2Program.validate_dynamic_inputs(prog: Pt2Program, ctx: marrow_core.Context, inputs: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
+    for i in 0u64..prog.axis_guards.len() {
+        let .Some(guard) = prog.axis_guards.get_view(i) else { continue }
+        if guard.input >= inputs.len() || guard.reference_input >= inputs.len() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 missing input for ${guard.symbol}" }
+        }
+        let meta = ctx.resolve_meta(inputs[guard.input])?
+        if guard.axis >= meta.rank.to_u64() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 input ${guard.input} missing axis ${guard.axis}" }
+        }
+        let size = meta.shape[guard.axis]
+        if size < guard.minimum || size > guard.maximum {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 input ${guard.input} axis ${guard.axis} (${guard.symbol}) is ${size}, expected ${guard.minimum} through ${guard.maximum}" }
+        }
+        if guard.input != guard.reference_input || guard.axis != guard.reference_axis {
+            let reference = ctx.resolve_meta(inputs[guard.reference_input])?
+            if guard.reference_axis >= reference.rank.to_u64() || reference.shape[guard.reference_axis] != size {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 input ${guard.input} axis ${guard.axis} (${guard.symbol}) must match input ${guard.reference_input} axis ${guard.reference_axis}" }
+            }
+        }
+    }
+}
+
 pub fn validate_pt2_user_input(exp: view Pt2InputExpect, meta: marrow_core.TensorMeta) fails { marrow_core.MarrowError } {
     if exp.dtype is .Some(exp_dt) {
         if exp_dt == marrow_core.DType.Bf16 || exp_dt == marrow_core.DType.F16 {
@@ -4069,6 +4154,7 @@ pub fn validate_pt2_user_input(exp: view Pt2InputExpect, meta: marrow_core.Tenso
 }
 
 pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    prog.validate_dynamic_inputs(ctx, user_inputs)?
     if user_inputs.len() != prog.user_input_slots.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 user_inputs count mismatch: expected ${prog.user_input_slots.len()}, got ${user_inputs.len()}" }
     }

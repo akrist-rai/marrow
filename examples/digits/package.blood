@@ -1,6 +1,6 @@
 Package {
     name: "marrow_digits"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "marrow_digits.main"
     caps: [.Stdio, .Fs, .Env]
     deps: [
