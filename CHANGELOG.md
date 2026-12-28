@@ -2,6 +2,72 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## [0.3.0] - 2026-12-28
+
+- Restore Llama Q/K row order in GGUF and preserve per-block scales in mixed Q4, Q5, Q6 and Q8 models. Some models need more device memory because the decoder expands blocks whose scales cannot fit a per-row INT8 layout.
+- Keep split UTF-8 characters intact during generation and streaming. Token counts and IDs still include an unfinished final character.
+- Train on JSONL, resume AdamW with validated v2 checkpoints and count optimizer updates across gradient accumulation. Report trainable elements separately from tensor counts and distinguish allocator usage from device usage.
+- Preserve dynamic batch sizes in exported graphs, accept FP16 inputs, handle integer indexing and HardSwish, and report unsupported nodes and invalid outputs.
+- Load embedded GGUF tokenizers and packed INT4/INT8 projections. Support CPU chat, Qwen3 thinking controls, model names in the server and bounded metadata reads in `fit`.
+- Build the hub and CUDA kernel files during setup. Generate an independent Blood workspace with `scripts/new_project.py` and try the handwritten digits example.
+
+- Added Wave E0 through E5 upgrades: resolved 15 P0 correctness/memory/ABI bugs, added `GraphBuilder` DSL and Model Zoo (`ResNet`, `ConvNeXt`, `ViT`, `UNet`, `CausalLM`, `MoELM`), GPU QLoRA with gradient checkpointing and `mckpt` v2, trie grammar and continuous-batching `marrow_serve`, CPU-GPU layer offload (`--gpu-layers`), DDP/TP/VLM seams, extended ONNX/DLPack/AOT v3, and Demo WOW 1 & 2 (`6/6` E0-E5 gates PASS, `GPU_E5_OK leak=0`).
+- Added native `marrow_run hybrid` Qwen3.5 Gated DeltaNet and Qwen3.5-MoE engine (`caps: []` mapping/template/MTP gate in pure Blood, CUDA `dp4a` + batched `m=2..8` GEMM, embedded GGUF tokenizer `--prompt`, EOS stop, and macOS `-9` stubs). Fixed `sh_gate_scalar` to read post-RMSNorm activations, added pure-C AVX2+FMA GGML `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K` kernels with an 8-worker SRWLOCK/pthread pool (`moe_st_vs_mt max_err=0.000000`), and added MTP draft-head loading with true DeltaNet snapshot/rollback.
+- Verified real `Qwen3.5-9B-Q4_K_M.gguf` (`16/16` parity, `prefill_ms` `161.182 -> 89.685 ms`, `decode_tps` `49.90 tok/s`, `tg128_tps` `48.32 tok/s`, `pp512_ms` `423.492 ms` / `1208.99 tok/s`) and real `22.02 GB` `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`256` experts, direct GPU `Q8_0` embeddings via `h_embed_q8_0`, vector-accum AVX2+FMA + worker pool up to `16` threads: `decode_tps` `1.12 -> 22.84 tok/s` [`20.4x`], up to `25.28 tok/s` in multi-turn chat with `7.57 GB` free VRAM on RTX 3060 12 GB). Added daily UX commands (`marrow_run doctor`, `marrow_run models`/`ls`, short-name resolution, `qwen35`/`qwen35moe` auto-routing, live streaming, multi-turn `--chat` with native Qwen3.5 special token IDs and `--no-think`, `scripts/install.ps1 -Global`), plus modular `skill/SKILL.md` and `skill/recipes/`. Cleaned unused locals in `ops_vision_ext.blood`, `cpu_kv_backend.blood`, and `llm_cli.blood`. Cross-OS verified `198/198` tests on Windows and macOS Apple M5.
+
+- Upgraded the toolchain to Blood `v0.0.24` on Windows and macOS (`148/148` tests, `8/8` regression checks).
+- Fixed tokenizer parity (`25/25`), streaming `.pt2` memory growth, and CUDA quantized prefill Tensor Core dispatch. Also fixed two-stage argmax, GPU sampling, in-place optimizer updates, pool cap enforcement, and Metal session isolation.
+- Added unified GPU `Backend` device dispatch across `marrow_autograd`, `marrow_nn`, and `marrow_optim` (`21/21` architecture and dtype parity checks across Windows and macOS, zero leaks). Core packages remain at `caps: []` and `0 unsafe`.
+- Added opt-in `marrow_swage` dynamic CUDA loader, opt-in `marrow_cpu_mt` multithreaded CPU kernels (`5.82x` to `15.37x` on Windows, `5.80x` to `13.68x` on macOS), and `marrow_run --device` (`cuda`, `metal`, `accelerate`, `cpu`).
+- Added real HuggingFace `Qwen3-0.6B` BF16 streaming and `GGUF Q4_K_XL` loading across CUDA and Metal (`16/16` greedy token parity against PyTorch on both OS, `LIVE_ALLOCS=0`). Through `marrow_swage`, Qwen3-0.6B reached `199.67 tok/s` in BF16, `364.09 tok/s` in NF4, and `469.99 tok/s` in NF4 with quantized LM head on RTX 3060.
+- Added native BF16 `CUDAGraph` replay (`2.42x` to `3.44x` speedup) and tiled FlashAttention-2 Tensor Core attention (`head_dim` `32` to `256`, `8/8` parity) on RTX 3060. Kept FP16 weight VRAM at `1.00x` to `1.03x` of theoretical size and lifted `long_seq_decoder` (`6.819 ms` BF16, `1.09x` vs PyTorch) and `mha_rotary_256` (`1.980 ms` FP16, `1.07x`, and `2.161 ms` BF16, `1.14x`).
+- Added CUDA quantized bandwidth, prefill, and mixed-quant GGUF optimizations (Phase B5) on RTX 3060. Added `t_embedding_fwd_q8` and `t_embedding_fwd_q4` for quantized tied embeddings. Added 2D `uint4` dequant kernels (`t_deq_q8_to_f16_v16`, `t_deq_q4_to_f16_v32`) and `uint4` INT8 GEMV kernels (`t_gemm_q8_f32`, `t_gemv_qkv_q8_f32`, `t_gemv_swiglu_q8_f32`). Lowered the Tensor Core prefill threshold from `seq_q >= 16` to `seq_q >= 4`. Added `Q4_0`, `Q8_0`, `Q5_K`, and `Q6_K` mixed-quant GGUF uploads in the LLM gates. Kept low-register `r2` `uint32_t` INT4 GEMV after rejecting regressed `r4` shared-memory kernels. On `Qwen3-0.6B` (`results/b1_gate_pc.json`, `results/b4_cuda_decode_pc.json`), GGUF Q4_K_XL weight VRAM fell from `867 MB` to `579.37 MB` (`-50.8%` from `1,178 MB`). GGUF decode reached `358.33 tok/s` (`16/16` parity, beating `swage nf4` at `354.47 tok/s`). HF FP16 prefill dropped from `14.395 ms` to `6.313 ms` and decode reached `226.05 tok/s`. Synthetic `llama_8l_d768` INT4 hit `1,991.08 tok/s`, `llama_12l_d1024` INT8 hit `1,020.35 tok/s`, and `llama_12l_d1024` INT4 hit `1,083.70 tok/s` (`live_allocs=0`).
+- Added real-LLM and zero-host-sync CUDA KV decode optimizations (Phase B4) on RTX 3060. Added `t_embedding_fwd_f16` for FP16 tied embeddings, direct GPU BF16 conversion (`t_bf16_to_f16`, `t_bf16_to_f32`), fused QKV with decoupled `head_dim` and bias support, and single-sync `CUDAGraph` greedy decode (`t_kv_step_chain`, `marrow_cuda_kv_decode_greedy_steps`). On real `Qwen3-0.6B` (`results/b1_gate_pc.json`, `results/b4_cuda_decode_pc.json`), tied FP16 embeddings cut weight VRAM by `311 MB` (`1,503 -> 1,192 MB` HF FP16 and `1,178 -> 867 MB` GGUF Q4_K_XL). HF FP16 decode rose from `172.87` to `217.80 tok/s` (`14.395 ms` prefill) and GGUF Q4_K_XL rose from `166.63` to `263.38 tok/s` (`9.394 ms` prefill). All seven Phase B4 checks and Phase B1 (`16/16` HF, `16/16` GGUF) passed with `tokens_exact=True` and `live_allocs=0`.
+- Upgraded Apple Silicon Metal 4 NAX GEMM (`14.43 TFLOPS` at `4096^3`, `max_diff_vs_mps = 0.00000`). Added K-split FP16 and branchless Q4 decode GEMVs and deduplicated `f32_to_f16` prefill casts. Kept encoder tiles at `16x16 sg=1` and `32x16 sg=1` with FP16-only `kRelaxed` and `fast::exp`. Added five fused RMSNorm plus decode GEMV kernels (`mt_kv_*_rms`). Added single-command-buffer multi-token greedy decode (`kv_decode_greedy_steps`). Verified `metal_decoder_parity` (100% PASS), `metal_transformer_parity` (`8/8` PASS), and `tokens_exact=True` with `live_allocs=0` on `phase_b3_metal_gate.py`. Idle Mac M5 `b3_gate_macos.json` receipt is queued for a quiet Mac GPU window.
+- Accelerated GPU KV-cache decode with `CUDAGraph` replay, 4-warp FlashDecoding, fused QKV/SwiGLU, 4-row Metal GEMV, and `simdgroup_float8x8` tiled prefill. On RTX 3060, FP16 decode hit `3,502`, `1,416`, and `699 tok/s` (`1.59x` to `2.00x` PyTorch `CUDAGraph`), and `1,091 tok/s` on 12L INT4. On Apple M5, marrow beat PyTorch MPS on every size (`1,728 tok/s` 4L FP16, `1,054 tok/s` 8L INT4) and cut prefill by `2.0x` to `3.75x`.
+- Replaced full-archive ZIP copies in `Pt2Program.load` with a zero-copy central-directory reader. This cut `marrow_run` Peak RSS by `32%` on Windows (`96 MiB` ResNet-18, `263 MiB` BGE-small). Added fast `Pt2Program.inspect_only`, `marrow_run --info`, and `marrow_run --format json`.
+- Added direct quantized `safetensors` GPU save and load (`pack_quantized_state`, `from_quantized_state`). Added the unified CLI (`tools/marrow_cli.py`), rival decode benchmarks (`tools/bench_decode_rivals.py`), and `docs/agent-quickstart.md`.
+- Added GPU-resident KV-cache decoding for `Sequential` causal decoders on CUDA and Metal (`model.generator`, `model.generate_gpu`). Sessions preallocate `[kv_heads, max_seq, head_dim]` buffers, write rotated KV in place, attend directly over grouped heads, and run argmax on device.
+- Added weight-only INT8 per-channel and INT4 group-wise GEMM across CPU SIMD, CUDA, and Metal. Exposed `QuantLinearInt8`, `QuantLinearInt4`, `model.generator_int8`, and `model.generator_int4`.
+- Added `safetensors` pack/unpack adapters (`I8`/`U8` plus `F32` scales and zeros) and lossless GGUF `Q4_0`/`Q4_K` and `Q8_0` quantized weight loaders in `marrow_io`.
+- Extended `tests/regression_guard.py` and `examples/decoder_gpu` to verify GPU KV-cache decode, quantized weight memory reduction, and zero-leak lifecycle across CUDA and Metal.
+
+- The CUDA TF32 decoder combines residual addition with RMS normalization. It can tune wide projections without allocating a second output buffer.
+- The `--steady` inference benchmarks report variation between launches alongside individual request timings.
+
+- CUDA now shares frozen Q, K and V storage across separate and combined projections in F32 and TF32. The F32 encoder reuses value loads across pairs of queries for 32-channel heads.
+
+- Keep AdamW state on the device between token streams with `trainer.fit_tokens`. Each call reports its own updates. The trainer tracks the total.
+- CUDA combines the head permutation and rotary embedding for compatible batch-one F32 and TF32 decoders.
+- CUDA packs compatible FP16 rotary projections and gated feed-forward layers. It keeps the separate operations for shared intermediates.
+- Train a causal decoder from one token stream with `model.fit_tokens`. The method shifts labels, keeps AdamW state across epochs and reports any incomplete batch.
+- CUDA convolution writes patches directly in the input precision of the matrix multiply. Compatible bias, residual and ReLU operations share one kernel.
+- CUDA packs compatible encoder projections directly from device weights. Batch-one F32 and TF32 encoders can read packed attention inputs without permuting the heads. CUDA tests cuBLASLt algorithms for repeated projections before graph capture.
+- Metal 4 keeps short attention scores in threadgroup memory for compatible encoders and causal decoders. It writes the result in token order.
+- Set the decoder depth with `.CausalStack` inside `Sequential.build`. Each block keeps its own parameters and numeric checkpoint keys.
+- Train compatible `Sequential` decoders on Metal or CUDA with `model.trainer`. Use `train_next` for token windows, `train_batch` for explicit labels and `sync_weights` before CPU evaluation.
+- Metal 4 accelerates compatible Transformer inference and decoder training on Apple GPU family 10 and newer. Set `MARROW_METAL_MPP=0` to run the previous path.
+- Metal reuses normalized activations and accelerates RGB filter gradients during MiniResNet training and packs compatible FP16 decoder projections during inference. Set `MARROW_METAL_PACK_QKV=0` to save memory.
+- The GPU decoder example builds missing CUDA kernels and checks the resulting model against CPU AdamW.
+
+- Define a model with `Sequential.build`, train with `AdamW.backward_step` or `SGD.backward_step`, and run cached decoding with `generate`. The language model example uses token cross-entropy.
+- The CPU decoder grows KV storage geometrically and shares key/value heads across grouped queries.
+- Metal can compile Transformer inference stacks and the Llama and MiniResNet training passes. The native attention path uses SIMD reductions.
+- CUDA graph inference shares grouped KV heads and fuses split-half rotary embeddings. Short FP16 attention runs on Tensor Cores. Compatible normalization and activation kernels prepare the next FP16 projection and keep F32 outputs for other branches.
+- Benchmark protocol 2 checks optimizer updates, loss trajectories and inference error. The comparison report separates precision modes, flags close or noisy timings and excludes provider fallbacks.
+
+- Run the five examples directly from the workspace. The quickstart trains a Sequential model and reloads its weights.
+- Inspect exported inputs and outputs with `marrow_run model.pt2 --inspect`.
+- Shared layers now contribute one optimizer slot per tensor. Select unfrozen weights with `trainable_parameters` and use `AdamW.with_lr` for standard defaults.
+- Checkpoint loading checks names and shapes before changing model weights.
+- The optional Accelerate runner uses native BLAS on Apple Silicon. Metal can compile compatible convolution stacks together.
+- CUDA uses warp reductions for short attention rows. Optional cuDNN 9 convolutions support TF32 and FP16 MiniResNet training.
+
+- CPU inference now reuses SIMD vectors across matrix rows and columns. Loading F32 weights skips a redundant pass over pooled memory.
+- CUDA global average pooling now unrolls spatial reads while preserving the order of addition.
+- The cold-start comparison checks each saved output against the PyTorch F32 reference. A separate tool compares two CPU runner builds on the same exports.
+- The capsule now aligns with the wordmark in both logo variants.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added

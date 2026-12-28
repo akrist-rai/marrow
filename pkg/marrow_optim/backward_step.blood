@@ -1,0 +1,100 @@
+/// Single-loss training steps. Keep the separate calls for gradient accumulation.
+namespace marrow_optim
+
+fn backward_loss(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor, params: [marrow_core.Tensor]) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(loss)?
+    if marrow_core.compute_numel(meta.shape, meta.rank) != 1u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_step needs one loss value. Reduce the loss first." }
+    }
+    if !meta.requires_grad || meta.tape_gen != tape.generation || meta.grad_node_idx >= tape.nodes.len() {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "backward_step needs a loss recorded on the current tape" }
+    }
+    let loss_cpu = if marrow_core.dev_is_gpu(meta.device) {
+        ctx.to_device_backend(loss, marrow_core.Device.Cpu)?
+    } else {
+        loss
+    }
+    let values = ctx.to_f32_vec(loss_cpu)?
+    let value = values[0u64]
+    if !(std.f32.abs(value) <= 3.402823466e38f32) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "backward_step rejected a non-finite loss" }
+    }
+    for idx in 0u64..params.len() { ctx.zero_grad_backend(params[idx])? }
+    tape.backward(mut ctx, loss, .None, false)?
+    for idx in 0u64..params.len() {
+        if ctx.get_grad(params[idx])? is .Some(_) { return value }
+    }
+    fail marrow_core.MarrowError.UnsupportedOp { name: "no gradient reached the optimizer. Check the model parameters." }
+}
+
+pub fn AdamW.backward_step(mut opt: AdamW, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}
+
+pub fn SGD.backward_step(mut opt: SGD, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}
+
+pub fn Muon.backward_step(mut opt: Muon, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}
+
+pub fn RMSprop.backward_step(mut opt: RMSprop, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}
+
+pub fn Adagrad.backward_step(mut opt: Adagrad, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}
+
+pub fn Adafactor.backward_step(mut opt: Adafactor, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, loss: marrow_core.Tensor) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let value = backward_loss(mut ctx, mut tape, loss, opt.params.view_of()) catch {
+        err => {
+            tape.clear()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.clear()
+    opt.step(mut ctx)?
+    value
+}

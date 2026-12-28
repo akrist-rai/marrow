@@ -11,12 +11,36 @@ pub struct TraceEvent {
     pub detail: str
 }
 
+pub struct GpuKernelEvent {
+    pub name: str
+    pub stream_id: u32
+    pub ts_us: u64
+    pub dur_us: u64
+    pub grid: str
+    pub block: str
+    pub detail: str
+}
+
+@derive(Copy)
+pub struct VramCounterSample {
+    pub ts_us: u64
+    pub allocated_bytes: u64
+    pub reserved_bytes: u64
+    pub peak_bytes: u64
+}
+
 pub struct TraceRecorder {
     pub events: Vec<TraceEvent>
+    pub gpu_events: Vec<GpuKernelEvent>
+    pub vram_samples: Vec<VramCounterSample>
 }
 
 pub fn TraceRecorder.new() -> TraceRecorder {
-    TraceRecorder { events: Vec.new<TraceEvent>() }
+    TraceRecorder {
+        events: Vec.new<TraceEvent>(),
+        gpu_events: Vec.new<GpuKernelEvent>(),
+        vram_samples: Vec.new<VramCounterSample>(),
+    }
 }
 
 pub fn TraceRecorder.record_with_ids(
@@ -44,17 +68,64 @@ pub fn TraceRecorder.record(mut recorder: TraceRecorder, move name: str, move ca
     recorder.record_with_ids(move name, move category, ts_us, dur_us, 1u32, 1u32, move detail)
 }
 
+pub fn TraceRecorder.record_gpu_kernel(
+    mut recorder: TraceRecorder,
+    move name: str,
+    stream_id: u32,
+    ts_us: u64,
+    dur_us: u64,
+    move grid: str,
+    move block: str,
+    move detail: str,
+) {
+    recorder.gpu_events.push(GpuKernelEvent {
+        name: move name,
+        stream_id: stream_id,
+        ts_us: ts_us,
+        dur_us: dur_us,
+        grid: move grid,
+        block: move block,
+        detail: move detail,
+    })
+}
+
+pub fn TraceRecorder.record_vram_counter(
+    mut recorder: TraceRecorder,
+    ts_us: u64,
+    allocated_bytes: u64,
+    reserved_bytes: u64,
+    peak_bytes: u64,
+) {
+    recorder.vram_samples.push(VramCounterSample {
+        ts_us: ts_us,
+        allocated_bytes: allocated_bytes,
+        reserved_bytes: reserved_bytes,
+        peak_bytes: peak_bytes,
+    })
+}
+
 pub fn TraceRecorder.len(recorder: TraceRecorder) -> u64 {
-    recorder.events.len()
+    recorder.events.len() + recorder.gpu_events.len() + recorder.vram_samples.len()
+}
+
+pub fn TraceRecorder.peak_vram_bytes(recorder: TraceRecorder) -> u64 {
+    let peak: u64 = 0u64
+    for i in 0u64..recorder.vram_samples.len() {
+        let s = recorder.vram_samples[i]
+        if s.peak_bytes > peak { peak = s.peak_bytes }
+        if s.allocated_bytes > peak { peak = s.allocated_bytes }
+    }
+    peak
 }
 
 pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"traceEvents\":[")
+    out.push_str("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"args\":{\"name\":\"CPU\"}},")
+    out.push_str("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":2,\"args\":{\"name\":\"GPU\"}}")
     for i in 0u64..recorder.events.len() {
         if recorder.events.get_view(i) is .Some(event) {
-            if i > 0u64 { out.push_str(",") }
-            out.push_str("{\"name\":\"")
+            out.push_str(",{\"name\":\"")
             marrow_core.push_json_escaped(mut out, event.name)
             out.push_str("\",\"cat\":\"")
             marrow_core.push_json_escaped(mut out, event.category)
@@ -70,6 +141,114 @@ pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
             marrow_core.push_json_escaped(mut out, event.detail)
             out.push_str("\"}}")
         }
+    }
+    for i in 0u64..recorder.gpu_events.len() {
+        if recorder.gpu_events.get_view(i) is .Some(ev) {
+            out.push_str(",{\"name\":\"")
+            marrow_core.push_json_escaped(mut out, ev.name)
+            out.push_str("\",\"cat\":\"gpu_kernel\",\"ph\":\"X\",\"ts\":")
+            out.push_u64(ev.ts_us)
+            out.push_str(",\"dur\":")
+            out.push_u64(ev.dur_us)
+            out.push_str(",\"pid\":2,\"tid\":")
+            out.push_u64(ev.stream_id.to_u64())
+            out.push_str(",\"args\":{\"grid\":\"")
+            marrow_core.push_json_escaped(mut out, ev.grid)
+            out.push_str("\",\"block\":\"")
+            marrow_core.push_json_escaped(mut out, ev.block)
+            out.push_str("\",\"detail\":\"")
+            marrow_core.push_json_escaped(mut out, ev.detail)
+            out.push_str("\"}}")
+        }
+    }
+    for i in 0u64..recorder.vram_samples.len() {
+        let s = recorder.vram_samples[i]
+        let a_mb = ""
+        std.text.push_f64(mut a_mb, s.allocated_bytes.to_f64() / 1_048_576.0f64, 3u8)
+        let r_mb = ""
+        std.text.push_f64(mut r_mb, s.reserved_bytes.to_f64() / 1_048_576.0f64, 3u8)
+        let p_mb = ""
+        std.text.push_f64(mut p_mb, s.peak_bytes.to_f64() / 1_048_576.0f64, 3u8)
+        out.push_str(",{\"name\":\"VRAM\",\"ph\":\"C\",\"ts\":")
+        out.push_u64(s.ts_us)
+        out.push_str(",\"pid\":2,\"args\":{\"allocated_mb\":${a_mb},\"reserved_mb\":${r_mb},\"peak_mb\":${p_mb}}}")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn TraceRecorder.summary_json(recorder: TraceRecorder) -> str {
+    let cpu_us: u64 = 0u64
+    let gpu_us: u64 = 0u64
+    let n_cpu = recorder.events.len()
+    let n_gpu = recorder.gpu_events.len()
+    for i in 0u64..n_cpu {
+        if recorder.events.get_view(i) is .Some(ev) { cpu_us += ev.dur_us }
+    }
+    for i in 0u64..n_gpu {
+        if recorder.gpu_events.get_view(i) is .Some(ev) { gpu_us += ev.dur_us }
+    }
+    let peak_b = recorder.peak_vram_bytes()
+    // Collect top-5 slowest events across CPU and GPU without mutating recorder.
+    let top_names = Vec.new<str>()
+    let top_durs = Vec.new<u64>()
+    let used_cpu = Vec.with_capacity<bool>(n_cpu)
+    for _i in 0u64..n_cpu { used_cpu.push(false) }
+    let used_gpu = Vec.with_capacity<bool>(n_gpu)
+    for _i in 0u64..n_gpu { used_gpu.push(false) }
+    for _k in 0u64..5u64 {
+        let best_d: u64 = 0u64
+        let best_kind: u8 = 0u8
+        let best_idx: u64 = 0u64
+        for i in 0u64..n_cpu {
+            if !used_cpu[i] {
+                if recorder.events.get_view(i) is .Some(ev) {
+                    if ev.dur_us >= best_d && (best_kind == 0u8 || ev.dur_us > best_d) {
+                        best_d = ev.dur_us
+                        best_kind = 1u8
+                        best_idx = i
+                    }
+                }
+            }
+        }
+        for i in 0u64..n_gpu {
+            if !used_gpu[i] {
+                if recorder.gpu_events.get_view(i) is .Some(ev) {
+                    if ev.dur_us >= best_d && (best_kind == 0u8 || ev.dur_us > best_d) {
+                        best_d = ev.dur_us
+                        best_kind = 2u8
+                        best_idx = i
+                    }
+                }
+            }
+        }
+        if best_kind == 0u8 { break }
+        if best_kind == 1u8 {
+            used_cpu[best_idx] = true
+            if recorder.events.get_view(best_idx) is .Some(ev) { top_names.push(ev.name.clone()) }
+        } else {
+            used_gpu[best_idx] = true
+            if recorder.gpu_events.get_view(best_idx) is .Some(ev) { top_names.push(ev.name.clone()) }
+        }
+        top_durs.push(best_d)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cpu_total_us\":")
+    out.push_u64(cpu_us)
+    out.push_str(",\"gpu_total_us\":")
+    out.push_u64(gpu_us)
+    out.push_str(",\"kernel_count\":")
+    out.push_u64(n_gpu)
+    out.push_str(",\"peak_vram_bytes\":")
+    out.push_u64(peak_b)
+    out.push_str(",\"top_events\":[")
+    for i in 0u64..top_names.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"name\":\"")
+        if top_names.get_view(i) is .Some(nm) { marrow_core.push_json_escaped(mut out, nm) }
+        out.push_str("\",\"dur_us\":")
+        out.push_u64(top_durs[i])
+        out.push_str("}")
     }
     out.push_str("]}")
     std.bytes.Bytes.into_str_lossy(move out)

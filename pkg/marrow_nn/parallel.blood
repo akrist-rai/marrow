@@ -1,0 +1,218 @@
+/// Megatron-style Tensor Parallel (`ColumnParallelLinear`, `RowParallelLinear`) and DDP gradient sync (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+pub struct ColumnParallelLinear {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub bias: Option<marrow_core.Tensor>
+    pub in_features: u64
+    pub local_out_features: u64
+    pub full_out_features: u64
+    pub tp_size: u32
+    pub tp_rank: u32
+}
+
+pub fn ColumnParallelLinear.from_full(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    full_weight: [f32],
+    full_bias: Option<[f32]>,
+    full_out: u64,
+    in_feat: u64,
+    tp_size: u32,
+    tp_rank: u32,
+) -> ColumnParallelLinear fails { marrow_core.MarrowError } {
+    if tp_size == 0u32 || tp_rank >= tp_size || (full_out % tp_size.to_u64()) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ColumnParallelLinear invalid tp shard" }
+    }
+    let local_out = full_out / tp_size.to_u64()
+    let row0 = tp_rank.to_u64() * local_out
+    let w_slice = Vec.with_capacity<f32>(local_out * in_feat)
+    for r in 0u64..local_out {
+        let base = (row0 + r) * in_feat
+        for c in 0u64..in_feat {
+            w_slice.push(full_weight[base + c])
+        }
+    }
+    let mod_id = reg.add_module(move name)
+    let wt = ctx.from_f32_slice(w_slice.view_of(), [local_out, in_feat], true)?
+    ctx.set_requires_grad(wt, true)?
+    reg.register_param(mut ctx, mod_id, "weight", wt)?
+    let b_opt: Option<marrow_core.Tensor> = if full_bias is .Some(fb) {
+        let b_slice = Vec.with_capacity<f32>(local_out)
+        for r in 0u64..local_out { b_slice.push(fb[row0 + r]) }
+        let bt = ctx.from_f32_slice(b_slice.view_of(), [local_out], true)?
+        ctx.set_requires_grad(bt, true)?
+        reg.register_param(mut ctx, mod_id, "bias", bt)?
+        .Some(bt)
+    } else {
+        .None
+    }
+    ColumnParallelLinear {
+        mod_id: mod_id, weight: wt, bias: b_opt,
+        in_features: in_feat, local_out_features: local_out, full_out_features: full_out,
+        tp_size: tp_size, tp_rank: tp_rank,
+    }
+}
+
+pub fn ColumnParallelLinear.forward(
+    layer: ColumnParallelLinear,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.weight, layer.bias)?
+}
+
+pub struct RowParallelLinear {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub bias: Option<marrow_core.Tensor>
+    pub local_in_features: u64
+    pub full_in_features: u64
+    pub out_features: u64
+    pub tp_size: u32
+    pub tp_rank: u32
+}
+
+pub fn RowParallelLinear.from_full(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    full_weight: [f32],
+    full_bias: Option<[f32]>,
+    out_feat: u64,
+    full_in: u64,
+    tp_size: u32,
+    tp_rank: u32,
+) -> RowParallelLinear fails { marrow_core.MarrowError } {
+    if tp_size == 0u32 || tp_rank >= tp_size || (full_in % tp_size.to_u64()) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "RowParallelLinear invalid tp shard" }
+    }
+    let local_in = full_in / tp_size.to_u64()
+    let col0 = tp_rank.to_u64() * local_in
+    let w_slice = Vec.with_capacity<f32>(out_feat * local_in)
+    for r in 0u64..out_feat {
+        let base = r * full_in + col0
+        for c in 0u64..local_in {
+            w_slice.push(full_weight[base + c])
+        }
+    }
+    let mod_id = reg.add_module(move name)
+    let wt = ctx.from_f32_slice(w_slice.view_of(), [out_feat, local_in], true)?
+    ctx.set_requires_grad(wt, true)?
+    reg.register_param(mut ctx, mod_id, "weight", wt)?
+    let b_opt: Option<marrow_core.Tensor> = if full_bias is .Some(fb) && tp_rank == 0u32 {
+        let bt = ctx.from_f32_slice(fb, [out_feat], true)?
+        ctx.set_requires_grad(bt, true)?
+        reg.register_param(mut ctx, mod_id, "bias", bt)?
+        .Some(bt)
+    } else {
+        .None
+    }
+    RowParallelLinear {
+        mod_id: mod_id, weight: wt, bias: b_opt,
+        local_in_features: local_in, full_in_features: full_in, out_features: out_feat,
+        tp_size: tp_size, tp_rank: tp_rank,
+    }
+}
+
+pub fn RowParallelLinear.forward(
+    layer: RowParallelLinear,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x_local: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let partial = marrow_autograd.ag_linear(mut ctx, mut tape, x_local, layer.weight, .None)?
+    let reduced = marrow_core.Collective.all_reduce_f32(mut ctx, partial, marrow_core.ReduceOp.Sum) catch {
+        err => fail err
+    }
+    if layer.bias is .Some(bt) {
+        return marrow_autograd.ag_add(mut ctx, mut tape, reduced, bt)?
+    }
+    reduced
+}
+
+/// Synchronizes parameter gradients across all ranks using `Collective.all_reduce_f32(Mean)`.
+pub fn ddp_sync_grads(
+    mut ctx: marrow_core.Context,
+    params: [marrow_core.Tensor],
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    if marrow_core.Collective.world_size() <= 1u32 {
+        return ()
+    }
+    for i in 0u64..params.len() {
+        let p = params[i]
+        if ctx.get_grad(p)? is .Some(gt) {
+            let avg = marrow_core.Collective.all_reduce_f32(mut ctx, gt, marrow_core.ReduceOp.Mean) catch {
+                err => fail err
+            }
+            ctx.set_grad(p, avg)?
+        }
+    }
+}
+
+fn make_det_vec(n: u64, seed: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let st = seed
+    for _i in 0u64..n {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let frac = ((st >> 33u64) & 0xFFFFu64).to_f32() / 65535.0f32
+        v.push((frac - 0.5f32) * 0.4f32)
+    }
+    v
+}
+
+test "megatron_tp_mlp_2_and_4_ranks_exact_parity" {
+    let batch: u64 = 3u64
+    let dim: u64 = 8u64
+    let hidden: u64 = 16u64
+    let x_raw = make_det_vec(batch * dim, 11u64)
+    let w1_raw = make_det_vec(hidden * dim, 22u64)
+    let b1_raw = make_det_vec(hidden, 33u64)
+    let w2_raw = make_det_vec(dim * hidden, 44u64)
+    let b2_raw = make_det_vec(dim, 55u64)
+
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1u64)
+        let tape = marrow_autograd.Tape.new()
+        let x = ctx.from_f32_slice(x_raw.view_of(), [batch, dim], false) catch { _ => { assert(false); return } }
+        let w1 = ctx.from_f32_slice(w1_raw.view_of(), [hidden, dim], false) catch { _ => { assert(false); return } }
+        let b1 = ctx.from_f32_slice(b1_raw.view_of(), [hidden], false) catch { _ => { assert(false); return } }
+        let w2 = ctx.from_f32_slice(w2_raw.view_of(), [dim, hidden], false) catch { _ => { assert(false); return } }
+        let b2 = ctx.from_f32_slice(b2_raw.view_of(), [dim], false) catch { _ => { assert(false); return } }
+        let l1_ref = marrow_autograd.ag_linear(mut ctx, mut tape, x, w1, .Some(b1)) catch { _ => { assert(false); return } }
+        let h_ref = marrow_autograd.ag_gelu(mut ctx, mut tape, l1_ref, true) catch { _ => { assert(false); return } }
+        let y_ref = marrow_autograd.ag_linear(mut ctx, mut tape, h_ref, w2, .Some(b2)) catch { _ => { assert(false); return } }
+        let y_ref_v = ctx.to_f32_vec(y_ref) catch { _ => { assert(false); return } }
+
+        let tp_sizes: [u32; 2] = [2u32, 4u32]
+        for ti in 0u64..2u64 {
+            let tps = tp_sizes[ti]
+            let partials = Vec.new<Vec<f32>>()
+            for rk in 0u32..tps {
+                let reg = ModuleRegistry.new()
+                let col = ColumnParallelLinear.from_full(mut ctx, mut reg, "c", w1_raw.view_of(), .Some(b1_raw.view_of()), hidden, dim, tps, rk) catch { _ => { assert(false); return } }
+                let row = RowParallelLinear.from_full(mut ctx, mut reg, "r", w2_raw.view_of(), .None, dim, hidden, tps, rk) catch { _ => { assert(false); return } }
+                let cf = col.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+                let hr = marrow_autograd.ag_gelu(mut ctx, mut tape, cf, true) catch { _ => { assert(false); return } }
+                let pr = marrow_autograd.ag_linear(mut ctx, mut tape, hr, row.weight, .None) catch { _ => { assert(false); return } }
+                partials.push(ctx.to_f32_vec(pr) catch { _ => { assert(false); return } })
+            }
+            let sum_v = marrow_core.simulate_ring_all_reduce_f32(partials.view_of(), marrow_core.ReduceOp.Sum) catch { _ => { assert(false); return } }
+            for i in 0u64..(batch * dim) {
+                let got = sum_v[i] + b2_raw[i % dim]
+                assert(std.f32.abs(got - y_ref_v[i]) < 1.0e-5f32)
+            }
+        }
+    }
+}
+
+test "ddp_sync_grads_average_parity" {
+    let g0 = Vec.new<f32>(); g0.push(1.0f32); g0.push(5.0f32)
+    let g1 = Vec.new<f32>(); g1.push(3.0f32); g1.push(1.0f32)
+    let shards = Vec.new<Vec<f32>>(); shards.push(g0); shards.push(g1)
+    let avg = marrow_core.simulate_ring_all_reduce_f32(shards.view_of(), marrow_core.ReduceOp.Mean) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(avg[0u64] - 2.0f32) < 1e-6f32 && std.f32.abs(avg[1u64] - 3.0f32) < 1e-6f32)
+}

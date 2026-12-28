@@ -1,0 +1,242 @@
+{
+  "device": "Apple M5",
+  "order": "AB BA AB BA",
+  "warmup": 10,
+  "iters": 30,
+  "unit": "ms",
+  "summary": "Median of four process medians. Check individual host_cv_pct before drawing conclusions.",
+  "cases": {
+    "resnet18_224_f32": {
+      "before": {
+        "host_med_ms": 2.2248,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 4.885,
+            "host_p95_ms": 7.184,
+            "host_cv_pct": 33.26,
+            "dev_med_ms": 4.885,
+            "dev_min_ms": 2.741,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.2145,
+            "host_p95_ms": 2.2351,
+            "host_cv_pct": 0.47,
+            "dev_med_ms": 2.2145,
+            "dev_min_ms": 2.196,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.2255,
+            "host_p95_ms": 2.2739,
+            "host_cv_pct": 0.83,
+            "dev_med_ms": 2.2255,
+            "dev_min_ms": 2.198,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.2241,
+            "host_p95_ms": 2.273,
+            "host_cv_pct": 0.96,
+            "dev_med_ms": 2.2241,
+            "dev_min_ms": 2.187,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          }
+        ]
+      },
+      "after": {
+        "host_med_ms": 1.55925,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 1.555,
+            "host_p95_ms": 1.6121,
+            "host_cv_pct": 1.79,
+            "dev_med_ms": 1.555,
+            "dev_min_ms": 1.5171,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 1.5635,
+            "host_p95_ms": 1.632,
+            "host_cv_pct": 1.79,
+            "dev_med_ms": 1.5635,
+            "dev_min_ms": 1.536,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 1.5545,
+            "host_p95_ms": 1.623,
+            "host_cv_pct": 1.72,
+            "dev_med_ms": 1.5545,
+            "dev_min_ms": 1.534,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 1.564,
+            "host_p95_ms": 1.637,
+            "host_cv_pct": 2.12,
+            "dev_med_ms": 1.564,
+            "dev_min_ms": 1.518,
+            "used_static_graph": true,
+            "arena_mb": 6.13,
+            "cosine_sim": 1.0,
+            "parity_pass": true
+          }
+        ]
+      }
+    },
+    "resnet18_224_fp16": {
+      "before": {
+        "host_med_ms": 2.27025,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 2.262,
+            "host_p95_ms": 2.2889,
+            "host_cv_pct": 0.62,
+            "dev_med_ms": 2.262,
+            "dev_min_ms": 2.229,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 2.269,
+            "host_p95_ms": 2.3,
+            "host_cv_pct": 0.67,
+            "dev_med_ms": 2.269,
+            "dev_min_ms": 2.244,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 2.2775,
+            "host_p95_ms": 2.3069,
+            "host_cv_pct": 0.89,
+            "dev_med_ms": 2.2775,
+            "dev_min_ms": 2.242,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 2.2715,
+            "host_p95_ms": 2.29,
+            "host_cv_pct": 0.64,
+            "dev_med_ms": 2.2715,
+            "dev_min_ms": 2.243,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          }
+        ]
+      },
+      "after": {
+        "host_med_ms": 0.99875,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 0.973,
+            "host_p95_ms": 1.1029,
+            "host_cv_pct": 6.08,
+            "dev_med_ms": 0.973,
+            "dev_min_ms": 0.9301,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.0116,
+            "host_p95_ms": 1.141,
+            "host_cv_pct": 9.0,
+            "dev_med_ms": 1.0116,
+            "dev_min_ms": 0.9279,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.0065,
+            "host_p95_ms": 1.948,
+            "host_cv_pct": 28.85,
+            "dev_med_ms": 1.0065,
+            "dev_min_ms": 0.928,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 0.991,
+            "host_p95_ms": 1.127,
+            "host_cv_pct": 5.98,
+            "dev_med_ms": 0.991,
+            "dev_min_ms": 0.927,
+            "used_static_graph": true,
+            "arena_mb": 3.45,
+            "cosine_sim": 0.9999999,
+            "parity_pass": true
+          }
+        ]
+      }
+    }
+  }
+}

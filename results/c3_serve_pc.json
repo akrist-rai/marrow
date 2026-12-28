@@ -1,0 +1,72 @@
+{
+  "status": "pass",
+  "port": 54429,
+  "health": {
+    "status": "ok",
+    "model": "qwen3",
+    "prefix_cache_hits": 0,
+    "paged_batch": true
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "qwen3",
+        "object": "model",
+        "owned_by": "marrow"
+      }
+    ]
+  },
+  "chat_non_stream": {
+    "content": "<think>\nOkay, the user is asking for the capital of France. I know France's capital is Paris. But wait, maybe they want a more detailed answer? Let me check. No, the question says \"Answer in one word,\" so I need to provide that. I should confirm that Paris is indeed the capital. Yes, that's correct. No other cities have that status. So the answer is Paris.\n</think>\n\nParis",
+    "usage": {
+      "prompt_tokens": 20,
+      "completion_tokens": 87,
+      "total_tokens": 107,
+      "cached_tokens": 0
+    },
+    "timings": {
+      "ttft_ms": 54.93,
+      "decode_tok_s": 314.1
+    }
+  },
+  "sse_chunks": 12,
+  "json_schema": {
+    "raw": "{\n\n\n\"city\":\"strconv\",\n\"country\":\"France\"\n}\n\n",
+    "parsed": {
+      "city": "strconv",
+      "country": "France"
+    }
+  },
+  "prefix_cache": {
+    "turn1_ttft_ms": 48.88,
+    "turn2_ttft_ms": 13.62,
+    "turn2_cached_tokens": 300,
+    "health_hits": 4
+  },
+  "paged_batch": {
+    "step1": {
+      "status": "ok",
+      "argmax_tokens": [
+        103944,
+        102224,
+        102224,
+        102224
+      ],
+      "pages_used": 4,
+      "total_pages": 256
+    },
+    "step2": {
+      "status": "ok",
+      "argmax_tokens": [
+        55338,
+        100741,
+        100741,
+        20412
+      ],
+      "pages_used": 4,
+      "total_pages": 256
+    }
+  },
+  "embeddings_len": 64
+}

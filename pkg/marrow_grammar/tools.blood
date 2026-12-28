@@ -1,0 +1,162 @@
+/// OpenAI/MCP tool-call JSON Schema grammar compiler with discriminated unions (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+pub struct ToolParamSpec {
+    pub name: str
+    pub kind: SchemaKind
+    pub required: bool
+}
+
+pub struct ToolSpec {
+    pub name: str
+    pub params: Vec<ToolParamSpec>
+}
+
+fn build_tool_branch(tool: view ToolSpec, mut nodes: Vec<SchemaNode>, any_idx: u64) -> u64 {
+    let name_node = SchemaNode.empty(SchemaKind.EnumStr)
+    name_node.enum_values.push(tool.name.clone())
+    let name_idx = nodes.len()
+    nodes.push(move name_node)
+
+    let arg_props = Vec.new<SchemaProp>()
+    for pi in 0u64..tool.params.len() {
+        let p = tool.params[pi]
+        let pnode = SchemaNode.empty(p.kind)
+        pnode.item_idx = any_idx
+        let pidx = nodes.len()
+        nodes.push(move pnode)
+        arg_props.push(SchemaProp {
+            name: p.name.clone(),
+            schema_idx: pidx,
+            required: p.required,
+        })
+    }
+    let args_node = SchemaNode.empty(SchemaKind.Object)
+    args_node.item_idx = any_idx
+    args_node.props = move arg_props
+    args_node.allow_additional = false
+    let args_idx = nodes.len()
+    nodes.push(move args_node)
+
+    let root_props = Vec.new<SchemaProp>()
+    root_props.push(SchemaProp { name: "name", schema_idx: name_idx, required: true })
+    root_props.push(SchemaProp { name: "arguments", schema_idx: args_idx, required: true })
+    let obj_node = SchemaNode.empty(SchemaKind.Object)
+    obj_node.item_idx = any_idx
+    obj_node.props = move root_props
+    obj_node.allow_additional = false
+    let b_idx = nodes.len()
+    nodes.push(move obj_node)
+    b_idx
+}
+
+/// Build a strict JSON Schema constraining output to `{"name":"<tool_i>","arguments":{...}}`.
+/// Multiple tools compile to a discriminated `SchemaKind.Union` so each tool keeps its exact required params.
+pub fn compile_tool_call_schema(tools: [ToolSpec]) -> GrammarSchema {
+    let nodes = Vec.new<SchemaNode>()
+    let any_idx = nodes.len()
+    nodes.push(SchemaNode.empty(SchemaKind.Any))
+    if tools.len() == 1u64 {
+        let root_idx = build_tool_branch(tools[0u64], mut nodes, any_idx)
+        return GrammarSchema { nodes: move nodes, root: root_idx }
+    }
+    let branches = Vec.with_capacity<u64>(tools.len())
+    for ti in 0u64..tools.len() {
+        branches.push(build_tool_branch(tools[ti], mut nodes, any_idx))
+    }
+    let u = SchemaNode.empty(SchemaKind.Union)
+    u.item_idx = any_idx
+    u.union_branches = move branches
+    let root_idx = nodes.len()
+    nodes.push(move u)
+    GrammarSchema { nodes: move nodes, root: root_idx }
+}
+
+fn find_raw_field_span(data: [u8], obj_start: u64, field_name: str) -> Option<(u64, u64)> {
+    let c = JsonCursor { data: data, pos: obj_start }
+    if !expect_byte(mut c, 123u8) { return .None }
+    skip_ws(mut c)
+    if peek(c) is .Some(125u8) { return .None }
+    while c.pos < c.data.len() {
+        let k = parse_json_string(mut c) catch { _ => return .None }
+        if !expect_byte(mut c, 58u8) { return .None }
+        skip_ws(mut c)
+        let vs = c.pos
+        skip_json_value(mut c) catch { _ => return .None }
+        if k == field_name { return .Some((vs, c.pos)) }
+        skip_ws(mut c)
+        if expect_byte(mut c, 44u8) { continue }
+        break
+    }
+    .None
+}
+
+/// Compile an OpenAI `tools` JSON array (`[{"type":"function","function":{"name":"...","parameters":{...}}}]`)
+/// into a discriminated `SchemaKind.Union` preserving nested parameter schemas and exact required fields.
+pub fn compile_openai_tools_json(tools_json: [u8]) -> GrammarSchema fails { marrow_core.MarrowError } {
+    let nodes = Vec.new<SchemaNode>()
+    let any_idx = nodes.len()
+    nodes.push(SchemaNode.empty(SchemaKind.Any))
+    let branches = Vec.new<u64>()
+
+    let c = JsonCursor { data: tools_json, pos: 0u64 }
+    if !expect_byte(mut c, 91u8) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "OpenAI tools JSON must be array" }
+    }
+    skip_ws(mut c)
+    if !expect_byte(mut c, 93u8) {
+        while true {
+            skip_ws(mut c)
+            let item_start = c.pos
+            skip_json_value(mut c)?
+            let fn_start = item_start
+            if find_raw_field_span(tools_json, item_start, "function") is .Some((fs, _fe)) {
+                fn_start = fs
+            }
+            let tname = ""
+            if find_raw_field_span(tools_json, fn_start, "name") is .Some((ns, ne)) {
+                let nc = JsonCursor { data: tools_json[0u64..ne], pos: ns }
+                tname = parse_json_string(mut nc) catch { _ => "" }
+            }
+            if !tname.is_empty() {
+                let name_node = SchemaNode.empty(SchemaKind.EnumStr)
+                name_node.enum_values.push(tname)
+                let name_idx = nodes.len()
+                nodes.push(move name_node)
+
+                let args_idx = any_idx
+                if find_raw_field_span(tools_json, fn_start, "parameters") is .Some((ps, pe)) {
+                    let pbytes = tools_json[ps..pe]
+                    args_idx = parse_schema_node(pbytes, mut nodes)?
+                    nodes[args_idx].allow_additional = false
+                }
+                let root_props = Vec.new<SchemaProp>()
+                root_props.push(SchemaProp { name: "name", schema_idx: name_idx, required: true })
+                root_props.push(SchemaProp { name: "arguments", schema_idx: args_idx, required: true })
+                let obj_node = SchemaNode.empty(SchemaKind.Object)
+                obj_node.item_idx = any_idx
+                obj_node.props = move root_props
+                obj_node.allow_additional = false
+                let b_idx = nodes.len()
+                nodes.push(move obj_node)
+                branches.push(b_idx)
+            }
+            skip_ws(mut c)
+            if expect_byte(mut c, 44u8) { continue }
+            if expect_byte(mut c, 93u8) { break }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in tools JSON" }
+        }
+    }
+    if branches.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "tools JSON contained no function definitions" }
+    }
+    if branches.len() == 1u64 {
+        return GrammarSchema { nodes: move nodes, root: branches[0u64] }
+    }
+    let u = SchemaNode.empty(SchemaKind.Union)
+    u.item_idx = any_idx
+    u.union_branches = move branches
+    let root_idx = nodes.len()
+    nodes.push(move u)
+    GrammarSchema { nodes: move nodes, root: root_idx }
+}

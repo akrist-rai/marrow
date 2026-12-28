@@ -104,7 +104,8 @@ pub fn Context.div_scalar_mode(mut ctx: Context, a: Tensor, s: f32, mode: u8) ->
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.pow_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.pow_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_binary(a, b, DEV_BIN_POW)? }
     binary_extra_f32_op(mut ctx, a, b, 3u8)?
 }
 
@@ -144,11 +145,13 @@ pub fn Context.atan2(mut ctx: Context, y: Tensor, x: Tensor) -> Tensor fails { M
     binary_extra_f32_op(mut ctx, y, x, 6u8)?
 }
 
-pub fn Context.maximum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.maximum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_binary(a, b, DEV_BIN_MAX)? }
     binary_extra_f32_op(mut ctx, a, b, 7u8)?
 }
 
-pub fn Context.minimum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.minimum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_binary(a, b, DEV_BIN_MIN)? }
     binary_extra_f32_op(mut ctx, a, b, 8u8)?
 }
 
@@ -203,10 +206,13 @@ pub fn Context.clamp_tensor(mut ctx: Context, a: Tensor, min_opt: Option<Tensor>
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
 }
 
-pub fn Context.where_self(mut ctx: Context, cond: Tensor, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.where_self(mut ctx: Context, cond: Tensor, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let mc = ctx.resolve_meta(cond)?
     let ma = ctx.resolve_meta(a)?
     let mb = ctx.resolve_meta(b)?
+    if dev_is_gpu(ma.device) || dev_is_gpu(mb.device) || dev_is_gpu(mc.device) {
+        return ctx.dev_where(cond, a, b)?
+    }
     let (s1, r1) = broadcast_shapes(mc.shape, mc.rank, ma.shape, ma.rank)?
     let (out_shape, out_rank) = broadcast_shapes(s1, r1, mb.shape, mb.rank)?
     let out_numel = compute_numel(out_shape, out_rank)
@@ -332,7 +338,13 @@ fn cmp_f32_tensor(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor
 }
 
 pub fn Context.eq_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 0u8)? }
-pub fn Context.eq_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 0u8)? }
+pub fn Context.eq_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) {
+        let f = ctx.dev_binary(a, b, DEV_BIN_EQ)?
+        return ctx.dev_cast_dtype(f, DType.Bool)?
+    }
+    cmp_f32_tensor(mut ctx, a, b, 0u8)?
+}
 pub fn Context.ne_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 1u8)? }
 pub fn Context.ne_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 1u8)? }
 pub fn Context.ge_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 2u8)? }
@@ -340,6 +352,18 @@ pub fn Context.ge_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails
 pub fn Context.le_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 3u8)? }
 pub fn Context.le_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 3u8)? }
 pub fn Context.gt_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 4u8)? }
-pub fn Context.gt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 4u8)? }
+pub fn Context.gt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) {
+        let f = ctx.dev_binary(a, b, DEV_BIN_GT)?
+        return ctx.dev_cast_dtype(f, DType.Bool)?
+    }
+    cmp_f32_tensor(mut ctx, a, b, 4u8)?
+}
 pub fn Context.lt_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 5u8)? }
-pub fn Context.lt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 5u8)? }
+pub fn Context.lt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) {
+        let f = ctx.dev_binary(a, b, DEV_BIN_LT)?
+        return ctx.dev_cast_dtype(f, DType.Bool)?
+    }
+    cmp_f32_tensor(mut ctx, a, b, 5u8)?
+}

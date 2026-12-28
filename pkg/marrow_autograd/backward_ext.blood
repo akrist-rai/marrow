@@ -1,7 +1,20 @@
 /// Exact analytic backward kernels for Phase 7 extended `GradNode` variants (`caps: []`, zero `unsafe`).
 namespace marrow_autograd
 
-pub fn backward_act_ext(mut ctx: marrow_core.Context, op: ActExtKind, input: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_act_ext(mut ctx: marrow_core.Context, op: ActExtKind, input: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if marrow_core.dev_is_gpu(input.meta.device) {
+        let (sub_op, p0, p1) = match op {
+            ActExtKind.LeakyRelu { slope } => (marrow_core.DEV_UNARY_LEAKY_RELU, slope, 0.0f32)
+            ActExtKind.Elu { alpha } => (marrow_core.DEV_UNARY_ELU, alpha, 0.0f32)
+            ActExtKind.Hardtanh { lo, hi } => (marrow_core.DEV_UNARY_CLAMP, lo, hi)
+            ActExtKind.Relu6 => (marrow_core.DEV_UNARY_RELU6, 0.0f32, 6.0f32)
+            ActExtKind.Hardsigmoid => (marrow_core.DEV_UNARY_HARDSIGMOID, 0.0f32, 0.0f32)
+            ActExtKind.Hardswish => (marrow_core.DEV_UNARY_HARDSWISH, 0.0f32, 0.0f32)
+            ActExtKind.Softplus { beta, threshold } => (marrow_core.DEV_UNARY_SOFTPLUS, beta, threshold)
+            ActExtKind.Mish => (marrow_core.DEV_UNARY_MISH, 0.0f32, 0.0f32)
+        }
+        return ctx.dev_unary_bwd(g, .Some(input.tensor), .None, sub_op, p0, p1)?
+    }
     let xv = ctx.to_f32_vec(input.tensor)?
     let gv = ctx.to_f32_vec(g)?
     let (out, bucket) = ctx.pop_f32_buf(gv.len())
@@ -44,7 +57,7 @@ pub fn backward_sdpa(
     is_causal: bool,
     scale: f32,
     g: marrow_core.Tensor,
-) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let qm = q.meta
     let km = k.meta
     let batch = qm.shape[0u64]
@@ -55,6 +68,44 @@ pub fn backward_sdpa(
     let seq_k = km.shape[2u64]
     let group_sz = heads / kv_heads
     let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
+    if marrow_core.dev_is_gpu(qm.device) && mask.is_some() {
+        let q_cpu = save_tensor(ctx, ctx.to_device_backend(q.tensor, marrow_core.Device.Cpu)?)?
+        let k_cpu = save_tensor(ctx, ctx.to_device_backend(k.tensor, marrow_core.Device.Cpu)?)?
+        let v_cpu = save_tensor(ctx, ctx.to_device_backend(v.tensor, marrow_core.Device.Cpu)?)?
+        let g_cpu = ctx.to_device_backend(g, marrow_core.Device.Cpu)?
+        let m_cpu: Option<SavedTensor> = if mask is .Some(ms) {
+            .Some(save_tensor(ctx, ctx.to_device_backend(ms.tensor, marrow_core.Device.Cpu)?)?)
+        } else {
+            .None
+        }
+        let (dq_c, dk_c, dv_c) = backward_sdpa(mut ctx, q_cpu, k_cpu, v_cpu, m_cpu, is_causal, scale, g_cpu)?
+        return (
+            ctx.to_device_backend(dq_c, qm.device)?,
+            ctx.to_device_backend(dk_c, km.device)?,
+            ctx.to_device_backend(dv_c, v.meta.device)?,
+        )
+    }
+    if marrow_core.dev_is_gpu(qm.device) && mask.is_none() {
+        let (out_t, lse_t) = ctx.dev_sdpa(q.tensor, k.tensor, v.tensor, .None, is_causal, eff_scale)?
+        let (dop, dev, _dm) = ctx.dev_ptr_contig(g)?
+        let (op, _od, _om) = ctx.dev_ptr_contig(out_t)?
+        let (qp, _qd, _qm2) = ctx.dev_ptr_contig(q.tensor)?
+        let (kp, _kd, _km2) = ctx.dev_ptr_contig(k.tensor)?
+        let (vp, _vd, _vm2) = ctx.dev_ptr_contig(v.tensor)?
+        let (lp, _ld, _lm2) = ctx.dev_ptr_contig(lse_t)?
+        let dqt = ctx.alloc_device_tensor(qm.shape, 4u8, qm.dtype, dev, false)?
+        let dkt = ctx.alloc_device_tensor(km.shape, 4u8, km.dtype, dev, false)?
+        let dvt = ctx.alloc_device_tensor(v.meta.shape, 4u8, v.meta.dtype, dev, false)?
+        let (dqp, _d1, _m1) = ctx.dev_tensor_ptr(dqt)?
+        let (dkp, _d2, _m2) = ctx.dev_tensor_ptr(dkt)?
+        let (dvp, _d3, _m3) = ctx.dev_tensor_ptr(dvt)?
+        let causal_i = if is_causal { 1i64 } else { 0i64 }
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SDPA_BWD, qm.dtype, [dop, op, qp, kp, vp, lp, dqp, dkp, dvp], [batch.to_i64(), heads.to_i64(), kv_heads.to_i64(), seq_q.to_i64(), seq_k.to_i64(), head_dim.to_i64(), causal_i], [eff_scale]) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (dqt, dkt, dvt)
+    }
     let qv = ctx.to_f32_vec(q.tensor)?
     let kv = ctx.to_f32_vec(k.tensor)?
     let vv = ctx.to_f32_vec(v.tensor)?
@@ -146,8 +197,11 @@ pub fn backward_sdpa(
     (dqt, dkt, dvt)
 }
 
-pub fn backward_rope_offset(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_rope_offset(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = input.meta
+    if marrow_core.dev_is_gpu(xm.device) {
+        return ctx.dev_rope(g, seq_len, pos_offset.to_i64(), theta, true)?
+    }
     if xm.rank != 4u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_rope expects [B, H, S, D]" }
     }
@@ -181,7 +235,7 @@ pub fn backward_rope_offset(mut ctx: marrow_core.Context, input: SavedTensor, th
     ctx.register_f32_tensor(move out_data, bucket, xm.shape, 4u8, false)
 }
 
-pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     backward_rope_offset(mut ctx, input, theta, seq_len, 0u64, g)?
 }
 
@@ -271,12 +325,79 @@ pub fn backward_batch_norm(
     weight: Option<SavedTensor>,
     mean: SavedTensor,
     rstd: SavedTensor,
+    training: bool,
     g: marrow_core.Tensor,
-) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = input.meta
     let batch = xm.shape[0u64]
     let channels = xm.shape[1u64]
     let spatial = marrow_core.compute_numel(xm.shape, xm.rank) / (batch * channels)
+    if !training {
+        let orig_dev = xm.device
+        let is_gpu = marrow_core.dev_is_gpu(orig_dev)
+        let xv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(input.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(input.tensor)? }
+        let gv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(g, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(g)? }
+        let mv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(mean.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(mean.tensor)? }
+        let rv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(rstd.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(rstd.tensor)? }
+        let wv = if weight is .Some(wt) {
+            if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(wt.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(wt.tensor)? }
+        } else { Vec.new<f32>() }
+        let (dx, dx_b) = ctx.pop_f32_buf(xv.len())
+        let (dw, dw_b) = ctx.pop_f32_buf(channels)
+        let (db, db_b) = ctx.pop_f32_buf(channels)
+        for c in 0u64..channels {
+            let mc = mv[c].to_f64()
+            let rc = rv[c].to_f64()
+            let wc = if wv.is_empty() { 1.0f64 } else { wv[c].to_f64() }
+            let sum_g = 0.0f64
+            let sum_gx = 0.0f64
+            for n in 0u64..batch {
+                let base = (n * channels + c) * spatial
+                for sp in 0u64..spatial {
+                    let gy = gv[base + sp].to_f64()
+                    let xhat = (xv[base + sp].to_f64() - mc) * rc
+                    sum_g += gy
+                    sum_gx += gy * xhat
+                    dx[base + sp] = (gy * wc * rc).to_f32()
+                }
+            }
+            dw[c] = sum_gx.to_f32()
+            db[c] = sum_g.to_f32()
+        }
+        let ch_sh = marrow_core.zero_shape()
+        ch_sh[0u64] = channels
+        let dxt = ctx.register_f32_tensor(move dx, dx_b, xm.shape, xm.rank, false)
+        let dwt = ctx.register_f32_tensor(move dw, dw_b, ch_sh, 1u8, false)
+        let dbt = ctx.register_f32_tensor(move db, db_b, ch_sh, 1u8, false)
+        if is_gpu {
+            return (
+                ctx.to_device_backend(dxt, orig_dev)?,
+                ctx.to_device_backend(dwt, orig_dev)?,
+                ctx.to_device_backend(dbt, orig_dev)?,
+            )
+        }
+        return (dxt, dwt, dbt)
+    }
+    if marrow_core.dev_is_gpu(xm.device) {
+        let (gp, dev, _gm) = ctx.dev_ptr_contig(g)?
+        let (xp, _xd, _xm2) = ctx.dev_ptr_contig(input.tensor)?
+        let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+        let wp = match weight { .Some(ws) => (ctx.dev_ptr_contig(ws.tensor)?).0, .None => 0u64 }
+        let (mp, _md, _mm) = ctx.dev_ptr_contig(mean.tensor)?
+        let (rp, _rd, _rm) = ctx.dev_ptr_contig(rstd.tensor)?
+        let dxt = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+        let c_sh = [channels, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let dwt = ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?
+        let dbt = ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?
+        let (dxp, _d1, _m1) = ctx.dev_tensor_ptr(dxt)?
+        let (dwp, _d2, _m2) = ctx.dev_tensor_ptr(dwt)?
+        let (dbp, _d3, _m3) = ctx.dev_tensor_ptr(dbt)?
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_BATCHNORM2D_BWD, xm.dtype, [gp, xp, wp, mp, rp, dxp, dwp, dbp], [batch.to_i64(), channels.to_i64(), spatial.to_i64(), has_w, 1i64, 1i64, 1i64], []) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (dxt, dwt, dbt)
+    }
     let count = (batch * spatial).to_f64()
     let xv = ctx.to_f32_vec(input.tensor)?
     let gv = ctx.to_f32_vec(g)?
@@ -328,11 +449,31 @@ pub fn backward_group_norm(
     rstd: SavedTensor,
     groups: u64,
     g: marrow_core.Tensor,
-) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = input.meta
     let batch = xm.shape[0u64]
     let channels = xm.shape[1u64]
     let spatial = marrow_core.compute_numel(xm.shape, xm.rank) / (batch * channels)
+    if marrow_core.dev_is_gpu(xm.device) {
+        let (gp, dev, _gm) = ctx.dev_ptr_contig(g)?
+        let (xp, _xd, _xm2) = ctx.dev_ptr_contig(input.tensor)?
+        let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+        let wp = match weight { .Some(ws) => (ctx.dev_ptr_contig(ws.tensor)?).0, .None => 0u64 }
+        let (mp, _md, _mm) = ctx.dev_ptr_contig(mean.tensor)?
+        let (rp, _rd, _rm) = ctx.dev_ptr_contig(rstd.tensor)?
+        let dxt = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+        let c_sh = [channels, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let dwt = ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?
+        let dbt = ctx.alloc_device_tensor(c_sh, 1u8, xm.dtype, dev, false)?
+        let (dxp, _d1, _m1) = ctx.dev_tensor_ptr(dxt)?
+        let (dwp, _d2, _m2) = ctx.dev_tensor_ptr(dwt)?
+        let (dbp, _d3, _m3) = ctx.dev_tensor_ptr(dbt)?
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_GROUPNORM_BWD, xm.dtype, [gp, xp, wp, mp, rp, dxp, dwp, dbp], [batch.to_i64(), channels.to_i64(), spatial.to_i64(), groups.to_i64(), has_w, 1i64, 1i64, 1i64], []) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (dxt, dwt, dbt)
+    }
     let c_per_g = channels / groups
     let g_elems = (c_per_g * spatial).to_f64()
     let xv = ctx.to_f32_vec(input.tensor)?
@@ -383,8 +524,12 @@ pub fn backward_group_norm(
     (dxt, dwt, dbt)
 }
 
-pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bilinear: bool, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bilinear: bool, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let im = input.meta
+    if marrow_core.dev_is_gpu(im.device) {
+        let kind = if bilinear { marrow_core.DEV_UPSAMPLE_BILINEAR } else { marrow_core.DEV_UPSAMPLE_NEAREST }
+        return ctx.dev_upsample2d_bwd(g, kind, im.shape[2u64], im.shape[3u64], false)?
+    }
     let gm = ctx.resolve_meta(g)?
     if im.rank != 4u8 || gm.rank != 4u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_upsample2d requires 4D [N, C, H, W] tensors" }
@@ -466,7 +611,89 @@ pub fn backward_loss_ext(
     b: SavedTensor,
     c: Option<SavedTensor>,
     g: marrow_core.Tensor,
-) -> (Option<marrow_core.Tensor>, Option<marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+) -> (Option<marrow_core.Tensor>, Option<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if marrow_core.dev_is_gpu(a.meta.device) {
+        let am = a.meta
+        let n_f = marrow_core.compute_numel(am.shape, am.rank).to_f32()
+        match kind {
+            LossExtKind.Nll { ignore_index } => {
+                let n = am.shape[0u64]
+                let cols = am.shape[1u64]
+                let tv = ctx.to_i64_vec(ctx.to_device_backend(b.tensor, marrow_core.Device.Cpu)?)?
+                let cnt: u64 = 0u64
+                for i in 0u64..n { if tv[i] != ignore_index { cnt += 1u64 } }
+                let g_cpu = ctx.to_device_backend(g, marrow_core.Device.Cpu)?
+                let g_sc = (ctx.to_f32_vec(g_cpu)?)[0u64]
+                let sc = if cnt > 0u64 { -g_sc / cnt.to_f32() } else { 0.0f32 }
+                let da_v = Vec.with_capacity<f32>(n * cols)
+                for _i in 0u64..(n * cols) { da_v.push(0.0f32) }
+                for i in 0u64..n {
+                    let tgt = tv[i]
+                    if tgt != ignore_index { da_v[i * cols + tgt.to_u64()] = sc }
+                }
+                let da_cpu = ctx.from_f32_slice(da_v.view_of(), am.shape[0u64..am.rank.to_u64()], false)?
+                return (.Some(ctx.to_device_backend(da_cpu, am.device)?), .None)
+            }
+            LossExtKind.SmoothL1 { beta } => {
+                let diff = ctx.sub(a.tensor, b.tensor)?
+                let ad = ctx.abs(diff)?
+                let beta_t = ctx.full_on_device(am.shape[0u64..am.rank.to_u64()], beta, am.dtype, am.device, false)?
+                let is_small = ctx.lt_tensor(ad, beta_t)?
+                let sgn = ctx.sign(diff)?
+                let raw_g = ctx.where_self(is_small, ctx.mul_scalar(diff, 1.0f32 / beta)?, sgn)?
+                let da = ctx.mul(raw_g, ctx.mul_scalar(g, 1.0f32 / n_f)?)?
+                return (.Some(da), .Some(ctx.neg(da)?))
+            }
+            LossExtKind.Huber { delta } => {
+                let diff = ctx.sub(a.tensor, b.tensor)?
+                let ad = ctx.abs(diff)?
+                let dl_t = ctx.full_on_device(am.shape[0u64..am.rank.to_u64()], delta, am.dtype, am.device, false)?
+                let is_big = ctx.gt_tensor(ad, dl_t)?
+                let sgn = ctx.mul_scalar(ctx.sign(diff)?, delta)?
+                let raw_g = ctx.where_self(is_big, sgn, diff)?
+                let da = ctx.mul(raw_g, ctx.mul_scalar(g, 1.0f32 / n_f)?)?
+                return (.Some(da), .Some(ctx.neg(da)?))
+            }
+            LossExtKind.Bce => {
+                let p = ctx.clamp(a.tensor, 1.0e-7f32, 1.0f32 - 1.0e-7f32)?
+                let one_m_p = ctx.add_scalar(ctx.neg(p)?, 1.0f32)?
+                let g_sc = ctx.mul_scalar(g, 1.0f32 / n_f)?
+                let da = ctx.mul(ctx.div(ctx.sub(p, b.tensor)?, ctx.mul(p, one_m_p)?)?, g_sc)?
+                let db = ctx.mul(ctx.sub(ctx.log(one_m_p)?, ctx.log(p)?)?, g_sc)?
+                return (.Some(da), .Some(db))
+            }
+            LossExtKind.KlDiv => {
+                let g_sc = ctx.mul_scalar(g, 1.0f32 / n_f)?
+                let da = ctx.mul(ctx.neg(b.tensor)?, g_sc)?
+                return (.Some(da), .None)
+            }
+            LossExtKind.CosineEmbedding { margin } => {
+                let rows = if am.rank == 1u8 { 1u64 } else { am.shape[0u64] }
+                let cols = marrow_core.compute_numel(am.shape, am.rank) / rows
+                let a2 = ctx.view(ctx.dev_ensure_contiguous(a.tensor)?, [rows, cols])?
+                let b2 = ctx.view(ctx.dev_ensure_contiguous(b.tensor)?, [rows, cols])?
+                let dot = ctx.sum_dim(ctx.mul(a2, b2)?, 1i64, true)?
+                let n1 = ctx.sum_dim(ctx.mul(a2, a2)?, 1i64, true)?
+                let n2 = ctx.sum_dim(ctx.mul(b2, b2)?, 1i64, true)?
+                let denom = ctx.add_scalar(ctx.mul(ctx.sqrt(n1)?, ctx.sqrt(n2)?)?, 1.0e-12f32)?
+                let cos = ctx.div(dot, denom)?
+                let tgt = if c is .Some(cs) { cs.tensor } else { ctx.full_on_device([rows], 1.0f32, am.dtype, am.device, false)? }
+                let tgt_col = ctx.view(ctx.dev_ensure_contiguous(tgt)?, [rows, 1u64])?
+                let pos = ctx.dev_unary(tgt_col, marrow_core.DEV_UNARY_GT_ZERO, 0.0f32, 0.0f32)?
+                let neg_active = ctx.dev_unary(ctx.add_scalar(cos, -margin)?, marrow_core.DEV_UNARY_GT_ZERO, 0.0f32, 0.0f32)?
+                let sc_t = ctx.mul_scalar(g, 1.0f32 / rows.to_f32())?
+                let zeros = ctx.full_on_device([rows, 1u64], 0.0f32, am.dtype, am.device, false)?
+                let ones = ctx.full_on_device([rows, 1u64], 1.0f32, am.dtype, am.device, false)?
+                let coeff = ctx.dev_where(pos, ctx.neg(ones)?, ctx.dev_where(neg_active, ones, zeros)?)?
+                let coeff_sc = ctx.mul(coeff, sc_t)?
+                let d1_raw = ctx.sub(ctx.div(b2, denom)?, ctx.mul(a2, ctx.div(cos, ctx.add_scalar(n1, 1.0e-12f32)?)?)?)?
+                let d2_raw = ctx.sub(ctx.div(a2, denom)?, ctx.mul(b2, ctx.div(cos, ctx.add_scalar(n2, 1.0e-12f32)?)?)?)?
+                let d1 = ctx.view(ctx.mul(d1_raw, coeff_sc)?, am.shape[0u64..am.rank.to_u64()])?
+                let d2 = ctx.view(ctx.mul(d2_raw, coeff_sc)?, b.meta.shape[0u64..b.meta.rank.to_u64()])?
+                return (.Some(d1), .Some(d2))
+            }
+        }
+    }
     let g_scale = (ctx.to_f32_vec(g)?)[0u64]
     match kind {
         LossExtKind.Nll { ignore_index } => {
@@ -586,8 +813,11 @@ pub fn backward_loss_ext(
     }
 }
 
-pub fn backward_reduce_to_shape(mut ctx: marrow_core.Context, grad: marrow_core.Tensor, target_meta: marrow_core.TensorMeta) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_reduce_to_shape(mut ctx: marrow_core.Context, grad: marrow_core.Tensor, target_meta: marrow_core.TensorMeta) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let gm = ctx.resolve_meta(grad)?
+    if marrow_core.dev_is_gpu(gm.device) {
+        return ctx.sum_to_size(grad, target_meta.shape, target_meta.rank)?
+    }
     if gm.rank < target_meta.rank {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_reduce_to_shape: grad rank < target rank" }
     }
@@ -659,8 +889,11 @@ pub fn backward_var_dim(mut ctx: marrow_core.Context, input: SavedTensor, dim: i
     ctx.mul(scaled_diff, g_exp)?
 }
 
-pub fn backward_scatter_indices(mut ctx: marrow_core.Context, input: SavedTensor, indices: SavedTensor, dim: i64, g: marrow_core.Tensor, is_gather: bool) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_scatter_indices(mut ctx: marrow_core.Context, input: SavedTensor, indices: SavedTensor, dim: i64, g: marrow_core.Tensor, is_gather: bool) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let im = input.meta
+    if marrow_core.dev_is_gpu(im.device) {
+        return ctx.dev_scatter_add(g, indices.tensor, im.shape, im.rank, dim, is_gather)?
+    }
     let d = if dim < 0i64 { (im.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
     let in_numel = marrow_core.compute_numel(im.shape, im.rank)
     let (out, bucket) = ctx.pop_f32_buf(in_numel)

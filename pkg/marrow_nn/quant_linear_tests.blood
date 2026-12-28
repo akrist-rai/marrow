@@ -1,0 +1,83 @@
+namespace marrow_nn
+
+test "QuantLinearInt8 and QuantLinearInt4 forward match linear output within bounds" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(51u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        tape.grad_enabled = false
+        try {
+            let lin = Linear.new(mut ctx, mut reg, "fc", 64u64, 32u64, true)?
+            let x_vals = Vec.with_capacity<f32>(2u64 * 3u64 * 64u64)
+            for i in 0u64..(2u64 * 3u64 * 64u64) {
+                x_vals.push(((i * 17u64 + 3u64) % 47u64).to_f32() / 23.5f32 - 1.0f32)
+            }
+            let x = ctx.from_f32_slice(x_vals.view_of(), [2u64, 3u64, 64u64], false)?
+            let y_ref = ctx.to_f32_vec(lin.forward(mut ctx, mut tape, x)?)?
+
+            let q8 = QuantLinearInt8.from_linear(ctx, lin)?
+            let y_q8 = ctx.to_f32_vec(q8.forward(mut ctx, x)?)?
+
+            let q4 = QuantLinearInt4.from_linear(ctx, lin, 32u64)?
+            let y_q4 = ctx.to_f32_vec(q4.forward(mut ctx, x)?)?
+
+            assert(y_q8.len() == y_ref.len() && y_q4.len() == y_ref.len())
+            let max_err8 = 0.0f32
+            let max_err4 = 0.0f32
+            let ref_norm = 0.0f32
+            let diff8_sq = 0.0f32
+            let diff4_sq = 0.0f32
+            for i in 0u64..y_ref.len() {
+                let d8 = std.f32.abs(y_q8[i] - y_ref[i])
+                let d4 = std.f32.abs(y_q4[i] - y_ref[i])
+                if d8 > max_err8 { max_err8 = d8 }
+                if d4 > max_err4 { max_err4 = d4 }
+                ref_norm += y_ref[i] * y_ref[i]
+                diff8_sq += d8 * d8
+                diff4_sq += d4 * d4
+            }
+            let rel8 = std.f32.sqrt(diff8_sq) / std.f32.sqrt(ref_norm)
+            let rel4 = std.f32.sqrt(diff4_sq) / std.f32.sqrt(ref_norm)
+            assert(rel8 < 0.02f32)
+            assert(rel4 < 0.15f32)
+            assert(q4.byte_size() < q8.byte_size())
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "Sequential.pack_quantized_state emits compact I8 and U8 projection tensors" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(77u64)
+    let reg = ModuleRegistry.new()
+    try {
+        let model = Sequential.build(mut ctx, mut reg, "qpack", 64u64, [
+            .Embedding { vocab: 32u64 },
+            .CausalStack { depth: 1u64, hidden: 128u64, heads: 4u64, kv_heads: 2u64 },
+            .RMSNorm,
+            .Projection { width: 32u64 },
+        ])?
+        reg.eval(model.mod_id)
+
+        let q8_ctx = marrow_core.Context.default(0u64)
+        let st8 = model.pack_quantized_state(mut q8_ctx, ctx, reg, DecodeMode.Int8, 0u64)?
+        let wq8 = st8.get("layers.0.attn.wq.qweight") catch { _ => { assert(false); return } }
+        let sc8 = st8.get("layers.0.attn.wq.scales") catch { _ => { assert(false); return } }
+        let m_wq8 = q8_ctx.resolve_meta(wq8)?
+        let m_sc8 = q8_ctx.resolve_meta(sc8)?
+        assert(m_wq8.dtype == marrow_core.DType.I8 && m_wq8.shape[0u64] == 64u64 && m_wq8.shape[1u64] == 64u64)
+        assert(m_sc8.dtype == marrow_core.DType.F32 && m_sc8.shape[0u64] == 64u64)
+
+        let q4_ctx = marrow_core.Context.default(0u64)
+        let st4 = model.pack_quantized_state(mut q4_ctx, ctx, reg, DecodeMode.Int4, 32u64)?
+        let wq4 = st4.get("layers.0.ffn.w_gate.qweight") catch { _ => { assert(false); return } }
+        let sc4 = st4.get("layers.0.ffn.w_gate.scales") catch { _ => { assert(false); return } }
+        let zr4 = st4.get("layers.0.ffn.w_gate.zeros") catch { _ => { assert(false); return } }
+        let m_wq4 = q4_ctx.resolve_meta(wq4)?
+        let m_sc4 = q4_ctx.resolve_meta(sc4)?
+        let m_zr4 = q4_ctx.resolve_meta(zr4)?
+        assert(m_wq4.dtype == marrow_core.DType.U8 && m_wq4.shape[0u64] == 128u64 && m_wq4.shape[1u64] == 32u64)
+        assert(m_sc4.shape[0u64] == 128u64 && m_sc4.shape[1u64] == 2u64)
+        assert(m_zr4.shape[0u64] == 128u64 && m_zr4.shape[1u64] == 2u64)
+    } catch { _ => { assert(false) } }
+    }
+}

@@ -1,0 +1,40 @@
+/// Fixed CPU decode workload. A driver can time each complete generation between output lines.
+namespace marrow_transformer_lm.decode
+
+fn decode_workload() needs { std.sys.Stdio, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = marrow_nn.Sequential.build(mut ctx, mut reg, "decoder", 64u64, [
+        .Embedding { vocab: 512u64 },
+        .CausalBlock { hidden: 128u64, heads: 4u64, kv_heads: 2u64 },
+        .RMSNorm, .Projection { width: 512u64 },
+    ])?
+    reg.eval(model.mod_id)
+    let prompt = Vec.new<i64>()
+    for idx in 0u64..64u64 { prompt.push(idx.to_i64()) }
+    let cfg = marrow_nn.GenerateConfig.greedy(128u64)
+    let counts = ctx.live_counts()
+    for trial in 0u64..8u64 {
+        let ids = model.generate(mut ctx, reg, prompt.view_of(), cfg)?
+        let after = ctx.live_counts()
+        assert(counts.0 == after.0 && counts.1 == after.1)
+        assert(ids.len() == 192u64)
+        let row = "${trial}"
+        for idx in 64u64..192u64 {
+            row.push(" ${ids[idx]}")
+        }
+        std.sys.Stdio.write_out("${row}\n") catch { _ => {} }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        decode_workload() catch {
+            err => {
+                std.sys.Stdio.eprintln(std.text.show(err))
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

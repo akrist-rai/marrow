@@ -1,0 +1,301 @@
+/// OpenAI-compatible HTTP router and TCP server helpers built on `std.sys.Net` (`zero unsafe`).
+namespace marrow_serve
+
+pub struct CompletionResult {
+    pub text: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_tokens: u64
+    pub ttft_ms: f64
+    pub decode_tok_s: f64
+}
+
+pub struct BatchDecodeResult {
+    pub argmax_tokens: Vec<u32>
+    pub pages_used: u64
+    pub total_pages: u64
+}
+
+pub service ServeEngine {
+    fn model_id() -> str;
+    fn complete(req: view ChatCompletionReq, on_delta: fn(str) -> bool) -> Result<CompletionResult, marrow_core.MarrowError>;
+    fn embed(text: str) -> Result<Vec<f32>, marrow_core.MarrowError>;
+    fn batch_decode(tokens: [u32], slots: [u64]) -> Result<BatchDecodeResult, marrow_core.MarrowError>;
+    fn prefix_cache_hits() -> u64;
+}
+
+pub fn format_metrics_prometheus(model: str, requests_total: u64, active_slots: u64, tokens_generated: u64, prefix_hits: u64, pages_used: u64, total_pages: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP marrow_requests_total Total HTTP requests served.\n")
+    out.push_str("# TYPE marrow_requests_total counter\n")
+    out.push_str("marrow_requests_total{model=\"${model}\"} ${requests_total}\n")
+    out.push_str("# HELP marrow_active_batch_slots Currently active continuous-batch slots.\n")
+    out.push_str("# TYPE marrow_active_batch_slots gauge\n")
+    out.push_str("marrow_active_batch_slots ${active_slots}\n")
+    out.push_str("# HELP marrow_tokens_generated_total Total completion tokens generated.\n")
+    out.push_str("# TYPE marrow_tokens_generated_total counter\n")
+    out.push_str("marrow_tokens_generated_total ${tokens_generated}\n")
+    out.push_str("# HELP marrow_prefix_cache_hits_total Radix prefix cache hits.\n")
+    out.push_str("# TYPE marrow_prefix_cache_hits_total counter\n")
+    out.push_str("marrow_prefix_cache_hits_total ${prefix_hits}\n")
+    out.push_str("# HELP marrow_kv_pages_used Paged KV blocks currently allocated.\n")
+    out.push_str("# TYPE marrow_kv_pages_used gauge\n")
+    out.push_str("marrow_kv_pages_used ${pages_used}\n")
+    out.push_str("# HELP marrow_kv_pages_total Total paged KV blocks in pool.\n")
+    out.push_str("# TYPE marrow_kv_pages_total gauge\n")
+    out.push_str("marrow_kv_pages_total ${total_pages}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extract `{"name":"...","arguments":{...}}` into OpenAI `tool_calls` JSON when valid.
+pub fn format_tool_calls_array(raw_json: str, call_id: str) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(raw_json)) catch { _ => return .None }
+    let root = doc.root()
+    let .Some(nv) = root.get("name") else { return .None }
+    let .Some(fname) = nv.as_str() else { return .None }
+    let args_s = "{}"
+    let raw_bs = std.bytes.of_str(raw_json)
+    // Locate raw arguments JSON span for lossless forwarding.
+    if root.get("arguments") is .Some(_av) {
+        let key_tag = "\"arguments\""
+        let kb = std.bytes.of_str(key_tag)
+        if raw_bs.len() > kb.len() {
+            for i in 0u64..(raw_bs.len() - kb.len()) {
+                let ok = true
+                for j in 0u64..kb.len() {
+                    if raw_bs[i + j] != kb[j] { ok = false; break }
+                }
+                if ok {
+                    let p = i + kb.len()
+                    while p < raw_bs.len() && (raw_bs[p] == 32u8 || raw_bs[p] == 9u8 || raw_bs[p] == 10u8 || raw_bs[p] == 13u8 || raw_bs[p] == 58u8) { p += 1u64 }
+                    if p < raw_bs.len() && raw_bs[p] == 123u8 {
+                        let depth: i64 = 0i64
+                        let in_s = false
+                        let esc = false
+                        let s0 = p
+                        while p < raw_bs.len() {
+                            let ch = raw_bs[p]
+                            if in_s {
+                                if esc { esc = false }
+                                else if ch == 92u8 { esc = true }
+                                else if ch == 34u8 { in_s = false }
+                            } else {
+                                if ch == 34u8 { in_s = true }
+                                else if ch == 123u8 { depth += 1i64 }
+                                else if ch == 125u8 {
+                                    depth -= 1i64
+                                    if depth == 0i64 { p += 1u64; break }
+                                }
+                            }
+                            p += 1u64
+                        }
+                        let ab = std.bytes.Bytes.new()
+                        for k in s0..p { ab.push_byte(raw_bs[k]) }
+                        args_s = std.bytes.Bytes.into_str_lossy(move ab)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[{\"id\":")
+    push_json_string(mut out, call_id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    push_json_string(mut out, fname)
+    out.push_str(",\"arguments\":")
+    push_json_string(mut out, args_s)
+    out.push_str("}}]")
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn check_bearer_auth(auth_header: str, api_key: str) -> bool {
+    if api_key.is_empty() { return true }
+    let expected = "Bearer ${api_key}"
+    auth_header == expected
+}
+
+fn format_chat_completion_json(model: str, res: view CompletionResult) -> str {
+    let out = std.bytes.Bytes.new()
+    let ttft_s = ""; std.text.push_f64(mut ttft_s, res.ttft_ms, 2u8)
+    let tps_s = ""; std.text.push_f64(mut tps_s, res.decode_tok_s, 2u8)
+    let total = res.prompt_tokens + res.completion_tokens
+    out.push_str("{\"id\":\"chatcmpl-marrow\",\"object\":\"chat.completion\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    push_json_string(mut out, res.text)
+    out.push_str("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${total},\"cached_tokens\":${res.cached_tokens}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_sse_chunk_json(model: str, delta: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":\"chatcmpl-marrow\",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    push_json_string(mut out, delta)
+    out.push_str("},\"finish_reason\":null}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"message\":")
+    push_json_string(mut out, msg)
+    out.push_str(",\"type\":\"invalid_request_error\"}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_embeddings_json(model: str, emb: [f32]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"object\":\"list\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[")
+    for i in 0u64..emb.len() {
+        if i > 0u64 { out.push_str(",") }
+        let vs = ""
+        std.text.push_f64(mut vs, emb[i].to_f64(), 6u8)
+        out.push_str(vs)
+    }
+    out.push_str("]}],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_batch_json(res: view BatchDecodeResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"argmax_tokens\":[")
+    for i in 0u64..res.argmax_tokens.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_u64(res.argmax_tokens[i].to_u64())
+    }
+    out.push_str("],\"pages_used\":${res.pages_used},\"total_pages\":${res.total_pages}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn send_all(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let bs = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bs) catch { _ => {} }
+}
+
+fn noop_delta(_d: str) -> bool { true }
+
+/// Dispatch one parsed HTTP request and return the raw HTTP response string (non-streaming).
+pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
+    let mid = ServeEngine.model_id()
+    let ka = req.keep_alive
+    if req.method == "OPTIONS" {
+        return build_http_response_ka(204u32, "No Content", "text/plain", "", ka)
+    }
+    if req.method == "GET" && req.path == "/health" {
+        let hits = ServeEngine.prefix_cache_hits()
+        return build_http_response_ka(200u32, "OK", "application/json", "{\"status\":\"ok\",\"model\":\"${mid}\",\"prefix_cache_hits\":${hits}}", ka)
+    }
+    if req.method == "GET" && req.path == "/metrics" {
+        let hits = ServeEngine.prefix_cache_hits()
+        return build_http_response_ka(200u32, "OK", "text/plain; version=0.0.4", format_metrics_prometheus(mid, 0u64, 0u64, 0u64, hits, 0u64, 0u64), ka)
+    }
+    if req.method == "GET" && req.path == "/v1/models" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+        push_json_string(mut out, mid)
+        out.push_str(",\"object\":\"model\",\"owned_by\":\"marrow\"}]}")
+        return build_http_response_ka(200u32, "OK", "application/json", std.bytes.Bytes.into_str_lossy(move out), ka)
+    }
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let creq = parse_chat_completion_req(req.body.clone()) catch {
+            err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        let res = match ServeEngine.complete(creq, noop_delta) {
+            .Ok(r) => r
+            .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        return build_http_response_ka(200u32, "OK", "application/json", format_chat_completion_json(mid, res), ka)
+    }
+    if req.method == "POST" && req.path == "/v1/embeddings" {
+        let ereq = parse_embeddings_req(req.body.clone()) catch {
+            err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        let emb = match ServeEngine.embed(ereq.input_text) {
+            .Ok(v) => v
+            .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        return build_http_response_ka(200u32, "OK", "application/json", format_embeddings_json(mid, emb.view_of()), ka)
+    }
+    if req.method == "POST" && req.path == "/v1/batch_decode" {
+        let breq = parse_batch_decode_req(req.body.clone()) catch {
+            err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        let bres = match ServeEngine.batch_decode(breq.tokens.view_of(), breq.slots.view_of()) {
+            .Ok(v) => v
+            .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        return build_http_response_ka(200u32, "OK", "application/json", format_batch_json(bres), ka)
+    }
+    build_http_response_ka(404u32, "Not Found", "application/json", format_error_json("route not found"), ka)
+}
+
+fn handle_client(move conn: std.os.Fd) needs { std.sys.Net, ServeEngine } {
+    let raw = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    for _iter in 0u64..1024u64 {
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(conn, mut chunk, 16384u64) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        let cv = chunk.view_of()
+        for i in 0u64..n { raw.push_byte(cv[i]) }
+        if request_total_len(raw.view_of()) is .Some(_) { break }
+        if raw.len() > MAX_HTTP_BODY_BYTES { break }
+    }
+    if raw.len() > 0u64 {
+        if parse_http_request(raw.view_of()) is .Some(req) {
+            if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let creq_opt = Ok_wrap_chat(req.body.clone())
+                if creq_opt is .Some(creq) && creq.stream {
+                    let mid = ServeEngine.model_id()
+                    send_all(conn, build_sse_headers())
+                    if ServeEngine.complete(creq, noop_delta) is .Ok(res) {
+                        if !res.text.is_empty() {
+                            send_all(conn, build_sse_event(format_sse_chunk_json(mid, res.text)))
+                        }
+                    }
+                    send_all(conn, build_sse_done())
+                    std.sys.Net.shutdown_write(conn) catch { _ => {} }
+                    std.sys.Net.close_quiet(move conn)
+                    return ()
+                }
+            }
+            let resp = dispatch_http(req)
+            send_all(conn, resp)
+        } else {
+            send_all(conn, build_http_response(400u32, "Bad Request", "application/json", format_error_json("malformed HTTP request")))
+        }
+    }
+    std.sys.Net.shutdown_write(conn) catch { _ => {} }
+    std.sys.Net.close_quiet(move conn)
+}
+
+fn Ok_wrap_chat(body: str) -> Option<ChatCompletionReq> {
+    let req = parse_chat_completion_req(body) catch { _ => return .None }
+    .Some(req)
+}
+
+/// Listen on `host:port` using pure Blood `std.sys.Net` and serve HTTP/1.1 requests.
+pub fn serve_tcp(host: str, port: u16, max_requests: u64) needs { std.sys.Net, std.sys.Stdio, ServeEngine } fails { marrow_core.MarrowError } {
+    let ip = std.sys.Ipv4Addr.parse(host) catch {
+        _ => std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+    }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "serve_tcp listen failed: ${std.text.show(err)}" }
+    }
+    let model = ServeEngine.model_id()
+    std.sys.Stdio.write_out("marrow_serve listening on http://${host}:${port} (model=${model})\n") catch { _ => {} }
+    let handled: u64 = 0u64
+    while max_requests == 0u64 || handled < max_requests {
+        let conn = std.sys.Net.accept(listener) catch { _ => continue }
+        handle_client(move conn)
+        handled += 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+}

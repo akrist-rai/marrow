@@ -1,0 +1,42 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "workloads": {
+    "llama_4l_d512": {
+      "pytorch_cuda_fp16_eager": {
+        "prefill_ms": 6.1915,
+        "decode_ms": 807.3666,
+        "decode_tok_s": 157.3
+      },
+      "pytorch_cuda_fp16_cudagraph": {
+        "prefill_ms": 6.2732,
+        "decode_ms": 72.4172,
+        "decode_tok_s": 1753.73
+      }
+    },
+    "llama_8l_d768": {
+      "pytorch_cuda_fp16_eager": {
+        "prefill_ms": 11.3928,
+        "decode_ms": 1458.5251,
+        "decode_tok_s": 87.07
+      },
+      "pytorch_cuda_fp16_cudagraph": {
+        "prefill_ms": 15.0112,
+        "decode_ms": 167.051,
+        "decode_tok_s": 760.25
+      }
+    },
+    "llama_12l_d1024": {
+      "pytorch_cuda_fp16_eager": {
+        "prefill_ms": 21.2094,
+        "decode_ms": 2576.9318,
+        "decode_tok_s": 49.28
+      },
+      "pytorch_cuda_fp16_cudagraph": {
+        "prefill_ms": 14.5024,
+        "decode_ms": 288.7298,
+        "decode_tok_s": 439.86
+      }
+    }
+  }
+}

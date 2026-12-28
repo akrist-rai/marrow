@@ -266,3 +266,88 @@ pub fn read_sharded_safetensors(
     }
     out
 }
+
+/// GPU-safe safetensors serializer: copies any GPU tensor to CPU inside a temporary scope before encoding.
+pub fn write_safetensors_backend(
+    mut ctx: marrow_core.Context,
+    tensors: Map<str, marrow_core.Tensor>,
+) -> Vec<u8> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let local = ctx.begin_scope()
+    defer ctx.end_scope_backend(local)
+    let cpu_map = Map.new<str, marrow_core.Tensor>()
+    let keys = tensors.keys_view()
+    for idx in 0u64..keys.len() {
+        let name = keys[idx].clone()
+        let t = tensors.get(name.clone()) catch {
+            NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor key" }
+        }
+        let m = ctx.resolve_meta(t)?
+        let ct = if marrow_core.dev_is_gpu(m.device) {
+            ctx.to_device_backend(t, marrow_core.Device.Cpu)?
+        } else {
+            t
+        }
+        cpu_map.insert(name, ct)
+    }
+    write_safetensors(ctx, cpu_map)?
+}
+
+/// Splits tensors into sharded safetensors byte blobs capped near `max_shard_bytes` and returns `(shards, index_json)`.
+pub fn write_safetensors_chunks_backend(
+    mut ctx: marrow_core.Context,
+    tensors: Map<str, marrow_core.Tensor>,
+    max_shard_bytes: u64,
+) -> (Vec<(str, Vec<u8>)>, str) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cap = if max_shard_bytes == 0u64 { 1_073_741_824u64 } else { max_shard_bytes }
+    let keys = tensors.keys_view()
+    let groups = Vec.new<Map<str, marrow_core.Tensor>>()
+    let cur = Map.new<str, marrow_core.Tensor>()
+    let cur_bytes: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let name = keys[i].clone()
+        let t = tensors.get(name.clone()) catch {
+            NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor key" }
+        }
+        let m = ctx.resolve_meta(t)?
+        let t_bytes = marrow_core.compute_numel(m.shape, m.rank) * m.dtype.byte_size()
+        if cur_bytes > 0u64 && cur_bytes + t_bytes > cap {
+            groups.push(move cur)
+            cur = Map.new<str, marrow_core.Tensor>()
+            cur_bytes = 0u64
+        }
+        cur.insert(name, t)
+        cur_bytes += t_bytes
+        total_bytes += t_bytes
+    }
+    if cur_bytes > 0u64 || groups.is_empty() {
+        groups.push(move cur)
+    }
+    let total_shards = groups.len()
+    let out_shards = Vec.with_capacity<(str, Vec<u8>)>(total_shards)
+    let wmap = std.bytes.Bytes.new()
+    wmap.push_str("{\"metadata\":{\"total_size\":")
+    wmap.push_u64(total_bytes)
+    wmap.push_str("},\"weight_map\":{")
+    let first_wm = true
+    for si in 0u64..total_shards {
+        let shard_name = "model-${si + 1u64}-of-${total_shards}.safetensors"
+        let g = groups.get_view(si)
+        if g is .Some(gm) {
+            let blob = write_safetensors_backend(mut ctx, gm)?
+            let gkeys = gm.keys_view()
+            for ki in 0u64..gkeys.len() {
+                if !first_wm { wmap.push_str(",") }
+                first_wm = false
+                wmap.push_str("\"")
+                marrow_core.push_json_escaped(mut wmap, gkeys[ki].clone())
+                wmap.push_str("\":\"")
+                marrow_core.push_json_escaped(mut wmap, shard_name.clone())
+                wmap.push_str("\"")
+            }
+            out_shards.push((shard_name, move blob))
+        }
+    }
+    wmap.push_str("}}")
+    (move out_shards, std.bytes.Bytes.into_str_lossy(move wmap))
+}

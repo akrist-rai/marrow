@@ -20,6 +20,18 @@ This guide maps common PyTorch modules to their `marrow` equivalents and lists i
 | `torch.profiler` | `marrow_prof` | `TraceRecorder`, `to_perfetto_json` |
 | `torch.testing`, `gradcheck` | `marrow_test` | `assert_close`, `gradcheck` |
 
+## Train the same decoder on a GPU
+
+Use `.CausalStack { depth: 6u64, hidden: 512u64, heads: 8u64, kv_heads: 2u64 }` inside `Sequential.build` for six independently initialized blocks. This has the same checkpoint keys and initialization order as writing six `.CausalBlock` entries. Use individual blocks for different widths or head counts on the CPU.
+
+A causal `Sequential` stack can use [a device-resident trainer](../examples/decoder_gpu/README.md). The Blood equivalent of one forward pass, cross-entropy, backward pass and AdamW update is `trainer.train_batch(mut ctx, inputs, targets, opt)?`. It returns an optional loss. A skipped update returns `.None`.
+
+For a continuous corpus, `model.fit_tokens(mut ctx, reg, ids, batch, seq_len, epochs, opt)?` handles the loop and returns the first and last loss, update count and number of unused pairs per epoch. It keeps one AdamW state for the whole run. A new call resets that state. For multiple streams or learning rates, use `trainer.fit_tokens(mut ctx, ids, epochs, opt)?` on one [resident trainer](../examples/decoder_gpu/README.md#keep-the-optimizer-across-streams). It retains the AdamW state and leaves weights on the device until `sync_weights`.
+
+For separate sequences, `trainer.train_next(mut ctx, windows, opt)?` accepts a flat array of token IDs. Each of the `batch` rows contains `seq_len + 1` entries. The trainer shifts the labels independently in each row.
+
+Use `trainer.sync_weights(mut ctx)` to refresh the original model before calling `generate` or saving weights. The trainer owns separate optimizer state. Keep the original context and parameter configuration until you close it.
+
 ## Export and migration workflow
 
 1. Export a PyTorch model to `.pt2` using `tools/marrow_export.py`. It preserves fused ops with `marrow_decomp_table`.
@@ -28,13 +40,21 @@ This guide maps common PyTorch modules to their `marrow` equivalents and lists i
 uv run --no-project --with torch --with numpy python tools/marrow_export.py --builtin resnet18 --out resnet18.pt2 --save-input input.npy
 ```
 
-2. Convert legacy `.pt` or `.pth` checkpoints safely using `weights_only=True`.
+2. Read the exported signature before preparing inputs. This loads the archive without running the graph or writing outputs.
+
+```bash
+./build/marrow_run resnet18.pt2 --inspect
+```
+
+The JSON lists inputs in `--in` order, output names and counts of weight entries and graph nodes. A dynamic dimension is `null`. A scalar has shape `[]`. An unknown shape is `null`. The weight count includes buffers.
+
+3. Convert legacy `.pt` or `.pth` checkpoints safely using `weights_only=True`.
 
 ```bash
 uv run --no-project --with torch python tools/marrow_convert.py model.pt model.safetensors
 ```
 
-3. Compile static `.pt2` graphs ahead of time with Conv+BN folding and arena planning.
+4. Compile static `.pt2` graphs ahead of time with Conv+BN folding and arena planning.
 
 ```bash
 uv run --no-project python tools/marrow_aot.py resnet18.pt2 resnet18_aot.blood --fold-weights resnet18_folded.safetensors --report-json report.json
@@ -50,7 +70,35 @@ PyTorch stores tensor buffers behind hidden global reference counts. `marrow` re
 
 Call `let mark = ctx.begin_scope()` at the start of each step. Call `ctx.end_scope(mark)` at the end.
 
-Pin model weights and optimizer state with `ctx.pin(tensor)` so scope cleanup keeps them alive.
+Registering a parameter or buffer pins it. Pin any other tensors that must outlive a scope.
+
+## Build and train a decoder in Blood
+
+The [language model example](../examples/transformer_lm/main.blood) uses the CPU backend.
+Use the [export workflow](#export-and-migration-workflow) for inference with an existing PyTorch model.
+The dedicated Llama and MiniResNet GPU runners have separate model definitions.
+
+| Task in PyTorch | Equivalent in the example |
+| --- | --- |
+| Stack layers with `nn.Sequential` | Pass the initial width and a list of layer specs to `Sequential.build`. The builder propagates widths. |
+| Use embeddings with grouped query attention | Set `.Embedding` and `.CausalBlock` with `heads` and `kv_heads`. |
+| Flatten batch and time for cross-entropy | Pass logits shaped `[B,T,V]` and next-token labels shaped `[B,T]` to `token_cross_entropy`. |
+| Clear gradients, backpropagate and update once | Call `opt.backward_step(mut ctx, mut tape, loss)?` for a scalar loss. It returns the loss value. |
+| Accumulate gradients across microbatches | Keep the individual backward and optimizer calls. |
+| Evaluate and extend a prompt | Call `reg.eval(model.mod_id)`, then `model.generate` with `GenerateConfig.greedy`. The result includes the prompt. |
+
+## Train a subset of a model
+
+Call `reg.freeze(mut ctx, layer.mod_id)?` before constructing the optimizer. Rebuild the parameter list after changing which layers are frozen.
+
+```blood
+let params = reg.trainable_parameters(ctx, model.mod_id)?
+let opt = marrow_optim.AdamW.with_lr(ctx, params, 0.001f32)?
+```
+
+The [quickstart](../examples/quickstart/main.blood) shows a complete training loop. The short constructor uses the [AdamW defaults](https://docs.pytorch.org/docs/2.16/generated/torch.optim.AdamW.html) for betas, epsilon and weight decay. Use `AdamW.new` to customize them.
+
+When layers share one tensor handle, `parameters` and `named_parameters` return it once in registration order. The [PyTorch module API](https://docs.pytorch.org/docs/2.16/generated/torch.nn.Module.html) also removes duplicates by default. `state_dict` keeps each registered path. Strict loading checks all keys and shapes before copying any weights.
 
 When using parallel `DataLoader` helpers in `marrow_data`, declare `caps: [.Fs, .Scheduler]` in `package.blood` and wrap calls in `provide { std.tasks.Tasks.Deterministic }`.
 

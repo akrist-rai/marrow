@@ -27,6 +27,8 @@ pub enum NormalizerStep {
     ReplaceStr { pattern: str, content: str }
     Strip { strip_left: bool, strip_right: bool }
     Prepend { text: str }
+    BertNormalizer { clean_text: bool, handle_chinese_chars: bool, strip_accents: bool, lowercase: bool }
+    StripAccents
     Identity
 }
 
@@ -82,6 +84,8 @@ pub struct Tokenizer {
     pub decoders: Vec<DecoderStep>
     pub post_single: Vec<TemplateItem>
     pub has_template_post: bool
+    pub byte_to_unicode: Vec<u32>
+    pub unicode_to_byte: Map<u32, u8>
 }
 
 fn str_sub(source: str, start: u64, end_pos: u64) -> str {
@@ -124,14 +128,18 @@ fn build_unicode_to_byte_map() -> Map<u32, u8> {
     inverse
 }
 
-fn encode_byte_level(input: str) -> str {
-    let table = build_byte_to_unicode_table()
+fn encode_byte_level_with(table: [u32], input: str) -> str {
     let out = std.bytes.Bytes.with_capacity(input.len() * 2u64)
     for idx in 0u64..input.len() {
         let b = std.text.byte(input, idx)
         let _written = out.push_scalar(table[b.to_u64()])
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn encode_byte_level(input: str) -> str {
+    let table = build_byte_to_unicode_table()
+    encode_byte_level_with(table.view_of(), input)
 }
 
 fn decode_utf8_scalar_at(text: str, pos: u64) -> (u32, u64) {
@@ -158,8 +166,26 @@ fn decode_utf8_scalar_at(text: str, pos: u64) -> (u32, u64) {
     (b0, 1u64)
 }
 
-fn decode_byte_level(input: str) -> str {
-    let inverse = build_unicode_to_byte_map()
+// A byte-level token can end in the middle of a Unicode scalar. Only hold
+// that suffix back during generation. Keep the normal lossy decode semantics.
+fn complete_prefix_len(data: [u8]) -> u64 {
+    let end = data.len()
+    let i = end
+    while i > 0u64 && end - i < 3u64 {
+        i -= 1u64
+        let b = data[i]
+        if b >= 128u8 && b < 192u8 { continue }
+        let width = if b >= 240u8 && b <= 244u8 { 4u64 }
+            else if b >= 224u8 && b < 240u8 { 3u64 }
+            else if b >= 194u8 && b < 224u8 { 2u64 }
+            else { 1u64 }
+        if end - i < width { return i }
+        break
+    }
+    end
+}
+
+fn decode_byte_level_with(inverse: Map<u32, u8>, input: str, prefix: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(input.len())
     let pos: u64 = 0u64
     while pos < input.len() {
@@ -171,7 +197,16 @@ fn decode_byte_level(input: str) -> str {
         }
         pos += width
     }
+    if prefix {
+        let end = complete_prefix_len(out.view_of())
+        out.truncate(end)
+    }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn decode_byte_level(input: str) -> str {
+    let inverse = build_unicode_to_byte_map()
+    decode_byte_level_with(inverse, input, false)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -263,6 +298,19 @@ fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
                 out.push(NormalizerStep.Prepend { text: v })
             }
         }
+    } else if kind == "BertNormalizer" {
+        let clean = true
+        let handle_cjk = true
+        let strip_acc = false
+        let lc = true
+        if node.get("clean_text") is .Some(n) { if n.as_bool() is .Some(v) { clean = v } }
+        if node.get("handle_chinese_chars") is .Some(n) { if n.as_bool() is .Some(v) { handle_cjk = v } }
+        if node.get("lowercase") is .Some(n) { if n.as_bool() is .Some(v) { lc = v } }
+        if node.get("strip_accents") is .Some(n) { if n.as_bool() is .Some(v) { strip_acc = v } }
+        else { strip_acc = lc }
+        out.push(NormalizerStep.BertNormalizer { clean_text: clean, handle_chinese_chars: handle_cjk, strip_accents: strip_acc, lowercase: lc })
+    } else if kind == "StripAccents" {
+        out.push(NormalizerStep.StripAccents)
     } else {
         out.push(NormalizerStep.Identity)
     }
@@ -455,6 +503,17 @@ fn merge_key(first: str, second: str) -> str {
 fn parse_template_post(node: std.json.DocNode, vocab: Map<str, u32>, mut out_single: Vec<TemplateItem>) -> bool {
     let .Some(kind_node) = node.get("type") else { return false }
     let .Some(kind) = kind_node.as_str() else { return false }
+    if kind == "Sequence" {
+        if node.get("processors") is .Some(procs) {
+            let pit = procs.elems()
+            while pit.next(procs) is .Some(proc_node) {
+                if parse_template_post(proc_node, vocab, mut out_single) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
     if kind != "TemplateProcessing" {
         return false
     }
@@ -717,6 +776,8 @@ pub fn Tokenizer.from_json_bytes(bytes: [u8]) -> Tokenizer fails { marrow_core.M
         decoders: decoders,
         post_single: post_single,
         has_template_post: has_template_post,
+        byte_to_unicode: build_byte_to_unicode_table(),
+        unicode_to_byte: build_unicode_to_byte_map(),
     }
 }
 
@@ -835,6 +896,12 @@ fn apply_normalizers(steps: [NormalizerStep], input: str) -> str {
             }
             NormalizerStep.Prepend { text: prefix } => {
                 text = "${prefix}${text}"
+            }
+            NormalizerStep.BertNormalizer { clean_text, handle_chinese_chars, strip_accents, lowercase } => {
+                text = bert_normalize_text(text, clean_text, handle_chinese_chars, strip_accents, lowercase)
+            }
+            NormalizerStep.StripAccents => {
+                text = strip_combining_marks(text)
             }
             NormalizerStep.Identity => {}
         }
@@ -1030,6 +1097,11 @@ fn split_whitespace_and_punct(text: str, split_punct: bool) -> Vec<str> {
 }
 
 fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
+    let b2u = build_byte_to_unicode_table()
+    apply_pre_tokenizers_with(steps, input, b2u.view_of())
+}
+
+fn apply_pre_tokenizers_with(steps: [PreTokenizerStep], input: str, b2u: [u32]) -> Vec<str> {
     let current = Vec.new<str>()
     if input.is_empty() {
         return current
@@ -1047,16 +1119,16 @@ fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
                             } else {
                                 piece.to_owned()
                             }
-                            if use_regex {
-                                let parts = split_gpt2_regex_approx(prepared)
-                                for k in 0u64..parts.len() {
-                                    if parts.get_view(k) is .Some(part) {
-                                        next_pieces.push(encode_byte_level(part.to_owned()))
+                                if use_regex {
+                                    let parts = split_gpt2_regex_approx(prepared)
+                                    for k in 0u64..parts.len() {
+                                        if parts.get_view(k) is .Some(part) {
+                                            next_pieces.push(encode_byte_level_with(b2u, part.to_owned()))
+                                        }
                                     }
+                                } else {
+                                    next_pieces.push(encode_byte_level_with(b2u, prepared))
                                 }
-                            } else {
-                                next_pieces.push(encode_byte_level(prepared))
-                            }
                         }
                         PreTokenizerStep.Metaspace { replacement, prepend_always, prepend_first } => {
                             let replaced = std.text.replace(piece.to_owned(), " ", replacement)
@@ -1138,66 +1210,145 @@ fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
     current
 }
 
+@derive(Copy)
+struct BpeHeapItem {
+    rank: u32
+    pos: u64
+    gen_left: u32
+    gen_right: u32
+}
+
+fn bpe_heap_less(a: BpeHeapItem, b: BpeHeapItem) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.pos < b.pos
+}
+
+fn bpe_heap_push(mut h: Vec<BpeHeapItem>, item: BpeHeapItem) {
+    let i = h.len()
+    h.push(item)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if bpe_heap_less(h[i], h[p]) {
+            let tmp = h[i]; h[i] = h[p]; h[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn bpe_heap_pop(mut h: Vec<BpeHeapItem>) -> BpeHeapItem {
+    let top = h[0u64]
+    let last = h.pop() catch { _ => top }
+    if !h.is_empty() {
+        h[0u64] = last
+        let n = h.len()
+        let i: u64 = 0u64
+        while true {
+            let l = i * 2u64 + 1u64
+            let r = l + 1u64
+            let best = i
+            if l < n && bpe_heap_less(h[l], h[best]) { best = l }
+            if r < n && bpe_heap_less(h[r], h[best]) { best = r }
+            if best == i { break }
+            let tmp = h[i]; h[i] = h[best]; h[best] = tmp
+            i = best
+        }
+    }
+    top
+}
+
 fn encode_bpe_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>) {
     if piece.is_empty() {
         return ()
     }
-    let tokens = Vec.new<str>()
+    let syms = Vec.new<str>()
     let pos: u64 = 0u64
     while pos < piece.len() {
         let (_code, width) = decode_utf8_scalar_at(piece, pos)
-        tokens.push(str_sub(piece, pos, pos + width))
+        syms.push(str_sub(piece, pos, pos + width))
         pos += width
     }
-    if !tokenizer.bpe_end_suffix.is_empty() && !tokens.is_empty() {
-        let last_idx = tokens.len() - 1u64
-        tokens[last_idx] = "${tokens[last_idx]}${tokenizer.bpe_end_suffix}"
+    if !tokenizer.bpe_end_suffix.is_empty() && !syms.is_empty() {
+        let last_idx = syms.len() - 1u64
+        syms[last_idx] = "${syms[last_idx]}${tokenizer.bpe_end_suffix}"
     }
-
-    while tokens.len() >= 2u64 {
-        let best_rank: u32 = 0xFFFF_FFFFu32
-        let best_pos: u64 = 0u64
-        let found = false
-        for idx in 0u64..(tokens.len() - 1u64) {
-            let key = merge_key(tokens[idx].clone(), tokens[idx + 1u64].clone())
+    let n = syms.len()
+    if n >= 2u64 {
+        let prev = Vec.with_capacity<i64>(n)
+        let next = Vec.with_capacity<i64>(n)
+        let alive = Vec.with_capacity<bool>(n)
+        let gen = Vec.with_capacity<u32>(n)
+        for i in 0u64..n {
+            prev.push(i.to_i64() - 1i64)
+            next.push(if i + 1u64 < n { (i + 1u64).to_i64() } else { -1i64 })
+            alive.push(true)
+            gen.push(0u32)
+        }
+        let heap = Vec.with_capacity<BpeHeapItem>(n * 2u64)
+        for i in 0u64..(n - 1u64) {
+            let key = merge_key(syms[i].clone(), syms[i + 1u64].clone())
             if tokenizer.bpe_merges.lookup(key) is .Some(rank) {
-                if rank < best_rank {
-                    best_rank = rank
-                    best_pos = idx
-                    found = true
+                bpe_heap_push(mut heap, BpeHeapItem { rank: rank, pos: i, gen_left: 0u32, gen_right: 0u32 })
+            }
+        }
+        while !heap.is_empty() {
+            let item = bpe_heap_pop(mut heap)
+            let li = item.pos
+            if !alive[li] || gen[li] != item.gen_left { continue }
+            let ri_s = next[li]
+            if ri_s < 0i64 { continue }
+            let ri = ri_s.to_u64()
+            if !alive[ri] || gen[ri] != item.gen_right { continue }
+            syms[li] = "${syms[li]}${syms[ri]}"
+            gen[li] = gen[li] + 1u32
+            alive[ri] = false
+            let nr = next[ri]
+            next[li] = nr
+            if nr >= 0i64 {
+                prev[nr.to_u64()] = li.to_i64()
+                let rk = merge_key(syms[li].clone(), syms[nr.to_u64()].clone())
+                if tokenizer.bpe_merges.lookup(rk) is .Some(rrank) {
+                    bpe_heap_push(mut heap, BpeHeapItem { rank: rrank, pos: li, gen_left: gen[li], gen_right: gen[nr.to_u64()] })
+                }
+            }
+            let pl = prev[li]
+            if pl >= 0i64 {
+                let lp = pl.to_u64()
+                let lk = merge_key(syms[lp].clone(), syms[li].clone())
+                if tokenizer.bpe_merges.lookup(lk) is .Some(lrank) {
+                    bpe_heap_push(mut heap, BpeHeapItem { rank: lrank, pos: lp, gen_left: gen[lp], gen_right: gen[li] })
                 }
             }
         }
-        if !found {
-            break
-        }
-        let merged = "${tokens[best_pos]}${tokens[best_pos + 1u64]}"
-        let next_tokens = Vec.with_capacity<str>(tokens.len() - 1u64)
-        for idx in 0u64..tokens.len() {
-            if idx == best_pos {
-                next_tokens.push(merged.clone())
-            } else if idx != best_pos + 1u64 {
-                next_tokens.push(tokens[idx].clone())
+        let cur: i64 = 0i64
+        while cur >= 0i64 {
+            let symbol = syms[cur.to_u64()].clone()
+            if tokenizer.vocab.lookup(symbol.clone()) is .Some(id) {
+                out_ids.push(id)
+            } else if tokenizer.bpe_byte_fallback {
+                for b_idx in 0u64..symbol.len() {
+                    let btok = byte_fallback_str(std.text.byte(symbol, b_idx))
+                    if tokenizer.vocab.lookup(btok) is .Some(bid) { out_ids.push(bid) }
+                }
+            } else if tokenizer.unk_token is .Some(unk) {
+                if tokenizer.vocab.lookup(unk.clone()) is .Some(uid) { out_ids.push(uid) }
             }
+            cur = next[cur.to_u64()]
         }
-        tokens = move next_tokens
+        return ()
     }
-
-    for idx in 0u64..tokens.len() {
-        let symbol = tokens[idx].clone()
+    for idx in 0u64..syms.len() {
+        let symbol = syms[idx].clone()
         if tokenizer.vocab.lookup(symbol.clone()) is .Some(id) {
             out_ids.push(id)
         } else if tokenizer.bpe_byte_fallback {
             for b_idx in 0u64..symbol.len() {
                 let btok = byte_fallback_str(std.text.byte(symbol, b_idx))
-                if tokenizer.vocab.lookup(btok) is .Some(bid) {
-                    out_ids.push(bid)
-                }
+                if tokenizer.vocab.lookup(btok) is .Some(bid) { out_ids.push(bid) }
             }
         } else if tokenizer.unk_token is .Some(unk) {
-            if tokenizer.vocab.lookup(unk.clone()) is .Some(uid) {
-                out_ids.push(uid)
-            }
+            if tokenizer.vocab.lookup(unk.clone()) is .Some(uid) { out_ids.push(uid) }
         }
     }
 }
@@ -1327,7 +1478,71 @@ fn encode_segment(tokenizer: Tokenizer, raw_text: str, mut out_ids: Vec<u32>) {
         return ()
     }
     let normalized = apply_normalizers(tokenizer.normalizers.view_of(), raw_text)
-    let pieces = apply_pre_tokenizers(tokenizer.pre_tokenizers.view_of(), normalized)
+    let has_norm_added = false
+    for ai in 0u64..tokenizer.added_tokens.len() {
+        if tokenizer.added_tokens.get_view(ai) is .Some(at) {
+            if at.normalized && !at.content.is_empty() {
+                has_norm_added = true
+                break
+            }
+        }
+    }
+    if has_norm_added {
+        let seg_start: u64 = 0u64
+        let pos: u64 = 0u64
+        let length = normalized.len()
+        while pos < length {
+            let best_len: u64 = 0u64
+            let best_idx: u64 = 0u64
+            let found = false
+            for idx in 0u64..tokenizer.added_tokens.len() {
+                if tokenizer.added_tokens.get_view(idx) is .Some(at) {
+                    if at.normalized && !at.content.is_empty() && at.content.len() > best_len && added_token_matches(normalized, pos, at) {
+                        best_len = at.content.len()
+                        best_idx = idx
+                        found = true
+                    }
+                }
+            }
+            if found {
+                if tokenizer.added_tokens.get_view(best_idx) is .Some(at) {
+                    let seg_end = pos
+                    if at.lstrip {
+                        while seg_end > seg_start && std.text.is_ascii_space(std.text.byte(normalized, seg_end - 1u64)) {
+                            seg_end -= 1u64
+                        }
+                    }
+                    if seg_end > seg_start {
+                        encode_normalized_span(tokenizer, str_sub(normalized, seg_start, seg_end), mut out_ids)
+                    }
+                    out_ids.push(at.id)
+                    pos += at.content.len()
+                    if at.rstrip {
+                        while pos < length && std.text.is_ascii_space(std.text.byte(normalized, pos)) {
+                            pos += 1u64
+                        }
+                    }
+                    seg_start = pos
+                } else {
+                    pos += 1u64
+                }
+            } else {
+                pos += 1u64
+            }
+        }
+        if seg_start < length {
+            encode_normalized_span(tokenizer, str_sub(normalized, seg_start, length), mut out_ids)
+        }
+        return ()
+    }
+    encode_normalized_span(tokenizer, normalized, mut out_ids)
+}
+
+fn encode_normalized_span(tokenizer: Tokenizer, normalized: str, mut out_ids: Vec<u32>) {
+    if normalized.is_empty() {
+        return ()
+    }
+    let pieces = apply_pre_tokenizers_with(tokenizer.pre_tokenizers.view_of(), normalized, tokenizer.byte_to_unicode.view_of())
     for idx in 0u64..pieces.len() {
         if pieces.get_view(idx) is .Some(piece) {
             match tokenizer.model_kind {
@@ -1367,7 +1582,7 @@ pub fn Tokenizer.encode(tokenizer: Tokenizer, text: str, add_special_tokens: boo
         let found = false
         for idx in 0u64..tokenizer.added_tokens.len() {
             if tokenizer.added_tokens.get_view(idx) is .Some(at) {
-                if !at.content.is_empty() && at.content.len() > best_len && added_token_matches(text, pos, at) {
+                if !at.normalized && !at.content.is_empty() && at.content.len() > best_len && added_token_matches(text, pos, at) {
                     best_len = at.content.len()
                     best_idx = idx
                     found = true
@@ -1423,6 +1638,324 @@ pub fn Tokenizer.encode(tokenizer: Tokenizer, text: str, add_special_tokens: boo
     final_ids
 }
 
+pub fn Tokenizer.encode_batch(tokenizer: Tokenizer, texts: [str], add_special_tokens: bool) -> Vec<Vec<u32>> {
+    let out = Vec.with_capacity<Vec<u32>>(texts.len())
+    for i in 0u64..texts.len() {
+        out.push(tokenizer.encode(texts[i].clone(), add_special_tokens))
+    }
+    out
+}
+
+pub fn Tokenizer.encode_pair(tokenizer: Tokenizer, a: str, b: str, add_special_tokens: bool) -> (Vec<u32>, Vec<u8>) {
+    let ia = tokenizer.encode(a, add_special_tokens)
+    let ib = tokenizer.encode(b, false)
+    let ids = Vec.with_capacity<u32>(ia.len() + ib.len())
+    let ttype = Vec.with_capacity<u8>(ia.len() + ib.len())
+    for i in 0u64..ia.len() { ids.push(ia[i]); ttype.push(0u8) }
+    for i in 0u64..ib.len() { ids.push(ib[i]); ttype.push(1u8) }
+    (move ids, move ttype)
+}
+
+/// Build a `Tokenizer` directly from GGUF embedded vocabulary metadata (`tokenizer.ggml.*`).
+pub fn Tokenizer.from_gguf_vocab(
+    tokens: [str],
+    merges: [str],
+    scores: [f32],
+    model_type: str,
+    bos_id: i64,
+    eos_id: i64,
+) -> Tokenizer {
+    Tokenizer.from_gguf_vocab_with_types(tokens, merges, scores, model_type, bos_id, eos_id, [])
+}
+
+/// Register control and user-defined GGUF pieces before BPE splits punctuation.
+pub fn Tokenizer.from_gguf_vocab_with_types(
+    tokens: [str],
+    merges: [str],
+    scores: [f32],
+    model_type: str,
+    bos_id: i64,
+    eos_id: i64,
+    token_types: [u32],
+) -> Tokenizer {
+    let vocab = Map.new<str, u32>()
+    let added_tokens = Vec.new<AddedToken>()
+    let id_to_token_vec = Vec.with_capacity<str>(tokens.len())
+    let id_is_special = Vec.with_capacity<bool>(tokens.len())
+    let unigram_pieces = Vec.new<UnigramPiece>()
+    let is_sp = model_type == "llama" || model_type == "spm" || (merges.is_empty() && !scores.is_empty())
+    let model_kind = if is_sp { ModelKind.Unigram } else { ModelKind.Bpe }
+
+    for i in 0u64..tokens.len() {
+        let t = tokens[i].clone()
+        vocab.insert(t.clone(), i.to_u32())
+        id_to_token_vec.push(t.clone())
+        let kind = if i < token_types.len() { token_types[i] } else { 1u32 }
+        let spec = kind == 3u32 || (bos_id >= 0i64 && i == bos_id.to_u64()) || (eos_id >= 0i64 && i == eos_id.to_u64())
+        id_is_special.push(spec)
+        if (spec || kind == 4u32) && !t.is_empty() {
+            added_tokens.push(AddedToken {
+                content: t.clone(), id: i.to_u32(), special: spec,
+                lstrip: false, rstrip: false, normalized: false, single_word: false,
+            })
+        }
+        if is_sp {
+            let sc = if i < scores.len() { scores[i].to_f64() } else { -10.0f64 }
+            unigram_pieces.push(UnigramPiece { token: t, score: sc })
+        }
+    }
+    let bpe_merges = Map.new<str, u32>()
+    for r in 0u64..merges.len() {
+        let pair_split = std.text.split_once(merges[r].clone(), " ") catch { NotFound => continue }
+        bpe_merges.insert(merge_key(pair_split.before, pair_split.after), r.to_u32())
+    }
+    let pre_tokenizers = Vec.new<PreTokenizerStep>()
+    let decoders = Vec.new<DecoderStep>()
+    if is_sp {
+        pre_tokenizers.push(PreTokenizerStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+        decoders.push(DecoderStep.ByteFallback)
+        decoders.push(DecoderStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+    } else {
+        pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: true })
+        decoders.push(DecoderStep.ByteLevel)
+    }
+    let post_single = Vec.new<TemplateItem>()
+    let has_post = false
+    if bos_id >= 0i64 {
+        post_single.push(TemplateItem.SpecialToken { id: bos_id.to_u32() })
+        post_single.push(TemplateItem.SequenceA)
+        has_post = true
+    }
+    Tokenizer {
+        model_kind: model_kind,
+        vocab: vocab,
+        id_to_token_vec: id_to_token_vec,
+        id_is_special: id_is_special,
+        bpe_merges: bpe_merges,
+        bpe_byte_fallback: is_sp,
+        bpe_continuing_prefix: "",
+        bpe_end_suffix: "",
+        unigram_pieces: unigram_pieces,
+        unigram_unk_id: 0u32,
+        unk_token: .None,
+        wp_continuing_prefix: "##",
+        wp_max_chars: 100u64,
+        added_tokens: move added_tokens,
+        normalizers: Vec.new<NormalizerStep>(),
+        pre_tokenizers: pre_tokenizers,
+        decoders: decoders,
+        post_single: post_single,
+        has_template_post: has_post,
+        byte_to_unicode: build_byte_to_unicode_table(),
+        unicode_to_byte: build_unicode_to_byte_map(),
+    }
+}
+
+fn b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8).to_i32() + 26i32 }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() + 52i32 }
+    if b == 43u8 { return 62i32 }
+    if b == 47u8 { return 63i32 }
+    -1i32
+}
+
+fn b64_decode_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>((src.len() * 3u64) / 4u64 + 1u64)
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..src.len() {
+        let ch = src[i]
+        if ch == 61u8 { break }
+        let v = b64_val(ch)
+        if v < 0i32 { continue }
+        buf = (buf << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    out
+}
+
+/// Pure-Blood `.tiktoken` loader (`<base64_bytes> <rank>` lines).
+pub fn Tokenizer.from_tiktoken_bytes(bytes: [u8]) -> Tokenizer {
+    let b2u = build_byte_to_unicode_table()
+    let u2b = build_unicode_to_byte_map()
+    let vocab = Map.new<str, u32>()
+    let id_to_token_vec = Vec.new<str>()
+    let id_is_special = Vec.new<bool>()
+    let bpe_merges = Map.new<str, u32>()
+    let line_start: u64 = 0u64
+    let n = bytes.len()
+    while line_start <= n {
+        let line_end = line_start
+        while line_end < n && bytes[line_end] != 10u8 && bytes[line_end] != 13u8 { line_end += 1u64 }
+        if line_end > line_start {
+            let sp = line_start
+            while sp < line_end && bytes[sp] != 32u8 { sp += 1u64 }
+            if sp > line_start && sp + 1u64 < line_end {
+                let raw_tok = b64_decode_bytes(bytes[line_start..sp])
+                let rank_b = std.bytes.Bytes.new()
+                for ri in (sp + 1u64)..line_end { rank_b.push_byte(bytes[ri]) }
+                let rank_s = std.bytes.Bytes.into_str_lossy(move rank_b)
+                let rank = std.num.parse_u64(rank_s) catch { _ => 0xFFFF_FFFFu64 }
+                if rank != 0xFFFF_FFFFu64 {
+                    let tb = std.bytes.Bytes.with_capacity(raw_tok.len() * 2u64)
+                    for bi in 0u64..raw_tok.len() {
+                        let _w = tb.push_scalar(b2u[raw_tok[bi].to_u64()])
+                    }
+                    let tok_s = std.bytes.Bytes.into_str_lossy(move tb)
+                    vocab.insert(tok_s.clone(), rank.to_u32())
+                    ensure_id_slot(mut id_to_token_vec, mut id_is_special, rank.to_u32(), tok_s, false)
+                }
+            }
+        }
+        line_start = line_end + 1u64
+    }
+    let pre_tokenizers = Vec.new<PreTokenizerStep>()
+    pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: true })
+    let decoders = Vec.new<DecoderStep>()
+    decoders.push(DecoderStep.ByteLevel)
+    Tokenizer {
+        model_kind: ModelKind.Bpe,
+        vocab: vocab,
+        id_to_token_vec: id_to_token_vec,
+        id_is_special: id_is_special,
+        bpe_merges: bpe_merges,
+        bpe_byte_fallback: false,
+        bpe_continuing_prefix: "",
+        bpe_end_suffix: "",
+        unigram_pieces: Vec.new<UnigramPiece>(),
+        unigram_unk_id: 0u32,
+        unk_token: .None,
+        wp_continuing_prefix: "##",
+        wp_max_chars: 100u64,
+        added_tokens: Vec.new<AddedToken>(),
+        normalizers: Vec.new<NormalizerStep>(),
+        pre_tokenizers: pre_tokenizers,
+        decoders: decoders,
+        post_single: Vec.new<TemplateItem>(),
+        has_template_post: false,
+        byte_to_unicode: b2u,
+        unicode_to_byte: u2b,
+    }
+}
+
+fn pb_read_varint(data: [u8], mut pos: u64) -> Option<u64> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    while pos < data.len() && shift < 64u64 {
+        let b = data[pos]
+        pos += 1u64
+        val = val | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { return .Some(val) }
+        shift += 7u64
+    }
+    .None
+}
+
+/// Pure-Blood minimal protobuf parser for SentencePiece `.model` (`ModelProto.pieces`).
+pub fn Tokenizer.from_sentencepiece_bytes(bytes: [u8]) -> Tokenizer fails { marrow_core.MarrowError } {
+    let vocab = Map.new<str, u32>()
+    let id_to_token_vec = Vec.new<str>()
+    let id_is_special = Vec.new<bool>()
+    let unigram_pieces = Vec.new<UnigramPiece>()
+    let pos: u64 = 0u64
+    let next_id: u32 = 0u32
+    while pos < bytes.len() {
+        let .Some(tag) = pb_read_varint(bytes, mut pos) else { break }
+        let field = tag >> 3u64
+        let wire = tag & 7u64
+        if wire == 0u64 {
+            let _ = pb_read_varint(bytes, mut pos)
+        } else if wire == 5u64 {
+            pos += 4u64
+        } else if wire == 1u64 {
+            pos += 8u64
+        } else if wire == 2u64 {
+            let .Some(flen) = pb_read_varint(bytes, mut pos) else { break }
+            if pos + flen > bytes.len() { break }
+            if field == 1u64 {
+                // ModelProto.pieces (SentencePiece message: field 1 = piece string, field 2 = float score, field 3 = type)
+                let pp = pos
+                let pend = pos + flen
+                let piece_s = ""
+                let score_f: f64 = -10.0f64
+                let ptype: u64 = 1u64
+                while pp < pend {
+                    let .Some(ptag) = pb_read_varint(bytes, mut pp) else { break }
+                    let pf = ptag >> 3u64
+                    let pw = ptag & 7u64
+                    if pw == 2u64 {
+                        let .Some(slen) = pb_read_varint(bytes, mut pp) else { break }
+                        if pp + slen > pend { break }
+                        if pf == 1u64 {
+                            let sb = std.bytes.Bytes.with_capacity(slen)
+                            for si in pp..(pp + slen) { sb.push_byte(bytes[si]) }
+                            piece_s = std.bytes.Bytes.into_str_lossy(move sb)
+                        }
+                        pp += slen
+                    } else if pw == 5u64 {
+                        if pf == 2u64 && pp + 4u64 <= pend {
+                            score_f = std.f32.from_bits(std.bytes.load_u32_le(bytes, pp)).to_f64()
+                        }
+                        pp += 4u64
+                    } else if pw == 0u64 {
+                        let .Some(vv) = pb_read_varint(bytes, mut pp) else { break }
+                        if pf == 3u64 { ptype = vv }
+                    } else if pw == 1u64 {
+                        pp += 8u64
+                    } else {
+                        break
+                    }
+                }
+                let is_spec = ptype == 3u64 || ptype == 4u64
+                vocab.insert(piece_s.clone(), next_id)
+                id_to_token_vec.push(piece_s.clone())
+                id_is_special.push(is_spec)
+                unigram_pieces.push(UnigramPiece { token: piece_s, score: score_f })
+                next_id += 1u32
+            }
+            pos += flen
+        } else {
+            break
+        }
+    }
+    if unigram_pieces.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "SentencePiece model contained no pieces" }
+    }
+    let pre_tokenizers = Vec.new<PreTokenizerStep>()
+    pre_tokenizers.push(PreTokenizerStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+    let decoders = Vec.new<DecoderStep>()
+    decoders.push(DecoderStep.ByteFallback)
+    decoders.push(DecoderStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+    Tokenizer {
+        model_kind: ModelKind.Unigram,
+        vocab: vocab,
+        id_to_token_vec: id_to_token_vec,
+        id_is_special: id_is_special,
+        bpe_merges: Map.new<str, u32>(),
+        bpe_byte_fallback: true,
+        bpe_continuing_prefix: "",
+        bpe_end_suffix: "",
+        unigram_pieces: unigram_pieces,
+        unigram_unk_id: 0u32,
+        unk_token: .None,
+        wp_continuing_prefix: "##",
+        wp_max_chars: 100u64,
+        added_tokens: Vec.new<AddedToken>(),
+        normalizers: Vec.new<NormalizerStep>(),
+        pre_tokenizers: pre_tokenizers,
+        decoders: decoders,
+        post_single: Vec.new<TemplateItem>(),
+        has_template_post: false,
+        byte_to_unicode: build_byte_to_unicode_table(),
+        unicode_to_byte: build_unicode_to_byte_map(),
+    }
+}
+
 fn wordpiece_cleanup(text: str) -> str {
     let out = std.text.replace(text, " .", ".")
     out = std.text.replace(out, " ?", "?")
@@ -1438,6 +1971,15 @@ fn wordpiece_cleanup(text: str) -> str {
 }
 
 pub fn Tokenizer.decode(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool) -> str {
+    decode_tokens(tokenizer, ids, skip_special_tokens, false)
+}
+
+/// Decode the generated prefix without emitting a partial UTF-8 scalar.
+pub fn Tokenizer.decode_prefix(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool) -> str {
+    decode_tokens(tokenizer, ids, skip_special_tokens, true)
+}
+
+fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, prefix_only: bool) -> str {
     let tokens = Vec.new<str>()
     for idx in 0u64..ids.len() {
         let id = ids[idx].to_u64()
@@ -1473,7 +2015,7 @@ pub fn Tokenizer.decode(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: b
                         text = std.bytes.Bytes.into_str_lossy(move out)
                         has_joined = true
                     }
-                    text = decode_byte_level(text)
+                    text = decode_byte_level_with(tokenizer.unicode_to_byte, text, prefix_only)
                 }
                 DecoderStep.Metaspace { replacement, prepend_always, prepend_first } => {
                     if !has_joined {
@@ -1519,6 +2061,10 @@ pub fn Tokenizer.decode(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: b
                                 out.push_str(t.clone())
                             }
                         }
+                    }
+                    if prefix_only {
+                        let end = complete_prefix_len(out.view_of())
+                        out.truncate(end)
                     }
                     text = std.bytes.Bytes.into_str_lossy(move out)
                     has_joined = true

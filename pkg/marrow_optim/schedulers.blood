@@ -83,6 +83,32 @@ pub fn one_cycle_lr(max_lr: f32, step: u64, total_steps: u64, pct_start: f32, di
     cosine_annealing_lr(max_lr, min_lr, step - up_steps, down_steps)
 }
 
+/// Linear warmup followed by cosine decay from `max_lr` down to `min_lr`.
+pub fn warmup_cosine_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, total_steps: u64) -> f32 {
+    if warmup_steps > 0u64 && step < warmup_steps {
+        return max_lr * ((step + 1u64).to_f32() / warmup_steps.to_f32())
+    }
+    if total_steps <= warmup_steps {
+        return max_lr
+    }
+    cosine_annealing_lr(max_lr, min_lr, step - warmup_steps, total_steps - warmup_steps)
+}
+
+/// Warmup-Stable-Decay (WSD) schedule: linear warmup, constant peak plateau, cosine decay to `min_lr`.
+pub fn wsd_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, stable_steps: u64, decay_steps: u64) -> f32 {
+    if warmup_steps > 0u64 && step < warmup_steps {
+        return max_lr * ((step + 1u64).to_f32() / warmup_steps.to_f32())
+    }
+    let stable_end = warmup_steps + stable_steps
+    if step < stable_end {
+        return max_lr
+    }
+    if decay_steps == 0u64 {
+        return min_lr
+    }
+    cosine_annealing_lr(max_lr, min_lr, step - stable_end, decay_steps)
+}
+
 @derive(Copy)
 pub struct ConstantLR {
     pub base_lr: f32
@@ -121,6 +147,8 @@ pub enum SchedulerKind {
     Cosine { base_lr: f32, min_lr: f32, total_steps: u64 }
     Step { base_lr: f32, gamma: f32, step_size: u64 }
     Exponential { base_lr: f32, gamma: f32 }
+    WarmupCosine { max_lr: f32, min_lr: f32, warmup_steps: u64, total_steps: u64 }
+    Wsd { max_lr: f32, min_lr: f32, warmup_steps: u64, stable_steps: u64, decay_steps: u64 }
 }
 
 pub fn SchedulerKind.eval(kind: SchedulerKind, step: u64) -> f32 {
@@ -130,7 +158,27 @@ pub fn SchedulerKind.eval(kind: SchedulerKind, step: u64) -> f32 {
         SchedulerKind.Cosine { base_lr, min_lr, total_steps } => cosine_annealing_lr(base_lr, min_lr, step, total_steps)
         SchedulerKind.Step { base_lr, gamma, step_size } => step_lr(base_lr, gamma, step, step_size)
         SchedulerKind.Exponential { base_lr, gamma } => exponential_lr(base_lr, gamma, step)
+        SchedulerKind.WarmupCosine { max_lr, min_lr, warmup_steps, total_steps } => warmup_cosine_lr(max_lr, min_lr, step, warmup_steps, total_steps)
+        SchedulerKind.Wsd { max_lr, min_lr, warmup_steps, stable_steps, decay_steps } => wsd_lr(max_lr, min_lr, step, warmup_steps, stable_steps, decay_steps)
     }
+}
+
+pub fn SchedulerKind.step_adamw(kind: SchedulerKind, mut opt: AdamW, step: u64) -> f32 {
+    let lr = kind.eval(step)
+    opt.set_lr(lr)
+    lr
+}
+
+pub fn SchedulerKind.step_sgd(kind: SchedulerKind, mut opt: SGD, step: u64) -> f32 {
+    let lr = kind.eval(step)
+    opt.set_lr(lr)
+    lr
+}
+
+pub fn SchedulerKind.step_muon(kind: SchedulerKind, mut opt: Muon, step: u64) -> f32 {
+    let lr = kind.eval(step)
+    opt.set_lr(lr)
+    lr
 }
 
 pub struct SequentialLR {
@@ -245,7 +293,7 @@ pub fn GradScaler.scale_loss_tensor(
     mut ctx: marrow_core.Context,
     mut tape: marrow_autograd.Tape,
     loss: marrow_core.Tensor,
-) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if !scaler.enabled {
         return loss
     }
@@ -282,6 +330,70 @@ pub fn GradScaler.unscale_and_check(mut scaler: GradScaler, mut ctx: marrow_core
                 elem = elem * inv_s
             }
             ctx.replace_f32_data(g, move gv)?
+        }
+    }
+    scaler.growth_tracker += 1u64
+    if scaler.growth_tracker >= scaler.growth_interval {
+        scaler.scale = scaler.scale * scaler.growth_factor
+        scaler.growth_tracker = 0u64
+    }
+    true
+}
+
+/// GPU-safe inf/nan check + in-place gradient unscaling (reads back only 1 scalar per GPU param).
+pub fn GradScaler.unscale_and_check_backend(
+    mut scaler: GradScaler,
+    mut ctx: marrow_core.Context,
+    params: [marrow_core.Tensor],
+) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !scaler.enabled {
+        return true
+    }
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let found_inf = false
+    for i in 0u64..params.len() {
+        if ctx.get_grad(params[i])? is .Some(g) {
+            let gm = ctx.resolve_meta(g)?
+            if marrow_core.dev_is_gpu(gm.device) {
+                let gf = if gm.dtype == marrow_core.DType.F32 { g } else { ctx.dev_cast_dtype(g, marrow_core.DType.F32)? }
+                let sq = ctx.mul(gf, gf)?
+                let s_dev = ctx.sum_all(sq)?
+                let s_cpu = ctx.to_device_backend(s_dev, marrow_core.Device.Cpu)?
+                let sv = (ctx.to_f32_vec(s_cpu)?)[0u64]
+                if sv != sv || (sv - sv != 0.0f32) {
+                    found_inf = true
+                }
+            } else {
+                let gv = ctx.to_f32_vec(g)?
+                for j in 0u64..gv.len() {
+                    let v = gv[j]
+                    if v != v || (v - v != 0.0f32) {
+                        found_inf = true
+                    }
+                }
+            }
+        }
+    }
+    if found_inf {
+        scaler.scale = scaler.scale * scaler.backoff_factor
+        scaler.growth_tracker = 0u64
+        return false
+    }
+    let inv_s = 1.0f32 / scaler.scale
+    for i in 0u64..params.len() {
+        if ctx.get_grad(params[i])? is .Some(g) {
+            let gm = ctx.resolve_meta(g)?
+            if marrow_core.dev_is_gpu(gm.device) {
+                let scaled = ctx.mul_scalar(g, inv_s)?
+                ctx.dev_copy_into_inplace(g, scaled)?
+            } else {
+                let gv = ctx.to_f32_vec(g)?
+                for elem in mut gv {
+                    elem = elem * inv_s
+                }
+                ctx.replace_f32_data(g, move gv)?
+            }
         }
     }
     scaler.growth_tracker += 1u64

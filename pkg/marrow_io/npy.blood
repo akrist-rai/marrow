@@ -115,7 +115,7 @@ pub fn read_npy_f32(bytes: [u8]) -> NpyArrayF32 fails { marrow_core.MarrowError 
     NpyArrayF32 { data: data, shape: shape }
 }
 
-/// Reads a NumPy `.npy` v1.0 `<f4` (F32) or `<i8` (I64) C-order array directly into a `marrow_core.Tensor`.
+/// Reads a NumPy `.npy` v1.0 F16, F32 or I64 C-order array.
 pub fn read_npy_tensor(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     if bytes.len() < 10u64 {
         fail marrow_core.MarrowError.InvalidArchive { detail: "npy buffer too short" }
@@ -136,8 +136,9 @@ pub fn read_npy_tensor(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) 
     }
     let is_f32 = std.text.contains(hdr_text, "'<f4'") || std.text.contains(hdr_text, "\"<f4\"")
     let is_i64 = std.text.contains(hdr_text, "'<i8'") || std.text.contains(hdr_text, "\"<i8\"")
-    if !is_f32 && !is_i64 {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "only <f4 and <i8 npy dtypes are supported" }
+    let is_f16 = std.text.contains(hdr_text, "'<f2'") || std.text.contains(hdr_text, "\"<f2\"")
+    if !is_f32 && !is_i64 && !is_f16 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "only <f2, <f4 and <i8 npy dtypes are supported" }
     }
     if std.text.contains(hdr_text, "True") {
         fail marrow_core.MarrowError.InvalidArchive { detail: "fortran-order npy is not supported" }
@@ -169,7 +170,7 @@ pub fn read_npy_tensor(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) 
             }
         }
     }
-    let dtype = if is_f32 { marrow_core.DType.F32 } else { marrow_core.DType.I64 }
+    let dtype = if is_f32 { marrow_core.DType.F32 } else if is_f16 { marrow_core.DType.F16 } else { marrow_core.DType.I64 }
     let need_bytes = numel * dtype.byte_size()
     if bytes.len() - data_start < need_bytes {
         fail marrow_core.MarrowError.InvalidArchive { detail: "npy payload shorter than shape*dtype" }
@@ -178,11 +179,13 @@ pub fn read_npy_tensor(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) 
     ctx.from_raw_bytes(raw, shape.view_of(), dtype, pinned)?
 }
 
-/// Writes a `marrow_core.Tensor` (`F32` as `<f4`, `I64` as `<i8`, including 0-D scalars) to `.npy` v1.0 bytes.
+/// Writes F16, F32 or I64 tensors, including scalars, to `.npy` v1.0 bytes.
 pub fn write_npy_tensor(ctx: marrow_core.Context, t: marrow_core.Tensor) -> Vec<u8> fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let descr = if meta.dtype == marrow_core.DType.F32 {
         "<f4"
+    } else if meta.dtype == marrow_core.DType.F16 {
+        "<f2"
     } else if meta.dtype == marrow_core.DType.I64 {
         "<i8"
     } else {

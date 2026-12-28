@@ -1,0 +1,55 @@
+namespace marrow_nn
+
+test "shared layers expose one optimizer slot but keep both checkpoint paths" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(47u64)
+    let reg = ModuleRegistry.new()
+    let root = reg.add_module("net")
+    let fc = Linear.new(mut ctx, mut reg, "shared", 4u64, 3u64, false) catch { _ => { assert(false); return } }
+    reg.register_child(root, "left", fc.mod_id)
+    reg.register_child(root, "right", fc.mod_id)
+    let params = reg.named_parameters(root)
+    assert(params.len() == 1u64)
+    assert(params[0u64].name == "left.weight")
+    let count = reg.num_parameters(ctx, root, false) catch { _ => { assert(false); return } }
+    assert(count == 12u64)
+    let state = reg.state_dict(root)
+    assert(state.contains("left.weight") && state.contains("right.weight"))
+    reg.freeze(mut ctx, fc.mod_id) catch { _ => { assert(false); return } }
+    let frozen = reg.trainable_parameters(ctx, root) catch { _ => { assert(false); return } }
+    assert(frozen.is_empty())
+    reg.unfreeze(mut ctx, root) catch { _ => { assert(false); return } }
+    let active = reg.trainable_parameters(ctx, root) catch { _ => { assert(false); return } }
+    assert(active.len() == 1u64 && active[0u64].key_raw == fc.weight.key_raw)
+    }
+}
+
+test "checkpoint errors leave matching weights unchanged" {
+    let ctx = marrow_core.Context.default(48u64)
+    let reg = ModuleRegistry.new()
+    let root = reg.add_module("net")
+    let a = ctx.ones_f32([1u64], true) catch { _ => { assert(false); return } }
+    let b = ctx.ones_f32([2u64], true) catch { _ => { assert(false); return } }
+    reg.register_param(mut ctx, root, "a", a) catch { _ => { assert(false); return } }
+    reg.register_param(mut ctx, root, "b", b) catch { _ => { assert(false); return } }
+    let src = ctx.full_f32([1u64], 9.0f32, false) catch { _ => { assert(false); return } }
+    for scenario in 0u64..3u64 {
+        let state = Map.new<str, marrow_core.Tensor>()
+        state.insert("a", src)
+        if scenario == 1u64 { state.insert("b", src) }
+        if scenario == 2u64 {
+            state.insert("b", b)
+            state.insert("extra", src)
+        }
+        let rejected = false
+        reg.load_state_dict(mut ctx, root, state, true) catch { _ => { rejected = true } }
+        assert(rejected)
+        let values = ctx.to_f32_vec(a) catch { _ => { assert(false); return } }
+        assert(values[0u64] == 1.0f32)
+    }
+    let partial = Map.new<str, marrow_core.Tensor>()
+    partial.insert("a", src)
+    reg.load_state_dict(mut ctx, root, partial, false) catch { _ => { assert(false); return } }
+    let values = ctx.to_f32_vec(a) catch { _ => { assert(false); return } }
+    assert(values[0u64] == 9.0f32)
+}

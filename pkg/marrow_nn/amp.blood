@@ -1,0 +1,82 @@
+/// GPU Automatic Mixed Precision (`AmpContext`) for BF16/FP16 training (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct AmpContext {
+    pub enabled: bool
+    pub dtype: marrow_core.DType
+    pub scaler: marrow_optim.GradScaler
+}
+
+pub fn AmpContext.disabled() -> AmpContext {
+    AmpContext {
+        enabled: false,
+        dtype: marrow_core.DType.F32,
+        scaler: marrow_optim.GradScaler.new(false),
+    }
+}
+
+/// BF16 autocast requires no dynamic loss scaling due to identical exponent range with FP32.
+pub fn AmpContext.bf16() -> AmpContext {
+    AmpContext {
+        enabled: true,
+        dtype: marrow_core.DType.Bf16,
+        scaler: marrow_optim.GradScaler.new(false),
+    }
+}
+
+/// FP16 autocast enables GPU-native `GradScaler` overflow detection and backoff.
+pub fn AmpContext.fp16() -> AmpContext {
+    AmpContext {
+        enabled: true,
+        dtype: marrow_core.DType.F16,
+        scaler: marrow_optim.GradScaler.new(true),
+    }
+}
+
+pub fn AmpContext.cast_activation(
+    amp: AmpContext,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !amp.enabled {
+        return x
+    }
+    let xm = ctx.resolve_meta(x)?
+    if !marrow_core.dev_is_gpu(xm.device) || xm.dtype == amp.dtype {
+        return x
+    }
+    marrow_autograd.ag_to_dtype(mut ctx, mut tape, x, amp.dtype)?
+}
+
+pub fn AmpContext.scale_loss(
+    amp: AmpContext,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    loss: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    amp.scaler.scale_loss_tensor(mut ctx, mut tape, loss)?
+}
+
+/// Unscales gradients (when FP16 scaler enabled), clips norms on GPU, and steps `AdamW`.
+/// Returns `(did_step, grad_norm)`.
+pub fn AmpContext.unscale_and_step_adamw(
+    mut amp: AmpContext,
+    mut ctx: marrow_core.Context,
+    mut opt: marrow_optim.AdamW,
+    max_grad_norm: f32,
+) -> (bool, f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ok = amp.scaler.unscale_and_check_backend(mut ctx, opt.params.view_of())?
+    if !ok {
+        opt.zero_grad_backend(mut ctx)?
+        return (false, 0.0f32)
+    }
+    let gnorm = if max_grad_norm > 0.0f32 {
+        clip_grad_norm_(mut ctx, opt.params.view_of(), max_grad_norm)?
+    } else {
+        0.0f32
+    }
+    opt.step(mut ctx)?
+    (true, gnorm)
+}

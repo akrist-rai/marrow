@@ -1,0 +1,615 @@
+/// JSON Schema compiler supporting $ref/$defs, anyOf/oneOf/allOf, const, pattern, bounds (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+@derive(Copy, Eq)
+pub enum SchemaKind {
+    Any
+    Null
+    Bool
+    Integer
+    Number
+    String
+    EnumStr
+    Array
+    Object
+    Union
+}
+
+pub struct SchemaProp {
+    pub name: str
+    pub schema_idx: u64
+    pub required: bool
+}
+
+pub struct SchemaNode {
+    pub kind: SchemaKind
+    pub item_idx: u64
+    pub props: Vec<SchemaProp>
+    pub enum_values: Vec<str>
+    pub union_branches: Vec<u64>
+    pub pattern: str
+    pub min_len: i64
+    pub max_len: i64
+    pub min_items: i64
+    pub max_items: i64
+    pub has_min_num: bool
+    pub min_num: f64
+    pub has_max_num: bool
+    pub max_num: f64
+    pub allow_additional: bool
+}
+
+pub struct GrammarSchema {
+    pub nodes: Vec<SchemaNode>
+    pub root: u64
+}
+
+pub fn SchemaNode.empty(kind: SchemaKind) -> SchemaNode {
+    SchemaNode {
+        kind: kind,
+        item_idx: 0u64,
+        props: Vec.new<SchemaProp>(),
+        enum_values: Vec.new<str>(),
+        union_branches: Vec.new<u64>(),
+        pattern: "",
+        min_len: -1i64,
+        max_len: -1i64,
+        min_items: -1i64,
+        max_items: -1i64,
+        has_min_num: false,
+        min_num: 0.0f64,
+        has_max_num: false,
+        max_num: 0.0f64,
+        allow_additional: true,
+    }
+}
+
+pub fn GrammarSchema.any_json() -> GrammarSchema {
+    let nodes = Vec.new<SchemaNode>()
+    nodes.push(SchemaNode.empty(SchemaKind.Any))
+    GrammarSchema { nodes: move nodes, root: 0u64 }
+}
+
+struct JsonCursor {
+    data: [u8]
+    pos: u64
+}
+
+struct DefEntry {
+    name: str
+    raw_start: u64
+    raw_end: u64
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn skip_ws(mut c: JsonCursor) {
+    while c.pos < c.data.len() && is_ws(c.data[c.pos]) {
+        c.pos += 1u64
+    }
+}
+
+fn peek(c: view JsonCursor) -> Option<u8> {
+    if c.pos < c.data.len() { .Some(c.data[c.pos]) } else { .None }
+}
+
+fn expect_byte(mut c: JsonCursor, target: u8) -> bool {
+    skip_ws(mut c)
+    if c.pos < c.data.len() && c.data[c.pos] == target {
+        c.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    .None
+}
+
+fn parse_json_string(mut c: JsonCursor) -> str fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    if !expect_byte(mut c, 34u8) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected JSON string opening quote" }
+    }
+    let out = std.bytes.Bytes.new()
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        c.pos += 1u64
+        if b == 34u8 {
+            return std.bytes.Bytes.into_str_lossy(move out)
+        }
+        if b == 92u8 {
+            if c.pos >= c.data.len() {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "truncated JSON escape" }
+            }
+            let e = c.data[c.pos]
+            c.pos += 1u64
+            if e == 34u8 { out.push_byte(34u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 117u8 && c.pos + 4u64 <= c.data.len() {
+                let code: u32 = 0u32
+                for _i in 0u64..4u64 {
+                    let .Some(nib) = parse_hex_nibble(c.data[c.pos]) else {
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid unicode escape" }
+                    }
+                    code = (code << 4u32) | nib
+                    c.pos += 1u64
+                }
+                let _w = out.push_scalar(code)
+            } else {
+                out.push_byte(e)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "unterminated JSON string" }
+}
+
+fn parse_json_number_f64(mut c: JsonCursor) -> f64 fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    let start = c.pos
+    while c.pos < c.data.len() {
+        let ch = c.data[c.pos]
+        if (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected JSON number" }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..c.pos { out.push_byte(c.data[i]) }
+    let s = std.bytes.Bytes.into_str_lossy(move out)
+    std.num.parse_f64(s) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid JSON number" }
+    }
+}
+
+fn match_literal(mut c: JsonCursor, lit: str) -> bool {
+    skip_ws(mut c)
+    let lb = std.bytes.of_str(lit)
+    if c.pos + lb.len() > c.data.len() { return false }
+    for i in 0u64..lb.len() {
+        if c.data[c.pos + i] != lb[i] { return false }
+    }
+    c.pos += lb.len()
+    true
+}
+
+fn skip_json_value(mut c: JsonCursor) fails { marrow_core.MarrowError } {
+    skip_ws(mut c)
+    let .Some(b) = peek(c) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected EOF in JSON schema" }
+    }
+    if b == 34u8 {
+        let _ = parse_json_string(mut c)?
+        return ()
+    }
+    if b == 123u8 {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if peek(c) is .Some(125u8) { c.pos += 1u64; return () }
+        while true {
+            let _k = parse_json_string(mut c)?
+            if !expect_byte(mut c, 58u8) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':' in object" }
+            }
+            skip_json_value(mut c)?
+            skip_ws(mut c)
+            if expect_byte(mut c, 44u8) { continue }
+            if expect_byte(mut c, 125u8) { return () }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}' in object" }
+        }
+    }
+    if b == 91u8 {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if peek(c) is .Some(93u8) { c.pos += 1u64; return () }
+        while true {
+            skip_json_value(mut c)?
+            skip_ws(mut c)
+            if expect_byte(mut c, 44u8) { continue }
+            if expect_byte(mut c, 93u8) { return () }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in array" }
+        }
+    }
+    if match_literal(mut c, "true") || match_literal(mut c, "false") || match_literal(mut c, "null") {
+        return ()
+    }
+    while c.pos < c.data.len() {
+        let ch = c.data[c.pos]
+        if (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn kind_from_type_name(name: str) -> SchemaKind {
+    if name == "object" { return SchemaKind.Object }
+    if name == "array" { return SchemaKind.Array }
+    if name == "string" { return SchemaKind.String }
+    if name == "integer" { return SchemaKind.Integer }
+    if name == "number" { return SchemaKind.Number }
+    if name == "boolean" { return SchemaKind.Bool }
+    if name == "null" { return SchemaKind.Null }
+    SchemaKind.Any
+}
+
+fn collect_defs_object(mut c: JsonCursor, mut defs: Vec<DefEntry>) fails { marrow_core.MarrowError } {
+    if !expect_byte(mut c, 123u8) {
+        skip_json_value(mut c)?
+        return ()
+    }
+    skip_ws(mut c)
+    if expect_byte(mut c, 125u8) { return () }
+    while true {
+        let dname = parse_json_string(mut c)?
+        if !expect_byte(mut c, 58u8) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':' in $$defs" }
+        }
+        skip_ws(mut c)
+        let s_start = c.pos
+        skip_json_value(mut c)?
+        defs.push(DefEntry { name: dname, raw_start: s_start, raw_end: c.pos })
+        skip_ws(mut c)
+        if expect_byte(mut c, 44u8) { continue }
+        if expect_byte(mut c, 125u8) { return () }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}' in $$defs" }
+    }
+}
+
+fn extract_ref_name(ref_str: str) -> str {
+    let rb = std.bytes.of_str(ref_str)
+    let last_slash: i64 = -1i64
+    for i in 0u64..rb.len() {
+        if rb[i] == 47u8 { last_slash = i.to_i64() }
+    }
+    if last_slash < 0i64 { return ref_str.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in (last_slash.to_u64() + 1u64)..rb.len() { out.push_byte(rb[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn find_def(defs: [DefEntry], name: str) -> Option<DefEntry> {
+    for i in 0u64..defs.len() {
+        if defs[i].name == name { return .Some(defs[i].clone()) }
+    }
+    .None
+}
+
+fn merge_all_of_node(mut dst_props: Vec<SchemaProp>, mut dst_req: Vec<str>, src: view SchemaNode) {
+    for pi in 0u64..src.props.len() {
+        let sp = src.props[pi]
+        let found = false
+        for di in 0u64..dst_props.len() {
+            if dst_props[di].name == sp.name {
+                if sp.required { dst_props[di].required = true }
+                found = true
+                break
+            }
+        }
+        if !found {
+            dst_props.push(SchemaProp { name: sp.name.clone(), schema_idx: sp.schema_idx, required: sp.required })
+        }
+        if sp.required { dst_req.push(sp.name.clone()) }
+    }
+}
+
+fn parse_schema_node_ext(
+    mut c: JsonCursor,
+    mut nodes: Vec<SchemaNode>,
+    mut defs: Vec<DefEntry>,
+    depth: u64,
+) -> u64 fails { marrow_core.MarrowError } {
+    if depth > 24u64 {
+        let idx = nodes.len()
+        nodes.push(SchemaNode.empty(SchemaKind.Any))
+        skip_json_value(mut c)?
+        return idx
+    }
+    skip_ws(mut c)
+    if !expect_byte(mut c, 123u8) {
+        skip_json_value(mut c)?
+        let idx = nodes.len()
+        nodes.push(SchemaNode.empty(SchemaKind.Any))
+        return idx
+    }
+    let node_idx = nodes.len()
+    nodes.push(SchemaNode.empty(SchemaKind.Any))
+    let has_type = false
+    let parsed_kind = SchemaKind.Any
+    let required_names = Vec.new<str>()
+    let enum_vals = Vec.new<str>()
+    let union_branches = Vec.new<u64>()
+    let props = Vec.new<SchemaProp>()
+    let item_idx: u64 = 0u64
+    let has_item = false
+    let allow_add = true
+    let pattern_s = ""
+    let min_len: i64 = -1i64
+    let max_len: i64 = -1i64
+    let min_items: i64 = -1i64
+    let max_items: i64 = -1i64
+    let has_min_num = false
+    let min_num: f64 = 0.0f64
+    let has_max_num = false
+    let max_num: f64 = 0.0f64
+    let ref_name = ""
+
+    skip_ws(mut c)
+    if !expect_byte(mut c, 125u8) {
+        while true {
+            let key = parse_json_string(mut c)?
+            if !expect_byte(mut c, 58u8) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':' after schema key '${key}'" }
+            }
+            skip_ws(mut c)
+            if key == "$$defs" || key == "definitions" {
+                collect_defs_object(mut c, mut defs)?
+            } else if key == "$$ref" {
+                let rv = parse_json_string(mut c)?
+                ref_name = extract_ref_name(rv)
+            } else if key == "type" {
+                if peek(c) is .Some(91u8) {
+                    c.pos += 1u64
+                    skip_ws(mut c)
+                    if !expect_byte(mut c, 93u8) {
+                        while true {
+                            let tname = parse_json_string(mut c)?
+                            let bi = nodes.len()
+                            nodes.push(SchemaNode.empty(kind_from_type_name(tname)))
+                            union_branches.push(bi)
+                            skip_ws(mut c)
+                            if expect_byte(mut c, 44u8) { continue }
+                            if expect_byte(mut c, 93u8) { break }
+                            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in type array" }
+                        }
+                    }
+                } else {
+                    let tname = parse_json_string(mut c)?
+                    parsed_kind = kind_from_type_name(tname)
+                    has_type = true
+                }
+            } else if key == "properties" {
+                if !expect_byte(mut c, 123u8) {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected '{' for properties" }
+                }
+                skip_ws(mut c)
+                if !expect_byte(mut c, 125u8) {
+                    while true {
+                        let pname = parse_json_string(mut c)?
+                        if !expect_byte(mut c, 58u8) {
+                            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':' after property '${pname}'" }
+                        }
+                        let pidx = parse_schema_node_ext(mut c, mut nodes, mut defs, depth + 1u64)?
+                        props.push(SchemaProp { name: pname, schema_idx: pidx, required: false })
+                        skip_ws(mut c)
+                        if expect_byte(mut c, 44u8) { continue }
+                        if expect_byte(mut c, 125u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}' in properties" }
+                    }
+                }
+            } else if key == "required" {
+                if !expect_byte(mut c, 91u8) {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected '[' for required" }
+                }
+                skip_ws(mut c)
+                if !expect_byte(mut c, 93u8) {
+                    while true {
+                        let rname = parse_json_string(mut c)?
+                        required_names.push(rname)
+                        skip_ws(mut c)
+                        if expect_byte(mut c, 44u8) { continue }
+                        if expect_byte(mut c, 93u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in required" }
+                    }
+                }
+            } else if key == "items" {
+                item_idx = parse_schema_node_ext(mut c, mut nodes, mut defs, depth + 1u64)?
+                has_item = true
+            } else if key == "enum" {
+                if !expect_byte(mut c, 91u8) {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected '[' for enum" }
+                }
+                skip_ws(mut c)
+                if !expect_byte(mut c, 93u8) {
+                    while true {
+                        if peek(c) is .Some(34u8) {
+                            let ev = parse_json_string(mut c)?
+                            enum_vals.push(ev)
+                        } else {
+                            skip_json_value(mut c)?
+                        }
+                        skip_ws(mut c)
+                        if expect_byte(mut c, 44u8) { continue }
+                        if expect_byte(mut c, 93u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in enum" }
+                    }
+                }
+            } else if key == "const" {
+                if peek(c) is .Some(34u8) {
+                    let cv = parse_json_string(mut c)?
+                    enum_vals.push(cv)
+                } else {
+                    skip_json_value(mut c)?
+                }
+            } else if key == "anyOf" || key == "oneOf" {
+                if !expect_byte(mut c, 91u8) {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected '[' for ${key}" }
+                }
+                skip_ws(mut c)
+                if !expect_byte(mut c, 93u8) {
+                    while true {
+                        let bi = parse_schema_node_ext(mut c, mut nodes, mut defs, depth + 1u64)?
+                        union_branches.push(bi)
+                        skip_ws(mut c)
+                        if expect_byte(mut c, 44u8) { continue }
+                        if expect_byte(mut c, 93u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in ${key}" }
+                    }
+                }
+            } else if key == "allOf" {
+                if !expect_byte(mut c, 91u8) {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "expected '[' for allOf" }
+                }
+                skip_ws(mut c)
+                if !expect_byte(mut c, 93u8) {
+                    while true {
+                        let ai = parse_schema_node_ext(mut c, mut nodes, mut defs, depth + 1u64)?
+                        if nodes[ai].kind == SchemaKind.Object || !nodes[ai].props.is_empty() {
+                            merge_all_of_node(mut props, mut required_names, nodes[ai])
+                            has_type = true
+                            parsed_kind = SchemaKind.Object
+                        }
+                        skip_ws(mut c)
+                        if expect_byte(mut c, 44u8) { continue }
+                        if expect_byte(mut c, 93u8) { break }
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or ']' in allOf" }
+                    }
+                }
+            } else if key == "pattern" {
+                pattern_s = parse_json_string(mut c)?
+            } else if key == "minLength" {
+                min_len = parse_json_number_f64(mut c)?.to_i64()
+            } else if key == "maxLength" {
+                max_len = parse_json_number_f64(mut c)?.to_i64()
+            } else if key == "minItems" {
+                min_items = parse_json_number_f64(mut c)?.to_i64()
+            } else if key == "maxItems" {
+                max_items = parse_json_number_f64(mut c)?.to_i64()
+            } else if key == "minimum" {
+                min_num = parse_json_number_f64(mut c)?
+                has_min_num = true
+            } else if key == "maximum" {
+                max_num = parse_json_number_f64(mut c)?
+                has_max_num = true
+            } else if key == "additionalProperties" {
+                if match_literal(mut c, "false") {
+                    allow_add = false
+                } else if match_literal(mut c, "true") {
+                    allow_add = true
+                } else {
+                    skip_json_value(mut c)?
+                    allow_add = true
+                }
+            } else {
+                skip_json_value(mut c)?
+            }
+            skip_ws(mut c)
+            if expect_byte(mut c, 44u8) { continue }
+            if expect_byte(mut c, 125u8) { break }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected ',' or '}' in schema object" }
+        }
+    }
+
+    if !ref_name.is_empty() && props.is_empty() && union_branches.is_empty() && enum_vals.is_empty() {
+        if find_def(defs.view_of(), ref_name) is .Some(de) {
+            let dc = JsonCursor { data: c.data[0u64..de.raw_end], pos: de.raw_start }
+            let target_idx = parse_schema_node_ext(mut dc, mut nodes, mut defs, depth + 1u64)?
+            return target_idx
+        }
+    }
+
+    for ri in 0u64..required_names.len() {
+        let rname = required_names[ri]
+        for pi in 0u64..props.len() {
+            if props[pi].name == rname {
+                props[pi].required = true
+            }
+        }
+    }
+    let final_kind = if !union_branches.is_empty() {
+        SchemaKind.Union
+    } else if !enum_vals.is_empty() {
+        SchemaKind.EnumStr
+    } else if has_type {
+        parsed_kind
+    } else if !props.is_empty() {
+        SchemaKind.Object
+    } else if has_item {
+        SchemaKind.Array
+    } else if !pattern_s.is_empty() {
+        SchemaKind.String
+    } else {
+        SchemaKind.Any
+    }
+    let resolved_item = if has_item {
+        item_idx
+    } else {
+        let any_idx = nodes.len()
+        nodes.push(SchemaNode.empty(SchemaKind.Any))
+        any_idx
+    }
+    nodes[node_idx] = SchemaNode {
+        kind: final_kind,
+        item_idx: resolved_item,
+        props: move props,
+        enum_values: move enum_vals,
+        union_branches: move union_branches,
+        pattern: pattern_s,
+        min_len: min_len,
+        max_len: max_len,
+        min_items: min_items,
+        max_items: max_items,
+        has_min_num: has_min_num,
+        min_num: min_num,
+        has_max_num: has_max_num,
+        max_num: max_num,
+        allow_additional: allow_add,
+    }
+    node_idx
+}
+
+pub fn parse_schema_node(schema_json: [u8], mut nodes: Vec<SchemaNode>) -> u64 fails { marrow_core.MarrowError } {
+    let c = JsonCursor { data: schema_json, pos: 0u64 }
+    let defs = Vec.new<DefEntry>()
+    parse_schema_node_ext(mut c, mut nodes, mut defs, 0u64)?
+}
+
+pub fn compile_json_schema(schema_json: [u8]) -> GrammarSchema fails { marrow_core.MarrowError } {
+    let c = JsonCursor { data: schema_json, pos: 0u64 }
+    let nodes = Vec.new<SchemaNode>()
+    let defs = Vec.new<DefEntry>()
+    // Pre-scan root $$defs/definitions so forward $$refs work regardless of JSON key order.
+    let pre = JsonCursor { data: schema_json, pos: 0u64 }
+    if expect_byte(mut pre, 123u8) {
+        skip_ws(mut pre)
+        if !expect_byte(mut pre, 125u8) {
+            while true {
+                let pk = parse_json_string(mut pre) catch { _ => break }
+                if !expect_byte(mut pre, 58u8) { break }
+                if pk == "$$defs" || pk == "definitions" {
+                    collect_defs_object(mut pre, mut defs) catch { _ => {} }
+                } else {
+                    skip_json_value(mut pre) catch { _ => break }
+                }
+                skip_ws(mut pre)
+                if expect_byte(mut pre, 44u8) { continue }
+                break
+            }
+        }
+    }
+    let root = parse_schema_node_ext(mut c, mut nodes, mut defs, 0u64)?
+    GrammarSchema { nodes: move nodes, root: root }
+}
+
+pub fn compile_json_schema_str(schema_json: str) -> GrammarSchema fails { marrow_core.MarrowError } {
+    compile_json_schema(std.bytes.of_str(schema_json))?
+}

@@ -44,6 +44,25 @@ pub fn encode_checkpoint_meta_json(meta: CheckpointMeta) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+fn checkpoint_u64(root: std.json.DocNode, key: str) -> u64 fails { marrow_core.MarrowError } {
+    let .Some(node) = root.get(key) else { return 0u64 }
+    let .Some(value) = node.as_u64() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt $key must be an unsigned integer" }
+    }
+    value
+}
+
+fn checkpoint_number(root: std.json.DocNode, key: str, fallback: f64) -> f64 fails { marrow_core.MarrowError } {
+    let .Some(node) = root.get(key) else { return fallback }
+    let .Some(value) = node.as_f64() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt $key must be numeric" }
+    }
+    if !std.f64.is_finite(value) || value < 0.0f64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid mckpt $key" }
+    }
+    value
+}
+
 pub fn parse_checkpoint_meta_json(bytes: [u8]) -> CheckpointMeta fails { marrow_core.MarrowError } {
     let doc = std.json.Doc.parse_bytes(bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid mckpt meta.json" }
@@ -64,30 +83,30 @@ pub fn parse_checkpoint_meta_json(bytes: [u8]) -> CheckpointMeta fails { marrow_
     let .Some(ver) = ver_node.as_u64() else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt version must be u64" }
     }
-    if ver != 1u64 {
+    if ver != 1u64 && ver != 2u64 {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported mckpt version" }
     }
 
-    let step: u64 = 0u64
-    let epoch: u64 = 0u64
-    let lr: f64 = 0.0f64
-    let grad_scaler: f64 = 1.0f64
-    let philox_seed: u64 = 0u64
-    let philox_offset: u64 = 0u64
+    let step = checkpoint_u64(root, "step")?
+    let epoch = checkpoint_u64(root, "epoch")?
+    let lr = checkpoint_number(root, "lr", 0.0f64)?
+    let grad_scaler = checkpoint_number(root, "grad_scaler", 1.0f64)?
+    let philox_seed = checkpoint_u64(root, "philox_seed")?
+    let philox_offset = checkpoint_u64(root, "philox_offset")?
     let sched_name = "none"
-    let sched_last_step: u64 = 0u64
-
-    if root.get("step") is .Some(n) { if n.as_u64() is .Some(v) { step = v } }
-    if root.get("epoch") is .Some(n) { if n.as_u64() is .Some(v) { epoch = v } }
-    if root.get("lr") is .Some(n) { if n.as_f64() is .Some(v) { lr = v } }
-    if root.get("grad_scaler") is .Some(n) { if n.as_f64() is .Some(v) { grad_scaler = v } }
-    if root.get("philox_seed") is .Some(n) { if n.as_u64() is .Some(v) { philox_seed = v } }
-    if root.get("philox_offset") is .Some(n) { if n.as_u64() is .Some(v) { philox_offset = v } }
+    let sched_last_step = 0u64
     if root.get("scheduler_state") is .Some(sched) {
-        if sched.get("name") is .Some(n) { if n.as_str() is .Some(v) { sched_name = v } }
-        if sched.get("last_step") is .Some(n) { if n.as_u64() is .Some(v) { sched_last_step = v } }
+        if sched.kind() != std.json.Kind.Object {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "scheduler_state must be an object" }
+        }
+        if sched.get("name") is .Some(n) {
+            let .Some(v) = n.as_str() else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "scheduler_state.name must be a string" }
+            }
+            sched_name = v
+        }
+        sched_last_step = checkpoint_u64(sched, "last_step")?
     }
-
     CheckpointMeta {
         step: step,
         epoch: epoch,
@@ -169,5 +188,95 @@ pub fn read_mckpt_bytes(
         weights: weights,
         optim_state: optim_state,
         meta: meta,
+    }
+}
+
+/// GPU-safe `.mckpt` v1 writer: copies GPU tensors to host before serializing.
+pub fn write_mckpt_bytes_backend(
+    mut ctx: marrow_core.Context,
+    weights: Map<str, marrow_core.Tensor>,
+    optim_state: Map<str, marrow_core.Tensor>,
+    meta: CheckpointMeta,
+) -> Vec<u8> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let weights_bytes = write_safetensors_backend(mut ctx, weights)?
+    let optim_bytes = write_safetensors_backend(mut ctx, optim_state)?
+    let meta_json = encode_checkpoint_meta_json(meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    if weights_bytes.len() > MAX_MCKPT_ENTRY_BYTES || optim_bytes.len() > MAX_MCKPT_ENTRY_BYTES || meta_bytes.len() > MAX_MCKPT_ENTRY_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt entry exceeds 1 GiB limit" }
+    }
+    let archive = zip.Archive.new()
+    archive.put("weights.safetensors", weights_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack weights.safetensors" }
+    }
+    archive.put("optim.safetensors", optim_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack optim.safetensors" }
+    }
+    archive.put("meta.json", meta_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack meta.json" }
+    }
+    archive.to_bytes()
+}
+
+/// Directory-backed `.mckpt` v2 bundle (no ZIP32 1 GiB/4 GiB limits, GPU-safe).
+pub struct MckptV2Bundle {
+    pub weight_shards: Vec<(str, Vec<u8>)>
+    pub weights_index_json: str
+    pub optim_shards: Vec<(str, Vec<u8>)>
+    pub optim_index_json: str
+    pub meta_json: str
+}
+
+pub fn encode_checkpoint_meta_v2_json(meta: CheckpointMeta, weight_shards: u64, optim_shards: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"mckpt\",\"version\":2,\"step\":")
+    out.push_u64(meta.step)
+    out.push_str(",\"epoch\":")
+    out.push_u64(meta.epoch)
+    out.push_str(",\"lr\":")
+    let lr_text = ""
+    std.text.push_f64_shortest(mut lr_text, meta.lr)
+    out.push_str(lr_text)
+    out.push_str(",\"grad_scaler\":")
+    let gs_text = ""
+    std.text.push_f64_shortest(mut gs_text, meta.grad_scaler)
+    out.push_str(gs_text)
+    out.push_str(",\"philox_seed\":")
+    out.push_u64(meta.philox_seed)
+    out.push_str(",\"philox_offset\":")
+    out.push_u64(meta.philox_offset)
+    out.push_str(",\"weight_shards\":")
+    out.push_u64(weight_shards)
+    out.push_str(",\"optim_shards\":")
+    out.push_u64(optim_shards)
+    out.push_str(",\"scheduler_state\":{\"name\":\"")
+    marrow_core.push_json_escaped(mut out, meta.scheduler_name)
+    out.push_str("\",\"last_step\":")
+    out.push_u64(meta.scheduler_last_step)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn encode_mckpt_v2_backend(
+    mut ctx: marrow_core.Context,
+    weights: Map<str, marrow_core.Tensor>,
+    optim_state: Map<str, marrow_core.Tensor>,
+    meta: CheckpointMeta,
+    max_shard_bytes: u64,
+) -> MckptV2Bundle needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (w_shards, w_idx) = write_safetensors_chunks_backend(mut ctx, weights, max_shard_bytes)?
+    let (o_shards, o_idx) = write_safetensors_chunks_backend(mut ctx, optim_state, max_shard_bytes)?
+    // Both groups live in one directory. The serializer uses model-* for both.
+    for i in 0u64..o_shards.len() {
+        o_shards[i].0 = o_shards[i].0.replace("model-", "optim-")
+    }
+    let optim_index = o_idx.replace(":\"model-", ":\"optim-")
+    let meta_json = encode_checkpoint_meta_v2_json(meta, w_shards.len(), o_shards.len())
+    MckptV2Bundle {
+        weight_shards: move w_shards,
+        weights_index_json: move w_idx,
+        optim_shards: move o_shards,
+        optim_index_json: move optim_index,
+        meta_json: move meta_json,
     }
 }

@@ -1,0 +1,142 @@
+/// Deterministic unit tests for `marrow_serve` HTTP parser, JSON parser, and OpenAI router (`zero unsafe`).
+namespace marrow_serve
+
+layer MockServeEngine: ServeEngine {
+    fn model_id() -> str { "mock-qwen3" }
+    fn complete(req: view ChatCompletionReq, on_delta: fn(str) -> bool) -> Result<CompletionResult, marrow_core.MarrowError> {
+        let reply = if !req.json_schema.is_empty() { "{\"city\":\"Paris\"}" } else { "Paris" }
+        let _ = on_delta(reply)
+        .Ok(CompletionResult {
+            text: reply,
+            prompt_tokens: 8u64,
+            completion_tokens: 2u64,
+            cached_tokens: 4u64,
+            ttft_ms: 1.5f64,
+            decode_tok_s: 250.0f64,
+        })
+    }
+    fn embed(_text: str) -> Result<Vec<f32>, marrow_core.MarrowError> {
+        let out = Vec.new<f32>()
+        out.push(0.25f32)
+        out.push(-0.5f32)
+        .Ok(out)
+    }
+    fn batch_decode(tokens: [u32], _slots: [u64]) -> Result<BatchDecodeResult, marrow_core.MarrowError> {
+        let out = Vec.new<u32>()
+        for i in 0u64..tokens.len() { out.push(tokens[i] + 1u32) }
+        .Ok(BatchDecodeResult { argmax_tokens: move out, pages_used: 4u64, total_pages: 64u64 })
+    }
+    fn prefix_cache_hits() -> u64 { 3u64 }
+}
+
+fn str_has(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return true }
+    if hb.len() < nb.len() { return false }
+    for i in 0u64..(hb.len() - nb.len() + 1u64) {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "serve_health_models_and_chat" {
+    provide { MockServeEngine } {
+        let r_health = parse_http_request(std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")).get()?
+        let resp_h = dispatch_http(r_health)
+        assert(str_has(resp_h, "200 OK"))
+        assert(str_has(resp_h, "\"prefix_cache_hits\":3"))
+
+        let r_models = parse_http_request(std.bytes.of_str("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")).get()?
+        let resp_m = dispatch_http(r_models)
+        assert(str_has(resp_m, "mock-qwen3"))
+
+        let body = "{\"model\":\"mock-qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"Capital of France?\"}],\"max_tokens\":16,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"ans\",\"schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}}"
+        let raw = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\n\r\n${body}"
+        let r_chat = parse_http_request(std.bytes.of_str(raw)).get()?
+        let resp_c = dispatch_http(r_chat)
+        assert(str_has(resp_c, "200 OK"))
+        assert(str_has(resp_c, "Paris"))
+        assert(str_has(resp_c, "\"cached_tokens\":4"))
+    }
+}
+
+test "chat_rejects_empty_or_missing_messages" {
+    provide { MockServeEngine } {
+        for body in ["{}", "{\"model\":\"a\"}", "{\"messages\":[]}", "{\"stream\":true,\"messages\":[]}"] {
+            let raw = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\n\r\n${body}"
+            let req = parse_http_request(std.bytes.of_str(raw)).get()?
+            let resp = dispatch_http(req)
+            assert(str_has(resp, "400 Bad Request"))
+            assert(str_has(resp, "messages"))
+        }
+    }
+}
+
+test "serve_embeddings_and_batch_decode" {
+    provide { MockServeEngine } {
+        let eb = "{\"model\":\"mock-qwen3\",\"input\":\"hello\"}"
+        let eraw = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(eb).len()}\r\n\r\n${eb}"
+        let r_emb = parse_http_request(std.bytes.of_str(eraw)).get()?
+        let resp_e = dispatch_http(r_emb)
+        assert(str_has(resp_e, "200 OK"))
+        assert(str_has(resp_e, "\"embedding\":[0.25"))
+
+        let bb = "{\"tokens\":[1,2,3,4],\"slots\":[0,1,2,3]}"
+        let braw = "POST /v1/batch_decode HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(bb).len()}\r\n\r\n${bb}"
+        let r_bat = parse_http_request(std.bytes.of_str(braw)).get()?
+        let resp_b = dispatch_http(r_bat)
+        assert(str_has(resp_b, "\"argmax_tokens\":[2,3,4,5]"))
+        assert(str_has(resp_b, "\"pages_used\":4"))
+    }
+}
+
+test "serve_radix_cache_options_metrics_chunked_auth_and_tools" {
+    // 1. RadixPrefixCache
+    let rc = RadixPrefixCache.new(4u64)
+    rc.insert([10u32, 20u32, 30u32], 0u64)
+    rc.insert([10u32, 20u32, 40u32, 50u32], 1u64)
+    let (sl1, ln1) = rc.match_prefix([10u32, 20u32, 30u32, 99u32])
+    assert(sl1 == .Some(0u64) && ln1 == 3u64)
+    assert(rc.hits() == 1u64)
+    let (sl2, ln2) = rc.match_prefix([10u32, 20u32, 40u32, 50u32, 60u32])
+    assert(sl2 == .Some(1u64) && ln2 == 4u64)
+    let ev = rc.evict_lru()
+    assert(ev == .Some(0u64))
+
+    // 2. OPTIONS & /metrics & keep-alive
+    provide { MockServeEngine } {
+        let r_opt = parse_http_request(std.bytes.of_str("OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n")).get()?
+        assert(r_opt.keep_alive)
+        let resp_opt = dispatch_http(r_opt)
+        assert(str_has(resp_opt, "204 No Content"))
+        assert(str_has(resp_opt, "Connection: keep-alive"))
+
+        let r_met = parse_http_request(std.bytes.of_str("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")).get()?
+        assert(!r_met.keep_alive)
+        let resp_met = dispatch_http(r_met)
+        assert(str_has(resp_met, "marrow_requests_total"))
+        assert(str_has(resp_met, "Connection: close"))
+    }
+
+    // 3. Chunked body decoding
+    let ch_raw = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let r_ch = parse_http_request(std.bytes.of_str(ch_raw)).get()?
+    assert(r_ch.chunked)
+    assert(r_ch.body == "hello world")
+
+    // 4. Structured tool_calls conversion
+    let tc = format_tool_calls_array("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Hanoi\"}}", "call_1").get()?
+    assert(str_has(tc, "\"type\":\"function\""))
+    assert(str_has(tc, "\"name\":\"get_weather\""))
+    assert(str_has(tc, "Hanoi"))
+
+    // 5. Bearer auth
+    assert(check_bearer_auth("", ""))
+    assert(check_bearer_auth("Bearer secret", "secret"))
+    assert(!check_bearer_auth("Bearer wrong", "secret"))
+}

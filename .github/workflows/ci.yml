@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     env:
-      BLOOD_VERSION: "0.0.22"
+      BLOOD_VERSION: "0.0.24"
     steps:
       - uses: actions/checkout@v4
 
@@ -89,9 +89,13 @@ jobs:
             OUT="build/marrow_run"
           fi
           blood build marrow_run.main --release -o "$OUT"
+          PYTHON=python3
+          if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
+          "$PYTHON" tests/train_cli_regression.py "$OUT"
+          "$PYTHON" tests/new_project.py
           VER="$("$OUT" --version)"
           echo "$VER"
-          echo "$VER" | grep -q "marrow_run 0.2.1"
+          echo "$VER" | grep -q "marrow_run 0.3.0"
           "$OUT" --help >/dev/null
 
       - name: Upload CI logs

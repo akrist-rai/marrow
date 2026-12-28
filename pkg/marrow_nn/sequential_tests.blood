@@ -1,0 +1,222 @@
+namespace marrow_nn
+
+test "Sequential infers widths and exposes numeric checkpoint names" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(33u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        try {
+            let model = Sequential.build(mut ctx, mut reg, "net", 2u64, [
+                .Linear { width: 3u64 }, .Relu, .Projection { width: 1u64 },
+            ])?
+            let state = reg.state_dict(model.mod_id)
+            assert(state.contains("0.weight") && state.contains("0.bias"))
+            assert(state.contains("2.weight") && !state.contains("2.bias"))
+            assert(reg.num_parameters(ctx, model.mod_id, true)? == 12u64)
+            let params = reg.parameters(model.mod_id)
+            ctx.write_f32_inplace(params[0u64], [1.0f32, 0.0, 0.0, 1.0, 2.0, 1.0])?
+            ctx.write_f32_inplace(params[1u64], [0.0f32, 0.0, 1.0])?
+            ctx.write_f32_inplace(params[2u64], [1.0f32, 2.0, 3.0])?
+            let x = ctx.from_f32_slice([2.0f32, -1.0], [1u64, 2u64], false)?
+            let out = model.forward(mut ctx, mut tape, reg, x)?
+            let values = ctx.to_f32_vec(out)?
+            assert(values.len() == 1u64 && values[0u64] == 14.0f32)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "Sequential rejects an invalid later layer before allocating parameters" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(34u64)
+    let reg = ModuleRegistry.new()
+    let bad = try {
+        let _m = Sequential.build(mut ctx, mut reg, "net", 4u64, [
+            .Linear { width: 8u64 }, .CausalBlock { hidden: 16u64, heads: 4u64, kv_heads: 3u64 },
+        ])?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(bad && reg.modules.is_empty())
+    let zero = try {
+        let _m = TransformerBlock.new(mut ctx, mut reg, "bad", 8u64, 16u64, 0u64, 2u64, 1e-5f32)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(zero && reg.modules.is_empty())
+    let uneven = try {
+        let _attn = MultiheadAttention.new(mut ctx, mut reg, "bad", 8u64, 3u64, 1u64, false)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(uneven && reg.modules.is_empty())
+    }
+}
+
+test "token loss checks both axes and excludes padding from the gradient" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(35u64)
+        let tape = marrow_autograd.Tape.new()
+        try {
+            let logits = ctx.zeros([1u64, 2u64, 2u64], marrow_core.DType.F32, false)?
+            ctx.set_requires_grad(logits, true)?
+            let targets = ctx.from_i64_slice([1i64, -100i64], [1u64, 2u64], false)?
+            let wrong = ctx.view(targets, [2u64, 1u64])?
+            let rejected = try {
+                let _bad = token_cross_entropy(mut ctx, mut tape, logits, wrong)?
+                false
+            } catch {
+                marrow_core.MarrowError.ShapeMismatch { .. } => true
+                _ => false
+            }
+            assert(rejected)
+            let loss = token_cross_entropy(mut ctx, mut tape, logits, targets)?
+            let values = ctx.to_f32_vec(loss)?
+            assert(std.f32.abs(values[0u64] - 0.69314718f32) < 1e-6f32)
+            tape.backward(mut ctx, loss, .None, false)?
+            let .Some(grad) = ctx.get_grad(logits)? else { assert(false); return }
+            let vals = ctx.to_f32_vec(grad)?
+            assert(vals[0u64] == 0.5f32 && vals[1u64] == -0.5f32)
+            assert(vals[2u64] == 0.0f32 && vals[3u64] == 0.0f32)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "cached generation matches full-prefix decoding and releases all temporary storage" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(36u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        tape.grad_enabled = false
+        try {
+            let model = Sequential.build(mut ctx, mut reg, "decoder", 8u64, [
+                .Embedding { vocab: 17u64 },
+                .CausalBlock { hidden: 12u64, heads: 4u64, kv_heads: 2u64 },
+                .CausalBlock { hidden: 16u64, heads: 2u64, kv_heads: 1u64 },
+                .RMSNorm, .Projection { width: 17u64 },
+            ])?
+            let prompt = [2i64, 3i64, 5i64]
+            let config = GenerateConfig.greedy(4u64)
+            let rejected = try {
+                let _bad = model.generate(mut ctx, reg, prompt, config)?
+                false
+            } catch { _ => true }
+            assert(rejected)
+            reg.eval(model.mod_id)
+            let start = ctx.begin_scope()
+            let storage_count = ctx.storages.values_view().len()
+            let ids = model.generate(mut ctx, reg, prompt, config)?
+            assert(ids.len() == 7u64 && ids[0u64] == 2i64 && ids[2u64] == 5i64)
+            assert(ctx.storages.values_view().len() == storage_count)
+            assert(ctx.begin_scope().meta_pos == start.meta_pos)
+            assert(ctx.begin_scope().storage_pos == start.storage_pos)
+            for pos in 3u64..7u64 {
+                let mark = ctx.begin_scope()
+                let input = ctx.from_i64_slice(ids.view_of()[0u64..pos], [1u64, pos], false)?
+                let logits = model.forward(mut ctx, mut tape, reg, input)?
+                let last = ctx.select(logits, 1i64, -1i64)?
+                let values = ctx.to_f32_vec(last)?
+                let best = 0u64
+                for idx in 1u64..values.len() {
+                    if values[idx] > values[best] { best = idx }
+                }
+                assert(ids[pos] == best.to_i64())
+                ctx.end_scope(mark)
+            }
+            config.eos_token_id = ids[3u64]
+            let stopped = model.generate(mut ctx, reg, prompt, config)?
+            assert(stopped.len() == 4u64 && stopped[3u64] == ids[3u64])
+            assert(ctx.storages.values_view().len() == storage_count)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "decoder releases its KV cache when a later layer fails" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(40u64)
+        let reg = ModuleRegistry.new()
+        try {
+            let model = Sequential.build(mut ctx, mut reg, "decoder", 8u64, [
+                .Embedding { vocab: 11u64 },
+                .CausalBlock { hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+                .RMSNorm, .Projection { width: 11u64 },
+            ])?
+            reg.eval(model.mod_id)
+            // Invalidate a weight accessed only after attention has pinned both K and V.
+            let state = reg.state_dict(model.mod_id)
+            let .Some(weight) = state.lookup("2.weight") else { assert(false); return }
+            ctx.unpin_and_release(weight)?
+            let start = ctx.begin_scope()
+            let storage_count = ctx.storages.values_view().len()
+            let meta_count = ctx.metas.values_view().len()
+            let rejected = try {
+                let _ids = model.generate(mut ctx, reg, [2i64, 5i64], GenerateConfig.greedy(1u64))?
+                false
+            } catch {
+                marrow_core.MarrowError.StaleHandle { .. } => true
+                _ => false
+            }
+            assert(rejected && ctx.storages.values_view().len() == storage_count)
+            assert(ctx.metas.values_view().len() == meta_count)
+            assert(ctx.begin_scope().meta_pos == start.meta_pos)
+            assert(ctx.begin_scope().storage_pos == start.storage_pos)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "CausalStack keeps explicit block weights, names and initialization order" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(47u64)
+    let reg = ModuleRegistry.new()
+    let other = marrow_core.Context.default(47u64)
+    let original = ModuleRegistry.new()
+    try {
+        let model = Sequential.build(mut ctx, mut reg, "lm", 8u64, [
+            .Embedding { vocab: 16u64 },
+            .CausalStack { depth: 2u64, hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+            .RMSNorm, .Projection { width: 16u64 },
+        ])?
+        let baseline = Sequential.build(mut other, mut original, "lm", 8u64, [
+            .Embedding { vocab: 16u64 },
+            .CausalBlock { hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+            .CausalBlock { hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+            .RMSNorm, .Projection { width: 16u64 },
+        ])?
+        let state = reg.state_dict(model.mod_id)
+        assert(state.contains("1.q_proj.weight") && state.contains("2.q_proj.weight") && state.contains("4.weight"))
+        let plan = model.decoder_plan(ctx, reg, 1u64, 4u64)?
+        let explicit = baseline.decoder_plan(other, original, 1u64, 4u64)?
+        assert(plan.shape.depth == 2u64 && plan.weights.len() == 21u64)
+        assert(ctx.resolve_meta(plan.weights[2u64])?.storage_key_raw != ctx.resolve_meta(plan.weights[11u64])?.storage_key_raw)
+        for i in 0u64..plan.weights.len() {
+            let a = ctx.to_f32_vec(plan.weights[i])?
+            let b = other.to_f32_vec(explicit.weights[i])?
+            assert(a.len() == b.len())
+            for j in 0u64..a.len() { assert(a[j] == b[j]) }
+        }
+    } catch { _ => { assert(false) } }
+    }
+}
+
+test "CausalStack rejects zero depth and module overflow before construction" {
+    provide { marrow_core.Backend.CpuSimd } {
+    let ctx = marrow_core.Context.default(48u64)
+    let reg = ModuleRegistry.new()
+    let invalid = [0u64, 429496730u64]
+    for i in 0u64..invalid.len() {
+        let rejected = try {
+            let _model = Sequential.build(mut ctx, mut reg, "lm", 8u64, [
+                .Embedding { vocab: 16u64 },
+                .CausalStack { depth: invalid[i], hidden: 12u64, heads: 2u64, kv_heads: 1u64 },
+            ])?
+            false
+        } catch { _ => true }
+        assert(rejected && reg.modules.is_empty())
+    }
+    }
+}

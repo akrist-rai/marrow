@@ -1,0 +1,222 @@
+/// Translate the checked decoder layout into the native Metal training runtime.
+namespace marrow_metal_nn
+
+fn native(a: marrow_nn.DecoderParam) -> marrow_metal.MtGpuParam {
+    marrow_metal.MtGpuParam { p: a.p, g: a.g, m: a.m, v: a.v, n: a.n }
+}
+
+pub layer Decoder: marrow_nn.DecoderBackend needs { marrow_metal.MetalTrainSys } {
+    fn device() -> marrow_core.Device { marrow_core.Device.Metal { index: 0u8 } }
+
+    fn parameter(data: [f32]) -> Result<marrow_nn.DecoderParam, marrow_core.MarrowError> {
+        let a = marrow_metal.mt_gpu_param_from_f32(data) catch { e => { return .Err(e) } }
+        .Ok(marrow_nn.DecoderParam { p: a.p, g: a.g, m: a.m, v: a.v, n: a.n })
+    }
+
+    fn buffer(n: u64) -> Result<u64, marrow_core.MarrowError> {
+        let ptr = marrow_metal.mt_alloc_pinned_f32(n) catch { e => { return .Err(e) } }
+        .Ok(ptr)
+    }
+
+    fn release(handle: u64) { marrow_metal.MetalTrainSys.free(handle) }
+
+    fn upload(dst: u64, ids: [u32]) -> i32 {
+        marrow_metal.MetalTrainSys.h2d_u32(dst, ids, ids.len())
+    }
+
+    fn download(src: u64, mut data: [f32]) -> i32 {
+        let n = data.len()
+        marrow_metal.MetalTrainSys.d2h_f32(mut data, src, n)
+    }
+
+    fn train(mut ctx: marrow_core.Context, shape: marrow_nn.DecoderShape, params: [marrow_nn.DecoderParam],
+        tokens: u64, targets: u64, opt: marrow_nn.DecoderAdamW, step: u64) -> Result<(f32, bool), marrow_core.MarrowError> {
+        let cfg = marrow_metal.MtLlamaTrainConfig {
+            n_layers: shape.depth, batch: shape.batch, seq_len: shape.seq_len, dim: shape.dim,
+            heads: shape.heads, kv_heads: shape.kv_heads, head_dim: shape.dim / shape.heads,
+            hidden_dim: shape.hidden, vocab: shape.vocab, eps: shape.eps, rope_theta: shape.theta,
+        }
+        let layers = Vec.with_capacity<marrow_metal.MtLlamaLayerGpu>(shape.depth)
+        for i in 0u64..shape.depth {
+            let j = 1u64 + 9u64 * i
+            layers.push(marrow_metal.MtLlamaLayerGpu {
+                rms_att: native(params[j]), wq: native(params[j + 1u64]), wk: native(params[j + 2u64]),
+                wv: native(params[j + 3u64]), wo: native(params[j + 4u64]), rms_ffn: native(params[j + 5u64]),
+                w_gate: native(params[j + 6u64]), w_up: native(params[j + 7u64]), w_down: native(params[j + 8u64]),
+            })
+        }
+        let model = marrow_metal.MtLlamaModelGpu {
+            cfg: cfg, tok_emb: native(params[0u64]), layers: move layers, step: step,
+            rms_final: native(params[params.len() - 2u64]), lm_head: native(params[params.len() - 1u64]),
+        }
+        let prec = if opt.fp16 { 2i32 } else { 0i32 }
+        provide { marrow_metal.MetalTransfer } {
+            let (loss, _norm, overflow, _elapsed) = marrow_metal.mt_llama_gpu_train_step(
+                mut ctx, mut model, tokens, targets, prec, opt.lr, opt.beta1, opt.beta2, opt.eps,
+                opt.weight_decay, opt.loss_scale, false, true) catch { e => { return .Err(e) } }
+            return .Ok((loss, overflow))
+        }
+    }
+}
+
+pub layer DecoderInfer: marrow_nn.DecoderInferBackend needs { marrow_metal.MetalTrainSys } {
+    fn device() -> marrow_core.Device { marrow_core.Device.Metal { index: 0u8 } }
+
+    fn session_create(shape: marrow_nn.DecoderShape, max_seq: u64, mode: marrow_nn.DecodeMode, group_size: u64) -> Result<u64, marrow_core.MarrowError> {
+        let handle = 0u64
+        let code = marrow_nn.decode_mode_code(mode)
+        let rc = marrow_metal.MetalTrainSys.kv_create(
+            shape.depth, shape.dim, shape.hidden, shape.heads, shape.kv_heads, shape.vocab,
+            shape.eps, shape.theta, max_seq, code, group_size, mut handle,
+        )
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv session create failed: ${rc}" })
+        }
+        let eff_hd = marrow_nn.DecoderShape.eff_head_dim(shape)
+        if eff_hd > 0u64 && eff_hd * shape.heads != shape.dim {
+            let hrc = marrow_metal.MetalTrainSys.kv_set_head_dim(handle, eff_hd)
+            if hrc != 0i32 {
+                marrow_metal.MetalTrainSys.kv_close(handle)
+                return .Err(marrow_core.MarrowError.Io { detail: "metal kv set_head_dim failed: ${hrc}" })
+            }
+        }
+        if shape.ffn_act != 0u8 || shape.rmsnorm_unit_offset || shape.attn_logit_softcap > 0.0f32 ||
+            shape.final_logit_softcap > 0.0f32 || shape.sliding_window > 0u64 || shape.swa_pattern > 0u64 {
+            let arc = marrow_metal.MetalTrainSys.kv_set_arch_flags(
+                handle, shape.ffn_act.to_i32(), if shape.rmsnorm_unit_offset { 1i32 } else { 0i32 },
+                shape.attn_logit_softcap, shape.final_logit_softcap, shape.sliding_window, shape.swa_pattern,
+            )
+            if arc != 0i32 {
+                marrow_metal.MetalTrainSys.kv_close(handle)
+                return .Err(marrow_core.MarrowError.Io { detail: "metal kv set_arch_flags failed: ${arc}" })
+            }
+        }
+        .Ok(handle)
+    }
+
+    fn session_set_weight_f32(session: u64, index: u64, data: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_weight_f32(session, index, data, data.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv weight ${index} upload failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_weight_bf16(session: u64, index: u64, raw_bf16: [u8], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_weight_bf16(session, index, raw_bf16, rows, cols)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv bf16 weight ${index} upload failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_layer_aux(session: u64, layer: u64, aux_kind: u32, data: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_layer_aux(session, layer, aux_kind.to_i32(), data, data.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv layer ${layer} aux ${aux_kind} upload failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_rope_scaling(session: u64, scale_type: u32, factor: f32, low_freq: f32, high_freq: f32, orig_ctx: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_rope_scaling(session, scale_type.to_i32(), factor, low_freq, high_freq, orig_ctx)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv rope scaling failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_tied_lm_head(session: u64, tied: bool) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_tied_lm_head(session, if tied { 1i32 } else { 0i32 })
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv tied_lm_head failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_kv_dtype(session: u64, kv_dtype: marrow_nn.KvDType) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_kv_dtype(session, marrow_nn.kv_dtype_code(kv_dtype))
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv_dtype failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_weight_i8(session: u64, index: u64, qdata: [u8], scales: [f32], rows: u64, cols: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_weight_i8(session, index, qdata, qdata.len(), scales, scales.len(), rows, cols)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv i8 weight ${index} upload failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_set_weight_i4(session: u64, index: u64, packed: [u8], scales: [f32], zeros: [f32], rows: u64, cols: u64, group_size: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_set_weight_i4(session, index, packed, packed.len(), scales, scales.len(), zeros, zeros.len(), rows, cols, group_size)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv i4 weight ${index} upload failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_finalize(session: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_finalize(session)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv finalize failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_reset(session: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_reset(session)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv reset failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_truncate_kv(session: u64, new_pos: u64) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_truncate(session, new_pos)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv truncate failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_forward_logits(session: u64, tokens: [u32], mut logits_out: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_forward_logits(session, tokens, tokens.len(), mut logits_out)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv forward_logits failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_forward_greedy(session: u64, tokens: [u32]) -> Result<u32, marrow_core.MarrowError> {
+        let tok = 0u32
+        let rc = marrow_metal.MetalTrainSys.kv_forward_greedy(session, tokens, tokens.len(), mut tok)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv forward_greedy failed: ${rc}" })
+        }
+        .Ok(tok)
+    }
+
+    fn session_decode_greedy_steps(session: u64, first_token: u32, n_steps: u64, mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_decode_greedy_steps(session, first_token, n_steps, mut out_tokens)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv decode_greedy_steps failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_verify_greedy(session: u64, tokens: [u32], mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        let rc = marrow_metal.MetalTrainSys.kv_verify_greedy(session, tokens, tokens.len(), mut out_tokens)
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal kv verify_greedy failed: ${rc}" })
+        }
+        .Ok(())
+    }
+
+    fn session_pos(session: u64) -> u64 { marrow_metal.MetalTrainSys.kv_pos(session) }
+    fn session_weight_bytes(session: u64) -> u64 { marrow_metal.MetalTrainSys.kv_weight_bytes(session) }
+    fn session_kv_bytes(session: u64) -> u64 { marrow_metal.MetalTrainSys.kv_kv_bytes(session) }
+    fn session_close(session: u64) { marrow_metal.MetalTrainSys.kv_close(session) }
+}

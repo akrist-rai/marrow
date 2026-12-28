@@ -1,0 +1,26 @@
+{
+  "status": "pass",
+  "chip": "Apple M5",
+  "fp16_ratio": 0.5,
+  "int8_ratio": 0.2578,
+  "results": {
+    "f32": {
+      "kv_bytes": 29360128,
+      "decode_tok_s": 89.37,
+      "token_digest": "76104be0f805f5c4",
+      "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid."
+    },
+    "fp16": {
+      "kv_bytes": 14680064,
+      "decode_tok_s": 96.62,
+      "token_digest": "76104be0f805f5c4",
+      "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid."
+    },
+    "int8": {
+      "kv_bytes": 7569408,
+      "decode_tok_s": 98.7,
+      "token_digest": "76104be0f805f5c4",
+      "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid."
+    }
+  }
+}

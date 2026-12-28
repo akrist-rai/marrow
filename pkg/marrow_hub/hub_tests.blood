@@ -1,0 +1,21 @@
+/// Unit tests for `marrow_hub` URI parsing and cache path resolution (`zero unsafe`).
+namespace marrow_hub
+
+test "hub cache respects overrides and defaults to the user model cache" {
+    assert(cache_base("custom", "hf", "user", "tmp") == "custom")
+    assert(cache_base("", "hf", "user", "tmp") == "hf")
+    assert(cache_base("", "", "user", "tmp") == "user/.cache/marrow_hf")
+    assert(cache_base("", "", "", "tmp") == "tmp/marrow_hf")
+}
+
+test "hub_parse_uri_and_url" {
+    let r1 = parse_hf_uri("hf://Qwen/Qwen3-0.6B:config.json") catch { _ => { assert(false); return } }
+    assert(r1.org == "Qwen" && r1.repo == "Qwen3-0.6B" && r1.filename == "config.json")
+    assert(hf_download_url(r1) == "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json")
+
+    let r2 = parse_hf_uri("hf://meta-llama/Llama-3.2-1B") catch { _ => { assert(false); return } }
+    assert(r2.org == "meta-llama" && r2.repo == "Llama-3.2-1B" && r2.filename == "model.safetensors")
+
+    let bad = parse_hf_uri("https://example.com/a.bin") catch { _ => HfRef { org: "ERR", repo: "", filename: "" } }
+    assert(bad.org == "ERR")
+}

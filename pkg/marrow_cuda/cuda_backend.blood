@@ -85,4 +85,17 @@ pub layer Cuda: marrow_core.Backend needs { CudaSys } {
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
         provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.conv2d_f32(input, weight, bias, cfg_ints, mut out) }
     }
+    fn dev_alloc(device: marrow_core.Device, _byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "use CudaDevice layer for dev_alloc (${std.text.show(device)})" })
+    }
+    fn dev_free(_device: marrow_core.Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn dev_transfer(device: marrow_core.Device, _kind: u8, _dst_ptr: u64, _src_ptr: u64, _host_in: [u8], mut _host_out: [u8], _byte_len: u64) -> Result<(), marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "use CudaDevice layer for dev_transfer (${std.text.show(device)})" })
+    }
+    fn dev_exec(device: marrow_core.Device, op_id: u16, _dtype: marrow_core.DType, _ptrs: [u64], _ints: [i64], _floats: [f32]) -> Result<(), marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "use CudaDevice layer for dev_exec op=${op_id} (${std.text.show(device)})" })
+    }
+    fn dev_sync(_device: marrow_core.Device) -> Result<(), marrow_core.MarrowError> {
+        .Ok(())
+    }
 }

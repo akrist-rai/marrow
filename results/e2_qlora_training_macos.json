@@ -1,0 +1,28 @@
+{
+  "platform": "darwin",
+  "gpu_e2_probe": {
+    "passed": true,
+    "output": "GPU_E2_OK deq_f32=0.000000 deq_bf16=0.00164 ce_err=0.000000 ckpt_gerr=0.000000 qlora=15.7125->1.8517 leak=0"
+  },
+  "cli_e2e": {
+    "model": "mini_qwen3",
+    "used_real_qwen3": false,
+    "train_step_end": 12,
+    "train_loss": [
+      29.66507,
+      1.35995
+    ],
+    "qlora_device": "metal",
+    "qlora_loss": [
+      4.06184,
+      3.99466
+    ],
+    "qlora_tok_s": 329.18,
+    "peak_vram_mb": 18.3,
+    "eval_pre_loss": 4.20275,
+    "eval_post_loss": 3.7253,
+    "merged_layers": 14,
+    "generate_ok": true
+  },
+  "status": "pass"
+}

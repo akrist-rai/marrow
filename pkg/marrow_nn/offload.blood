@@ -1,0 +1,124 @@
+/// Pure-Blood CPU-GPU layer offload planner for 14B-32B models on constrained VRAM (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy, Eq)
+pub struct OffloadPlan {
+    pub depth: u64
+    pub gpu_layers: u64
+    pub cpu_layers: u64
+    pub est_gpu_bytes: u64
+    pub est_cpu_bytes: u64
+    pub kv_on_gpu: bool
+}
+
+fn weight_bytes_for_mode(numel: u64, mode: DecodeMode, group_size: u64) -> u64 {
+    let gs = if group_size == 0u64 { 64u64 } else { group_size }
+    match mode {
+        DecodeMode.F32 => numel * 4u64
+        DecodeMode.Fp16 => numel * 2u64
+        DecodeMode.Int8 => {
+            let approx_rows = if numel >= 4096u64 { numel / 1024u64 } else { 1u64 }
+            numel + approx_rows * 4u64
+        }
+        DecodeMode.Int4 => {
+            let packed = (numel + 1u64) / 2u64
+            let n_groups = (numel + gs - 1u64) / gs
+            packed + n_groups * 8u64
+        }
+    }
+}
+
+fn kv_elem_bytes_for_dtype(kv_dtype: KvDType) -> u64 {
+    match kv_dtype {
+        KvDType.F32 => 4u64
+        KvDType.Fp16 => 2u64
+        KvDType.Int8 => 1u64
+    }
+}
+
+/// Computes an optimal GPU/CPU split across Transformer layers given `vram_budget_bytes`.
+/// Pass `requested_gpu_layers < 0` for auto-fit, or `>= 0` to pin an exact prefix layer count.
+pub fn plan_layer_offload(
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    vocab: u64,
+    max_seq: u64,
+    mode: DecodeMode,
+    kv_dtype: KvDType,
+    vram_budget_bytes: u64,
+    requested_gpu_layers: i64,
+) -> OffloadPlan {
+    if depth == 0u64 {
+        return OffloadPlan { depth: 0u64, gpu_layers: 0u64, cpu_layers: 0u64, est_gpu_bytes: 0u64, est_cpu_bytes: 0u64, kv_on_gpu: false }
+    }
+    let eff_hd = if head_dim > 0u64 { head_dim } else if heads > 0u64 { dim / heads } else { 1u64 }
+    let q_dim = heads * eff_hd
+    let kv_dim = kv_heads * eff_hd
+    let per_layer_proj = (q_dim * dim) + (kv_dim * dim) * 2u64 + (dim * q_dim) + (hidden * dim) * 2u64 + (dim * hidden)
+    let per_layer_norm_bytes = (dim * 2u64 + eff_hd * 2u64) * 4u64
+    let per_layer_weight_bytes = weight_bytes_for_mode(per_layer_proj, mode, 64u64) + per_layer_norm_bytes
+    let kv_eb = kv_elem_bytes_for_dtype(kv_dtype)
+    let per_layer_kv_bytes = 2u64 * max_seq * kv_dim * kv_eb
+    let per_layer_total = per_layer_weight_bytes + per_layer_kv_bytes
+
+    // Embedding stays on GPU when any layer runs on GPU; norm + lm_head live on CPU tail when split.
+    let emb_bytes = vocab * dim * 4u64
+    let head_bytes = weight_bytes_for_mode(vocab * dim, mode, 64u64) + dim * 4u64
+    let act_headroom = (dim * 4u64 * 16u64) + (hidden * 4u64 * 4u64) + (vocab * 4u64) + (vram_budget_bytes / 10u64)
+    let fixed_gpu = emb_bytes + act_headroom
+
+    let gpu_layers: u64 = if requested_gpu_layers >= 0i64 {
+        let req = requested_gpu_layers.to_u64()
+        if req > depth { depth } else { req }
+    } else if vram_budget_bytes <= fixed_gpu || per_layer_total == 0u64 {
+        0u64
+    } else {
+        let avail = vram_budget_bytes - fixed_gpu
+        let fit = avail / per_layer_total
+        if fit > depth { depth } else { fit }
+    }
+    let cpu_layers = depth - gpu_layers
+    let est_gpu_bytes = if gpu_layers == 0u64 {
+        0u64
+    } else if gpu_layers == depth {
+        emb_bytes + depth * per_layer_total + head_bytes
+    } else {
+        emb_bytes + gpu_layers * per_layer_total
+    }
+    let est_cpu_bytes = if cpu_layers == 0u64 {
+        0u64
+    } else {
+        cpu_layers * per_layer_total + head_bytes
+    }
+    OffloadPlan {
+        depth: depth,
+        gpu_layers: gpu_layers,
+        cpu_layers: cpu_layers,
+        est_gpu_bytes: est_gpu_bytes,
+        est_cpu_bytes: est_cpu_bytes,
+        kv_on_gpu: gpu_layers > 0u64,
+    }
+}
+
+test "offload_plan_14b_and_32b_fit_12gb" {
+    let budget_12gb: u64 = 12u64 * 1024u64 * 1024u64 * 1024u64
+    // Qwen2.5/3 14B-like shape: 48L, dim=5120, hidden=13824, heads=40, kv_heads=8, hd=128, vocab=152064
+    let p14 = plan_layer_offload(48u64, 5120u64, 13824u64, 40u64, 8u64, 128u64, 152064u64, 2048u64, DecodeMode.Int4, KvDType.Fp16, budget_12gb, -1i64)
+    assert(p14.gpu_layers > 0u64)
+    assert(p14.gpu_layers < p14.depth)
+    assert(p14.gpu_layers + p14.cpu_layers == 48u64)
+    assert(p14.est_gpu_bytes <= budget_12gb)
+    // 32B-like shape: 64L, dim=5120, hidden=27648, heads=40, kv_heads=8, hd=128, vocab=152064
+    let p32 = plan_layer_offload(64u64, 5120u64, 27648u64, 40u64, 8u64, 128u64, 152064u64, 2048u64, DecodeMode.Int4, KvDType.Fp16, budget_12gb, -1i64)
+    assert(p32.gpu_layers > 0u64)
+    assert(p32.cpu_layers > 0u64)
+    assert(p32.est_gpu_bytes <= budget_12gb)
+    assert(p32.gpu_layers < p14.gpu_layers)
+    // Explicit override clamped to depth
+    let p_clamp = plan_layer_offload(8u64, 256u64, 512u64, 4u64, 2u64, 64u64, 1024u64, 256u64, DecodeMode.F32, KvDType.Fp16, budget_12gb, 99i64)
+    assert(p_clamp.gpu_layers == 8u64 && p_clamp.cpu_layers == 0u64)
+}

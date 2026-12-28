@@ -92,7 +92,8 @@ pub fn Normal.sample(dist: Normal, mut ctx: marrow_core.Context) -> marrow_core.
     let lm = ctx.resolve_meta(dist.loc)?
     let sm = ctx.resolve_meta(dist.scale)?
     check_same_shape(lm, sm, "Normal loc and scale shape mismatch")?
-    let eps = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let eps_cpu = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
     let scaled = ctx.mul(eps, dist.scale)?
     ctx.add(dist.loc, scaled)?
 }
@@ -101,9 +102,27 @@ pub fn Normal.rsample(dist: Normal, mut ctx: marrow_core.Context, mut tape: marr
     let lm = ctx.resolve_meta(dist.loc)?
     let sm = ctx.resolve_meta(dist.scale)?
     check_same_shape(lm, sm, "Normal loc and scale shape mismatch")?
-    let eps = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let eps_cpu = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
+}
+
+/// Differentiable GPU-safe `log_prob` for `Normal`.
+pub fn Normal.log_prob_ag(dist: Normal, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let diff = marrow_autograd.ag_sub(mut ctx, mut tape, value, dist.loc)?
+    let z = marrow_autograd.ag_div(mut ctx, mut tape, diff, dist.scale)?
+    let z2 = marrow_autograd.ag_mul(mut ctx, mut tape, z, z)?
+    let term1 = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, z2, -0.5f32)?
+    let term2 = marrow_autograd.ag_log(mut ctx, mut tape, dist.scale)?
+    let sub12 = marrow_autograd.ag_sub(mut ctx, mut tape, term1, term2)?
+    marrow_autograd.ag_add_scalar(mut ctx, mut tape, sub12, -0.9189385332046727f32)?
+}
+
+/// Differentiable GPU-safe `entropy` for `Normal`.
+pub fn Normal.entropy_ag(dist: Normal, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ls = marrow_autograd.ag_log(mut ctx, mut tape, dist.scale)?
+    marrow_autograd.ag_add_scalar(mut ctx, mut tape, ls, 1.4189385332046727f32)?
 }
 
 pub fn Normal.log_prob(dist: Normal, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
@@ -171,10 +190,24 @@ pub fn Uniform.rsample(dist: Uniform, mut ctx: marrow_core.Context, mut tape: ma
     let (uv, ub) = ctx.pop_f32_buf(numel)
     let stream = Philox4Stream.new()
     for i in 0u64..numel { uv[i] = stream.next_uniform_f32(mut ctx) }
-    let u = ctx.register_f32_tensor(move uv, ub, lm.shape, lm.rank, false)
+    let u_cpu = ctx.register_f32_tensor(move uv, ub, lm.shape, lm.rank, false)
+    let u = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(u_cpu, lm.device)? } else { u_cpu }
     let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, u, span)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.low, scaled)?
+}
+
+/// Differentiable GPU-safe `log_prob` inside `[low, high)` for `Uniform`.
+pub fn Uniform.log_prob_ag(dist: Uniform, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, _value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
+    let ls = marrow_autograd.ag_log(mut ctx, mut tape, span)?
+    marrow_autograd.ag_neg(mut ctx, mut tape, ls)?
+}
+
+/// Differentiable GPU-safe `entropy` for `Uniform`.
+pub fn Uniform.entropy_ag(dist: Uniform, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
+    marrow_autograd.ag_log(mut ctx, mut tape, span)?
 }
 
 pub fn Uniform.log_prob(dist: Uniform, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
@@ -259,6 +292,33 @@ pub fn Bernoulli.entropy(dist: Bernoulli, mut ctx: marrow_core.Context) -> marro
         out[i] = (-p * std.f64.ln(p) - (1.0f64 - p) * std.f64.ln(1.0f64 - p)).to_f32()
     }
     ctx.register_f32_tensor(move out, bucket, pm.shape, pm.rank, false)
+}
+
+/// Differentiable GPU-safe `log_prob` for `Bernoulli`.
+pub fn Bernoulli.log_prob_ag(dist: Bernoulli, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let p = marrow_autograd.ag_clamp(mut ctx, mut tape, dist.probs, 1.0e-7f32, 1.0f32 - 1.0e-7f32)?
+    let np = marrow_autograd.ag_neg(mut ctx, mut tape, p)?
+    let omp = marrow_autograd.ag_add_scalar(mut ctx, mut tape, np, 1.0f32)?
+    let ny = marrow_autograd.ag_neg(mut ctx, mut tape, value)?
+    let omy = marrow_autograd.ag_add_scalar(mut ctx, mut tape, ny, 1.0f32)?
+    let lp = marrow_autograd.ag_log(mut ctx, mut tape, p)?
+    let lomp = marrow_autograd.ag_log(mut ctx, mut tape, omp)?
+    let t1 = marrow_autograd.ag_mul(mut ctx, mut tape, value, lp)?
+    let t2 = marrow_autograd.ag_mul(mut ctx, mut tape, omy, lomp)?
+    marrow_autograd.ag_add(mut ctx, mut tape, t1, t2)?
+}
+
+/// Differentiable GPU-safe `entropy` for `Bernoulli`.
+pub fn Bernoulli.entropy_ag(dist: Bernoulli, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let p = marrow_autograd.ag_clamp(mut ctx, mut tape, dist.probs, 1.0e-7f32, 1.0f32 - 1.0e-7f32)?
+    let np = marrow_autograd.ag_neg(mut ctx, mut tape, p)?
+    let omp = marrow_autograd.ag_add_scalar(mut ctx, mut tape, np, 1.0f32)?
+    let lp = marrow_autograd.ag_log(mut ctx, mut tape, p)?
+    let lomp = marrow_autograd.ag_log(mut ctx, mut tape, omp)?
+    let t1 = marrow_autograd.ag_mul(mut ctx, mut tape, p, lp)?
+    let t2 = marrow_autograd.ag_mul(mut ctx, mut tape, omp, lomp)?
+    let s12 = marrow_autograd.ag_add(mut ctx, mut tape, t1, t2)?
+    marrow_autograd.ag_neg(mut ctx, mut tape, s12)?
 }
 
 @derive(Copy)
@@ -382,6 +442,34 @@ pub fn Categorical.entropy(dist: Categorical, mut ctx: marrow_core.Context) -> m
     ctx.register_f32_tensor(move out, bucket, out_sh, out_rk, false)
 }
 
+/// Differentiable GPU-safe `log_prob` for `Categorical` (`value` holds integer class indices).
+pub fn Categorical.log_prob_ag(dist: Categorical, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let last_dim = pm.rank.to_i64() - 1i64
+    let sum_p = marrow_autograd.ag_sum_dim(mut ctx, mut tape, dist.probs, last_dim, true)?
+    let safe_sum = marrow_autograd.ag_clamp(mut ctx, mut tape, sum_p, 1.0e-12f32, 1.0e30f32)?
+    let p_norm = marrow_autograd.ag_div(mut ctx, mut tape, dist.probs, safe_sum)?
+    let idx_u = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, value, last_dim)?
+    let picked = marrow_autograd.ag_gather(mut ctx, mut tape, p_norm, last_dim, idx_u)?
+    let safe_p = marrow_autograd.ag_clamp(mut ctx, mut tape, picked, 1.0e-12f32, 1.0f32)?
+    let log_p = marrow_autograd.ag_log(mut ctx, mut tape, safe_p)?
+    marrow_autograd.ag_squeeze(mut ctx, mut tape, log_p, last_dim)?
+}
+
+/// Differentiable GPU-safe `entropy` for `Categorical`.
+pub fn Categorical.entropy_ag(dist: Categorical, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let last_dim = pm.rank.to_i64() - 1i64
+    let sum_p = marrow_autograd.ag_sum_dim(mut ctx, mut tape, dist.probs, last_dim, true)?
+    let safe_sum = marrow_autograd.ag_clamp(mut ctx, mut tape, sum_p, 1.0e-12f32, 1.0e30f32)?
+    let p_norm = marrow_autograd.ag_div(mut ctx, mut tape, dist.probs, safe_sum)?
+    let safe_p = marrow_autograd.ag_clamp(mut ctx, mut tape, p_norm, 1.0e-12f32, 1.0f32)?
+    let lp = marrow_autograd.ag_log(mut ctx, mut tape, safe_p)?
+    let terms = marrow_autograd.ag_mul(mut ctx, mut tape, p_norm, lp)?
+    let s = marrow_autograd.ag_sum_dim(mut ctx, mut tape, terms, last_dim, false)?
+    marrow_autograd.ag_neg(mut ctx, mut tape, s)?
+}
+
 @derive(Copy)
 pub struct Gumbel {
     pub loc: marrow_core.Tensor
@@ -399,9 +487,26 @@ pub fn Gumbel.rsample(dist: Gumbel, mut ctx: marrow_core.Context, mut tape: marr
         let u = stream.next_uniform_f32(mut ctx).to_f64()
         gv[i] = (-std.f64.ln(-std.f64.ln(u))).to_f32()
     }
-    let eps = ctx.register_f32_tensor(move gv, gb, lm.shape, lm.rank, false)
+    let eps_cpu = ctx.register_f32_tensor(move gv, gb, lm.shape, lm.rank, false)
+    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
+}
+
+/// Differentiable GPU-safe `log_prob` for `Gumbel`.
+pub fn Gumbel.log_prob_ag(dist: Gumbel, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let diff = marrow_autograd.ag_sub(mut ctx, mut tape, dist.loc, value)?
+    let y = marrow_autograd.ag_div(mut ctx, mut tape, diff, dist.scale)?
+    let ey = marrow_autograd.ag_exp(mut ctx, mut tape, y)?
+    let t1 = marrow_autograd.ag_sub(mut ctx, mut tape, y, ey)?
+    let ls = marrow_autograd.ag_log(mut ctx, mut tape, dist.scale)?
+    marrow_autograd.ag_sub(mut ctx, mut tape, t1, ls)?
+}
+
+/// Differentiable GPU-safe `entropy` for `Gumbel`.
+pub fn Gumbel.entropy_ag(dist: Gumbel, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ls = marrow_autograd.ag_log(mut ctx, mut tape, dist.scale)?
+    marrow_autograd.ag_add_scalar(mut ctx, mut tape, ls, 1.5772156649015329f32)?
 }
 
 pub fn Gumbel.log_prob(dist: Gumbel, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {

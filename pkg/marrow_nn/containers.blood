@@ -24,7 +24,7 @@ pub fn Flatten.new(start_dim: i64, end_dim: i64) -> Flatten {
     Flatten { start_dim: start_dim, end_dim: end_dim }
 }
 
-pub fn Flatten.forward(layer: Flatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn Flatten.forward(layer: Flatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
     let rank = xm.rank.to_i64()
     let s = if layer.start_dim < 0i64 { layer.start_dim + rank } else { layer.start_dim }
@@ -50,7 +50,7 @@ pub fn Unflatten.new(dim: i64, move sizes: Vec<u64>) -> Unflatten {
     Unflatten { dim: dim, sizes: move sizes }
 }
 
-pub fn Unflatten.forward(layer: Unflatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn Unflatten.forward(layer: Unflatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
     let rank = xm.rank.to_i64()
     let d = if layer.dim < 0i64 { layer.dim + rank } else { layer.dim }
@@ -70,6 +70,8 @@ pub struct CustomLayerFn {
 }
 
 pub enum Layer {
+    Embedding { inner: Embedding }
+    CausalBlock { inner: TransformerBlock, theta: f32 }
     Linear { inner: Linear }
     LoRALinear { inner: LoRALinear }
     Conv1d { inner: Conv1d }
@@ -112,6 +114,8 @@ pub enum Layer {
 
 pub fn Layer.module_id(layer: Layer) -> Option<u32> {
     match layer {
+        Layer.Embedding { inner } => .Some(inner.mod_id)
+        Layer.CausalBlock { inner, .. } => .Some(inner.mod_id)
         Layer.Linear { inner } => .Some(inner.mod_id)
         Layer.LoRALinear { inner } => .Some(inner.mod_id)
         Layer.Conv1d { inner } => .Some(inner.mod_id)
@@ -132,6 +136,8 @@ pub fn Layer.module_id(layer: Layer) -> Option<u32> {
 
 pub fn Layer.forward(layer: Layer, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let out = match layer {
+        Layer.Embedding { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.CausalBlock { inner, theta } => inner.forward_with_options(mut ctx, mut tape, x, .None, true, true, theta)?
         Layer.Linear { inner } => inner.forward(mut ctx, mut tape, x)?
         Layer.LoRALinear { inner } => inner.forward(mut ctx, mut tape, x)?
         Layer.Conv1d { inner } => inner.forward(mut ctx, mut tape, x)?
@@ -171,7 +177,11 @@ pub fn Layer.forward(layer: Layer, mut ctx: marrow_core.Context, mut tape: marro
         Layer.Softplus { beta, threshold } => marrow_autograd.ag_softplus(mut ctx, mut tape, x, beta, threshold)?
         Layer.Custom { func } => {
             let f = func.func
-            f(mut ctx, mut tape, x) catch { err => fail marrow_autograd.clone_marrow_error(err) }
+            let res = f(mut ctx, mut tape, x)
+            match res {
+                .Ok(val) => val
+                .Err(err) => fail marrow_autograd.clone_marrow_error(err)
+            }
         }
     }
     if layer.module_id() is .Some(mid) {

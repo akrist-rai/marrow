@@ -1,8 +1,11 @@
 /// Remaining NN, Conv/Pool/Pad/Vision, Distance, and FFT operators completing Spec 02 §§7-8 (`#151..#193`).
 namespace marrow_core
 
-pub fn Context.elu(mut ctx: Context, a: Tensor, alpha: f32) -> Tensor fails { MarrowError } {
+pub fn Context.elu(mut ctx: Context, a: Tensor, alpha: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_unary(a, DEV_UNARY_ELU, alpha, 0.0f32)?
+    }
     let src = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(src.len())
     for i in 0u64..src.len() {
@@ -12,12 +15,15 @@ pub fn Context.elu(mut ctx: Context, a: Tensor, alpha: f32) -> Tensor fails { Ma
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.hardtanh(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) -> Tensor fails { MarrowError } {
+pub fn Context.hardtanh(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) -> Tensor needs { Backend } fails { MarrowError } {
     ctx.clamp(a, min_val, max_val)?
 }
 
-pub fn Context.leaky_relu(mut ctx: Context, a: Tensor, negative_slope: f32) -> Tensor fails { MarrowError } {
+pub fn Context.leaky_relu(mut ctx: Context, a: Tensor, negative_slope: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_unary(a, DEV_UNARY_LEAKY_RELU, negative_slope, 0.0f32)?
+    }
     let src = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(src.len())
     for i in 0u64..src.len() {
@@ -93,7 +99,30 @@ pub fn Context.embedding_bag(mut ctx: Context, weight: Tensor, indices: Tensor, 
     ctx.register_f32_tensor(move out_data, bucket, sh, 2u8, false)
 }
 
-pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let meta0 = ctx.resolve_meta(x)?
+    if dev_is_gpu(meta0.device) {
+        let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
+        let cols = xm.shape[xm.rank.to_u64() - 1u64]
+        let rows = compute_numel(xm.shape, xm.rank) / cols
+        let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+        let has_b = if bias.is_some() { 1i64 } else { 0i64 }
+        let wptr = match weight { .Some(wt) => (ctx.dev_ptr_contig(wt)?).0, .None => 0u64 }
+        let bptr = match bias { .Some(bt) => (ctx.dev_ptr_contig(bt)?).0, .None => 0u64 }
+        let out = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+        let stat_shape = zero_shape()
+        stat_shape[0u64] = rows
+        let mean_t = ctx.alloc_device_tensor(stat_shape, 1u8, DType.F32, dev, false)?
+        let rstd_t = ctx.alloc_device_tensor(stat_shape, 1u8, DType.F32, dev, false)?
+        let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
+        let (mptr, _md, _mm) = ctx.dev_tensor_ptr(mean_t)?
+        let (rptr, _rd, _rm) = ctx.dev_tensor_ptr(rstd_t)?
+        match Backend.dev_exec(dev, DEV_OP_LAYERNORM_FWD, xm.dtype, [xptr, wptr, bptr, optr, mptr, rptr], [rows.to_i64(), cols.to_i64(), has_w, has_b], [eps]) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (out, mean_t, rstd_t)
+    }
     let x_c = ctx.contiguous(x)?
     let meta = ctx.resolve_meta(x_c)?
     check_cpu_f32(meta)?
@@ -195,8 +224,27 @@ pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
     (y_t, m_t, r_t)
 }
 
-pub fn Context.native_group_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, batch: u64, channels: u64, spatial: u64, groups: u64, eps: f32) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+pub fn Context.native_group_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, batch: u64, channels: u64, spatial: u64, groups: u64, eps: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(x)?
+    if dev_is_gpu(meta.device) {
+        let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
+        let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+        let has_b = if bias.is_some() { 1i64 } else { 0i64 }
+        let wptr = match weight { .Some(wt) => (ctx.dev_ptr_contig(wt)?).0, .None => 0u64 }
+        let bptr = match bias { .Some(bt) => (ctx.dev_ptr_contig(bt)?).0, .None => 0u64 }
+        let y_t = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+        let mr_sh = [batch, groups, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let m_t = ctx.alloc_device_tensor(mr_sh, 2u8, DType.F32, dev, false)?
+        let r_t = ctx.alloc_device_tensor(mr_sh, 2u8, DType.F32, dev, false)?
+        let (yp, _d1, _m1) = ctx.dev_tensor_ptr(y_t)?
+        let (mp, _d2, _m2) = ctx.dev_tensor_ptr(m_t)?
+        let (rp, _d3, _m3) = ctx.dev_tensor_ptr(r_t)?
+        match Backend.dev_exec(dev, DEV_OP_GROUPNORM_FWD, xm.dtype, [xptr, wptr, bptr, yp, mp, rp], [batch.to_i64(), channels.to_i64(), spatial.to_i64(), groups.to_i64(), has_w, has_b], [eps]) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (y_t, m_t, r_t)
+    }
     let xv = ctx.to_f32_vec(x)?
     let has_w = weight.is_some()
     let has_b = bias.is_some()
@@ -243,7 +291,38 @@ pub fn Context.native_group_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
     (y_t, m_t, r_t)
 }
 
-pub fn Context.native_batch_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, running_mean: Option<Tensor>, running_var: Option<Tensor>, training: bool, eps: f32) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+pub fn Context.native_batch_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, running_mean: Option<Tensor>, running_var: Option<Tensor>, training: bool, eps: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    ctx.native_batch_norm_with_momentum(x, weight, bias, running_mean, running_var, training, eps, 0.1f32)?
+}
+
+pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, running_mean: Option<Tensor>, running_var: Option<Tensor>, training: bool, eps: f32, momentum: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let xm0 = ctx.resolve_meta(x)?
+    if dev_is_gpu(xm0.device) {
+        let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
+        let batch = xm.shape[0u64]
+        let channels = xm.shape[1u64]
+        let hw = compute_numel(xm.shape, xm.rank) / (batch * channels)
+        let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+        let has_b = if bias.is_some() { 1i64 } else { 0i64 }
+        let has_rm = if running_mean.is_some() && running_var.is_some() { 1i64 } else { 0i64 }
+        let tr_i = if training { 1i64 } else { 0i64 }
+        let wptr = match weight { .Some(wt) => (ctx.dev_ptr_contig(wt)?).0, .None => 0u64 }
+        let bptr = match bias { .Some(bt) => (ctx.dev_ptr_contig(bt)?).0, .None => 0u64 }
+        let rmp = match running_mean { .Some(rt) => (ctx.dev_ptr_contig(rt)?).0, .None => 0u64 }
+        let rvp = match running_var { .Some(rt) => (ctx.dev_ptr_contig(rt)?).0, .None => 0u64 }
+        let y_t = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+        let mr_sh = [channels, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let m_t = ctx.alloc_device_tensor(mr_sh, 1u8, DType.F32, dev, false)?
+        let r_t = ctx.alloc_device_tensor(mr_sh, 1u8, DType.F32, dev, false)?
+        let (yp, _d1, _m1) = ctx.dev_tensor_ptr(y_t)?
+        let (mp, _d2, _m2) = ctx.dev_tensor_ptr(m_t)?
+        let (rp, _d3, _m3) = ctx.dev_tensor_ptr(r_t)?
+        match Backend.dev_exec(dev, DEV_OP_BATCHNORM2D_FWD, xm.dtype, [xptr, wptr, bptr, rmp, rvp, yp, mp, rp], [batch.to_i64(), channels.to_i64(), hw.to_i64(), has_w, has_b, has_rm, tr_i], [eps, momentum]) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        return (y_t, m_t, r_t)
+    }
     let x_c = ctx.contiguous(x)?
     let meta = ctx.resolve_meta(x_c)?
     check_cpu_f32(meta)?
@@ -367,14 +446,18 @@ pub fn Context.avg_pool1d(mut ctx: Context, x: Tensor, kernel: u64, stride: u64,
     ctx.register_f32_tensor(move out_data, bucket, sh, 3u8, false)
 }
 
-pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor fails { MarrowError } {
+pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    let out_h = (m.shape[2u64] + 2u64 * ph - kh) / sh + 1u64
+    let out_w = (m.shape[3u64] + 2u64 * pw - kw) / sw + 1u64
+    if dev_is_gpu(m.device) {
+        let (yt, _it) = ctx.dev_pool2d_fwd(x, DEV_POOL_AVG, out_h, out_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
+        return yt
+    }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let in_h = m.shape[2u64]
     let in_w = m.shape[3u64]
-    let out_h = (in_h + 2u64 * ph - kh) / sh + 1u64
-    let out_w = (in_w + 2u64 * pw - kw) / sw + 1u64
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * out_h * out_w)
     for n in 0u64..batch {
@@ -406,8 +489,11 @@ pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor fails { MarrowError } {
+pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    if dev_is_gpu(gm.device) {
+        return ctx.dev_pool2d_bwd(grad_out, .None, DEV_POOL_AVG, in_h, in_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
+    }
     let batch = gm.shape[0u64]
     let channels = gm.shape[1u64]
     let out_h = gm.shape[2u64]
@@ -455,8 +541,12 @@ pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.adaptive_avg_pool2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor fails { MarrowError } {
+pub fn Context.adaptive_avg_pool2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if dev_is_gpu(m.device) {
+        let (yt, _it) = ctx.dev_pool2d_fwd(x, DEV_POOL_ADAPTIVE_AVG, out_h, out_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
+        return yt
+    }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let in_h = m.shape[2u64]
@@ -492,14 +582,17 @@ pub fn Context.adaptive_avg_pool2d(mut ctx: Context, x: Tensor, out_h: u64, out_
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.max_pool2d_with_indices(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> (Tensor, Tensor) fails { MarrowError } {
+pub fn Context.max_pool2d_with_indices(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    let out_h = (m.shape[2u64] + 2u64 * ph - kh) / sh + 1u64
+    let out_w = (m.shape[3u64] + 2u64 * pw - kw) / sw + 1u64
+    if dev_is_gpu(m.device) {
+        return ctx.dev_pool2d_fwd(x, DEV_POOL_MAX, out_h, out_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
+    }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let in_h = m.shape[2u64]
     let in_w = m.shape[3u64]
-    let out_h = (in_h + 2u64 * ph - kh) / sh + 1u64
-    let out_w = (in_w + 2u64 * pw - kw) / sw + 1u64
     let xv = ctx.to_f32_vec(x)?
     let out_n = batch * channels * out_h * out_w
     let (out_vals, bucket) = ctx.pop_f32_buf(out_n)
@@ -543,8 +636,11 @@ pub fn Context.max_pool2d_with_indices(mut ctx: Context, x: Tensor, kh: u64, kw:
     (val_t, idx_t)
 }
 
-pub fn Context.max_pool2d_with_indices_backward(mut ctx: Context, grad_out: Tensor, indices: Tensor, in_h: u64, in_w: u64) -> Tensor fails { MarrowError } {
+pub fn Context.max_pool2d_with_indices_backward(mut ctx: Context, grad_out: Tensor, indices: Tensor, in_h: u64, in_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    if dev_is_gpu(gm.device) {
+        return ctx.dev_pool2d_bwd(grad_out, .Some(indices), DEV_POOL_MAX, in_h, in_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
+    }
     let batch = gm.shape[0u64]
     let channels = gm.shape[1u64]
     let out_hw = gm.shape[2u64] * gm.shape[3u64]
@@ -682,8 +778,11 @@ pub fn Context.replication_pad2d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r:
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.upsample_nearest2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor fails { MarrowError } {
+pub fn Context.upsample_nearest2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if dev_is_gpu(m.device) {
+        return ctx.dev_upsample2d_fwd(x, DEV_UPSAMPLE_NEAREST, out_h, out_w, false)?
+    }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let ih = m.shape[2u64]
@@ -709,8 +808,11 @@ pub fn Context.upsample_nearest2d(mut ctx: Context, x: Tensor, out_h: u64, out_w
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.upsample_bilinear2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64, align_corners: bool) -> Tensor fails { MarrowError } {
+pub fn Context.upsample_bilinear2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64, align_corners: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if dev_is_gpu(m.device) {
+        return ctx.dev_upsample2d_fwd(x, DEV_UPSAMPLE_BILINEAR, out_h, out_w, align_corners)?
+    }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let ih = m.shape[2u64]
@@ -860,8 +962,14 @@ pub fn Context.pdist_forward(mut ctx: Context, x: Tensor, p: f64) -> Tensor fail
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 1u8, false)
 }
 
-pub fn Context.fft_r2c(mut ctx: Context, x: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.fft_r2c(mut ctx: Context, x: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if dev_is_gpu(m.device) {
+        ctx.dev_fallback_check("fft_r2c", m.device)?
+        let x_cpu = ctx.to_device_backend(x, Device.Cpu)?
+        let res_cpu = ctx.fft_r2c(x_cpu)?
+        return ctx.to_device_backend(res_cpu, m.device)?
+    }
     let n = m.shape[m.rank.to_u64() - 1u64]
     let total = compute_numel(m.shape, m.rank)
     let batches = total / n

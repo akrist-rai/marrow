@@ -1,0 +1,21 @@
+{
+  "status": "pass",
+  "quantize_i8": {
+    "status": "ok",
+    "mode": "i8",
+    "quantized_tensors": 3,
+    "output_bytes": 4043
+  },
+  "quantize_i4": {
+    "status": "ok",
+    "mode": "i4",
+    "quantized_tensors": 3,
+    "output_bytes": 4042
+  },
+  "perplexity": {
+    "status": "ok",
+    "tokens_scored": 50,
+    "mean_nll": 3.12516,
+    "perplexity": 22.7634
+  }
+}

@@ -1,0 +1,215 @@
+/// Directory checkpoints for the two built-in train models. Each fits in one shard.
+namespace marrow_run
+
+struct TrainSnapshot {
+    weights: Map<str, marrow_core.Tensor>
+    moments: Map<str, marrow_core.Tensor>
+    meta: marrow_io.CheckpointMeta
+    growth_tracker: u64
+}
+
+fn snapshot_error(move msg: str) -> marrow_core.MarrowError {
+    marrow_core.MarrowError.InvalidArchive { detail: msg }
+}
+
+fn snapshot_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.read(path) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "cannot read $path: ${std.text.show(err)}" }
+    }
+}
+
+fn snapshot_write(path: str, data: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "cannot write $path: ${std.text.show(err)}" }
+    }
+}
+
+fn snapshot_exists(path: str) -> bool needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.exists(path) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "cannot inspect $path: ${std.text.show(err)}" }
+    }
+}
+
+fn restore_snapshot(dir: str, stage: str, files: [(str, Vec<u8>)], count: u64)
+    needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    for i in 0u64..count {
+        let name = files[i].0.clone()
+        let prior = "$stage/old-$name"
+        if snapshot_exists(prior)? {
+            std.sys.Fs.rename(prior, "$dir/$name") catch {
+                _ => fail marrow_core.MarrowError.Io { detail: "restore $dir/$name manually from $prior" }
+            }
+        } else {
+            std.sys.Fs.remove("$dir/$name") catch {
+                _ => fail marrow_core.MarrowError.Io { detail: "cannot roll back $dir/$name" }
+            }
+        }
+    }
+}
+
+// Keep backups until meta.json is committed. Readers reject incomplete or mixed sets.
+fn publish_snapshot(dir: str, files: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "cannot create $dir: ${std.text.show(err)}" }
+    }
+    let stage = "$dir/.marrow-saving"
+    std.sys.Fs.create_dir(stage) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "cannot reserve $stage: ${std.text.show(err)}" }
+    }
+    let cleanup = true
+    defer {
+        if cleanup { std.sys.Fs.remove_tree(stage) catch { _ => {} } }
+    }
+    for i in 0u64..files.len() {
+        let name = files[i].0.clone()
+        if snapshot_exists("$dir/$name")? {
+            let old = snapshot_read("$dir/$name")?
+            snapshot_write("$stage/old-$name", old.view_of())?
+        }
+        snapshot_write("$stage/$name", files[i].1.view_of())?
+        let check = snapshot_read("$stage/$name")?
+        if check.len() != files[i].1.len() || std.hash.crc32(check.view_of()) != std.hash.crc32(files[i].1.view_of()) {
+            fail snapshot_error("staged shard validation failed for $stage/$name")
+        }
+    }
+    for i in 0u64..files.len() {
+        let name = files[i].0.clone()
+        std.sys.Fs.rename("$stage/$name", "$dir/$name") catch {
+            err => {
+                cleanup = false
+                restore_snapshot(dir, stage, files, i)?
+                cleanup = true
+                fail marrow_core.MarrowError.Io { detail: "cannot commit $dir/$name: ${std.text.show(err)}" }
+            }
+        }
+    }
+}
+
+fn snapshot_checksum(weights: [u8], moments: [u8], w_index: [u8], o_index: [u8]) -> u32 {
+    let checks = std.bytes.Bytes.new()
+    checks.push_u32_le(std.hash.crc32(weights))
+    checks.push_u32_le(std.hash.crc32(moments))
+    checks.push_u32_le(std.hash.crc32(w_index))
+    checks.push_u32_le(std.hash.crc32(o_index))
+    std.hash.crc32(checks.view_of())
+}
+
+fn snapshot_save(
+    dir: str, move bundle: marrow_io.MckptV2Bundle, arch: str, stream: TrainingStream,
+    seq_len: u64, grad_accum: u64, precision: str, growth_tracker: u64,
+) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    if bundle.weight_shards.len() != 1u64 || bundle.optim_shards.len() != 1u64 {
+        fail snapshot_error("expected one weight and one optimizer shard for built-in train models")
+    }
+    let files = Vec.new<(str, Vec<u8>)>()
+    let w_idx = std.bytes.of_str(bundle.weights_index_json)
+    let o_idx = std.bytes.of_str(bundle.optim_index_json)
+    let crc = snapshot_checksum(bundle.weight_shards[0u64].1.view_of(), bundle.optim_shards[0u64].1.view_of(), w_idx.view_of(), o_idx.view_of())
+    let meta = bundle.meta_json[0u64..bundle.meta_json.len() - 1u64]
+    meta.push(",\"arch\":\"$arch\",\"data_crc32\":${stream.checksum},\"demo\":${stream.demo}")
+    meta.push(",\"seq_len\":$seq_len,\"grad_accum\":$grad_accum,\"precision\":\"$precision\"")
+    meta.push(",\"growth_tracker\":$growth_tracker,\"snapshot_crc32\":$crc}")
+    let weight = bundle.weight_shards.pop() catch { _ => fail snapshot_error("missing model shard") }
+    let optim = bundle.optim_shards.pop() catch { _ => fail snapshot_error("missing optimizer shard") }
+    files.push(move weight)
+    files.push(move optim)
+    files.push(("weights.index.json", move w_idx))
+    files.push(("optim.index.json", move o_idx))
+    files.push(("meta.json", std.bytes.of_str(meta)))
+    publish_snapshot(dir, files.view_of())?
+}
+
+fn snapshot_field(node: std.json.DocNode, key: str) -> u64 fails { marrow_core.MarrowError } {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fail snapshot_error("missing or invalid checkpoint $key")
+}
+
+fn check_snapshot_label(node: std.json.DocNode, key: str, expected: str) fails { marrow_core.MarrowError } {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(label) {
+            if label == expected { return }
+        }
+    }
+    fail snapshot_error("checkpoint $key must match $expected")
+}
+
+fn decode_train_shard(mut ctx: marrow_core.Context, name: str, data: [u8], index: [u8])
+    -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let idx = marrow_io.parse_safetensors_index(index)?
+    let tensors = marrow_io.read_safetensors(mut ctx, data, false)?
+    let keys = tensors.keys_view()
+    if keys.len() != idx.weight_map.len() { fail snapshot_error("wrong index size for $name") }
+    let total = 0u64
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        let .Some(file) = idx.weight_map.lookup(key) else { fail snapshot_error("unindexed tensor $key") }
+        if file != name { fail snapshot_error("wrong shard for $key") }
+        let .Some(t) = tensors.lookup(key) else { fail snapshot_error("missing tensor $key") }
+        let tm = ctx.resolve_meta(t)?
+        if tm.dtype != marrow_core.DType.F32 { fail snapshot_error("expected F32 tensor $key") }
+        total += ctx.sym_numel(t)?.to_u64() * 4u64
+    }
+    if total != idx.total_size { fail snapshot_error("wrong index payload size for $name") }
+    tensors
+}
+
+fn snapshot_load(
+    mut ctx: marrow_core.Context, dir: str, arch: str, stream: TrainingStream,
+    seq_len: u64, grad_accum: u64, precision: str,
+) -> TrainSnapshot needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    if snapshot_exists("$dir/.marrow-saving")? { fail snapshot_error("unfinished checkpoint transaction at $dir") }
+    let raw = snapshot_read("$dir/meta.json")?
+    let meta = marrow_io.parse_checkpoint_meta_json(raw.view_of())?
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch { _ => fail snapshot_error("invalid checkpoint metadata") }
+    let root = doc.root()
+    check_snapshot_label(root, "arch", arch)?
+    check_snapshot_label(root, "precision", precision)?
+    if snapshot_field(root, "version")? != 2u64 || snapshot_field(root, "weight_shards")? != 1u64 || snapshot_field(root, "optim_shards")? != 1u64 {
+        fail snapshot_error("expected single-shard v2 checkpoint")
+    }
+    let .Some(demo) = root.get("demo") else { fail snapshot_error("missing checkpoint data mode") }
+    if demo.as_bool() != .Some(stream.demo) || snapshot_field(root, "data_crc32")? != stream.checksum.to_u64() {
+        fail snapshot_error("resume requires the same --data as the checkpoint")
+    }
+    if snapshot_field(root, "seq_len")? != seq_len || snapshot_field(root, "grad_accum")? != grad_accum {
+        fail snapshot_error("resume requires matching --seq-len and --grad-accum")
+    }
+    if meta.step == 0u64 || meta.scheduler_name != "warmup2_constant" || meta.scheduler_last_step != meta.step {
+        fail snapshot_error("invalid checkpoint step or scheduler")
+    }
+    if meta.lr <= 0.0f64 || meta.grad_scaler <= 0.0f64 || !std.f32.is_finite(meta.grad_scaler.to_f32()) || !std.f32.is_finite(meta.lr.to_f32()) {
+        fail snapshot_error("invalid checkpoint learning rate or scaler")
+    }
+    let growth_tracker = snapshot_field(root, "growth_tracker")?
+    let w = snapshot_read("$dir/model-1-of-1.safetensors")?
+    let o = snapshot_read("$dir/optim-1-of-1.safetensors")?
+    let wi = snapshot_read("$dir/weights.index.json")?
+    let oi = snapshot_read("$dir/optim.index.json")?
+    let crc = snapshot_checksum(w.view_of(), o.view_of(), wi.view_of(), oi.view_of())
+    if snapshot_field(root, "snapshot_crc32")? != crc.to_u64() { fail snapshot_error("stale or corrupt checkpoint files at $dir") }
+    let weights = decode_train_shard(mut ctx, "model-1-of-1.safetensors", w.view_of(), wi.view_of())?
+    let moments = decode_train_shard(mut ctx, "optim-1-of-1.safetensors", o.view_of(), oi.view_of())?
+    let .Some(step) = moments.lookup("__step__") else { fail snapshot_error("missing AdamW step") }
+    let step_data = ctx.to_f32_vec(step)?
+    if step_data.len() != 1u64 || step_data[0u64] != meta.step.to_f32() { fail snapshot_error("AdamW step disagrees with metadata") }
+    TrainSnapshot { weights, moments, meta, growth_tracker }
+}
+
+fn validate_moments(ctx: marrow_core.Context, params: [marrow_core.Tensor], names: [str], state: Map<str, marrow_core.Tensor>)
+    fails { marrow_core.MarrowError } {
+    if state.len() != params.len() * 2u64 + 1u64 { fail snapshot_error("incomplete AdamW checkpoint") }
+    for i in 0u64..params.len() {
+        let shape = ctx.resolve_meta(params[i])?
+        for suffix in [".m", ".v"] {
+            let key = "${names[i]}$suffix"
+            let .Some(t) = state.lookup(key) else { fail snapshot_error("missing AdamW state $key") }
+            let tm = ctx.resolve_meta(t)?
+            if tm.rank != shape.rank { fail snapshot_error("wrong AdamW rank for $key") }
+            for d in 0u64..shape.rank.to_u64() {
+                if tm.shape[d] != shape.shape[d] { fail snapshot_error("wrong AdamW shape for $key") }
+            }
+        }
+    }
+}

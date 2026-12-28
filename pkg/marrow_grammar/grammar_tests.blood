@@ -1,0 +1,151 @@
+/// Unit tests for zero-capability JSON Schema constrained decoding (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+test "grammar_valid_object_schema" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"temp\":{\"type\":\"integer\"}},\"required\":[\"city\",\"temp\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_bytes(schema, std.bytes.of_str("{\"city\":\"Paris\",\"temp\":21}")))
+    assert(st.is_complete(schema))
+}
+
+test "grammar_rejects_bad_property_and_type" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st1 = GrammarState.new(schema)
+    assert(!st1.accept_bytes(schema, std.bytes.of_str("{\"bad\":true}")))
+    let st2 = GrammarState.new(schema)
+    assert(!st2.accept_bytes(schema, std.bytes.of_str("{\"ok\":123}")))
+    let st3 = GrammarState.new(schema)
+    assert(st3.accept_bytes(schema, std.bytes.of_str("{\"ok\":true}")))
+    assert(st3.is_complete(schema))
+}
+
+test "grammar_enum_and_mask_logits" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"mood\":{\"enum\":[\"happy\",\"sad\"]}},\"required\":[\"mood\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_bytes(schema, std.bytes.of_str("{\"mood\":\"")))
+    let pieces = ["happy", "sad", "angry", "123", "{"]
+    let logits = [1.0f32, 2.0f32, 9.0f32, 8.0f32, 7.0f32]
+    let kept = mask_logits(schema, st, pieces, mut logits)
+    assert(kept == 2u64)
+    assert(logits[0u64] == 1.0f32)
+    assert(logits[1u64] == 2.0f32)
+    assert(logits[2u64] < -1.0e20f32)
+    assert(logits[3u64] < -1.0e20f32)
+    assert(logits[4u64] < -1.0e20f32)
+}
+
+test "grammar_array_of_numbers" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"array\",\"items\":{\"type\":\"number\"}}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_bytes(schema, std.bytes.of_str("[1, -2.5, 3.1e2]")))
+    assert(st.is_complete(schema))
+    let bad = GrammarState.new(schema)
+    assert(!bad.accept_bytes(schema, std.bytes.of_str("[1, \"nope\"]")))
+}
+
+test "grammar_openai_tools_compilation" {
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}}]"
+    let schema = compile_openai_tools_json(std.bytes.of_str(tools_json)) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok_st = GrammarState.new(schema)
+    assert(ok_st.accept_bytes(schema, std.bytes.of_str("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Hanoi\",\"days\":3}}")))
+    assert(ok_st.is_complete(schema))
+
+    let bad_name = GrammarState.new(schema)
+    assert(!bad_name.accept_bytes(schema, std.bytes.of_str("{\"name\":\"delete_db\",\"arguments\":{\"city\":\"Hanoi\"}}")))
+
+    let bad_type = GrammarState.new(schema)
+    assert(!bad_type.accept_bytes(schema, std.bytes.of_str("{\"name\":\"get_weather\",\"arguments\":{\"city\":123}}")))
+}
+
+test "grammar_ref_defs_and_unicode_escape" {
+    let schema = compile_json_schema_str(
+        "{\"$$defs\":{\"addr\":{\"type\":\"object\",\"properties\":{\"zip\":{\"type\":\"string\",\"pattern\":\"^[0-9]{5}$$\"}},\"required\":[\"zip\"],\"additionalProperties\":false}},\"type\":\"object\",\"properties\":{\"home\":{\"$$ref\":\"#/$$defs/addr\"},\"note\":{\"type\":\"string\"}},\"required\":[\"home\",\"note\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok = GrammarState.new(schema)
+    assert(ok.accept_bytes(schema, std.bytes.of_str("{\"home\":{\"zip\":\"12345\"},\"note\":\"hi \\u0041\\u2603\"}")))
+    assert(ok.is_complete(schema))
+
+    let bad_pat = GrammarState.new(schema)
+    assert(!bad_pat.accept_bytes(schema, std.bytes.of_str("{\"home\":{\"zip\":\"12a45\"},\"note\":\"ok\"}")))
+
+    let bad_uni = GrammarState.new(schema)
+    assert(!bad_uni.accept_bytes(schema, std.bytes.of_str("{\"home\":{\"zip\":\"12345\"},\"note\":\"\\u12ZZ\"}")))
+}
+
+test "grammar_multi_tool_discriminated_union" {
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"add_nums\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"]}}}]"
+    let schema = compile_openai_tools_json(std.bytes.of_str(tools_json)) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok1 = GrammarState.new(schema)
+    assert(ok1.accept_bytes(schema, std.bytes.of_str("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Hanoi\"}}")))
+    assert(ok1.is_complete(schema))
+
+    let ok2 = GrammarState.new(schema)
+    assert(ok2.accept_bytes(schema, std.bytes.of_str("{\"name\":\"add_nums\",\"arguments\":{\"a\":2,\"b\":3}}")))
+    assert(ok2.is_complete(schema))
+
+    // Wrong param for tool A must be rejected!
+    let bad_cross = GrammarState.new(schema)
+    assert(!bad_cross.accept_bytes(schema, std.bytes.of_str("{\"name\":\"get_weather\",\"arguments\":{\"a\":1}}")))
+
+    // Missing required param 'b' for add_nums must be rejected!
+    let bad_req = GrammarState.new(schema)
+    assert(!bad_req.accept_bytes(schema, std.bytes.of_str("{\"name\":\"add_nums\",\"arguments\":{\"a\":1}}")))
+}
+
+test "grammar_over_64_properties" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..70u64 {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("\"p${i}\":{\"type\":\"integer\"}")
+    }
+    b.push_str("},\"required\":[\"p69\"],\"additionalProperties\":false}")
+    let schema = compile_json_schema(b.view_of()) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok = GrammarState.new(schema)
+    assert(ok.accept_bytes(schema, std.bytes.of_str("{\"p0\":1,\"p69\":2}")))
+    assert(ok.is_complete(schema))
+
+    let bad = GrammarState.new(schema)
+    assert(!bad.accept_bytes(schema, std.bytes.of_str("{\"p0\":1}")))
+}
+
+test "grammar_trie_cache_parity" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"mood\":{\"enum\":[\"happy\",\"sad\"]},\"msg\":{\"type\":\"string\"}},\"required\":[\"mood\",\"msg\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let pieces = ["happy", "sad", "angry", "hello", "he\"llo", "he\\nllo", "123", "{", "}", "\"", "bad\n"]
+    let vm = CompiledVocabMask.build(pieces)
+
+    // Test Enum state.
+    let st1 = GrammarState.new(schema)
+    assert(st1.accept_bytes(schema, std.bytes.of_str("{\"mood\":\"")))
+    let l1_ref = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let l1_fast = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let k1_ref = mask_logits(schema, st1, pieces, mut l1_ref)
+    let k1_fast = mask_logits_fast(mut vm, schema, st1, pieces, mut l1_fast)
+    assert(k1_ref == k1_fast)
+    for i in 0u64..pieces.len() { assert((l1_ref[i] > -1.0e20f32) == (l1_fast[i] > -1.0e20f32)) }
+
+    // Test InString fast path.
+    let st2 = GrammarState.new(schema)
+    assert(st2.accept_bytes(schema, std.bytes.of_str("{\"mood\":\"happy\",\"msg\":\"")))
+    let l2_ref = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let l2_fast = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let k2_ref = mask_logits(schema, st2, pieces, mut l2_ref)
+    let k2_fast = mask_logits_fast(mut vm, schema, st2, pieces, mut l2_fast)
+    assert(k2_ref == k2_fast)
+    for i in 0u64..pieces.len() { assert((l2_ref[i] > -1.0e20f32) == (l2_fast[i] > -1.0e20f32)) }
+
+    // Second call hits LRU cache.
+    let l2_cached = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _k2c = mask_logits_fast(mut vm, schema, st2, pieces, mut l2_cached)
+    assert(vm.cache_hits >= 1u64)
+}

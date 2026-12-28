@@ -1,0 +1,433 @@
+/// Pure-Blood streaming loader for Hugging Face safetensors and GGUF causal decoders (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+pub struct LoadedModelMeta {
+    pub shape: DecoderShape
+    pub model_type: str
+    pub bos_token_id: i64
+    pub eos_token_ids: Vec<i64>
+    pub weight_bytes: u64
+    pub kv_bytes: u64
+}
+
+struct ShardCache {
+    file_path: str
+    data_start: u64
+    entries: Vec<marrow_io.SafeTensorEntry>
+    emap: Map<str, u64>
+}
+
+fn open_shard_cache(file_path: str) -> ShardCache needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
+    let (entries, data_start) = marrow_io.inspect_safetensors_streaming(file_path.clone())?
+    let emap = Map.new<str, u64>()
+    for i in 0u64..entries.len() {
+        if entries.get_view(i) is .Some(ev) {
+            emap.insert(ev.name.clone(), i)
+        }
+    }
+    ShardCache {
+        file_path: file_path.clone(),
+        data_start: data_start,
+        entries: move entries,
+        emap: move emap,
+    }
+}
+
+fn packed_source(shards: [ShardCache], name: str) -> Option<marrow_io.PackedSource> {
+    for i in 0u64..shards.len() {
+        let sc = shards[i]
+        if sc.emap.lookup(name) is .Some(index) {
+            if sc.entries.get_view(index) is .Some(e) {
+                return .Some(marrow_io.PackedSource.new(sc.file_path, sc.data_start, e))
+            }
+        }
+    }
+    .None
+}
+
+fn projection_dims(shape: DecoderShape, slot: u64) -> (u64, u64) fails { marrow_core.MarrowError } {
+    if slot == shape.depth * 9u64 + 2u64 { return (shape.vocab, shape.dim) }
+    let q = shape.heads * shape.head_dim
+    let kv = shape.kv_heads * shape.head_dim
+    let part = (slot - 1u64) % 9u64
+    if part == 1u64 { return (q, shape.dim) }
+    if part == 2u64 || part == 3u64 { return (kv, shape.dim) }
+    if part == 4u64 { return (shape.dim, q) }
+    if part == 6u64 || part == 7u64 { return (shape.hidden, shape.dim) }
+    if part == 8u64 { return (shape.dim, shape.hidden) }
+    fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid packed projection slot ${slot}" }
+}
+
+fn upload_hf_tensor_from_shards(
+    gen: DecoderGenerator,
+    shards: [ShardCache],
+    shard_by_name: view Option<Map<str, str>>,
+    dir_path: str,
+    slot: u64,
+    name: str,
+    mode: DecodeMode,
+    allow_quant: bool,
+    group_size: u64,
+) needs { marrow_io.ByteSource, DecoderInferBackend } fails { marrow_core.MarrowError } {
+    if allow_quant && packed_source(shards, "${name}.qweight") is .Some(q) {
+        let .Some(scales) = packed_source(shards, "${name}.scales") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.scales" }
+        }
+        let zeros = packed_source(shards, "${name}.zeros")
+        let (rows, cols) = projection_dims(gen.plan.shape, slot)?
+        let w = marrow_io.stream_packed_projection(q, scales, zeros, rows, cols)?
+        if w.group_size == 0u64 {
+            gen.set_weight_i8(slot, w.data.view_of(), w.scales.view_of(), rows, cols)?
+        } else {
+            gen.set_weight_i4(slot, w.data.view_of(), w.scales.view_of(), w.zeros.view_of(), rows, cols, w.group_size)?
+        }
+        return ()
+    }
+    let target_file = "${dir_path}/model.safetensors"
+    if shard_by_name is .Some(wmap) {
+        let sf = wmap.get(name.clone()) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF tensor in index: ${name}" }
+        }
+        target_file = "${dir_path}/${sf}"
+    }
+    for si in 0u64..shards.len() {
+        let sc = shards[si]
+        if sc.file_path == target_file {
+            let eidx = sc.emap.get(name.clone()) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF tensor ${name} in ${target_file}" }
+            }
+            if sc.entries.get_view(eidx) is .Some(ev) {
+                let raw = marrow_io.stream_safetensors_raw_bytes(sc.file_path.clone(), sc.data_start, ev)?
+                let rows = ev.shape[0u64]
+                let cols = if ev.rank > 1u8 { ev.shape[1u64] } else { 1u64 }
+                if allow_quant && ev.rank == 2u8 && mode == DecodeMode.Int8 {
+                    let fv = marrow_io.stream_safetensors_f32(sc.file_path.clone(), sc.data_start, ev)?
+                    let q8 = marrow_core.quantize_int8_per_channel(fv.view_of(), rows, cols)?
+                    gen.set_weight_i8(slot, q8.qdata.view_of(), q8.scales.view_of(), q8.rows, q8.cols)?
+                    return ()
+                }
+                if allow_quant && ev.rank == 2u8 && mode == DecodeMode.Int4 {
+                    let fv = marrow_io.stream_safetensors_f32(sc.file_path.clone(), sc.data_start, ev)?
+                    let gs = if group_size > 0u64 { group_size } else { 64u64 }
+                    let q4 = marrow_core.quantize_int4_groupwise(fv.view_of(), rows, cols, gs)?
+                    gen.set_weight_i4(slot, q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), q4.rows, q4.cols, q4.group_size)?
+                    return ()
+                }
+                if ev.dtype == marrow_core.DType.Bf16 {
+                    gen.set_weight_bf16(slot, raw.view_of(), rows, cols)?
+                    return ()
+                }
+                let fv = marrow_io.stream_safetensors_f32(sc.file_path.clone(), sc.data_start, ev)?
+                gen.set_weight_f32(slot, fv.view_of())?
+                return ()
+            }
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "shard not loaded for ${name}" }
+}
+
+fn upload_hf_aux_from_shards(
+    gen: DecoderGenerator,
+    shards: [ShardCache],
+    shard_by_name: view Option<Map<str, str>>,
+    dir_path: str,
+    layer: u64,
+    aux_kind: u32,
+    name: str,
+) needs { marrow_io.ByteSource, DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let target_file = "${dir_path}/model.safetensors"
+    if shard_by_name is .Some(wmap) {
+        let sf = wmap.get(name.clone()) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF aux in index: ${name}" }
+        }
+        target_file = "${dir_path}/${sf}"
+    }
+    for si in 0u64..shards.len() {
+        let sc = shards[si]
+        if sc.file_path == target_file {
+            let eidx = sc.emap.get(name.clone()) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF aux ${name}" }
+            }
+            if sc.entries.get_view(eidx) is .Some(ev) {
+                let fv = marrow_io.stream_safetensors_f32(sc.file_path.clone(), sc.data_start, ev)?
+                gen.set_layer_aux(layer, aux_kind, fv.view_of())?
+                return ()
+            }
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "shard not loaded for aux ${name}" }
+}
+
+/// Streams a single-file or sharded Hugging Face safetensors causal decoder directly onto `DecoderInferBackend`.
+pub fn load_hf_generator(
+    dir_path: str,
+    config_json_bytes: [u8],
+    index_json_bytes: Option<[u8]>,
+    max_seq: u64,
+    mode: DecodeMode,
+    group_size: u64,
+    kv_dtype: KvDType,
+) -> (DecoderGenerator, LoadedModelMeta) needs { marrow_io.ByteSource, DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let cfg = marrow_io.parse_hf_config_json(config_json_bytes)?
+    let shape = DecoderShape {
+        depth: cfg.depth,
+        batch: 1u64,
+        seq_len: max_seq,
+        dim: cfg.dim,
+        hidden: cfg.hidden,
+        heads: cfg.heads,
+        kv_heads: cfg.kv_heads,
+        head_dim: cfg.head_dim,
+        vocab: cfg.vocab,
+        eps: cfg.eps,
+        theta: cfg.rope_theta,
+        has_qk_norm: cfg.has_qk_norm,
+        has_qkv_bias: cfg.attention_bias,
+        tied_lm_head: cfg.tie_word_embeddings,
+        rope_scale_type: cfg.rope_scale_type,
+        rope_factor: cfg.rope_factor,
+        rope_low_freq_factor: cfg.rope_low_freq_factor,
+        rope_high_freq_factor: cfg.rope_high_freq_factor,
+        rope_orig_ctx: cfg.rope_orig_ctx,
+        ffn_act: cfg.ffn_act,
+        rmsnorm_unit_offset: cfg.rmsnorm_unit_offset,
+        attn_logit_softcap: cfg.attn_logit_softcap,
+        final_logit_softcap: cfg.final_logit_softcap,
+        sliding_window: cfg.sliding_window,
+        swa_pattern: cfg.swa_pattern,
+        num_experts: cfg.num_experts,
+        num_experts_per_tok: cfg.num_experts_per_tok,
+        moe_intermediate: cfg.moe_intermediate,
+        hybrid_state_dim: cfg.hybrid_state_dim,
+    }
+    let shard_by_name: Option<Map<str, str>> = match index_json_bytes {
+        .Some(idx_bytes) => .Some(marrow_io.parse_safetensors_index_json(idx_bytes)?)
+        .None => .None
+    }
+    let shards = Vec.new<ShardCache>()
+    if shard_by_name is .Some(wmap) {
+        let seen = Map.new<str, bool>()
+        let entries_list = wmap.entries()
+        for ei in 0u64..entries_list.len() {
+            if entries_list.get_view(ei) is .Some(pair) {
+                let shard_name = pair.1.clone()
+                let already = seen.get(shard_name.clone()) catch { _ => false }
+                if !already {
+                    seen.insert(shard_name.clone(), true)
+                    shards.push(open_shard_cache("${dir_path}/${shard_name}")?)
+                }
+            }
+        }
+    } else {
+        shards.push(open_shard_cache("${dir_path}/model.safetensors")?)
+    }
+
+    let gs = if mode == DecodeMode.Int4 {
+        if group_size > 0u64 { group_size } else { 64u64 }
+    } else {
+        0u64
+    }
+    let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, gs)?
+    g.set_kv_dtype(kv_dtype)?
+    try {
+        upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), 0u64, "model.embed_tokens.weight", mode, false, gs)?
+        for layer_idx in 0u64..cfg.depth {
+            let base = 1u64 + 9u64 * layer_idx
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base, "model.layers.${layer_idx}.input_layernorm.weight", mode, false, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 1u64, "model.layers.${layer_idx}.self_attn.q_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 2u64, "model.layers.${layer_idx}.self_attn.k_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 3u64, "model.layers.${layer_idx}.self_attn.v_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 4u64, "model.layers.${layer_idx}.self_attn.o_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 5u64, "model.layers.${layer_idx}.post_attention_layernorm.weight", mode, false, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 6u64, "model.layers.${layer_idx}.mlp.gate_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 7u64, "model.layers.${layer_idx}.mlp.up_proj.weight", mode, true, gs)?
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 8u64, "model.layers.${layer_idx}.mlp.down_proj.weight", mode, true, gs)?
+            if cfg.has_qk_norm {
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 0u32, "model.layers.${layer_idx}.self_attn.q_norm.weight")?
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 1u32, "model.layers.${layer_idx}.self_attn.k_norm.weight")?
+            }
+            if cfg.attention_bias {
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 2u32, "model.layers.${layer_idx}.self_attn.q_proj.bias")?
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 3u32, "model.layers.${layer_idx}.self_attn.k_proj.bias")?
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 4u32, "model.layers.${layer_idx}.self_attn.v_proj.bias")?
+            }
+        }
+        let last_norm_idx = 1u64 + 9u64 * cfg.depth
+        upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), last_norm_idx, "model.norm.weight", mode, false, gs)?
+        if !cfg.tie_word_embeddings {
+            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), last_norm_idx + 1u64, "lm_head.weight", mode, true, gs)?
+        }
+        g.finalize()?
+    } catch {
+        err => {
+            g.close() catch { _ => {} }
+            fail err
+        }
+    }
+    let meta = LoadedModelMeta {
+        shape: shape,
+        model_type: cfg.model_type,
+        bos_token_id: cfg.bos_token_id,
+        eos_token_ids: cfg.eos_token_ids,
+        weight_bytes: g.weight_bytes(),
+        kv_bytes: g.kv_bytes(),
+    }
+    (g, meta)
+}
+
+fn upload_gguf_tensor_slot(
+    g: DecoderGenerator,
+    bytes: [u8],
+    info: gguf.Info,
+    meta: view marrow_io.GgufModelMeta,
+    slot: u64,
+    name: str,
+    allow_quant: bool,
+) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing tensor ${name}" }
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF span error for ${name}" }
+    }
+    let .Some(source) = sp.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF slice error for ${name}" }
+    }
+    let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, source)?
+    let raw = if storage.is_empty() { source } else { storage.view_of() }
+    if allow_quant && ti.n_dims == 2u32 {
+        if ti.elem_type == marrow_io.GGML_TYPE_Q4_K {
+            let q4 = marrow_io.gguf_q4_k_to_quant_i4(raw, ti.dims[1u64], ti.dims[0u64])?
+            g.set_weight_i4(slot, q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), q4.rows, q4.cols, q4.group_size)?
+            return ()
+        }
+        if ti.elem_type == marrow_io.GGML_TYPE_Q4_0 {
+            let q4 = marrow_io.gguf_q4_0_to_quant_i4(raw, ti.dims[1u64], ti.dims[0u64])?
+            g.set_weight_i4(slot, q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), q4.rows, q4.cols, q4.group_size)?
+            return ()
+        }
+        // Q8_0, Q5_K and Q6_K store scales within a row. A single INT8
+        // scale per row would round these already quantized weights a second time.
+    }
+    let numel: u64 = 1u64
+    for di in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[di] }
+    let fv = marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, numel)?
+    g.set_weight_f32(slot, fv.view_of())?
+}
+
+fn upload_gguf_aux_slot(
+    g: DecoderGenerator,
+    bytes: [u8],
+    info: gguf.Info,
+    meta: view marrow_io.GgufModelMeta,
+    layer: u64,
+    aux_kind: u32,
+    name: str,
+) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing aux ${name}" }
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF aux span error for ${name}" }
+    }
+    let .Some(source) = sp.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF aux slice error for ${name}" }
+    }
+    let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, source)?
+    let raw = if storage.is_empty() { source } else { storage.view_of() }
+    let numel: u64 = 1u64
+    for di in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[di] }
+    let fv = marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, numel)?
+    g.set_layer_aux(layer, aux_kind, fv.view_of())?
+}
+
+/// Loads a GGUF v2/v3 causal decoder (including mixed Q4_K/Q4_0/Q8_0/Q5_K/Q6_K/IQ4_XS) onto `DecoderInferBackend`.
+pub fn load_gguf_generator_bytes(
+    bytes: [u8],
+    max_seq: u64,
+    mode: DecodeMode,
+    quantize_emb: bool,
+    kv_dtype: KvDType,
+) -> (DecoderGenerator, LoadedModelMeta) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let meta = marrow_io.read_gguf_metadata(bytes)?
+    let info = gguf.inspect(bytes, bytes.len())
+    let shape = DecoderShape {
+        depth: meta.depth,
+        batch: 1u64,
+        seq_len: max_seq,
+        dim: meta.dim,
+        hidden: meta.hidden,
+        heads: meta.heads,
+        kv_heads: meta.kv_heads,
+        head_dim: meta.head_dim,
+        vocab: meta.vocab,
+        eps: meta.rms_eps,
+        theta: meta.rope_theta,
+        has_qk_norm: meta.has_qk_norm,
+        has_qkv_bias: meta.has_qkv_bias,
+        tied_lm_head: meta.tied_lm_head,
+        rope_scale_type: 0u8,
+        rope_factor: 1.0f32,
+        rope_low_freq_factor: 1.0f32,
+        rope_high_freq_factor: 4.0f32,
+        rope_orig_ctx: 0u64,
+        ffn_act: meta.ffn_act,
+        rmsnorm_unit_offset: meta.rmsnorm_unit_offset,
+        attn_logit_softcap: meta.attn_logit_softcap,
+        final_logit_softcap: meta.final_logit_softcap,
+        sliding_window: meta.sliding_window,
+        swa_pattern: meta.swa_pattern,
+        num_experts: meta.num_experts,
+        num_experts_per_tok: meta.num_experts_per_tok,
+        moe_intermediate: 0u64,
+        hybrid_state_dim: 0u64,
+    }
+    let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, 32u64)?
+    g.set_kv_dtype(kv_dtype)?
+    try {
+        upload_gguf_tensor_slot(g, bytes, info, meta, 0u64, "token_embd.weight", quantize_emb)?
+        for layer_idx in 0u64..meta.depth {
+            let base = 1u64 + 9u64 * layer_idx
+            upload_gguf_tensor_slot(g, bytes, info, meta, base, "blk.${layer_idx}.attn_norm.weight", false)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 1u64, "blk.${layer_idx}.attn_q.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 2u64, "blk.${layer_idx}.attn_k.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 3u64, "blk.${layer_idx}.attn_v.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 4u64, "blk.${layer_idx}.attn_output.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 5u64, "blk.${layer_idx}.ffn_norm.weight", false)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 6u64, "blk.${layer_idx}.ffn_gate.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 7u64, "blk.${layer_idx}.ffn_up.weight", true)?
+            upload_gguf_tensor_slot(g, bytes, info, meta, base + 8u64, "blk.${layer_idx}.ffn_down.weight", true)?
+            if meta.has_qk_norm {
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 0u32, "blk.${layer_idx}.attn_q_norm.weight")?
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 1u32, "blk.${layer_idx}.attn_k_norm.weight")?
+            }
+            if meta.has_qkv_bias {
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 2u32, "blk.${layer_idx}.attn_q.bias")?
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 3u32, "blk.${layer_idx}.attn_k.bias")?
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 4u32, "blk.${layer_idx}.attn_v.bias")?
+            }
+        }
+        let last_norm = 1u64 + 9u64 * meta.depth
+        upload_gguf_tensor_slot(g, bytes, info, meta, last_norm, "output_norm.weight", false)?
+        if !meta.tied_lm_head {
+            upload_gguf_tensor_slot(g, bytes, info, meta, last_norm + 1u64, "output.weight", true)?
+        }
+        g.finalize()?
+    } catch {
+        err => {
+            g.close() catch { _ => {} }
+            fail err
+        }
+    }
+    let eos_ids = Vec.new<i64>()
+    if meta.eos_token_id >= 0i64 { eos_ids.push(meta.eos_token_id) }
+    let out_meta = LoadedModelMeta {
+        shape: shape,
+        model_type: meta.arch,
+        bos_token_id: meta.bos_token_id,
+        eos_token_ids: move eos_ids,
+        weight_bytes: g.weight_bytes(),
+        kv_bytes: g.kv_bytes(),
+    }
+    (g, out_meta)
+}

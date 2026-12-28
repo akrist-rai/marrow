@@ -1,0 +1,301 @@
+/// Live GPU KV-cache decode parity, lifecycle, zero-leak, and benchmark workload.
+namespace gpu_kv_decode
+
+fn build_gqa_lm(
+    mut ctx: marrow_core.Context,
+    mut reg: marrow_nn.ModuleRegistry,
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+    let model = marrow_nn.Sequential.build(mut ctx, mut reg, "decoder", dim, [
+        .Embedding { vocab: vocab },
+        .CausalStack { depth: depth, hidden: hidden, heads: heads, kv_heads: kv_heads },
+        .RMSNorm,
+        .Projection { width: vocab },
+    ])?
+    reg.eval(model.mod_id)
+    model
+}
+
+fn check_logits_close(a: [f32], b: [f32], tol: f32) -> f32 fails { marrow_core.MarrowError } {
+    if a.len() != b.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "logits length mismatch" }
+    }
+    let max_diff = 0.0f32
+    for i in 0u64..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > max_diff { max_diff = d }
+    }
+    if !(max_diff <= tol) {
+        fail marrow_core.MarrowError.Io { detail: "logits max diff ${max_diff} exceeded tol ${tol}" }
+    }
+    max_diff
+}
+
+fn check_ids_equal(a: [i64], b: [i64], label: str) fails { marrow_core.MarrowError } {
+    if a.len() != b.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "${label}: token count mismatch ${a.len()} vs ${b.len()}" }
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            fail marrow_core.MarrowError.Io { detail: "${label}: token mismatch at ${i} (${a[i]} vs ${b[i]})" }
+        }
+    }
+}
+
+fn verify_one_config(
+    seed: u64,
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+    prompt: [i64],
+    gen_len: u64,
+) -> (f32, f32) needs { marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(seed)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_gqa_lm(mut ctx, mut reg, depth, dim, hidden, heads, kv_heads, vocab)?
+    let counts_before = ctx.live_counts()
+
+    let cfg = marrow_nn.GenerateConfig.greedy(gen_len)
+    let cpu_tokens = model.generate(mut ctx, reg, prompt, cfg)?
+
+    let gpu_f32_tokens = model.generate_gpu(ctx, reg, prompt, cfg, false)?
+    check_ids_equal(cpu_tokens.view_of(), gpu_f32_tokens.view_of(), "gpu_f32_greedy")?
+
+    // Check step-by-step logit parity for both prefill and decode steps against CPU KVCache.
+    let tape = marrow_autograd.Tape.new()
+    tape.grad_enabled = false
+    let cache = marrow_nn.KVCache.new(depth)
+    let max_seq = prompt.len() + gen_len + 4u64
+
+    let g32 = model.generator(ctx, reg, max_seq, false)?
+    let g16 = model.generator(ctx, reg, max_seq, true)?
+    if g16.weight_bytes() >= g32.weight_bytes() {
+        g32.close()?
+        g16.close()?
+        fail marrow_core.MarrowError.Io { detail: "expected fp16 weights smaller than f32 weights" }
+    }
+    if g32.kv_bytes() == 0u64 {
+        g32.close()?
+        g16.close()?
+        fail marrow_core.MarrowError.Io { detail: "expected positive static kv_bytes" }
+    }
+
+    let max_f32_diff = 0.0f32
+    let max_f16_diff = 0.0f32
+    let outer = ctx.begin_scope()
+    for step in 0u64..(gen_len / 2u64 + 1u64) {
+        let feed = if step == 0u64 { prompt } else { cpu_tokens.view_of()[(prompt.len() + step - 1u64)..(prompt.len() + step)] }
+        let mark = ctx.begin_scope()
+        let ids_t = ctx.from_i64_slice(feed, [1u64, feed.len()], false)?
+        let cur = ids_t
+        let bid = 0u64
+        for li in 0u64..model.layers.len() {
+            if model.layers.get_view(li) is .Some(layer) {
+                if layer is marrow_nn.Layer.CausalBlock { inner: blk, theta: th } {
+                    cur = blk.forward_cached(mut ctx, mut tape, cur, mut cache, bid, true, th)?
+                    bid += 1u64
+                } else {
+                    cur = layer.forward(mut ctx, mut tape, reg, cur)?
+                }
+            }
+        }
+        let last = ctx.select(cur, 1i64, -1i64)?
+        let cpu_logits = ctx.to_f32_vec(last)?
+        ctx.end_scope(mark)
+
+        let l32 = g32.step_logits(feed)?
+        let l16 = g16.step_logits(feed)?
+        let d32 = check_logits_close(cpu_logits.view_of(), l32.view_of(), 5e-4f32)?
+        let d16 = check_logits_close(cpu_logits.view_of(), l16.view_of(), 5e-2f32)?
+        if d32 > max_f32_diff { max_f32_diff = d32 }
+        if d16 > max_f16_diff { max_f16_diff = d16 }
+    }
+    cache.reset_with(mut ctx)?
+    ctx.end_scope(outer)
+
+    // Verify reset + reuse with sampling config (non-greedy path uses logits readback + sample_next_token).
+    let samp_cfg = marrow_nn.GenerateConfig.default(6u64)
+    samp_cfg.temperature = 0.7f32
+    samp_cfg.top_k = 8u64
+    samp_cfg.top_p = 0.9f32
+    samp_cfg.repetition_penalty = 1.1f32
+    samp_cfg.seed = 77u64
+    let cpu_samp = model.generate(mut ctx, reg, prompt, samp_cfg)?
+    let gpu_samp = g32.generate(prompt, samp_cfg)?
+    check_ids_equal(cpu_samp.view_of(), gpu_samp.view_of(), "gpu_f32_sampling")?
+
+    // Verify chunked prefill (split prompt into 2 chunks) matches single-shot prefill.
+    if prompt.len() >= 4u64 {
+        let split = prompt.len() / 2u64
+        g32.reset()?
+        let full_logits = g32.step_logits(prompt)?
+        g32.reset()?
+        let _part1 = g32.step_logits(prompt[0u64..split])?
+        let part2_logits = g32.step_logits(prompt[split..prompt.len()])?
+        let _dc = check_logits_close(full_logits.view_of(), part2_logits.view_of(), 1e-4f32)?
+        if g32.pos() != prompt.len() {
+            fail marrow_core.MarrowError.Io { detail: "chunked prefill pos mismatch" }
+        }
+    }
+
+    // Verify capacity overflow and closed-session rejection.
+    g32.reset()?
+    let over_cfg = marrow_nn.GenerateConfig.greedy(max_seq + 1u64)
+    let rejected_over = try {
+        let _bad = g32.generate(prompt, over_cfg)?
+        false
+    } catch { _ => true }
+    if !rejected_over {
+        fail marrow_core.MarrowError.Io { detail: "overflow max_seq should fail" }
+    }
+
+    g32.close()?
+    g32.close()?
+    g16.close()?
+    let rejected_closed = try {
+        let _bad = g32.step_greedy([1i64])?
+        false
+    } catch { _ => true }
+    if !rejected_closed {
+        fail marrow_core.MarrowError.Io { detail: "closed generator must fail" }
+    }
+
+    let counts_after = ctx.live_counts()
+    if counts_before.0 != counts_after.0 || counts_before.1 != counts_after.1 {
+        fail marrow_core.MarrowError.Io { detail: "CPU context leaked tensors/storages during GPU decode verify" }
+    }
+    (max_f32_diff, max_f16_diff)
+}
+
+fn verify_all_kv() -> (f32, f32) needs { marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    // 1. GQA (heads=4, kv_heads=2, head_dim=16, depth=2)
+    let (d1, h1) = verify_one_config(101u64, 2u64, 64u64, 128u64, 4u64, 2u64, 64u64, [1i64, 7i64, 3i64, 15i64, 22i64, 9i64], 10u64)?
+    // 2. MQA (heads=4, kv_heads=1, head_dim=32, depth=2, longer prompt >= 16 to trigger prefill GEMM path!)
+    let p2 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64]
+    let (d2, h2) = verify_one_config(202u64, 2u64, 128u64, 256u64, 4u64, 1u64, 96u64, p2, 12u64)?
+    // 3. MHA (heads=4, kv_heads=4, head_dim=64, depth=1)
+    let (d3, h3) = verify_one_config(303u64, 1u64, 256u64, 512u64, 4u64, 4u64, 128u64, [5i64, 19i64, 42i64, 3i64, 77i64], 8u64)?
+    let max32 = d1
+    if d2 > max32 { max32 = d2 }
+    if d3 > max32 { max32 = d3 }
+    let max16 = h1
+    if h2 > max16 { max16 = h2 }
+    if h3 > max16 { max16 = h3 }
+    (max32, max16)
+}
+
+fn export_and_run_parity(
+    weights_path: str,
+    prompt_len: u64,
+    gen_len: u64,
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+) needs { std.sys.Fs, std.sys.Stdio, marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(404u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_gqa_lm(mut ctx, mut reg, depth, dim, hidden, heads, kv_heads, vocab)?
+    let sd = reg.state_dict(model.mod_id)
+    let raw = marrow_io.write_safetensors(ctx, sd)?
+    std.sys.Fs.write_atomic(weights_path, raw.view_of()) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed to write safetensors weights" }
+    }
+    let prompt = Vec.with_capacity<i64>(prompt_len)
+    for i in 0u64..prompt_len { prompt.push((i % vocab).to_i64()) }
+    let cfg = marrow_nn.GenerateConfig.greedy(gen_len)
+    let g32 = model.generator(ctx, reg, prompt_len + gen_len, false)?
+    let first_logits = g32.step_logits(prompt.view_of())?
+    let tokens = g32.generate(prompt.view_of(), cfg)?
+    g32.close()?
+
+    let tok_line = "PARITY_TOKENS"
+    for i in 0u64..tokens.len() { tok_line.push(" ${tokens[i]}") }
+    std.sys.Stdio.write_out("${tok_line}\n") catch { _ => {} }
+
+    let log_line = "PARITY_LOGITS"
+    for i in 0u64..first_logits.len() {
+        log_line.push(" ")
+        std.text.push_f64(mut log_line, first_logits[i].to_f64(), 7u8)
+    }
+    std.sys.Stdio.write_out("${log_line}\n") catch { _ => {} }
+}
+
+fn bench_decode(
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+    prompt_len: u64,
+    gen_len: u64,
+    fp16: bool,
+    warmup: u64,
+    iters: u64,
+) needs { std.sys.Stdio, marrow_core.Backend, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(99u64)
+    let reg = marrow_nn.ModuleRegistry.new()
+    let model = build_gqa_lm(mut ctx, mut reg, depth, dim, hidden, heads, kv_heads, vocab)?
+    let prompt = Vec.with_capacity<i64>(prompt_len)
+    for i in 0u64..prompt_len { prompt.push(((i * 7u64 + 3u64) % vocab).to_i64()) }
+    let cfg = marrow_nn.GenerateConfig.greedy(gen_len)
+    let g = model.generator(ctx, reg, prompt_len + gen_len, fp16)?
+    let wb = g.weight_bytes()
+    let kvb = g.kv_bytes()
+
+    for _w in 0u64..warmup {
+        let _ids = g.generate(prompt.view_of(), cfg)?
+    }
+
+    let last_hash: u64 = 0u64
+    let prefill_ms_sum = 0.0f64
+    let decode_ms_sum = 0.0f64
+    let one = [0i64]
+    for it in 0u64..iters {
+        g.reset()?
+        let t0 = std.perf.now_ns()
+        let next = g.step_greedy(prompt.view_of())?
+        let t1 = std.perf.now_ns()
+        let h = next.to_u64() % 1000000007u64
+        for _s in 1u64..gen_len {
+            one[0u64] = next
+            next = g.step_greedy(one)?
+            h = (h * 131u64 + next.to_u64()) % 1000000007u64
+        }
+        let t2 = std.perf.now_ns()
+        prefill_ms_sum += (t1 - t0).to_f64() / 1000000.0f64
+        decode_ms_sum += (t2 - t1).to_f64() / 1000000.0f64
+        if it == 0u64 { last_hash = h } else {
+            if h != last_hash {
+                g.close()?
+                fail marrow_core.MarrowError.Io { detail: "non-deterministic GPU decode across benchmark iterations" }
+            }
+        }
+    }
+    g.close()?
+    let pre_ms = prefill_ms_sum / iters.to_f64()
+    let dec_ms = decode_ms_sum / iters.to_f64()
+    let dec_toks = (gen_len - 1u64).to_f64()
+    let tok_s = dec_toks * 1000.0f64 / dec_ms
+    let line = "BENCH_RESULT mode="
+    line.push(if fp16 { "fp16" } else { "f32" })
+    line.push(" weight_bytes=${wb} kv_bytes=${kvb} prefill_ms=")
+    std.text.push_f64(mut line, pre_ms, 4u8)
+    line.push(" decode_ms=")
+    std.text.push_f64(mut line, dec_ms, 4u8)
+    line.push(" decode_tok_s=")
+    std.text.push_f64(mut line, tok_s, 2u8)
+    line.push(" hash=${last_hash}\n")
+    std.sys.Stdio.write_out(line) catch { _ => {} }
+}

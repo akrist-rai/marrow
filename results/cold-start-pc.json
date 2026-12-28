@@ -1,0 +1,77 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "methodology": "docs/benchmark-methodology.md",
+  "warmup": 10,
+  "iters": 30,
+  "torch_version": "2.11.0+cu128",
+  "cuda_device": "NVIDIA GeForce RTX 3060",
+  "mps_available": false,
+  "ort_version": "1.32.0",
+  "ort_providers": [
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "track3_cold_start": {
+    "footprint_mb": {
+      "marrow_run": 1.39,
+      "torch": 4198.11,
+      "onnxruntime": 226.49
+    },
+    "cases": {
+      "resnet18_224": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999999797,
+          "parity_pass": true,
+          "cold_med_ms": 342.48,
+          "cold_min_ms": 333.33,
+          "cold_p95_ms": 355.57,
+          "peak_rss_mb_med": 148.68
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.999999999999948,
+          "parity_pass": true,
+          "cold_med_ms": 600.67,
+          "cold_min_ms": 577.57,
+          "cold_p95_ms": 609.04,
+          "peak_rss_mb_med": 173.55
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 1.0000000000000002,
+          "parity_pass": true,
+          "cold_med_ms": 2582.62,
+          "cold_min_ms": 2416.28,
+          "cold_p95_ms": 2637.52,
+          "peak_rss_mb_med": 584.75
+        }
+      },
+      "bge_small_en_v1_5": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999995473,
+          "parity_pass": true,
+          "cold_med_ms": 558.9,
+          "cold_min_ms": 538.16,
+          "cold_p95_ms": 570.28,
+          "peak_rss_mb_med": 392.36
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.9999999999993526,
+          "parity_pass": true,
+          "cold_med_ms": 995.91,
+          "cold_min_ms": 942.16,
+          "cold_p95_ms": 1032.88,
+          "peak_rss_mb_med": 230.3
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 1.0,
+          "parity_pass": true,
+          "cold_med_ms": 2758.83,
+          "cold_min_ms": 2578.38,
+          "cold_p95_ms": 2782.9,
+          "peak_rss_mb_med": 749.05
+        }
+      }
+    }
+  }
+}

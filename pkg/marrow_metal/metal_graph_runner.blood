@@ -51,7 +51,7 @@ fn slot_elem_bytes(dtype: marrow_core.DType) -> u64 {
     match dtype {
         marrow_core.DType.I64 | marrow_core.DType.F64 | marrow_core.DType.U64 | marrow_core.DType.C64 => 8u64
         marrow_core.DType.F16 | marrow_core.DType.Bf16 | marrow_core.DType.I16 | marrow_core.DType.U16 => 2u64
-        marrow_core.DType.I8 | marrow_core.DType.U8 | marrow_core.DType.Bool => 1u64
+        marrow_core.DType.I8 | marrow_core.DType.U8 | marrow_core.DType.Bool | marrow_core.DType.F8E4M3 => 1u64
         _ => 4u64
     }
 }

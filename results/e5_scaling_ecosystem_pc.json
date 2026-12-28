@@ -1,0 +1,31 @@
+{
+  "platform": "windows",
+  "offload_parity": {
+    "token_ids": [
+      4,
+      4,
+      4,
+      4,
+      4,
+      4
+    ],
+    "text": "worldworldworldworldworldworld",
+    "gpu_layers": 2,
+    "cpu_layers": 2,
+    "gpu_weight_bytes": 312576,
+    "full_gpu_weight_bytes": 608512
+  },
+  "gpu_e5_probe": "GPU_E5_OK dev_count=1 bad_rc=-19 vlm_l0=3.84921 vlm_l3=3.22300 onnx_conv_err=0.000000 onnx_mm_err=0.000000 leak=0",
+  "dlpack_roundtrip": {
+    "pytorch_dlpack": false,
+    "ctypes_dlpack_ok": true,
+    "live_handles": 0
+  },
+  "aot_v3": {
+    "cpu_bytes": 1320,
+    "gpu_target": "cuda",
+    "gpu_bytes": 2803,
+    "arena_offsets_emitted": true,
+    "forward_device_emitted": true
+  }
+}

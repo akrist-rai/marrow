@@ -3,27 +3,27 @@
   "machine": "AMD64",
   "runs": 5,
   "binary": "marrow_run.exe",
-  "binary_size_mb": 0.98,
+  "binary_size_mb": 1.43,
   "cases": {
     "resnet18_224": {
-      "marrow_cold_ms_median": 371.86,
-      "marrow_cold_ms_min": 360.56,
-      "marrow_peak_rss_mb_median": 148.68,
-      "pytorch_cold_ms_median": 2733.35,
-      "pytorch_cold_ms_min": 2456.56,
-      "pytorch_peak_rss_mb_median": 370.51,
-      "cold_start_speedup": 7.35,
-      "rss_ratio_pytorch_over_marrow": 2.49
+      "marrow_cold_ms_median": 236.69,
+      "marrow_cold_ms_min": 215.57,
+      "marrow_peak_rss_mb_median": 96.15,
+      "pytorch_cold_ms_median": 2904.01,
+      "pytorch_cold_ms_min": 2703.63,
+      "pytorch_peak_rss_mb_median": 646.03,
+      "cold_start_speedup": 12.27,
+      "rss_ratio_pytorch_over_marrow": 6.72
     },
     "bge_small_en_v1_5": {
-      "marrow_cold_ms_median": 542.81,
-      "marrow_cold_ms_min": 526.78,
-      "marrow_peak_rss_mb_median": 392.27,
-      "pytorch_cold_ms_median": 4061.31,
-      "pytorch_cold_ms_min": 3779.46,
-      "pytorch_peak_rss_mb_median": 502.07,
-      "cold_start_speedup": 7.48,
-      "rss_ratio_pytorch_over_marrow": 1.28
+      "marrow_cold_ms_median": 283.36,
+      "marrow_cold_ms_min": 266.79,
+      "marrow_peak_rss_mb_median": 263.13,
+      "pytorch_cold_ms_median": 4854.63,
+      "pytorch_cold_ms_min": 4622.54,
+      "pytorch_peak_rss_mb_median": 780.8,
+      "cold_start_speedup": 17.13,
+      "rss_ratio_pytorch_over_marrow": 2.97
     }
   }
 }

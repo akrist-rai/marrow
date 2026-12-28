@@ -1,0 +1,1073 @@
+/// Pure-Blood multithreaded CPU KV-cache decoder engine (`marrow_cpu_mt`, zero `unsafe`).
+/// Supports HF safetensors (single/sharded) and GGUF (F32, F16, Q4_0, Q4_K, Q8_0) for `marrow_run generate --device cpu`.
+namespace marrow_run
+
+struct CpuKvWeight {
+    kind: u8 // 0=f32, 1=i8 per-channel, 2=i4 groupwise
+    rows: u64
+    cols: u64
+    group_size: u64
+    f32_data: Vec<f32>
+    q_data: Vec<u8>
+    scales: Vec<f32>
+    zeros: Vec<f32>
+}
+
+struct CpuKvLayer {
+    norm1_w: Vec<f32>
+    norm2_w: Vec<f32>
+    q_norm_w: Vec<f32>
+    k_norm_w: Vec<f32>
+    q_bias: Vec<f32>
+    k_bias: Vec<f32>
+    v_bias: Vec<f32>
+    wq: CpuKvWeight
+    wk: CpuKvWeight
+    wv: CpuKvWeight
+    wo: CpuKvWeight
+    wg: CpuKvWeight
+    wu: CpuKvWeight
+    wd: CpuKvWeight
+}
+
+struct CpuKvEngine {
+    model_type: str
+    vocab: u64
+    dim: u64
+    hidden: u64
+    depth: u64
+    heads: u64
+    kv_heads: u64
+    head_dim: u64
+    q_dim: u64
+    kv_dim: u64
+    max_seq: u64
+    layer_offset: u64
+    eps: f32
+    theta: f32
+    use_gelu: bool
+    unit_offset_norm: bool
+    attn_logit_softcap: f32
+    final_logit_softcap: f32
+    sliding_window: u64
+    swa_pattern: u64
+    tied_lm_head: bool
+    eos_token_ids: Vec<i64>
+    weight_bytes: u64
+    kv_bytes: u64
+    tok_emb: Vec<f32>
+    norm_w: Vec<f32>
+    lm_head: CpuKvWeight
+    layers: Vec<CpuKvLayer>
+    k_cache: Vec<Vec<f32>>
+    v_cache: Vec<Vec<f32>>
+    pos: u64
+}
+
+fn cpu_w_f32(move data: Vec<f32>, rows: u64, cols: u64) -> CpuKvWeight {
+    CpuKvWeight {
+        kind: 0u8, rows: rows, cols: cols, group_size: 0u64,
+        f32_data: move data, q_data: Vec.new<u8>(), scales: Vec.new<f32>(), zeros: Vec.new<f32>(),
+    }
+}
+
+fn cpu_w_i8(move qdata: Vec<u8>, move scales: Vec<f32>, rows: u64, cols: u64) -> CpuKvWeight {
+    CpuKvWeight {
+        kind: 1u8, rows: rows, cols: cols, group_size: 0u64,
+        f32_data: Vec.new<f32>(), q_data: move qdata, scales: move scales, zeros: Vec.new<f32>(),
+    }
+}
+
+fn cpu_w_i4(move packed: Vec<u8>, move scales: Vec<f32>, move zeros: Vec<f32>, rows: u64, cols: u64, group_size: u64) -> CpuKvWeight {
+    CpuKvWeight {
+        kind: 2u8, rows: rows, cols: cols, group_size: group_size,
+        f32_data: Vec.new<f32>(), q_data: move packed, scales: move scales, zeros: move zeros,
+    }
+}
+
+fn cpu_w_bytes(w: view CpuKvWeight) -> u64 {
+    if w.kind == 0u8 { return w.f32_data.len() * 4u64 }
+    if w.kind == 1u8 { return w.q_data.len() + w.scales.len() * 4u64 }
+    w.q_data.len() + (w.scales.len() + w.zeros.len()) * 4u64
+}
+
+fn cpu_linear_forward(w: view CpuKvWeight, x: [f32], seq: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    if w.kind == 0u8 {
+        marrow_cpu_mt.gemm_f32_mt(false, true, seq, w.rows, w.cols, 1.0f32, x, w.cols, w.f32_data.view_of(), w.cols, 0.0f32, mut out, w.rows)
+        return ()
+    }
+    if w.kind == 1u8 {
+        marrow_cpu_mt.quant_gemm_i8_per_channel_f32_mt(w.q_data.view_of(), w.scales.view_of(), x, seq, w.rows, w.cols, mut out)
+        return ()
+    }
+    marrow_cpu_mt.quant_gemm_q4_groupwise_f32_mt(w.q_data.view_of(), w.scales.view_of(), w.zeros.view_of(), x, seq, w.rows, w.cols, w.group_size, mut out)
+}
+
+fn cpu_rmsnorm(x: [f32], w: [f32], rows: u64, cols: u64, eps: f32, unit_offset: bool, mut out: [f32]) {
+    for r in 0u64..rows {
+        let base = r * cols
+        let sq: f32 = 0.0f32
+        for c in 0u64..cols {
+            let v = x[base + c]
+            sq += v * v
+        }
+        let inv = 1.0f32 / std.f32.sqrt(sq / cols.to_f32() + eps)
+        for c in 0u64..cols {
+            let g = if unit_offset { w[c] + 1.0f32 } else { w[c] }
+            out[base + c] = x[base + c] * inv * g
+        }
+    }
+}
+
+fn cpu_rmsnorm_inplace(mut x: [f32], w: [f32], rows: u64, cols: u64, eps: f32, unit_offset: bool) {
+    for r in 0u64..rows {
+        let base = r * cols
+        let sq: f32 = 0.0f32
+        for c in 0u64..cols {
+            let v = x[base + c]
+            sq += v * v
+        }
+        let inv = 1.0f32 / std.f32.sqrt(sq / cols.to_f32() + eps)
+        for c in 0u64..cols {
+            let g = if unit_offset { w[c] + 1.0f32 } else { w[c] }
+            x[base + c] = x[base + c] * inv * g
+        }
+    }
+}
+
+fn cpu_apply_rope(mut qk: [f32], seq: u64, heads: u64, head_dim: u64, pos_offset: u64, theta: f32) {
+    let half = head_dim / 2u64
+    let stride = heads * head_dim
+    for s in 0u64..seq {
+        let pos = (pos_offset + s).to_f32()
+        for h in 0u64..heads {
+            let base = s * stride + h * head_dim
+            for d in 0u64..half {
+                let freq = std.f32.pow(theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
+                let ang = pos * freq
+                let cs = std.f32.cos(ang)
+                let sn = std.f32.sin(ang)
+                let x0 = qk[base + d]
+                let x1 = qk[base + d + half]
+                qk[base + d] = x0 * cs - x1 * sn
+                qk[base + d + half] = x0 * sn + x1 * cs
+            }
+        }
+    }
+}
+
+fn packed_source(store: view HfStreamingStore, name: str) -> Option<marrow_io.PackedSource> {
+    if store.entries.lookup(name) is .Some(e) {
+        return .Some(marrow_io.PackedSource.new(e.file_path, e.data_start, e.entry))
+    }
+    .None
+}
+
+fn load_packed_hf_weight(store: view HfStreamingStore, name: str, rows: u64, cols: u64) -> Option<marrow_io.PackedProjection> needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    if store.entries.contains(name) { return .None }
+    let .Some(q) = packed_source(store, "${name}.qweight") else { return .None }
+    let .Some(s) = packed_source(store, "${name}.scales") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${name}.scales" }
+    }
+    let zeros = packed_source(store, "${name}.zeros")
+    provide { DiskByteSource } {
+        .Some(marrow_io.stream_packed_projection(q, s, zeros, rows, cols)?)
+    }
+}
+
+fn cpu_load_hf_weight(store: view HfStreamingStore, name: str, rows: u64, cols: u64, quant_mode: u8, group_size: u64) -> CpuKvWeight needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    if (load_packed_hf_weight(store, name, rows, cols)?) is .Some(p) {
+        if p.group_size == 0u64 {
+            return cpu_w_i8(move p.data, move p.scales, rows, cols)
+        }
+        return cpu_w_i4(move p.data, move p.scales, move p.zeros, rows, cols, p.group_size)
+    }
+    let fv = store_load_f32(store, name)?
+    if quant_mode == 2u8 && group_size > 0u64 && (cols % group_size) == 0u64 {
+        let q4 = marrow_core.quantize_int4_groupwise(fv.view_of(), rows, cols, group_size)?
+        return cpu_w_i4(move q4.packed, move q4.scales, move q4.zeros, rows, cols, group_size)
+    }
+    if quant_mode == 1u8 {
+        let q8 = marrow_core.quantize_int8_per_channel(fv.view_of(), rows, cols)?
+        return cpu_w_i8(move q8.qdata, move q8.scales, rows, cols)
+    }
+    cpu_w_f32(move fv, rows, cols)
+}
+
+fn load_hf_cpu_kv(model_dir: str, max_seq: u64, dmode: marrow_nn.DecodeMode, group_size: u64) -> CpuKvEngine needs { std.sys.Fs, DiskFsSys } fails { marrow_core.MarrowError } {
+    let cfg_bytes = std.sys.Fs.read("${model_dir}/config.json") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed reading config.json" }
+    }
+    let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of())?
+    let store = open_hf_store(model_dir)?
+    let q_mode: u8 = match dmode {
+        marrow_nn.DecodeMode.Int4 => 2u8
+        marrow_nn.DecodeMode.Int8 => 1u8
+        _ => 0u8
+    }
+    let gs = if group_size == 0u64 { 64u64 } else { group_size }
+    let q_dim = hcfg.heads * hcfg.head_dim
+    let kv_dim = hcfg.kv_heads * hcfg.head_dim
+    let tok_emb = store_load_f32(store, "model.embed_tokens.weight")?
+    let norm_w = store_load_f32(store, "model.norm.weight")?
+    let w_bytes = tok_emb.len() * 4u64 + norm_w.len() * 4u64
+
+    let layers = Vec.with_capacity<CpuKvLayer>(hcfg.depth)
+    let k_cache = Vec.with_capacity<Vec<f32>>(hcfg.depth)
+    let v_cache = Vec.with_capacity<Vec<f32>>(hcfg.depth)
+    for i in 0u64..hcfg.depth {
+        let pfx = "model.layers.${i}"
+        let n1 = store_load_f32(store, "${pfx}.input_layernorm.weight")?
+        let n2 = store_load_f32(store, "${pfx}.post_attention_layernorm.weight")?
+        let qn = (store_load_f32_opt(store, "${pfx}.self_attn.q_norm.weight")?) ?? Vec.new<f32>()
+        let kn = (store_load_f32_opt(store, "${pfx}.self_attn.k_norm.weight")?) ?? Vec.new<f32>()
+        let qb = (store_load_f32_opt(store, "${pfx}.self_attn.q_proj.bias")?) ?? Vec.new<f32>()
+        let kb = (store_load_f32_opt(store, "${pfx}.self_attn.k_proj.bias")?) ?? Vec.new<f32>()
+        let vb = (store_load_f32_opt(store, "${pfx}.self_attn.v_proj.bias")?) ?? Vec.new<f32>()
+        let wq = cpu_load_hf_weight(store, "${pfx}.self_attn.q_proj.weight", q_dim, hcfg.dim, q_mode, gs)?
+        let wk = cpu_load_hf_weight(store, "${pfx}.self_attn.k_proj.weight", kv_dim, hcfg.dim, q_mode, gs)?
+        let wv = cpu_load_hf_weight(store, "${pfx}.self_attn.v_proj.weight", kv_dim, hcfg.dim, q_mode, gs)?
+        let wo = cpu_load_hf_weight(store, "${pfx}.self_attn.o_proj.weight", hcfg.dim, q_dim, q_mode, gs)?
+        let wg = cpu_load_hf_weight(store, "${pfx}.mlp.gate_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
+        let wu = cpu_load_hf_weight(store, "${pfx}.mlp.up_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
+        let wd = cpu_load_hf_weight(store, "${pfx}.mlp.down_proj.weight", hcfg.dim, hcfg.hidden, q_mode, gs)?
+        w_bytes += (n1.len() + n2.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
+        w_bytes += cpu_w_bytes(wq) + cpu_w_bytes(wk) + cpu_w_bytes(wv) + cpu_w_bytes(wo)
+        w_bytes += cpu_w_bytes(wg) + cpu_w_bytes(wu) + cpu_w_bytes(wd)
+        layers.push(CpuKvLayer {
+            norm1_w: move n1, norm2_w: move n2, q_norm_w: move qn, k_norm_w: move kn,
+            q_bias: move qb, k_bias: move kb, v_bias: move vb,
+            wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
+        })
+        let kv_sz = max_seq * kv_dim
+        let kc = Vec.with_capacity<f32>(kv_sz)
+        let vc = Vec.with_capacity<f32>(kv_sz)
+        for _z in 0u64..kv_sz { kc.push(0.0f32); vc.push(0.0f32) }
+        k_cache.push(move kc)
+        v_cache.push(move vc)
+    }
+    let lm_head = if hcfg.tie_word_embeddings {
+        let empty_lh = Vec.new<f32>()
+        cpu_w_f32(move empty_lh, hcfg.vocab, hcfg.dim)
+    } else {
+        let lw = cpu_load_hf_weight(store, "lm_head.weight", hcfg.vocab, hcfg.dim, q_mode, gs)?
+        w_bytes += cpu_w_bytes(lw)
+        lw
+    }
+    let eos_ids = Vec.new<i64>()
+    if hcfg.eos_token_id >= 0i64 { eos_ids.push(hcfg.eos_token_id) }
+    CpuKvEngine {
+        model_type: hcfg.model_type,
+        vocab: hcfg.vocab, dim: hcfg.dim, hidden: hcfg.hidden, depth: hcfg.depth,
+        heads: hcfg.heads, kv_heads: hcfg.kv_heads, head_dim: hcfg.head_dim,
+        q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: 0u64, eps: hcfg.eps, theta: hcfg.rope_theta,
+        use_gelu: hcfg.ffn_act == 1u8, unit_offset_norm: hcfg.rmsnorm_unit_offset,
+        attn_logit_softcap: hcfg.attn_logit_softcap, final_logit_softcap: hcfg.final_logit_softcap,
+        sliding_window: hcfg.sliding_window, swa_pattern: hcfg.swa_pattern,
+        tied_lm_head: hcfg.tie_word_embeddings, eos_token_ids: move eos_ids,
+        weight_bytes: w_bytes, kv_bytes: hcfg.depth * max_seq * kv_dim * 8u64,
+        tok_emb: move tok_emb, norm_w: move norm_w, lm_head: move lm_head,
+        layers: move layers, k_cache: move k_cache, v_cache: move v_cache, pos: 0u64,
+    }
+}
+
+fn cpu_load_gguf_weight(bytes: [u8], info: gguf.Info, meta: view marrow_io.GgufModelMeta, name: str) -> CpuKvWeight fails { marrow_core.MarrowError } {
+    let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing GGUF tensor: ${name}" }
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF span error: ${name}" }
+    }
+    let .Some(source) = sp.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF slice error: ${name}" }
+    }
+    let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, source)?
+    let raw = if storage.is_empty() { source } else { storage.view_of() }
+    let rows = ti.dims[1u64]
+    let cols = ti.dims[0u64]
+    if ti.elem_type == marrow_io.GGML_TYPE_Q4_K {
+        let q4 = marrow_io.gguf_q4_k_to_quant_i4(raw, rows, cols)?
+        return cpu_w_i4(move q4.packed, move q4.scales, move q4.zeros, rows, cols, q4.group_size)
+    }
+    if ti.elem_type == marrow_io.GGML_TYPE_Q4_0 {
+        let q4 = marrow_io.gguf_q4_0_to_quant_i4(raw, rows, cols)?
+        return cpu_w_i4(move q4.packed, move q4.scales, move q4.zeros, rows, cols, q4.group_size)
+    }
+    // Preserve the source block scales. Re-quantizing Q8_0 per row loses precision.
+    let fv = marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, rows * cols)?
+    cpu_w_f32(move fv, rows, cols)
+}
+
+fn cpu_load_gguf_f32_opt(bytes: [u8], info: gguf.Info, meta: view marrow_io.GgufModelMeta, name: str) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if gguf.find_tensor(bytes, info, name) is .Some(ti) {
+        if gguf.tensor_data_span(info, ti) is .Some(sp) {
+            if sp.slice(bytes) is .Some(source) {
+                let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, source)?
+                let raw = if storage.is_empty() { source } else { storage.view_of() }
+                let numel: u64 = 1u64
+                for d in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[d] }
+                return marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, numel)?
+            }
+        }
+    }
+    Vec.new<f32>()
+}
+
+fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_core.MarrowError } {
+    let meta = marrow_io.read_gguf_metadata(bytes)?
+    let info = gguf.inspect(bytes, bytes.len())
+    let head_dim = if meta.head_dim > 0u64 { meta.head_dim } else { meta.dim / meta.heads }
+    let q_dim = meta.heads * head_dim
+    let kv_dim = meta.kv_heads * head_dim
+    let tok_emb = cpu_load_gguf_f32_opt(bytes, info, meta, "token_embd.weight")?
+    let norm_w = cpu_load_gguf_f32_opt(bytes, info, meta, "output_norm.weight")?
+    let w_bytes = tok_emb.len() * 4u64 + norm_w.len() * 4u64
+    let layers = Vec.with_capacity<CpuKvLayer>(meta.depth)
+    let k_cache = Vec.with_capacity<Vec<f32>>(meta.depth)
+    let v_cache = Vec.with_capacity<Vec<f32>>(meta.depth)
+    for i in 0u64..meta.depth {
+        let n1 = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_norm.weight")?
+        let n2 = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.ffn_norm.weight")?
+        let qn = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_q_norm.weight")?
+        let kn = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_k_norm.weight")?
+        let qb = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_q.bias")?
+        let kb = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_k.bias")?
+        let vb = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_v.bias")?
+        let wq = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.attn_q.weight")?
+        let wk = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.attn_k.weight")?
+        let wv = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.attn_v.weight")?
+        let wo = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.attn_output.weight")?
+        let wg = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_gate.weight")?
+        let wu = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_up.weight")?
+        let wd = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_down.weight")?
+        w_bytes += (n1.len() + n2.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
+        w_bytes += cpu_w_bytes(wq) + cpu_w_bytes(wk) + cpu_w_bytes(wv) + cpu_w_bytes(wo)
+        w_bytes += cpu_w_bytes(wg) + cpu_w_bytes(wu) + cpu_w_bytes(wd)
+        layers.push(CpuKvLayer {
+            norm1_w: move n1, norm2_w: move n2, q_norm_w: move qn, k_norm_w: move kn,
+            q_bias: move qb, k_bias: move kb, v_bias: move vb,
+            wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
+        })
+        let kv_sz = max_seq * kv_dim
+        let kc = Vec.with_capacity<f32>(kv_sz)
+        let vc = Vec.with_capacity<f32>(kv_sz)
+        for _z in 0u64..kv_sz { kc.push(0.0f32); vc.push(0.0f32) }
+        k_cache.push(move kc)
+        v_cache.push(move vc)
+    }
+    let tied = gguf.find_tensor(bytes, info, "output.weight").is_none()
+    let lm_head = if tied {
+        let empty_lh = Vec.new<f32>()
+        cpu_w_f32(move empty_lh, meta.vocab, meta.dim)
+    } else {
+        let lw = cpu_load_gguf_weight(bytes, info, meta, "output.weight")?
+        w_bytes += cpu_w_bytes(lw)
+        lw
+    }
+    let eos_ids = Vec.new<i64>()
+    if meta.eos_token_id >= 0i64 { eos_ids.push(meta.eos_token_id) }
+    CpuKvEngine {
+        model_type: meta.arch,
+        vocab: meta.vocab, dim: meta.dim, hidden: meta.hidden, depth: meta.depth,
+        heads: meta.heads, kv_heads: meta.kv_heads, head_dim: head_dim,
+        q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: 0u64, eps: meta.rms_eps, theta: meta.rope_theta,
+        use_gelu: meta.ffn_act == 1u8,
+        unit_offset_norm: meta.rmsnorm_unit_offset,
+        attn_logit_softcap: meta.attn_logit_softcap,
+        final_logit_softcap: meta.final_logit_softcap,
+        sliding_window: meta.sliding_window,
+        swa_pattern: meta.swa_pattern,
+        tied_lm_head: tied, eos_token_ids: move eos_ids,
+        weight_bytes: w_bytes, kv_bytes: meta.depth * max_seq * kv_dim * 8u64,
+        tok_emb: move tok_emb, norm_w: move norm_w, lm_head: move lm_head,
+        layers: move layers, k_cache: move k_cache, v_cache: move v_cache, pos: 0u64,
+    }
+}
+
+fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: marrow_nn.DecodeMode, group_size: u64) -> CpuKvEngine needs { std.sys.Fs, DiskFsSys } fails { marrow_core.MarrowError } {
+    let cfg_bytes = std.sys.Fs.read("${model_dir}/config.json") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed reading config.json" }
+    }
+    let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of())?
+    let store = open_hf_store(model_dir)?
+    let q_mode: u8 = match dmode {
+        marrow_nn.DecodeMode.Int4 => 2u8
+        marrow_nn.DecodeMode.Int8 => 1u8
+        _ => 0u8
+    }
+    let gs = if group_size == 0u64 { 64u64 } else { group_size }
+    let q_dim = hcfg.heads * hcfg.head_dim
+    let kv_dim = hcfg.kv_heads * hcfg.head_dim
+    let tok_emb = if hcfg.tie_word_embeddings {
+        store_load_f32(store, "model.embed_tokens.weight")?
+    } else {
+        Vec.new<f32>()
+    }
+    let norm_w = store_load_f32(store, "model.norm.weight")?
+    let w_bytes = tok_emb.len() * 4u64 + norm_w.len() * 4u64
+    let tail_depth = if start_layer < hcfg.depth { hcfg.depth - start_layer } else { 0u64 }
+    let layers = Vec.with_capacity<CpuKvLayer>(tail_depth)
+    let k_cache = Vec.with_capacity<Vec<f32>>(tail_depth)
+    let v_cache = Vec.with_capacity<Vec<f32>>(tail_depth)
+    for li in start_layer..hcfg.depth {
+        let pfx = "model.layers.${li}"
+        let n1 = store_load_f32(store, "${pfx}.input_layernorm.weight")?
+        let n2 = store_load_f32(store, "${pfx}.post_attention_layernorm.weight")?
+        let qn = (store_load_f32_opt(store, "${pfx}.self_attn.q_norm.weight")?) ?? Vec.new<f32>()
+        let kn = (store_load_f32_opt(store, "${pfx}.self_attn.k_norm.weight")?) ?? Vec.new<f32>()
+        let qb = (store_load_f32_opt(store, "${pfx}.self_attn.q_proj.bias")?) ?? Vec.new<f32>()
+        let kb = (store_load_f32_opt(store, "${pfx}.self_attn.k_proj.bias")?) ?? Vec.new<f32>()
+        let vb = (store_load_f32_opt(store, "${pfx}.self_attn.v_proj.bias")?) ?? Vec.new<f32>()
+        let wq = cpu_load_hf_weight(store, "${pfx}.self_attn.q_proj.weight", q_dim, hcfg.dim, q_mode, gs)?
+        let wk = cpu_load_hf_weight(store, "${pfx}.self_attn.k_proj.weight", kv_dim, hcfg.dim, q_mode, gs)?
+        let wv = cpu_load_hf_weight(store, "${pfx}.self_attn.v_proj.weight", kv_dim, hcfg.dim, q_mode, gs)?
+        let wo = cpu_load_hf_weight(store, "${pfx}.self_attn.o_proj.weight", hcfg.dim, q_dim, q_mode, gs)?
+        let wg = cpu_load_hf_weight(store, "${pfx}.mlp.gate_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
+        let wu = cpu_load_hf_weight(store, "${pfx}.mlp.up_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
+        let wd = cpu_load_hf_weight(store, "${pfx}.mlp.down_proj.weight", hcfg.dim, hcfg.hidden, q_mode, gs)?
+        w_bytes += (n1.len() + n2.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
+        w_bytes += cpu_w_bytes(wq) + cpu_w_bytes(wk) + cpu_w_bytes(wv) + cpu_w_bytes(wo)
+        w_bytes += cpu_w_bytes(wg) + cpu_w_bytes(wu) + cpu_w_bytes(wd)
+        layers.push(CpuKvLayer {
+            norm1_w: move n1, norm2_w: move n2, q_norm_w: move qn, k_norm_w: move kn,
+            q_bias: move qb, k_bias: move kb, v_bias: move vb,
+            wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
+        })
+        let kv_sz = max_seq * kv_dim
+        let kc = Vec.with_capacity<f32>(kv_sz)
+        let vc = Vec.with_capacity<f32>(kv_sz)
+        for _z in 0u64..kv_sz { kc.push(0.0f32); vc.push(0.0f32) }
+        k_cache.push(move kc)
+        v_cache.push(move vc)
+    }
+    let lm_head = if hcfg.tie_word_embeddings {
+        let empty_lh = Vec.new<f32>()
+        cpu_w_f32(move empty_lh, hcfg.vocab, hcfg.dim)
+    } else {
+        let lw = cpu_load_hf_weight(store, "lm_head.weight", hcfg.vocab, hcfg.dim, q_mode, gs)?
+        w_bytes += cpu_w_bytes(lw)
+        lw
+    }
+    let eos_ids = Vec.new<i64>()
+    if hcfg.eos_token_id >= 0i64 { eos_ids.push(hcfg.eos_token_id) }
+    CpuKvEngine {
+        model_type: hcfg.model_type,
+        vocab: hcfg.vocab, dim: hcfg.dim, hidden: hcfg.hidden, depth: tail_depth,
+        heads: hcfg.heads, kv_heads: hcfg.kv_heads, head_dim: hcfg.head_dim,
+        q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: start_layer,
+        eps: hcfg.eps, theta: hcfg.rope_theta,
+        use_gelu: hcfg.ffn_act == 1u8, unit_offset_norm: hcfg.rmsnorm_unit_offset,
+        attn_logit_softcap: hcfg.attn_logit_softcap, final_logit_softcap: hcfg.final_logit_softcap,
+        sliding_window: hcfg.sliding_window, swa_pattern: hcfg.swa_pattern,
+        tied_lm_head: hcfg.tie_word_embeddings, eos_token_ids: move eos_ids,
+        weight_bytes: w_bytes, kv_bytes: tail_depth * max_seq * kv_dim * 8u64,
+        tok_emb: move tok_emb, norm_w: move norm_w, lm_head: move lm_head,
+        layers: move layers, k_cache: move k_cache, v_cache: move v_cache, pos: 0u64,
+    }
+}
+
+fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+    if seq == 0u64 || eng.pos + seq > eng.max_seq || hidden_in.len() < seq * eng.dim {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "cpu kv hidden sequence out of bounds" }
+    }
+    let dim = eng.dim
+    let q_dim = eng.q_dim
+    let kv_dim = eng.kv_dim
+    let hidden = eng.hidden
+    let hd = eng.head_dim
+    let pos0 = eng.pos
+    let x = Vec.with_capacity<f32>(seq * dim)
+    for i in 0u64..(seq * dim) { x.push(hidden_in[i]) }
+    let h = Vec.with_capacity<f32>(seq * dim)
+    for _z in 0u64..(seq * dim) { h.push(0.0f32) }
+    let q = Vec.with_capacity<f32>(seq * q_dim)
+    for _z in 0u64..(seq * q_dim) { q.push(0.0f32) }
+    let k = Vec.with_capacity<f32>(seq * kv_dim)
+    for _z in 0u64..(seq * kv_dim) { k.push(0.0f32) }
+    let v = Vec.with_capacity<f32>(seq * kv_dim)
+    for _z in 0u64..(seq * kv_dim) { v.push(0.0f32) }
+    let attn_out = Vec.with_capacity<f32>(seq * q_dim)
+    for _z in 0u64..(seq * q_dim) { attn_out.push(0.0f32) }
+    let proj = Vec.with_capacity<f32>(seq * dim)
+    for _z in 0u64..(seq * dim) { proj.push(0.0f32) }
+    let gate = Vec.with_capacity<f32>(seq * hidden)
+    for _z in 0u64..(seq * hidden) { gate.push(0.0f32) }
+    let up = Vec.with_capacity<f32>(seq * hidden)
+    for _z in 0u64..(seq * hidden) { up.push(0.0f32) }
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let group = eng.heads / eng.kv_heads
+
+    for li in 0u64..eng.depth {
+        let .Some(lyr) = eng.layers.get_view(li) else { continue }
+        cpu_rmsnorm(x.view_of(), lyr.norm1_w.view_of(), seq, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
+        cpu_linear_forward(lyr.wq, h.view_of(), seq, mut q.view_of_mut())
+        cpu_linear_forward(lyr.wk, h.view_of(), seq, mut k.view_of_mut())
+        cpu_linear_forward(lyr.wv, h.view_of(), seq, mut v.view_of_mut())
+        if !lyr.q_bias.is_empty() {
+            for s in 0u64..seq { for c in 0u64..q_dim { q[s * q_dim + c] = q[s * q_dim + c] + lyr.q_bias[c] } }
+        }
+        if !lyr.k_bias.is_empty() {
+            for s in 0u64..seq { for c in 0u64..kv_dim { k[s * kv_dim + c] = k[s * kv_dim + c] + lyr.k_bias[c] } }
+        }
+        if !lyr.v_bias.is_empty() {
+            for s in 0u64..seq { for c in 0u64..kv_dim { v[s * kv_dim + c] = v[s * kv_dim + c] + lyr.v_bias[c] } }
+        }
+        if !lyr.q_norm_w.is_empty() {
+            cpu_rmsnorm_inplace(mut q.view_of_mut(), lyr.q_norm_w.view_of(), seq * eng.heads, hd, eng.eps, eng.unit_offset_norm)
+        }
+        if !lyr.k_norm_w.is_empty() {
+            cpu_rmsnorm_inplace(mut k.view_of_mut(), lyr.k_norm_w.view_of(), seq * eng.kv_heads, hd, eng.eps, eng.unit_offset_norm)
+        }
+        cpu_apply_rope(mut q.view_of_mut(), seq, eng.heads, hd, pos0, eng.theta)
+        cpu_apply_rope(mut k.view_of_mut(), seq, eng.kv_heads, hd, pos0, eng.theta)
+
+        for s in 0u64..seq {
+            let dst = (pos0 + s) * kv_dim
+            let src = s * kv_dim
+            for c in 0u64..kv_dim {
+                eng.k_cache[li][dst + c] = k[src + c]
+                eng.v_cache[li][dst + c] = v[src + c]
+            }
+        }
+        let kv_len = pos0 + seq
+        let scores = Vec.with_capacity<f32>(kv_len)
+        for _z in 0u64..kv_len { scores.push(0.0f32) }
+        let global_li = eng.layer_offset + li
+        let eff_win: u64 = if eng.sliding_window > 0u64 {
+            let is_local = eng.swa_pattern == 0u64 || (global_li % eng.swa_pattern) != (eng.swa_pattern - 1u64)
+            if is_local { eng.sliding_window } else { 0u64 }
+        } else {
+            0u64
+        }
+        for s in 0u64..seq {
+            let max_k = pos0 + s + 1u64
+            let start_k: u64 = if eff_win > 0u64 && max_k > eff_win { max_k - eff_win } else { 0u64 }
+            for hi in 0u64..eng.heads {
+                let kvh = hi / group
+                let qb = s * q_dim + hi * hd
+                let mx: f32 = -3.4028235e38f32
+                for t in start_k..max_k {
+                    let kb = t * kv_dim + kvh * hd
+                    let dot: f32 = 0.0f32
+                    for d in 0u64..hd { dot += q[qb + d] * eng.k_cache[li][kb + d] }
+                    let sc = dot * scale
+                    if eng.attn_logit_softcap > 0.0f32 {
+                        sc = eng.attn_logit_softcap * std.f32.tanh(sc / eng.attn_logit_softcap)
+                    }
+                    scores[t] = sc
+                    if sc > mx { mx = sc }
+                }
+                let den: f32 = 0.0f32
+                for t in start_k..max_k {
+                    let e = std.f32.exp(scores[t] - mx)
+                    scores[t] = e
+                    den += e
+                }
+                let inv_d = if den > 0.0f32 { 1.0f32 / den } else { 0.0f32 }
+                let ob = s * q_dim + hi * hd
+                for d in 0u64..hd { attn_out[ob + d] = 0.0f32 }
+                for t in start_k..max_k {
+                    let p = scores[t] * inv_d
+                    let vb = t * kv_dim + kvh * hd
+                    for d in 0u64..hd { attn_out[ob + d] = attn_out[ob + d] + p * eng.v_cache[li][vb + d] }
+                }
+            }
+        }
+        cpu_linear_forward(lyr.wo, attn_out.view_of(), seq, mut proj.view_of_mut())
+        for i in 0u64..(seq * dim) { x[i] = x[i] + proj[i] }
+
+        cpu_rmsnorm(x.view_of(), lyr.norm2_w.view_of(), seq, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
+        cpu_linear_forward(lyr.wg, h.view_of(), seq, mut gate.view_of_mut())
+        cpu_linear_forward(lyr.wu, h.view_of(), seq, mut up.view_of_mut())
+        for i in 0u64..(seq * hidden) {
+            let gv = gate[i]
+            let act = if eng.use_gelu {
+                let c_k: f32 = 0.7978845608028654f32
+                0.5f32 * gv * (1.0f32 + std.f32.tanh(c_k * (gv + 0.044715f32 * gv * gv * gv)))
+            } else {
+                gv / (1.0f32 + std.f32.exp(-gv))
+            }
+            gate[i] = act * up[i]
+        }
+        cpu_linear_forward(lyr.wd, gate.view_of(), seq, mut proj.view_of_mut())
+        for i in 0u64..(seq * dim) { x[i] = x[i] + proj[i] }
+    }
+    eng.pos += seq
+
+    let last_x = x[((seq - 1u64) * dim)..(seq * dim)]
+    let h_last = Vec.with_capacity<f32>(dim)
+    for _z in 0u64..dim { h_last.push(0.0f32) }
+    cpu_rmsnorm(last_x, eng.norm_w.view_of(), 1u64, dim, eng.eps, eng.unit_offset_norm, mut h_last.view_of_mut())
+    let logits = Vec.with_capacity<f32>(eng.vocab)
+    for _z in 0u64..eng.vocab { logits.push(0.0f32) }
+    if eng.tied_lm_head {
+        marrow_cpu_mt.gemm_f32_mt(false, true, 1u64, eng.vocab, dim, 1.0f32, h_last.view_of(), dim, eng.tok_emb.view_of(), dim, 0.0f32, mut logits.view_of_mut(), eng.vocab)
+    } else {
+        cpu_linear_forward(eng.lm_head, h_last.view_of(), 1u64, mut logits.view_of_mut())
+    }
+    if eng.final_logit_softcap > 0.0f32 {
+        let cap = eng.final_logit_softcap
+        for vi in 0u64..eng.vocab { logits[vi] = cap * std.f32.tanh(logits[vi] / cap) }
+    }
+    logits
+}
+
+fn cpu_kv_forward_logits(mut eng: CpuKvEngine, tokens: [i64]) -> Vec<f32> needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+    let seq = tokens.len()
+    if seq == 0u64 || eng.pos + seq > eng.max_seq {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "cpu kv sequence out of bounds" }
+    }
+    let dim = eng.dim
+    let x = Vec.with_capacity<f32>(seq * dim)
+    for s in 0u64..seq {
+        let tid = tokens[s].to_u64()
+        let base = tid * dim
+        for c in 0u64..dim { x.push(eng.tok_emb[base + c]) }
+    }
+    cpu_kv_forward_from_hidden(mut eng, x.view_of(), seq)?
+}
+
+fn gpu_upload_hf_weight(
+    handle: u64,
+    slot: u64,
+    store: view HfStreamingStore,
+    name: str,
+    rows: u64,
+    cols: u64,
+    dmode: marrow_nn.DecodeMode,
+    group_size: u64,
+) needs { RunGpuSys, DiskFsSys } fails { marrow_core.MarrowError } {
+    if (load_packed_hf_weight(store, name, rows, cols)?) is .Some(p) {
+        let rc = if p.group_size == 0u64 {
+            RunGpuSys.kv_set_weight_i8(handle, slot, p.data.view_of(), p.data.len(), p.scales.view_of(), p.scales.len(), rows, cols)
+        } else {
+            RunGpuSys.kv_set_weight_i4(handle, slot, p.data.view_of(), p.data.len(), p.scales.view_of(), p.scales.len(), p.zeros.view_of(), p.zeros.len(), rows, cols, p.group_size)
+        }
+        if rc != 0i32 {
+            fail marrow_core.MarrowError.Io { detail: "hybrid GPU packed weight ${slot} upload failed: ${rc}" }
+        }
+        return ()
+    }
+    let fv = store_load_f32(store, name)?
+    let gs = if group_size == 0u64 { 64u64 } else { group_size }
+    let rc: i32 = match dmode {
+        marrow_nn.DecodeMode.Int4 => {
+            let q4 = marrow_core.quantize_int4_groupwise(fv.view_of(), rows, cols, gs)?
+            RunGpuSys.kv_set_weight_i4(handle, slot, q4.packed.view_of(), q4.packed.len(), q4.scales.view_of(), q4.scales.len(), q4.zeros.view_of(), q4.zeros.len(), rows, cols, gs)
+        }
+        marrow_nn.DecodeMode.Int8 => {
+            let q8 = marrow_core.quantize_int8_per_channel(fv.view_of(), rows, cols)?
+            RunGpuSys.kv_set_weight_i8(handle, slot, q8.qdata.view_of(), q8.qdata.len(), q8.scales.view_of(), q8.scales.len(), rows, cols)
+        }
+        _ => RunGpuSys.kv_set_weight_f32(handle, slot, fv.view_of(), fv.len())
+    }
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "hybrid gpu weight ${slot} upload failed: ${rc}" }
+    }
+}
+
+fn run_generate_hybrid_offload(
+    model_dir: str,
+    tok_path: str,
+    prompt_text: str,
+    system_text: str,
+    chat_fmt_req: str,
+    max_tokens: u64,
+    max_seq: u64,
+    dmode: marrow_nn.DecodeMode,
+    kv_dt: marrow_nn.KvDType,
+    group_size: u64,
+    gpu_layers: u64,
+    total_depth: u64,
+    cfg: view marrow_nn.GenerateConfig,
+    stop_strings: [str],
+    stream_out: bool,
+    json_mode: bool,
+    bench_mode: bool,
+    deterministic: bool,
+    kv_dtype_req: str,
+    no_think: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, RunGpuSys, std.tasks.Tasks } {
+    let resolved_tok = if tok_path.is_empty() { "${model_dir}/tokenizer.json" } else { tok_path.clone() }
+    let tok_bytes = std.sys.Fs.read(resolved_tok) catch {
+        err => { emit_error(json_mode, 5u8, "failed reading tokenizer: ${std.text.show(err)}"); return 5u8 }
+    }
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+    }
+    let cfg_bytes = std.sys.Fs.read("${model_dir}/config.json") catch {
+        err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
+    }
+    let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, "failed parsing config.json: ${std.text.show(err)}"); return 6u8 }
+    }
+    let t_load0 = std.perf.now_ns()
+    let store = open_hf_store(model_dir.clone()) catch {
+        err => { emit_error(json_mode, 6u8, "failed opening HF store: ${std.text.show(err)}"); return 6u8 }
+    }
+    let handle: u64 = 0u64
+    let mode_code = marrow_nn.decode_mode_code(dmode)
+    let crc = RunGpuSys.kv_create(
+        gpu_layers, hcfg.dim, hcfg.hidden, hcfg.heads, hcfg.kv_heads, hcfg.vocab,
+        hcfg.eps, hcfg.rope_theta, max_seq, mode_code, group_size, mut handle,
+    )
+    if crc != 0i32 {
+        emit_error(json_mode, 6u8, "hybrid GPU kv_create failed: ${crc}")
+        return 6u8
+    }
+    let eff_hd = if hcfg.head_dim > 0u64 { hcfg.head_dim } else { hcfg.dim / hcfg.heads }
+    if eff_hd * hcfg.heads != hcfg.dim {
+        let _ = RunGpuSys.kv_set_head_dim(handle, eff_hd)
+    }
+    let _ = RunGpuSys.kv_set_kv_dtype(handle, marrow_nn.kv_dtype_code(kv_dt))
+    let _ = RunGpuSys.kv_set_tied_lm_head(handle, 1i32)
+    let _ = RunGpuSys.kv_set_arch_flags(
+        handle, hcfg.ffn_act.to_i32(), if hcfg.rmsnorm_unit_offset { 1i32 } else { 0i32 },
+        hcfg.attn_logit_softcap, hcfg.final_logit_softcap, hcfg.sliding_window, hcfg.swa_pattern,
+    )
+    let q_dim = hcfg.heads * eff_hd
+    let kv_dim = hcfg.kv_heads * eff_hd
+    let tok_emb = store_load_f32(store, "model.embed_tokens.weight") catch {
+        err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, "hybrid emb load failed: ${std.text.show(err)}"); return 6u8 }
+    }
+    let _ = RunGpuSys.kv_set_weight_f32(handle, 0u64, tok_emb.view_of(), tok_emb.len())
+    for li in 0u64..gpu_layers {
+        let pfx = "model.layers.${li}"
+        let base_slot = 1u64 + li * 9u64
+        let n1 = store_load_f32(store, "${pfx}.input_layernorm.weight") catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, "hybrid n1 failed: ${std.text.show(err)}"); return 6u8 }
+        }
+        let n2 = store_load_f32(store, "${pfx}.post_attention_layernorm.weight") catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, "hybrid n2 failed: ${std.text.show(err)}"); return 6u8 }
+        }
+        let _ = RunGpuSys.kv_set_weight_f32(handle, base_slot, n1.view_of(), n1.len())
+        let _ = RunGpuSys.kv_set_weight_f32(handle, base_slot + 5u64, n2.view_of(), n2.len())
+        gpu_upload_hf_weight(handle, base_slot + 1u64, store, "${pfx}.self_attn.q_proj.weight", q_dim, hcfg.dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 2u64, store, "${pfx}.self_attn.k_proj.weight", kv_dim, hcfg.dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 3u64, store, "${pfx}.self_attn.v_proj.weight", kv_dim, hcfg.dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 4u64, store, "${pfx}.self_attn.o_proj.weight", hcfg.dim, q_dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 6u64, store, "${pfx}.mlp.gate_proj.weight", hcfg.hidden, hcfg.dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 7u64, store, "${pfx}.mlp.up_proj.weight", hcfg.hidden, hcfg.dim, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        gpu_upload_hf_weight(handle, base_slot + 8u64, store, "${pfx}.mlp.down_proj.weight", hcfg.dim, hcfg.hidden, dmode, group_size) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+        }
+        if (store_load_f32_opt(store, "${pfx}.self_attn.q_norm.weight") catch { _ => .None }) is .Some(qn) {
+            let _ = RunGpuSys.kv_set_layer_aux(handle, li, 0i32, qn.view_of(), qn.len())
+        }
+        if (store_load_f32_opt(store, "${pfx}.self_attn.k_norm.weight") catch { _ => .None }) is .Some(kn) {
+            let _ = RunGpuSys.kv_set_layer_aux(handle, li, 1i32, kn.view_of(), kn.len())
+        }
+        if (store_load_f32_opt(store, "${pfx}.self_attn.q_proj.bias") catch { _ => .None }) is .Some(qb) {
+            let _ = RunGpuSys.kv_set_layer_aux(handle, li, 2i32, qb.view_of(), qb.len())
+        }
+        if (store_load_f32_opt(store, "${pfx}.self_attn.k_proj.bias") catch { _ => .None }) is .Some(kb) {
+            let _ = RunGpuSys.kv_set_layer_aux(handle, li, 3i32, kb.view_of(), kb.len())
+        }
+        if (store_load_f32_opt(store, "${pfx}.self_attn.v_proj.bias") catch { _ => .None }) is .Some(vb) {
+            let _ = RunGpuSys.kv_set_layer_aux(handle, li, 4i32, vb.view_of(), vb.len())
+        }
+    }
+    let dummy_norm = Vec.with_capacity<f32>(hcfg.dim)
+    for _d in 0u64..hcfg.dim { dummy_norm.push(1.0f32) }
+    let norm_slot = 1u64 + gpu_layers * 9u64
+    let _ = RunGpuSys.kv_set_weight_f32(handle, norm_slot, dummy_norm.view_of(), hcfg.dim)
+    let frc = RunGpuSys.kv_finalize(handle)
+    if frc != 0i32 {
+        RunGpuSys.kv_close(handle)
+        emit_error(json_mode, 6u8, "hybrid GPU kv_finalize failed: ${frc}")
+        return 6u8
+    }
+    let cpu_tail = load_hf_cpu_kv_tail(model_dir.clone(), gpu_layers, max_seq, dmode, group_size) catch {
+        err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 6u8, "hybrid CPU tail load failed: ${std.text.show(err)}"); return 6u8 }
+    }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1.0e6f64
+    let gpu_wb = RunGpuSys.kv_weight_bytes(handle)
+    let gpu_kvb = RunGpuSys.kv_kv_bytes(handle)
+    let gcfg = marrow_nn.GenerateConfig {
+        max_new_tokens: max_tokens,
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        min_p: cfg.min_p,
+        repetition_penalty: cfg.repetition_penalty,
+        repeat_last_n: cfg.repeat_last_n,
+        presence_penalty: cfg.presence_penalty,
+        frequency_penalty: cfg.frequency_penalty,
+        seed: cfg.seed,
+        eos_token_id: if !cpu_tail.eos_token_ids.is_empty() { cpu_tail.eos_token_ids[0u64] } else { cfg.eos_token_id },
+        stop_token_ids: cfg.stop_token_ids.clone(),
+    }
+    let hint = hf_template(model_dir.clone())
+    let actual_format = prompt_format(chat_fmt_req, hcfg.model_type.clone(), hint, system_text, prompt_text, no_think)
+    let full_prompt = render_prompt(actual_format, default_chat_system(chat_fmt_req, hint, system_text), prompt_text, no_think)
+    let p_u = tok.encode(full_prompt, false)
+    if p_u.is_empty() { p_u.push(0u32) }
+    let history = Vec.with_capacity<i64>(p_u.len() + max_tokens)
+    for i in 0u64..p_u.len() { history.push(p_u[i].to_i64()) }
+    let gen_ids = Vec.with_capacity<i64>(max_tokens)
+    let gen_u = Vec.with_capacity<u32>(max_tokens)
+    let rng = marrow_core.PhiloxState { seed: gcfg.seed, offset: 0u64 }
+    let prefill_ms: f64 = 0.0f64
+    let decode_ns: u64 = 0u64
+    let emitted_bytes: u64 = 0u64
+    let final_text = ""
+
+    for step in 0u64..max_tokens {
+        let t0 = std.perf.now_ns()
+        let cur_seq: u64 = if step == 0u64 { p_u.len() } else { 1u64 }
+        let hidden_buf = Vec.with_capacity<f32>(cur_seq * hcfg.dim)
+        for _z in 0u64..(cur_seq * hcfg.dim) { hidden_buf.push(0.0f32) }
+        let hrc: i32 = if step == 0u64 {
+            RunGpuSys.kv_forward_raw_hidden(handle, p_u.view_of(), cur_seq, mut hidden_buf.view_of_mut())
+        } else {
+            let one_tok: [u32; 1] = [gen_ids[gen_ids.len() - 1u64].to_u32()]
+            RunGpuSys.kv_forward_raw_hidden(handle, one_tok, 1u64, mut hidden_buf.view_of_mut())
+        }
+        if hrc != 0i32 {
+            RunGpuSys.kv_close(handle)
+            emit_error(json_mode, 7u8, "hybrid GPU raw hidden failed: ${hrc}")
+            return 7u8
+        }
+        let logits = cpu_kv_forward_from_hidden(mut cpu_tail, hidden_buf.view_of(), cur_seq) catch {
+            err => { RunGpuSys.kv_close(handle); emit_error(json_mode, 7u8, "hybrid CPU tail fwd failed: ${std.text.show(err)}"); return 7u8 }
+        }
+        let next_tok = marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng)
+        let t1 = std.perf.now_ns()
+        if step == 0u64 { prefill_ms = (t1 - t0).to_f64() / 1.0e6f64 }
+        else { decode_ns += (t1 - t0) }
+        gen_ids.push(next_tok)
+        history.push(next_tok)
+        if marrow_nn.is_stop_token(next_tok, gcfg) { break }
+        gen_u.push(next_tok.to_u32())
+        if stream_out && !json_mode {
+            let (delta, new_len) = decode_piece_delta(tok, gen_u.view_of(), emitted_bytes)
+            emitted_bytes = new_len
+            if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+        }
+        if !stop_strings.is_empty() {
+            let cur_txt = tok.decode_prefix(gen_u.view_of(), false)
+            let (trimmed, hit) = strip_from_stop(cur_txt, stop_strings)
+            if hit { final_text = trimmed; break }
+        }
+    }
+    RunGpuSys.kv_close(handle)
+    if final_text.is_empty() {
+        let raw_txt = tok.decode_prefix(gen_u.view_of(), false)
+        let (trimmed, _hit) = strip_from_stop(raw_txt, stop_strings)
+        final_text = trimmed
+    }
+    let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+    let tps = if dec_steps > 0u64 && decode_ns > 0u64 { dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
+    let cpu_layers = total_depth - gpu_layers
+    if json_mode || bench_mode {
+        let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)
+        let ps = ""; std.text.push_f64(mut ps, prefill_ms, 2u8)
+        let ts = ""; std.text.push_f64(mut ts, tps, 2u8)
+        let tdig = fnv1a_tokens_hex(gen_ids.view_of())
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"ok\",\"device\":\"hybrid\",\"arch\":")
+        json_string(mut out, hcfg.model_type)
+        report_format(mut out, actual_format, no_think)
+        out.push_str(",\"gpu_layers\":${gpu_layers},\"cpu_layers\":${cpu_layers},\"gpu_weight_bytes\":${gpu_wb},\"cpu_weight_bytes\":${cpu_tail.weight_bytes},\"load_ms\":${ls},\"prefill_ms\":${ps},\"decode_tok_s\":${ts},\"kv_dtype\":\"${kv_dtype_req}\",\"deterministic\":${deterministic},\"token_digest\":\"${tdig}\",\"weight_bytes\":${gpu_wb + cpu_tail.weight_bytes},\"kv_bytes\":${gpu_kvb + cpu_tail.kv_bytes},\"disk_cache_hits\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"spec_accept_rate\":0.0000,\"prompt_tokens\":${p_u.len()},\"generated_tokens\":${gen_ids.len()},\"token_ids\":[${format_ids_csv(gen_ids.view_of())}],\"text\":")
+        json_string(mut out, final_text)
+        out.push_str("}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
+    } else if stream_out {
+        std.sys.Stdio.write_out("\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("${final_text}\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn load_gguf_tokenizer(bytes: [u8]) -> marrow_tokenizer.Tokenizer fails { marrow_core.MarrowError } {
+    let gt = marrow_io.read_gguf_tokenizer_full(bytes)?
+    if gt.tokens.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF has no embedded vocab, pass --tokenizer <path/to/tokenizer.json>" }
+    }
+    marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+        gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
+        gt.model_type, gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+    )
+}
+
+fn run_generate_cpu(
+    model_path: str,
+    is_gguf: bool,
+    tok_path: str,
+    prompt_text: str,
+    system_text: str,
+    chat_fmt_req: str,
+    max_tokens: u64,
+    max_seq: u64,
+    dmode: marrow_nn.DecodeMode,
+    group_size: u64,
+    cfg: view marrow_nn.GenerateConfig,
+    stop_strings: [str],
+    stream_out: bool,
+    json_mode: bool,
+    bench_mode: bool,
+    deterministic: bool,
+    kv_dtype_req: str,
+    chat_mode: bool,
+    no_think: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, std.tasks.Tasks } {
+    let resolved_tok = tok_path.clone()
+    if resolved_tok.is_empty() {
+        let base_dir = if is_gguf { parent_dir(model_path.clone()) } else { model_path.clone() }
+        let cand = "${base_dir}/tokenizer.json"
+        if (std.sys.Fs.exists(cand.clone()) catch { _ => false }) { resolved_tok = cand }
+    }
+    let t_load0 = std.perf.now_ns()
+    let gguf_bytes = if is_gguf {
+        std.sys.Fs.read(model_path.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading GGUF: ${std.text.show(err)}"); return 5u8 }
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let tok = if !resolved_tok.is_empty() {
+        let tok_bytes = std.sys.Fs.read(resolved_tok.clone()) catch {
+            err => { emit_error(json_mode, 5u8, "failed reading tokenizer: ${std.text.show(err)}"); return 5u8 }
+        }
+        marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else if is_gguf {
+        load_gguf_tokenizer(gguf_bytes.view_of()) catch {
+            err => { emit_error(json_mode, 6u8, "failed reading GGUF tokenizer: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else {
+        emit_error(json_mode, 2u8, "tokenizer.json not found for CPU generate")
+        return 2u8
+    }
+    let eng = if is_gguf {
+        load_gguf_cpu_kv(gguf_bytes.view_of(), max_seq) catch {
+            err => { emit_error(json_mode, 6u8, "failed loading GGUF CPU: ${std.text.show(err)}"); return 6u8 }
+        }
+    } else {
+        load_hf_cpu_kv(model_path.clone(), max_seq, dmode, group_size) catch {
+            err => { emit_error(json_mode, 6u8, "failed loading HF CPU: ${std.text.show(err)}"); return 6u8 }
+        }
+    }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1.0e6f64
+    let gcfg = marrow_nn.GenerateConfig {
+        max_new_tokens: max_tokens,
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        min_p: cfg.min_p,
+        repetition_penalty: cfg.repetition_penalty,
+        repeat_last_n: cfg.repeat_last_n,
+        presence_penalty: cfg.presence_penalty,
+        frequency_penalty: cfg.frequency_penalty,
+        seed: cfg.seed,
+        eos_token_id: if !eng.eos_token_ids.is_empty() { eng.eos_token_ids[0u64] } else { cfg.eos_token_id },
+        stop_token_ids: cfg.stop_token_ids.clone(),
+    }
+    let hint = if is_gguf { gguf_template(gguf_bytes.view_of()) } else { hf_template(model_path.clone()) }
+    let cfmt = if chat_mode { resolve_chat_format(chat_fmt_req, eng.model_type.clone(), hint) } else {
+        prompt_format(chat_fmt_req, eng.model_type.clone(), hint, system_text, prompt_text, no_think)
+    }
+    let chat_system = default_chat_system(chat_fmt_req, hint, system_text)
+    let messages = Vec.new<marrow_tokenizer.ChatMessage>()
+    if chat_mode {
+        std.sys.Stdio.write_out("marrow chat ready (${eng.model_type}, cpu). Type /reset or /quit.\n") catch { _ => {} }
+    }
+    while true {
+        let full_prompt = if chat_mode {
+            let .Some(rendered) = next_chat_turn(mut messages, cfmt, chat_system.clone(), no_think) else { break }
+            eng.pos = 0u64
+            rendered
+        } else {
+            render_prompt(cfmt, chat_system, prompt_text, no_think)
+        }
+        let p_u = tok.encode(full_prompt, false)
+        let p_ids = Vec.with_capacity<i64>(p_u.len())
+        for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
+
+        let history = Vec.with_capacity<i64>(p_ids.len() + max_tokens)
+        for i in 0u64..p_ids.len() { history.push(p_ids[i]) }
+        let gen_ids = Vec.with_capacity<i64>(max_tokens)
+        let gen_u = Vec.with_capacity<u32>(max_tokens)
+        let rng = marrow_core.PhiloxState { seed: gcfg.seed, offset: 0u64 }
+        let prefill_ms: f64 = 0.0f64
+        let decode_ns: u64 = 0u64
+        let emitted_bytes: u64 = 0u64
+        let final_text = ""
+
+        for step in 0u64..max_tokens {
+            let t0 = std.perf.now_ns()
+            let logits = if step == 0u64 {
+                cpu_kv_forward_logits(mut eng, p_ids.view_of()) catch {
+                    err => { emit_error(json_mode, 7u8, "cpu fwd failed: ${std.text.show(err)}"); return 7u8 }
+                }
+            } else {
+                cpu_kv_forward_logits(mut eng, [gen_ids[gen_ids.len() - 1u64]]) catch {
+                    err => { emit_error(json_mode, 7u8, "cpu fwd failed: ${std.text.show(err)}"); return 7u8 }
+                }
+            }
+            let next_tok = marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng)
+            let t1 = std.perf.now_ns()
+            if step == 0u64 { prefill_ms = (t1 - t0).to_f64() / 1.0e6f64 }
+            else { decode_ns += (t1 - t0) }
+            gen_ids.push(next_tok)
+            history.push(next_tok)
+            if marrow_nn.is_stop_token(next_tok, gcfg) { break }
+            gen_u.push(next_tok.to_u32())
+            if stream_out && !json_mode {
+                let (delta, new_len) = decode_piece_delta(tok, gen_u.view_of(), emitted_bytes)
+                emitted_bytes = new_len
+                if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+            }
+            if !stop_strings.is_empty() {
+                let cur_txt = tok.decode_prefix(gen_u.view_of(), false)
+                let (trimmed, hit) = strip_from_stop(cur_txt, stop_strings)
+                if hit { final_text = trimmed; break }
+            }
+        }
+        if final_text.is_empty() {
+            let raw_txt = tok.decode_prefix(gen_u.view_of(), false)
+            let (trimmed, _hit) = strip_from_stop(raw_txt, stop_strings)
+            final_text = trimmed
+        }
+        let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+        let tps = if dec_steps > 0u64 && decode_ns > 0u64 { dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
+
+        if json_mode || bench_mode {
+            let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)
+            let ps = ""; std.text.push_f64(mut ps, prefill_ms, 2u8)
+            let ts = ""; std.text.push_f64(mut ts, tps, 2u8)
+            let tdig = fnv1a_tokens_hex(gen_ids.view_of())
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"status\":\"ok\",\"device\":\"cpu\",\"arch\":")
+            json_string(mut out, eng.model_type.clone())
+            report_format(mut out, cfmt, no_think)
+            out.push_str(",\"load_ms\":${ls},\"prefill_ms\":${ps},\"decode_tok_s\":${ts},\"kv_dtype\":\"${kv_dtype_req}\",\"deterministic\":${deterministic},\"token_digest\":\"${tdig}\",\"weight_bytes\":${eng.weight_bytes},\"kv_bytes\":${eng.kv_bytes},\"disk_cache_hits\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"spec_accept_rate\":0.0000,\"prompt_tokens\":${p_ids.len()},\"generated_tokens\":${gen_ids.len()},\"token_ids\":[${format_ids_csv(gen_ids.view_of())}],\"text\":")
+            json_string(mut out, final_text.clone())
+            out.push_str("}\n")
+            std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
+        } else if stream_out {
+            std.sys.Stdio.write_out("\n") catch { _ => {} }
+        } else {
+            std.sys.Stdio.write_out("${final_text}\n") catch { _ => {} }
+        }
+        if !chat_mode { break }
+        if cfmt is .Some(_cf) {
+            messages.push(marrow_tokenizer.ChatMessage { role: marrow_tokenizer.ChatRole.Assistant, content: final_text })
+        }
+    }
+    0u8
+}

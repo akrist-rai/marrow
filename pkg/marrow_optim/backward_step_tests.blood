@@ -1,0 +1,87 @@
+namespace marrow_optim
+
+test "SGD backward_step returns the pre-update loss and clears previous gradients" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(37u64)
+        let tape = marrow_autograd.Tape.new()
+        try {
+            let weight = ctx.from_f32_slice([2.0f32], [1u64], true)?
+            ctx.set_requires_grad(weight, true)?
+            let target = ctx.from_f32_slice([0.0f32], [1u64], true)?
+            let opt = SGD.new([weight], 0.25f32, 0.0f32, 0.0f32, 0.0f32, false)
+            for step in 0u64..2u64 {
+                let mark = ctx.begin_scope()
+                let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, weight, target)?
+                let value = opt.backward_step(mut ctx, mut tape, loss)?
+                let actual = ctx.to_f32_vec(weight)?
+                if step == 0u64 {
+                    assert(value == 4.0f32 && actual[0u64] == 1.0f32)
+                } else {
+                    assert(value == 1.0f32 && actual[0u64] == 0.5f32)
+                }
+                assert(tape.nodes.is_empty())
+                ctx.end_scope(mark)
+            }
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "AdamW backward_step applies weight decay once and rejects a reused loss" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(38u64)
+        let tape = marrow_autograd.Tape.new()
+        try {
+            let weight = ctx.from_f32_slice([1.0f32], [1u64], true)?
+            ctx.set_requires_grad(weight, true)?
+            let target = ctx.from_f32_slice([0.0f32], [1u64], true)?
+            let opt = AdamW.with_lr(ctx, [weight], 0.1f32)?
+            let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, weight, target)?
+            let value = opt.backward_step(mut ctx, mut tape, loss)?
+            assert(value == 1.0f32 && tape.nodes.is_empty())
+            let rejected = try {
+                let _bad = opt.backward_step(mut ctx, mut tape, loss)?
+                false
+            } catch {
+                marrow_core.MarrowError.UnsupportedOp { .. } => true
+                _ => false
+            }
+            assert(rejected && opt.step_count == 1u64)
+            let actual = ctx.to_f32_vec(weight)?
+            assert(std.f32.abs(actual[0u64] - 0.899f32) < 1e-6f32)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "AdamW backward_step skips disconnected and infinite losses without advancing state" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(39u64)
+        let tape = marrow_autograd.Tape.new()
+        try {
+            let weight = ctx.from_f32_slice([1.0f32], [1u64], true)?
+            let other = ctx.from_f32_slice([2.0f32], [1u64], true)?
+            ctx.set_requires_grad(weight, true)?
+            ctx.set_requires_grad(other, true)?
+            let target = ctx.from_f32_slice([0.0f32], [1u64], true)?
+            let huge = ctx.from_f32_slice([1e30f32], [1u64], true)?
+            let opt = AdamW.with_lr(ctx, [weight], 0.1f32)?
+            for step in 0u64..2u64 {
+                let loss = if step == 0u64 {
+                    marrow_autograd.ag_mse_loss(mut ctx, mut tape, other, target)?
+                } else {
+                    marrow_autograd.ag_mse_loss(mut ctx, mut tape, weight, huge)?
+                }
+                let rejected = try {
+                    let _bad = opt.backward_step(mut ctx, mut tape, loss)?
+                    false
+                } catch {
+                    marrow_core.MarrowError.UnsupportedOp { .. } => true
+                    _ => false
+                }
+                let actual = ctx.to_f32_vec(weight)?
+                assert(rejected && tape.nodes.is_empty())
+                assert(opt.step_count == 0u64 && actual[0u64] == 1.0f32)
+                assert(opt.m_states[0u64][0u64] == 0.0f32 && opt.v_states[0u64][0u64] == 0.0f32)
+            }
+        } catch { _ => { assert(false) } }
+    }
+}

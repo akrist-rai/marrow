@@ -1,0 +1,118 @@
+{
+  "baseline_ref": "c2a2aa5",
+  "device": "NVIDIA GeForce RTX 3060",
+  "workload": "MiniResNet TF32, NHWC, B16, C32 hidden, 32x32",
+  "change": "Unroll the forward global average pooling loop by 32",
+  "method": "Nsight Systems CUDA kernel totals in a separate process per build. Step diagnostics alternate AB BA AB BA. Each sample below summarizes a fresh process.",
+  "warmup": 10,
+  "iters": 30,
+  "warning": "Step timing dispersion exceeds 10%. These diagnostics do not establish an end-to-end speedup.",
+  "before": {
+    "cubin_sha256": "3b0211461a0d9e0d57aab618eb2279605d9659c0b9e955d7bf0494c415045c02",
+    "kernels": {
+      "t_col2im_to_nhwc_f32": {
+        "calls": 164,
+        "total_ns": 13171522
+      },
+      "t_gap_nhwc_fwd": {
+        "calls": 41,
+        "total_ns": 3370760
+      },
+      "t_im2col_from_nhwc_f32": {
+        "calls": 205,
+        "total_ns": 24555322
+      }
+    },
+    "step_host_median_ms": 2.883725,
+    "runs": [
+      {
+        "host_median_ms": 3.54265,
+        "device_median_ms": 3.459584,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 16.242754596444353
+      },
+      {
+        "host_median_ms": 2.87305,
+        "device_median_ms": 2.806176,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 10.60563957921779
+      },
+      {
+        "host_median_ms": 2.8944,
+        "device_median_ms": 2.8190720000000002,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 14.33322795547643
+      },
+      {
+        "host_median_ms": 2.87215,
+        "device_median_ms": 2.8106400000000002,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 9.794680260283252
+      }
+    ]
+  },
+  "after": {
+    "cubin_sha256": "4b40424b11489f665ecab78e7289e8417173aef9be5d90cbe74266a64e975bd0",
+    "kernels": {
+      "t_col2im_to_nhwc_f32": {
+        "calls": 164,
+        "total_ns": 12596387
+      },
+      "t_gap_nhwc_fwd": {
+        "calls": 41,
+        "total_ns": 1164886
+      },
+      "t_im2col_from_nhwc_f32": {
+        "calls": 205,
+        "total_ns": 24793089
+      }
+    },
+    "step_host_median_ms": 2.8385749999999996,
+    "runs": [
+      {
+        "host_median_ms": 2.77015,
+        "device_median_ms": 2.7195840000000002,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 10.12454709014725
+      },
+      {
+        "host_median_ms": 2.7986,
+        "device_median_ms": 2.7411519999999996,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 9.951954778474338
+      },
+      {
+        "host_median_ms": 2.8785499999999997,
+        "device_median_ms": 2.77368,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 14.468237221425152
+      },
+      {
+        "host_median_ms": 3.0812,
+        "device_median_ms": 3.007616,
+        "initial_loss": 2.65077,
+        "host_population_cv_pct": 13.445559376964335
+      }
+    ]
+  },
+  "phase10": {
+    "part_a_leak": "LEAK_OK base=0 after=1",
+    "part_b_llama_parity": {
+      "loss0_diff": 7.159374999510248e-07,
+      "max_grad_diff": 1.043081283569336e-07,
+      "worst_grad": "tok_emb",
+      "max_w3_diff": 3.0919909477233887e-07,
+      "worst_w3": "l3_w_gate",
+      "amp_ok": true
+    },
+    "part_c_resnet_parity": {
+      "loss0_diff": 3.600463927000419e-09,
+      "max_grad_diff": 8.195638656616211e-08,
+      "worst_grad": "fc_w",
+      "max_buf_diff": 3.725290298461914e-09,
+      "worst_buf": "b2_rm1",
+      "max_w3_diff": 1.1920928955078125e-07,
+      "worst_w3": "b1_bn1_w"
+    }
+  }
+}

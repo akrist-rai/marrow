@@ -207,3 +207,20 @@ test "qa_reg challenger1 pt2 scalar-LHS binary ops on compiled and interpreter p
         assert(std.f32.abs(iv4[0u64] - 4.0f32) < 1e-5f32 && std.f32.abs(iv4[2u64] - 6.0f32) < 1e-5f32)
     }
 }
+
+test "wave_e2 write_safetensors_backend and mckpt v2 metadata roundtrip" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(805u64)
+        let w = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let wm = Map.new<str, marrow_core.Tensor>()
+        wm.insert("w", w)
+        let raw = write_safetensors_backend(mut ctx, wm) catch { _ => { assert(false); return } }
+        assert(raw.len() > 16u64)
+        let om = Map.new<str, marrow_core.Tensor>()
+        let cm = CheckpointMeta { step: 7u64, epoch: 1u64, lr: 0.001f64, grad_scaler: 1.0f64, philox_seed: 42u64, philox_offset: 0u64, scheduler_name: "wsd", scheduler_last_step: 7u64 }
+        let b2 = encode_mckpt_v2_backend(mut ctx, wm, om, cm, 1_048_576u64) catch { _ => { assert(false); return } }
+        assert(b2.weight_shards.len() == 1u64)
+        let parsed = parse_checkpoint_meta_json(std.bytes.of_str(b2.meta_json)) catch { _ => { assert(false); return } }
+        assert(parsed.step == 7u64 && parsed.scheduler_name == "wsd")
+    }
+}

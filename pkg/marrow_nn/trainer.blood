@@ -1,0 +1,142 @@
+/// Unified training loop helpers, telemetry JSONL encoding, and gradient accumulation (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct TrainConfig {
+    pub total_steps: u64
+    pub warmup_steps: u64
+    pub grad_accum_steps: u64
+    pub max_grad_norm: f32
+    pub lr: f32
+    pub min_lr: f32
+    pub weight_decay: f32
+    pub grad_checkpoint: bool
+    pub chunk_ce_size: u64
+    pub eval_every: u64
+    pub save_every: u64
+}
+
+pub fn TrainConfig.default(total_steps: u64, lr: f32) -> TrainConfig {
+    TrainConfig {
+        total_steps: total_steps,
+        warmup_steps: if total_steps > 10u64 { total_steps / 10u64 } else { 1u64 },
+        grad_accum_steps: 1u64,
+        max_grad_norm: 1.0f32,
+        lr: lr,
+        min_lr: lr * 0.1f32,
+        weight_decay: 0.01f32,
+        grad_checkpoint: false,
+        chunk_ce_size: 64u64,
+        eval_every: 0u64,
+        save_every: 0u64,
+    }
+}
+
+@derive(Copy)
+pub struct TrainStepMetrics {
+    pub step: u64
+    pub loss: f32
+    pub grad_norm: f32
+    pub lr: f32
+    pub tokens_per_sec: f64
+    pub vram_used_bytes: u64
+    pub skipped: bool
+}
+
+pub fn TrainStepMetrics.to_jsonl_line(m: TrainStepMetrics) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"step\":")
+    out.push_u64(m.step)
+    out.push_str(",\"loss\":")
+    let ls = ""
+    std.text.push_f64(mut ls, m.loss.to_f64(), 6u8)
+    out.push_str(ls)
+    out.push_str(",\"grad_norm\":")
+    let gs = ""
+    std.text.push_f64(mut gs, m.grad_norm.to_f64(), 6u8)
+    out.push_str(gs)
+    out.push_str(",\"lr\":")
+    let lrs = ""
+    std.text.push_f64_shortest(mut lrs, m.lr.to_f64())
+    out.push_str(lrs)
+    out.push_str(",\"tok_s\":")
+    let ts = ""
+    std.text.push_f64(mut ts, m.tokens_per_sec, 2u8)
+    out.push_str(ts)
+    out.push_str(",\"vram_bytes\":")
+    out.push_u64(m.vram_used_bytes)
+    out.push_str(",\"skipped\":")
+    out.push_str(if m.skipped { "true" } else { "false" })
+    out.push_str("}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub struct UnifiedTrainer {
+    pub cfg: TrainConfig
+    pub amp: AmpContext
+    pub scheduler: marrow_optim.SchedulerKind
+    pub step: u64
+    pub accum_count: u64
+    pub loss_sum: f64
+    pub history: Vec<TrainStepMetrics>
+}
+
+pub fn UnifiedTrainer.new(cfg: TrainConfig, amp: AmpContext, scheduler: marrow_optim.SchedulerKind) -> UnifiedTrainer {
+    UnifiedTrainer {
+        cfg: cfg,
+        amp: amp,
+        scheduler: scheduler,
+        step: 0u64,
+        accum_count: 0u64,
+        loss_sum: 0.0f64,
+        history: Vec.new<TrainStepMetrics>(),
+    }
+}
+
+pub fn UnifiedTrainer.current_lr(tr: UnifiedTrainer) -> f32 {
+    tr.scheduler.eval(tr.step)
+}
+
+/// Completes a micro-batch step; when `accum_count` reaches `grad_accum_steps`, unscales,
+/// clips grads on GPU, updates `AdamW`, zeroes grads, and returns `Some(TrainStepMetrics)`.
+pub fn UnifiedTrainer.finish_micro_step(
+    mut tr: UnifiedTrainer,
+    mut ctx: marrow_core.Context,
+    mut opt: marrow_optim.AdamW,
+    loss_val: f32,
+    tokens_per_sec: f64,
+    vram_used_bytes: u64,
+) -> Option<TrainStepMetrics> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    tr.loss_sum += loss_val.to_f64()
+    tr.accum_count += 1u64
+    let target_accum = if tr.cfg.grad_accum_steps == 0u64 { 1u64 } else { tr.cfg.grad_accum_steps }
+    if tr.accum_count < target_accum {
+        return .None
+    }
+    let avg_loss = (tr.loss_sum / tr.accum_count.to_f64()).to_f32()
+    tr.loss_sum = 0.0f64
+    tr.accum_count = 0u64
+    let lr = tr.scheduler.step_adamw(mut opt, tr.step)
+    let (did_step, gnorm) = tr.amp.unscale_and_step_adamw(mut ctx, mut opt, tr.cfg.max_grad_norm)?
+    opt.zero_grad_backend(mut ctx)?
+    let rec = TrainStepMetrics {
+        step: tr.step,
+        loss: avg_loss,
+        grad_norm: gnorm,
+        lr: lr,
+        tokens_per_sec: tokens_per_sec,
+        vram_used_bytes: vram_used_bytes,
+        skipped: !did_step,
+    }
+    tr.step += 1u64
+    tr.history.push(rec)
+    .Some(rec)
+}
+
+pub fn UnifiedTrainer.telemetry_jsonl(tr: UnifiedTrainer) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..tr.history.len() {
+        out.push_str(tr.history[i].to_jsonl_line())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

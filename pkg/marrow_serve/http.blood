@@ -1,0 +1,251 @@
+/// HTTP/1.1 request parser (keep-alive, chunked encoding, auth) and response/SSE builders (`zero unsafe`).
+namespace marrow_serve
+
+pub const MAX_HTTP_BODY_BYTES: u64 = 16777216u64 // 16 MiB
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub content_length: u64
+    pub keep_alive: bool
+    pub chunked: bool
+    pub authorization: str
+    pub body: str
+}
+
+fn byte_eq_ci(a: u8, b: u8) -> bool {
+    let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+    let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    la == lb
+}
+
+fn slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        if i < data.len() { out.push_byte(data[i]) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn trim_ascii(data: [u8], start: u64, end: u64) -> str {
+    let s = start
+    let e = end
+    while s < e && (data[s] == 32u8 || data[s] == 9u8 || data[s] == 13u8) { s += 1u64 }
+    while e > s && (data[e - 1u64] == 32u8 || data[e - 1u64] == 9u8 || data[e - 1u64] == 13u8) { e -= 1u64 }
+    slice_to_str(data, s, e)
+}
+
+fn starts_with_ci_slice(data: [u8], start: u64, end: u64, prefix: str) -> bool {
+    let pb = std.bytes.of_str(prefix)
+    if end - start < pb.len() { return false }
+    for i in 0u64..pb.len() {
+        if !byte_eq_ci(data[start + i], pb[i]) { return false }
+    }
+    true
+}
+
+fn contains_ci_str(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return true }
+    if hb.len() < nb.len() { return false }
+    for i in 0u64..(hb.len() - nb.len() + 1u64) {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if !byte_eq_ci(hb[i + j], nb[j]) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Find end of HTTP headers (`\r\n\r\n` or `\n\n`). Returns body start byte index if complete.
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 { return .None }
+    for i in 0u64..(data.len() - 3u64) {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    for i in 0u64..(data.len() - 1u64) {
+        if data[i] == 10u8 && data[i + 1u64] == 10u8 {
+            return .Some(i + 2u64)
+        }
+    }
+    .None
+}
+
+/// Parse Content-Length from raw HTTP header bytes.
+pub fn parse_content_length(data: [u8], header_end: u64) -> u64 {
+    let pos: u64 = 0u64
+    while pos < header_end {
+        let line_end = pos
+        while line_end < header_end && data[line_end] != 10u8 { line_end += 1u64 }
+        if starts_with_ci_slice(data, pos, line_end, "content-length:") {
+            let val_s = trim_ascii(data, pos + 15u64, line_end)
+            return std.num.parse_u64(val_s) catch { _ => 0u64 }
+        }
+        pos = line_end + 1u64
+    }
+    0u64
+}
+
+pub fn parse_header_value(data: [u8], header_end: u64, name: str) -> str {
+    let pos: u64 = 0u64
+    while pos < header_end {
+        let line_end = pos
+        while line_end < header_end && data[line_end] != 10u8 { line_end += 1u64 }
+        if starts_with_ci_slice(data, pos, line_end, name) {
+            return trim_ascii(data, pos + std.bytes.of_str(name).len(), line_end)
+        }
+        pos = line_end + 1u64
+    }
+    ""
+}
+
+pub fn is_chunked_complete(raw: [u8], body_start: u64) -> bool {
+    let pos = body_start
+    while pos < raw.len() {
+        let le = pos
+        while le < raw.len() && raw[le] != 10u8 { le += 1u64 }
+        if le >= raw.len() { return false }
+        let sz_s = trim_ascii(raw, pos, le)
+        let sz = parse_hex_u64(sz_s)
+        pos = le + 1u64
+        if sz == 0u64 {
+            return pos + 1u64 <= raw.len()
+        }
+        if pos + sz + 2u64 > raw.len() { return false }
+        pos = pos + sz
+        if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
+        if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
+    }
+    false
+}
+
+fn parse_hex_u64(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let val: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 59u8 || b == 32u8 { break }
+        if b >= 48u8 && b <= 57u8 { val = (val << 4u64) | (b - 48u8).to_u64() }
+        else if b >= 97u8 && b <= 102u8 { val = (val << 4u64) | (b - 87u8).to_u64() }
+        else if b >= 65u8 && b <= 70u8 { val = (val << 4u64) | (b - 55u8).to_u64() }
+        else { break }
+    }
+    val
+}
+
+pub fn decode_chunked_body(raw: [u8], body_start: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let pos = body_start
+    while pos < raw.len() {
+        let le = pos
+        while le < raw.len() && raw[le] != 10u8 { le += 1u64 }
+        if le >= raw.len() { break }
+        let sz = parse_hex_u64(trim_ascii(raw, pos, le))
+        pos = le + 1u64
+        if sz == 0u64 {
+            if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
+            if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
+            break
+        }
+        let end = pos + sz
+        if end > raw.len() { end = raw.len() }
+        for i in pos..end { out.push_byte(raw[i]) }
+        pos = end
+        if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
+        if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), pos)
+}
+
+pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
+    let .Some(body_start) = find_header_end(raw) else { return .None }
+    let line_end: u64 = 0u64
+    while line_end < body_start && raw[line_end] != 10u8 && raw[line_end] != 13u8 {
+        line_end += 1u64
+    }
+    let sp1: u64 = 0u64
+    while sp1 < line_end && raw[sp1] != 32u8 { sp1 += 1u64 }
+    if sp1 >= line_end { return .None }
+    let sp2 = sp1 + 1u64
+    while sp2 < line_end && raw[sp2] != 32u8 { sp2 += 1u64 }
+    let method = slice_to_str(raw, 0u64, sp1)
+    let path_end = sp2
+    for i in (sp1 + 1u64)..sp2 {
+        if raw[i] == 63u8 { path_end = i; break }
+    }
+    let path = slice_to_str(raw, sp1 + 1u64, path_end)
+    let ver = slice_to_str(raw, sp2, line_end)
+    let conn_h = parse_header_value(raw, body_start, "connection:")
+    let is_http11 = contains_ci_str(ver, "HTTP/1.1")
+    let keep_alive = if contains_ci_str(conn_h, "close") { false }
+                     else if contains_ci_str(conn_h, "keep-alive") { true }
+                     else { is_http11 }
+    let te_h = parse_header_value(raw, body_start, "transfer-encoding:")
+    let chunked = contains_ci_str(te_h, "chunked")
+    let auth_h = parse_header_value(raw, body_start, "authorization:")
+    let cl = parse_content_length(raw, body_start)
+    let body = if chunked {
+        let (decoded, _end) = decode_chunked_body(raw, body_start)
+        decoded
+    } else {
+        let body_end = if cl > 0u64 && body_start + cl <= raw.len() { body_start + cl } else { raw.len() }
+        slice_to_str(raw, body_start, body_end)
+    }
+    .Some(HttpRequest {
+        method: method,
+        path: path,
+        content_length: cl,
+        keep_alive: keep_alive,
+        chunked: chunked,
+        authorization: auth_h,
+        body: body,
+    })
+}
+
+/// Returns total consumed bytes if a complete HTTP request sits at the front of `raw`.
+pub fn request_total_len(raw: [u8]) -> Option<u64> {
+    let .Some(body_start) = find_header_end(raw) else { return .None }
+    let te_h = parse_header_value(raw, body_start, "transfer-encoding:")
+    if contains_ci_str(te_h, "chunked") {
+        if !is_chunked_complete(raw, body_start) { return .None }
+        let (_b, end_pos) = decode_chunked_body(raw, body_start)
+        return .Some(end_pos)
+    }
+    let cl = parse_content_length(raw, body_start)
+    let need = body_start + cl
+    if raw.len() >= need { .Some(need) } else { .None }
+}
+
+pub fn build_http_response_ka(status_code: u32, status_text: str, content_type: str, body: str, keep_alive: bool) -> str {
+    let blen = std.bytes.of_str(body).len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status_code} ${status_text}\r\n")
+    out.push_str("Content-Type: ${content_type}\r\n")
+    out.push_str("Content-Length: ${blen}\r\n")
+    out.push_str("Access-Control-Allow-Origin: *\r\n")
+    out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    out.push_str(if keep_alive { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out.push_str(body)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn build_http_response(status_code: u32, status_text: str, content_type: str, body: str) -> str {
+    build_http_response_ka(status_code, status_text, content_type, body, false)
+}
+
+pub fn build_sse_headers() -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+}
+
+pub fn build_sse_event(data_json: str) -> str {
+    "data: ${data_json}\n\n"
+}
+
+pub fn build_sse_done() -> str {
+    "data: [DONE]\n\n"
+}

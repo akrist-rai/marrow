@@ -2,7 +2,7 @@
   "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
   "examples": {
     "quickstart": {
-      "stdout": "marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=503 bytes",
+      "stdout": "marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=495 bytes",
       "passed": true
     },
     "cnn_resnet": {
@@ -18,7 +18,7 @@
       "passed": true
     },
     "pt2_inference": {
-      "stdout": "marrow pt2_inference ok | out_len=16 | first=-0.270937 | ms=0.296",
+      "stdout": "marrow pt2_inference ok | out_len=16 | first=-0.270937 | ms=0.769",
       "passed": true
     }
   }

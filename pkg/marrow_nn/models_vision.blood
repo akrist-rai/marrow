@@ -1,0 +1,308 @@
+/// Built-in Vision Model Zoo: `ResNet`, `ConvNeXt`, `ViT`, and `UNet` (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct ResNetConfig {
+    pub in_channels: u64
+    pub base_channels: u64
+    pub num_classes: u64
+}
+
+pub struct ResNetBlock {
+    pub mod_id: u32
+    pub conv1: Conv2d
+    pub bn1: BatchNorm2d
+    pub conv2: Conv2d
+    pub bn2: BatchNorm2d
+    pub down_conv: Option<Conv2d>
+    pub down_bn: Option<BatchNorm2d>
+}
+
+pub fn ResNetBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_ch: u64, out_ch: u64, stride: i64) -> ResNetBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let conv1 = Conv2d.new(mut ctx, mut reg, "conv1", in_ch, out_ch, 3u64, 3u64, stride, stride, 1i64, 1i64, false)?
+    let bn1 = BatchNorm2d.new(mut ctx, mut reg, "bn1", out_ch, 1.0e-5f32, 0.1f32)?
+    let conv2 = Conv2d.new(mut ctx, mut reg, "conv2", out_ch, out_ch, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, false)?
+    let bn2 = BatchNorm2d.new(mut ctx, mut reg, "bn2", out_ch, 1.0e-5f32, 0.1f32)?
+    reg.register_child(mod_id, "conv1", conv1.mod_id)
+    reg.register_child(mod_id, "bn1", bn1.mod_id)
+    reg.register_child(mod_id, "conv2", conv2.mod_id)
+    reg.register_child(mod_id, "bn2", bn2.mod_id)
+    let need_down = stride != 1i64 || in_ch != out_ch
+    let down_conv: Option<Conv2d> = .None
+    let down_bn: Option<BatchNorm2d> = .None
+    if need_down {
+        let dc = Conv2d.new(mut ctx, mut reg, "down_conv", in_ch, out_ch, 1u64, 1u64, stride, stride, 0i64, 0i64, false)?
+        let db = BatchNorm2d.new(mut ctx, mut reg, "down_bn", out_ch, 1.0e-5f32, 0.1f32)?
+        reg.register_child(mod_id, "down_conv", dc.mod_id)
+        reg.register_child(mod_id, "down_bn", db.mod_id)
+        down_conv = .Some(dc)
+        down_bn = .Some(db)
+    }
+    ResNetBlock { mod_id: mod_id, conv1: conv1, bn1: bn1, conv2: conv2, bn2: bn2, down_conv: down_conv, down_bn: down_bn }
+}
+
+pub fn ResNetBlock.forward(b: ResNetBlock, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = b.conv1.forward(mut ctx, mut tape, x)?
+    h = b.bn1.forward(mut ctx, mut tape, reg, h)?
+    h = marrow_autograd.ag_relu(mut ctx, mut tape, h)?
+    h = b.conv2.forward(mut ctx, mut tape, h)?
+    h = b.bn2.forward(mut ctx, mut tape, reg, h)?
+    let skip = x
+    if b.down_conv is .Some(dc) {
+        skip = dc.forward(mut ctx, mut tape, x)?
+        if b.down_bn is .Some(db) {
+            skip = db.forward(mut ctx, mut tape, reg, skip)?
+        }
+    }
+    let s = marrow_autograd.ag_add(mut ctx, mut tape, h, skip)?
+    marrow_autograd.ag_relu(mut ctx, mut tape, s)?
+}
+
+pub struct ResNet {
+    pub mod_id: u32
+    pub stem_conv: Conv2d
+    pub stem_bn: BatchNorm2d
+    pub blocks: Vec<ResNetBlock>
+    pub head: Linear
+}
+
+pub fn ResNet.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: ResNetConfig) -> ResNet needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let c0 = cfg.base_channels
+    let c1 = c0 * 2u64
+    let stem_conv = Conv2d.new(mut ctx, mut reg, "stem_conv", cfg.in_channels, c0, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, false)?
+    let stem_bn = BatchNorm2d.new(mut ctx, mut reg, "stem_bn", c0, 1.0e-5f32, 0.1f32)?
+    reg.register_child(mod_id, "stem_conv", stem_conv.mod_id)
+    reg.register_child(mod_id, "stem_bn", stem_bn.mod_id)
+    let blocks = Vec.with_capacity<ResNetBlock>(3u64)
+    let b0 = ResNetBlock.new(mut ctx, mut reg, "block0", c0, c0, 1i64)?
+    let b1 = ResNetBlock.new(mut ctx, mut reg, "block1", c0, c1, 2i64)?
+    let b2 = ResNetBlock.new(mut ctx, mut reg, "block2", c1, c1, 1i64)?
+    reg.register_child(mod_id, "block0", b0.mod_id)
+    reg.register_child(mod_id, "block1", b1.mod_id)
+    reg.register_child(mod_id, "block2", b2.mod_id)
+    blocks.push(move b0)
+    blocks.push(move b1)
+    blocks.push(move b2)
+    let head = Linear.new(mut ctx, mut reg, "head", c1, cfg.num_classes, true)?
+    reg.register_child(mod_id, "head", head.mod_id)
+    ResNet { mod_id: mod_id, stem_conv: stem_conv, stem_bn: stem_bn, blocks: blocks, head: head }
+}
+
+pub fn ResNet.resnet18_small(mut m: ModelCtx, move name: str, in_channels: u64, base_channels: u64, num_classes: u64) -> ResNet needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let key = name.clone()
+    let model = ResNet.new(mut m.ctx, mut m.reg, move name, ResNetConfig { in_channels: in_channels, base_channels: base_channels, num_classes: num_classes })?
+    m.reg.register_child(m.root_id, move key, model.mod_id)
+    model
+}
+
+pub fn ResNet.forward(net: ResNet, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = net.stem_conv.forward(mut ctx, mut tape, x)?
+    h = net.stem_bn.forward(mut ctx, mut tape, reg, h)?
+    h = marrow_autograd.ag_relu(mut ctx, mut tape, h)?
+    for i in 0u64..net.blocks.len() {
+        if net.blocks.get_view(i) is .Some(blk) {
+            h = blk.forward(mut ctx, mut tape, reg, h)?
+        }
+    }
+    h = marrow_autograd.ag_adaptive_avg_pool2d(mut ctx, mut tape, h, 1u64, 1u64)?
+    let fl = Flatten.new(1i64, -1i64)
+    h = fl.forward(mut ctx, mut tape, h)?
+    net.head.forward(mut ctx, mut tape, h)?
+}
+
+@derive(Copy)
+pub struct ConvNeXtConfig {
+    pub in_channels: u64
+    pub dim: u64
+    pub depth: u64
+    pub patch_size: u64
+    pub num_classes: u64
+}
+
+pub struct ConvNeXtBlock {
+    pub mod_id: u32
+    pub dwconv: Conv2d
+    pub norm: LayerNorm
+    pub pw1: Linear
+    pub pw2: Linear
+}
+
+pub fn ConvNeXtBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64) -> ConvNeXtBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let dwconv = Conv2d.new_ext(mut ctx, mut reg, "dwconv", dim, dim, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, dim.to_i64(), true)?
+    let norm = LayerNorm.new(mut ctx, mut reg, "norm", dim, 1.0e-6f32)?
+    let pw1 = Linear.new(mut ctx, mut reg, "pw1", dim, dim * 4u64, true)?
+    let pw2 = Linear.new(mut ctx, mut reg, "pw2", dim * 4u64, dim, true)?
+    reg.register_child(mod_id, "dwconv", dwconv.mod_id)
+    reg.register_child(mod_id, "norm", norm.mod_id)
+    reg.register_child(mod_id, "pw1", pw1.mod_id)
+    reg.register_child(mod_id, "pw2", pw2.mod_id)
+    ConvNeXtBlock { mod_id: mod_id, dwconv: dwconv, norm: norm, pw1: pw1, pw2: pw2 }
+}
+
+pub fn ConvNeXtBlock.forward(b: ConvNeXtBlock, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = b.dwconv.forward(mut ctx, mut tape, x)?
+    h = marrow_autograd.ag_permute(mut ctx, mut tape, h, [0i64, 2i64, 3i64, 1i64])?
+    h = b.norm.forward(mut ctx, mut tape, h)?
+    h = b.pw1.forward(mut ctx, mut tape, h)?
+    h = marrow_autograd.ag_gelu(mut ctx, mut tape, h, true)?
+    h = b.pw2.forward(mut ctx, mut tape, h)?
+    h = marrow_autograd.ag_permute(mut ctx, mut tape, h, [0i64, 3i64, 1i64, 2i64])?
+    marrow_autograd.ag_add(mut ctx, mut tape, x, h)?
+}
+
+pub struct ConvNeXt {
+    pub mod_id: u32
+    pub stem: Conv2d
+    pub blocks: Vec<ConvNeXtBlock>
+    pub norm: LayerNorm
+    pub head: Linear
+}
+
+pub fn ConvNeXt.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: ConvNeXtConfig) -> ConvNeXt needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let ps = cfg.patch_size
+    let stem = Conv2d.new(mut ctx, mut reg, "stem", cfg.in_channels, cfg.dim, ps, ps, ps.to_i64(), ps.to_i64(), 0i64, 0i64, true)?
+    reg.register_child(mod_id, "stem", stem.mod_id)
+    let blocks = Vec.with_capacity<ConvNeXtBlock>(cfg.depth)
+    for i in 0u64..cfg.depth {
+        let blk = ConvNeXtBlock.new(mut ctx, mut reg, "blk${i}", cfg.dim)?
+        reg.register_child(mod_id, "blk${i}", blk.mod_id)
+        blocks.push(move blk)
+    }
+    let norm = LayerNorm.new(mut ctx, mut reg, "norm", cfg.dim, 1.0e-6f32)?
+    let head = Linear.new(mut ctx, mut reg, "head", cfg.dim, cfg.num_classes, true)?
+    reg.register_child(mod_id, "norm", norm.mod_id)
+    reg.register_child(mod_id, "head", head.mod_id)
+    ConvNeXt { mod_id: mod_id, stem: stem, blocks: blocks, norm: norm, head: head }
+}
+
+pub fn ConvNeXt.forward(net: ConvNeXt, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = net.stem.forward(mut ctx, mut tape, x)?
+    for i in 0u64..net.blocks.len() {
+        if net.blocks.get_view(i) is .Some(blk) {
+            h = blk.forward(mut ctx, mut tape, h)?
+        }
+    }
+    h = marrow_autograd.ag_mean_dim(mut ctx, mut tape, h, 3i64, false)?
+    h = marrow_autograd.ag_mean_dim(mut ctx, mut tape, h, 2i64, false)?
+    h = net.norm.forward(mut ctx, mut tape, h)?
+    net.head.forward(mut ctx, mut tape, h)?
+}
+
+@derive(Copy)
+pub struct ViTConfig {
+    pub in_channels: u64
+    pub image_size: u64
+    pub patch_size: u64
+    pub dim: u64
+    pub depth: u64
+    pub heads: u64
+    pub mlp_dim: u64
+    pub num_classes: u64
+}
+
+pub struct ViT {
+    pub mod_id: u32
+    pub patch_embed: Conv2d
+    pub pos_embed: marrow_core.Tensor
+    pub blocks: Vec<TransformerEncoderLayer>
+    pub norm: LayerNorm
+    pub head: Linear
+    pub dim: u64
+    pub num_patches: u64
+}
+
+pub fn ViT.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: ViTConfig) -> ViT needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if cfg.patch_size == 0u64 || cfg.image_size % cfg.patch_size != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ViT image_size must be divisible by patch_size" }
+    }
+    let grid = cfg.image_size / cfg.patch_size
+    let num_patches = grid * grid
+    let mod_id = reg.add_module(move name)
+    let ps = cfg.patch_size
+    let patch_embed = Conv2d.new(mut ctx, mut reg, "patch_embed", cfg.in_channels, cfg.dim, ps, ps, ps.to_i64(), ps.to_i64(), 0i64, 0i64, true)?
+    reg.register_child(mod_id, "patch_embed", patch_embed.mod_id)
+    let pos_embed = ctx.zeros([1u64, num_patches, cfg.dim], marrow_core.DType.F32, true)?
+    normal_(mut ctx, pos_embed, 0.0f32, 0.02f32)?
+    reg.register_param(mut ctx, mod_id, "pos_embed", pos_embed)?
+    let blocks = Vec.with_capacity<TransformerEncoderLayer>(cfg.depth)
+    for i in 0u64..cfg.depth {
+        let blk = TransformerEncoderLayer.new(mut ctx, mut reg, "enc${i}", cfg.dim, cfg.heads, cfg.mlp_dim, 1.0e-5f32)?
+        reg.register_child(mod_id, "enc${i}", blk.mod_id)
+        blocks.push(move blk)
+    }
+    let norm = LayerNorm.new(mut ctx, mut reg, "norm", cfg.dim, 1.0e-5f32)?
+    let head = Linear.new(mut ctx, mut reg, "head", cfg.dim, cfg.num_classes, true)?
+    reg.register_child(mod_id, "norm", norm.mod_id)
+    reg.register_child(mod_id, "head", head.mod_id)
+    ViT { mod_id: mod_id, patch_embed: patch_embed, pos_embed: pos_embed, blocks: blocks, norm: norm, head: head, dim: cfg.dim, num_patches: num_patches }
+}
+
+pub fn ViT.forward(net: ViT, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let p = net.patch_embed.forward(mut ctx, mut tape, x)?
+    let pm = ctx.resolve_meta(p)?
+    let b = pm.shape[0u64]
+    let tokens_c = marrow_autograd.ag_reshape(mut ctx, mut tape, p, [b, net.dim, net.num_patches])?
+    let tokens = marrow_autograd.ag_permute(mut ctx, mut tape, tokens_c, [0i64, 2i64, 1i64])?
+    let h = marrow_autograd.ag_add(mut ctx, mut tape, tokens, net.pos_embed)?
+    for i in 0u64..net.blocks.len() {
+        if net.blocks.get_view(i) is .Some(blk) {
+            h = blk.forward(mut ctx, mut tape, h, .None, false)?
+        }
+    }
+    h = net.norm.forward(mut ctx, mut tape, h)?
+    h = marrow_autograd.ag_mean_dim(mut ctx, mut tape, h, 1i64, false)?
+    net.head.forward(mut ctx, mut tape, h)?
+}
+
+@derive(Copy)
+pub struct UNetConfig {
+    pub in_channels: u64
+    pub base_channels: u64
+    pub out_channels: u64
+}
+
+pub struct UNet {
+    pub mod_id: u32
+    pub enc1: Conv2d
+    pub enc2: Conv2d
+    pub bottleneck: Conv2d
+    pub dec1: Conv2d
+    pub head: Conv2d
+}
+
+pub fn UNet.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: UNetConfig) -> UNet needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let c0 = cfg.base_channels
+    let c1 = c0 * 2u64
+    let enc1 = Conv2d.new(mut ctx, mut reg, "enc1", cfg.in_channels, c0, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true)?
+    let enc2 = Conv2d.new(mut ctx, mut reg, "enc2", c0, c1, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true)?
+    let bottleneck = Conv2d.new(mut ctx, mut reg, "bottleneck", c1, c1, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true)?
+    let dec1 = Conv2d.new(mut ctx, mut reg, "dec1", c1 + c0, c0, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true)?
+    let head = Conv2d.new(mut ctx, mut reg, "head", c0, cfg.out_channels, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64, true)?
+    reg.register_child(mod_id, "enc1", enc1.mod_id)
+    reg.register_child(mod_id, "enc2", enc2.mod_id)
+    reg.register_child(mod_id, "bottleneck", bottleneck.mod_id)
+    reg.register_child(mod_id, "dec1", dec1.mod_id)
+    reg.register_child(mod_id, "head", head.mod_id)
+    UNet { mod_id: mod_id, enc1: enc1, enc2: enc2, bottleneck: bottleneck, dec1: dec1, head: head }
+}
+
+pub fn UNet.forward(net: UNet, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let e1_c = net.enc1.forward(mut ctx, mut tape, x)?
+    let e1 = marrow_autograd.ag_relu(mut ctx, mut tape, e1_c)?
+    let e1m = ctx.resolve_meta(e1)?
+    let p1 = marrow_autograd.ag_max_pool2d(mut ctx, mut tape, e1, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+    let e2_c = net.enc2.forward(mut ctx, mut tape, p1)?
+    let e2 = marrow_autograd.ag_relu(mut ctx, mut tape, e2_c)?
+    let b_c = net.bottleneck.forward(mut ctx, mut tape, e2)?
+    let b = marrow_autograd.ag_relu(mut ctx, mut tape, b_c)?
+    let up = marrow_autograd.ag_upsample_nearest2d(mut ctx, mut tape, b, e1m.shape[2u64], e1m.shape[3u64])?
+    let cat_t = marrow_autograd.ag_cat(mut ctx, mut tape, [up, e1], 1i64)?
+    let d1_c = net.dec1.forward(mut ctx, mut tape, cat_t)?
+    let d1 = marrow_autograd.ag_relu(mut ctx, mut tape, d1_c)?
+    net.head.forward(mut ctx, mut tape, d1)?
+}

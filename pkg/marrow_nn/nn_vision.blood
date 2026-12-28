@@ -11,7 +11,7 @@ pub struct Bilinear {
     pub out_features: u64
 }
 
-pub fn Bilinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in1_features: u64, in2_features: u64, out_features: u64, use_bias: bool) -> Bilinear fails { marrow_core.MarrowError } {
+pub fn Bilinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in1_features: u64, in2_features: u64, out_features: u64, use_bias: bool) -> Bilinear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let bound = 1.0f32 / std.f32.sqrt(in1_features.to_f32())
     let w = ctx.zeros([out_features, in1_features, in2_features], marrow_core.DType.F32, true)?
@@ -63,7 +63,7 @@ pub struct EmbeddingBag {
     pub mode: EmbeddingBagMode
 }
 
-pub fn EmbeddingBag.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_embeddings: u64, embedding_dim: u64, mode: EmbeddingBagMode) -> EmbeddingBag fails { marrow_core.MarrowError } {
+pub fn EmbeddingBag.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_embeddings: u64, embedding_dim: u64, mode: EmbeddingBagMode) -> EmbeddingBag needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([num_embeddings, embedding_dim], marrow_core.DType.F32, true)?
     normal_(mut ctx, w, 0.0f32, 1.0f32)?
@@ -72,7 +72,7 @@ pub fn EmbeddingBag.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, m
 }
 
 /// Forward over 2D `[batch, bag_len]` I64 indices returning `[batch, embedding_dim]`.
-pub fn EmbeddingBag.forward(layer: EmbeddingBag, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, indices: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn EmbeddingBag.forward(layer: EmbeddingBag, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, indices: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let emb = marrow_autograd.ag_embedding(mut ctx, mut tape, layer.weight, indices)?
     match layer.mode {
         EmbeddingBagMode.Sum => marrow_autograd.ag_sum_dim(mut ctx, mut tape, emb, 1i64, false)?
@@ -103,7 +103,7 @@ pub fn Conv1d.new(
     dilation: u64,
     groups: u64,
     use_bias: bool,
-) -> Conv1d fails { marrow_core.MarrowError } {
+) -> Conv1d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let g = if groups < 1u64 { 1u64 } else { groups }
     let in_per_g = in_channels / g
     let mod_id = reg.add_module(move name)
@@ -154,7 +154,7 @@ pub fn Conv3d.new(
     pd: u64, ph: u64, pw: u64,
     groups: u64,
     use_bias: bool,
-) -> Conv3d fails { marrow_core.MarrowError } {
+) -> Conv3d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let g = if groups < 1u64 { 1u64 } else { groups }
     let in_per_g = in_channels / g
     let mod_id = reg.add_module(move name)
@@ -207,7 +207,7 @@ pub fn ConvTranspose2d.new(
     ph: u64, pw: u64,
     groups: u64,
     use_bias: bool,
-) -> ConvTranspose2d fails { marrow_core.MarrowError } {
+) -> ConvTranspose2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let g = if groups < 1u64 { 1u64 } else { groups }
     let out_per_g = out_channels / g
     let mod_id = reg.add_module(move name)
@@ -252,7 +252,7 @@ pub fn ConvTranspose1d.new(
     padding: u64,
     groups: u64,
     use_bias: bool,
-) -> ConvTranspose1d fails { marrow_core.MarrowError } {
+) -> ConvTranspose1d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let g = if groups < 1u64 { 1u64 } else { groups }
     let out_per_g = out_channels / g
     let mod_id = reg.add_module(move name)
@@ -304,21 +304,21 @@ pub fn BatchNorm1d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, mo
 }
 
 /// Forward pass taking `reg: ModuleRegistry` to query `reg.is_training(layer.mod_id)` for train vs eval mode.
-pub fn BatchNorm1d.forward(layer: BatchNorm1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn BatchNorm1d.forward(layer: BatchNorm1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
     let training = reg.is_training(layer.mod_id)
     if meta.rank == 2u8 {
         let x3 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
         let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x3, 3i64)?
         if training { update_running_stats(mut ctx, x4, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)? }
-        let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.eps)?
+        let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
         let y3 = marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 3i64)?
         return marrow_autograd.ag_squeeze(mut ctx, mut tape, y3, 2i64)?
     }
     if meta.rank == 3u8 {
         let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
         if training { update_running_stats(mut ctx, x4, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)? }
-        let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.eps)?
+        let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
         return marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
     }
     fail marrow_core.MarrowError.ShapeMismatch { detail: "BatchNorm1d expects 2D [N, C] or 3D [N, C, L]" }
@@ -342,7 +342,7 @@ pub fn InstanceNorm1d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry,
     InstanceNorm1d { mod_id: mod_id, num_features: num_features, weight: w, bias: b, eps: eps }
 }
 
-pub fn InstanceNorm1d.forward(layer: InstanceNorm1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn InstanceNorm1d.forward(layer: InstanceNorm1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
     let y4 = marrow_autograd.ag_instance_norm2d(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), layer.eps)?
     marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
@@ -366,7 +366,7 @@ pub fn InstanceNorm2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry,
     InstanceNorm2d { mod_id: mod_id, num_features: num_features, weight: w, bias: b, eps: eps }
 }
 
-pub fn InstanceNorm2d.forward(layer: InstanceNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn InstanceNorm2d.forward(layer: InstanceNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_instance_norm2d(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), layer.eps)?
 }
 
@@ -384,7 +384,7 @@ pub fn MaxPool2d.new(kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Ma
     MaxPool2d { kh: kh, kw: kw, sh: sh, sw: sw, ph: ph, pw: pw }
 }
 
-pub fn MaxPool2d.forward(layer: MaxPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn MaxPool2d.forward(layer: MaxPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_max_pool2d(mut ctx, mut tape, x, layer.kh, layer.kw, layer.sh, layer.sw, layer.ph, layer.pw)?
 }
 
@@ -399,7 +399,7 @@ pub fn MaxPool1d.new(kernel: u64, stride: u64, padding: u64) -> MaxPool1d {
     MaxPool1d { kernel: kernel, stride: stride, padding: padding }
 }
 
-pub fn MaxPool1d.forward(layer: MaxPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn MaxPool1d.forward(layer: MaxPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
     let y4 = marrow_autograd.ag_max_pool2d(mut ctx, mut tape, x4, 1u64, layer.kernel, 1u64, layer.stride, 0u64, layer.padding)?
     marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
@@ -419,7 +419,7 @@ pub fn AvgPool2d.new(kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Av
     AvgPool2d { kh: kh, kw: kw, sh: sh, sw: sw, ph: ph, pw: pw }
 }
 
-pub fn AvgPool2d.forward(layer: AvgPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn AvgPool2d.forward(layer: AvgPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_avg_pool2d(mut ctx, mut tape, x, layer.kh, layer.kw, layer.sh, layer.sw, layer.ph, layer.pw)?
 }
 
@@ -434,7 +434,7 @@ pub fn AvgPool1d.new(kernel: u64, stride: u64, padding: u64) -> AvgPool1d {
     AvgPool1d { kernel: kernel, stride: stride, padding: padding }
 }
 
-pub fn AvgPool1d.forward(layer: AvgPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn AvgPool1d.forward(layer: AvgPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
     let y4 = marrow_autograd.ag_avg_pool2d(mut ctx, mut tape, x4, 1u64, layer.kernel, 1u64, layer.stride, 0u64, layer.padding)?
     marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
@@ -450,7 +450,7 @@ pub fn AdaptiveAvgPool2d.new(out_h: u64, out_w: u64) -> AdaptiveAvgPool2d {
     AdaptiveAvgPool2d { out_h: out_h, out_w: out_w }
 }
 
-pub fn AdaptiveAvgPool2d.forward(layer: AdaptiveAvgPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn AdaptiveAvgPool2d.forward(layer: AdaptiveAvgPool2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_adaptive_avg_pool2d(mut ctx, mut tape, x, layer.out_h, layer.out_w)?
 }
 
@@ -463,7 +463,7 @@ pub fn AdaptiveAvgPool1d.new(out_len: u64) -> AdaptiveAvgPool1d {
     AdaptiveAvgPool1d { out_len: out_len }
 }
 
-pub fn AdaptiveAvgPool1d.forward(layer: AdaptiveAvgPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn AdaptiveAvgPool1d.forward(layer: AdaptiveAvgPool1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
     let y4 = marrow_autograd.ag_adaptive_avg_pool2d(mut ctx, mut tape, x4, 1u64, layer.out_len)?
     marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
@@ -492,7 +492,7 @@ pub fn Upsample.new_scale(scale_h: f32, scale_w: f32, mode: UpsampleMode) -> Ups
     Upsample { out_h: 0u64, out_w: 0u64, scale_h: scale_h, scale_w: scale_w, mode: mode }
 }
 
-pub fn Upsample.forward(layer: Upsample, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn Upsample.forward(layer: Upsample, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
     if xm.rank != 4u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "Upsample expects 4D [N, C, H, W]" }
@@ -514,7 +514,7 @@ pub fn PixelShuffle.new(upscale_factor: u64) -> PixelShuffle {
     PixelShuffle { upscale_factor: upscale_factor }
 }
 
-pub fn PixelShuffle.forward(layer: PixelShuffle, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn PixelShuffle.forward(layer: PixelShuffle, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
     let r = layer.upscale_factor
     if xm.rank != 4u8 || xm.shape[1u64] % (r * r) != 0u64 {
@@ -548,7 +548,11 @@ pub fn Dropout1d.forward(layer: Dropout1d, mut ctx: marrow_core.Context, mut tap
     if xm.rank != 3u8 {
         return marrow_autograd.ag_dropout(mut ctx, mut tape, x, layer.p, true)?
     }
-    let ones = ctx.ones_f32([xm.shape[0u64], xm.shape[1u64], 1u64], false)?
+    let ones = if marrow_core.dev_is_gpu(xm.device) {
+        ctx.full_on_device([xm.shape[0u64], xm.shape[1u64], 1u64], 1.0f32, xm.dtype, xm.device, false)?
+    } else {
+        ctx.ones_f32([xm.shape[0u64], xm.shape[1u64], 1u64], false)?
+    }
     let (mask, _raw) = ctx.dropout(ones, layer.p, true)?
     marrow_autograd.ag_mul(mut ctx, mut tape, x, mask)?
 }
@@ -572,13 +576,17 @@ pub fn Dropout2d.forward(layer: Dropout2d, mut ctx: marrow_core.Context, mut tap
     if xm.rank != 4u8 {
         return marrow_autograd.ag_dropout(mut ctx, mut tape, x, layer.p, true)?
     }
-    let ones = ctx.ones_f32([xm.shape[0u64], xm.shape[1u64], 1u64, 1u64], false)?
+    let ones = if marrow_core.dev_is_gpu(xm.device) {
+        ctx.full_on_device([xm.shape[0u64], xm.shape[1u64], 1u64, 1u64], 1.0f32, xm.dtype, xm.device, false)?
+    } else {
+        ctx.ones_f32([xm.shape[0u64], xm.shape[1u64], 1u64, 1u64], false)?
+    }
     let (mask, _raw) = ctx.dropout(ones, layer.p, true)?
     marrow_autograd.ag_mul(mut ctx, mut tape, x, mask)?
 }
 
 /// Fuses a `Conv2d` and `BatchNorm2d` in eval mode into an equivalent `Conv2d` with bias (`requires_grad = false`).
-pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, conv: Conv2d, bn: BatchNorm2d) -> Conv2d fails { marrow_core.MarrowError } {
+pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, conv: Conv2d, bn: BatchNorm2d) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if reg.is_training(bn.mod_id) {
         fail marrow_core.MarrowError.InvalidStride { detail: "fuse_conv_bn_eval requires batchnorm in eval mode" }
     }
@@ -586,21 +594,26 @@ pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, 
     if wm.rank != 4u8 || wm.shape[0u64] != bn.num_features {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "fuse_conv_bn_eval conv out_channels must match bn num_features" }
     }
+    let orig_dev = wm.device
     let c_out = wm.shape[0u64]
     let c_in_g = wm.shape[1u64]
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
     let spatial = c_in_g * kh * kw
-    let w_old = ctx.to_f32_vec(conv.weight)?
-    let b_old = if conv.bias is .Some(bt) { ctx.to_f32_vec(bt)? } else {
+    let w_old = ctx.to_f32_vec(if marrow_core.dev_is_gpu(orig_dev) { ctx.to_device_backend(conv.weight, marrow_core.Device.Cpu)? } else { conv.weight })?
+    let b_old = if conv.bias is .Some(bt) {
+        let bm = ctx.resolve_meta(bt)?
+        ctx.to_f32_vec(if marrow_core.dev_is_gpu(bm.device) { ctx.to_device_backend(bt, marrow_core.Device.Cpu)? } else { bt })?
+    } else {
         let z = Vec.with_capacity<f32>(c_out)
         for _i in 0u64..c_out { z.push(0.0f32) }
         z
     }
-    let gamma = ctx.to_f32_vec(bn.weight)?
-    let beta = ctx.to_f32_vec(bn.bias)?
-    let mean = ctx.to_f32_vec(bn.running_mean)?
-    let var = ctx.to_f32_vec(bn.running_var)?
+    let g_dev = ctx.resolve_meta(bn.weight)?.device
+    let gamma = ctx.to_f32_vec(if marrow_core.dev_is_gpu(g_dev) { ctx.to_device_backend(bn.weight, marrow_core.Device.Cpu)? } else { bn.weight })?
+    let beta = ctx.to_f32_vec(if marrow_core.dev_is_gpu(ctx.resolve_meta(bn.bias)?.device) { ctx.to_device_backend(bn.bias, marrow_core.Device.Cpu)? } else { bn.bias })?
+    let mean = ctx.to_f32_vec(if marrow_core.dev_is_gpu(ctx.resolve_meta(bn.running_mean)?.device) { ctx.to_device_backend(bn.running_mean, marrow_core.Device.Cpu)? } else { bn.running_mean })?
+    let var = ctx.to_f32_vec(if marrow_core.dev_is_gpu(ctx.resolve_meta(bn.running_var)?.device) { ctx.to_device_backend(bn.running_var, marrow_core.Device.Cpu)? } else { bn.running_var })?
     let w_new = Vec.with_capacity<f32>(w_old.len())
     let b_new = Vec.with_capacity<f32>(c_out)
     for o in 0u64..c_out {
@@ -613,8 +626,10 @@ pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, 
     }
     let mod_id = reg.add_module(move name)
     reg.eval(mod_id)
-    let wt = ctx.from_f32_slice(w_new.view_of(), [c_out, c_in_g, kh, kw], true)?
-    let bt = ctx.from_f32_slice(b_new.view_of(), [c_out], true)?
+    let wt_cpu = ctx.from_f32_slice(w_new.view_of(), [c_out, c_in_g, kh, kw], false)?
+    let bt_cpu = ctx.from_f32_slice(b_new.view_of(), [c_out], false)?
+    let wt = if marrow_core.dev_is_gpu(orig_dev) { ctx.to_device_backend(wt_cpu, orig_dev)? } else { wt_cpu }
+    let bt = if marrow_core.dev_is_gpu(orig_dev) { ctx.to_device_backend(bt_cpu, orig_dev)? } else { bt_cpu }
     reg.register_param(mut ctx, mod_id, "weight", wt)?
     reg.register_param(mut ctx, mod_id, "bias", bt)?
     ctx.set_requires_grad(wt, false)?

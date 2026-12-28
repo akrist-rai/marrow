@@ -1,0 +1,169 @@
+/// Built-in LM Model Zoo: `CausalLM` (Llama/Qwen3/Gemma) and `MoELM` (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct CausalLMConfig {
+    pub vocab: u64
+    pub dim: u64
+    pub hidden: u64
+    pub depth: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub eps: f32
+    pub theta: f32
+    pub qkv_bias: bool
+    pub qk_norm: bool
+    pub use_gelu: bool
+    pub tied_lm_head: bool
+}
+
+pub fn CausalLMConfig.llama(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64) -> CausalLMConfig {
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: dim / heads, eps: 1.0e-5f32, theta: 10000.0f32, qkv_bias: false, qk_norm: false, use_gelu: false, tied_lm_head: false }
+}
+
+pub fn CausalLMConfig.qwen3(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64, head_dim: u64) -> CausalLMConfig {
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 1000000.0f32, qkv_bias: false, qk_norm: true, use_gelu: false, tied_lm_head: true }
+}
+
+pub fn CausalLMConfig.gemma(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64, head_dim: u64) -> CausalLMConfig {
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 10000.0f32, qkv_bias: false, qk_norm: true, use_gelu: true, tied_lm_head: true }
+}
+
+pub struct CausalLM {
+    pub mod_id: u32
+    pub tok_emb: Embedding
+    pub blocks: Vec<TransformerBlock>
+    pub norm: RMSNorm
+    pub lm_head: Option<Linear>
+    pub tied_lm_head: bool
+    pub theta: f32
+}
+
+pub fn CausalLM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: CausalLMConfig) -> CausalLM needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let tok_emb = Embedding.new(mut ctx, mut reg, "tok_emb", cfg.vocab, cfg.dim)?
+    reg.register_child(mod_id, "tok_emb", tok_emb.mod_id)
+    let bcfg = TransformerBlockConfig {
+        dim: cfg.dim, hidden: cfg.hidden, heads: cfg.heads, kv_heads: cfg.kv_heads, head_dim: cfg.head_dim,
+        eps: cfg.eps, theta: cfg.theta, qkv_bias: cfg.qkv_bias, qk_norm: cfg.qk_norm, use_gelu: cfg.use_gelu,
+    }
+    let blocks = Vec.with_capacity<TransformerBlock>(cfg.depth)
+    for i in 0u64..cfg.depth {
+        let blk = TransformerBlock.from_config(mut ctx, mut reg, "layer${i}", bcfg)?
+        reg.register_child(mod_id, "layer${i}", blk.mod_id)
+        blocks.push(move blk)
+    }
+    let norm = RMSNorm.new(mut ctx, mut reg, "norm", cfg.dim, cfg.eps)?
+    reg.register_child(mod_id, "norm", norm.mod_id)
+    let lm_head: Option<Linear> = if cfg.tied_lm_head {
+        .None
+    } else {
+        let h = Linear.new(mut ctx, mut reg, "lm_head", cfg.dim, cfg.vocab, false)?
+        reg.register_child(mod_id, "lm_head", h.mod_id)
+        .Some(h)
+    }
+    CausalLM { mod_id: mod_id, tok_emb: tok_emb, blocks: blocks, norm: norm, lm_head: lm_head, tied_lm_head: cfg.tied_lm_head, theta: cfg.theta }
+}
+
+pub fn CausalLM.forward(lm: CausalLM, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, input_ids: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = lm.tok_emb.forward(mut ctx, mut tape, input_ids)?
+    for i in 0u64..lm.blocks.len() {
+        if lm.blocks.get_view(i) is .Some(blk) {
+            h = blk.forward_with_options(mut ctx, mut tape, h, .None, true, true, lm.theta)?
+        }
+    }
+    h = lm.norm.forward(mut ctx, mut tape, h)?
+    if lm.lm_head is .Some(head) {
+        return head.forward(mut ctx, mut tape, h)?
+    }
+    marrow_autograd.ag_linear(mut ctx, mut tape, h, lm.tok_emb.weight, .None)?
+}
+
+@derive(Copy)
+pub struct MoELMConfig {
+    pub vocab: u64
+    pub dim: u64
+    pub hidden: u64
+    pub depth: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub num_experts: u64
+    pub top_k: u64
+    pub eps: f32
+    pub theta: f32
+}
+
+pub struct MoELM {
+    pub mod_id: u32
+    pub tok_emb: Embedding
+    pub attn_norms: Vec<RMSNorm>
+    pub attns: Vec<MultiheadAttention>
+    pub moe_norms: Vec<RMSNorm>
+    pub moes: Vec<MoELayer>
+    pub norm: RMSNorm
+    pub lm_head: Linear
+    pub theta: f32
+}
+
+pub fn MoELM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: MoELMConfig) -> MoELM needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let tok_emb = Embedding.new(mut ctx, mut reg, "tok_emb", cfg.vocab, cfg.dim)?
+    reg.register_child(mod_id, "tok_emb", tok_emb.mod_id)
+    let attn_norms = Vec.with_capacity<RMSNorm>(cfg.depth)
+    let attns = Vec.with_capacity<MultiheadAttention>(cfg.depth)
+    let moe_norms = Vec.with_capacity<RMSNorm>(cfg.depth)
+    let moes = Vec.with_capacity<MoELayer>(cfg.depth)
+    for i in 0u64..cfg.depth {
+        let an = RMSNorm.new(mut ctx, mut reg, "an${i}", cfg.dim, cfg.eps)?
+        let at = MultiheadAttention.new(mut ctx, mut reg, "attn${i}", cfg.dim, cfg.heads, cfg.kv_heads, false)?
+        let mn = RMSNorm.new(mut ctx, mut reg, "mn${i}", cfg.dim, cfg.eps)?
+        let mo = MoELayer.new(mut ctx, mut reg, "moe${i}", cfg.dim, cfg.hidden, cfg.num_experts, cfg.top_k)?
+        reg.register_child(mod_id, "an${i}", an.mod_id)
+        reg.register_child(mod_id, "attn${i}", at.mod_id)
+        reg.register_child(mod_id, "mn${i}", mn.mod_id)
+        reg.register_child(mod_id, "moe${i}", mo.mod_id)
+        attn_norms.push(an)
+        attns.push(at)
+        moe_norms.push(mn)
+        moes.push(move mo)
+    }
+    let norm = RMSNorm.new(mut ctx, mut reg, "norm", cfg.dim, cfg.eps)?
+    let lm_head = Linear.new(mut ctx, mut reg, "lm_head", cfg.dim, cfg.vocab, false)?
+    reg.register_child(mod_id, "norm", norm.mod_id)
+    reg.register_child(mod_id, "lm_head", lm_head.mod_id)
+    MoELM { mod_id: mod_id, tok_emb: tok_emb, attn_norms: attn_norms, attns: attns, moe_norms: moe_norms, moes: moes, norm: norm, lm_head: lm_head, theta: cfg.theta }
+}
+
+/// Returns `(logits, total_aux_loss)`.
+pub fn MoELM.forward(lm: MoELM, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, input_ids: marrow_core.Tensor) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = lm.tok_emb.forward(mut ctx, mut tape, input_ids)?
+    let hm = ctx.resolve_meta(h)?
+    let aux_opt: Option<marrow_core.Tensor> = .None
+    for i in 0u64..lm.attns.len() {
+        let an = lm.attn_norms[i]
+        let at = lm.attns[i]
+        let mn = lm.moe_norms[i]
+        let h_n = an.forward(mut ctx, mut tape, h)?
+        let rope = RotaryEmbedding.new(at.head_dim, lm.theta)
+        let attn_out = at.forward(mut ctx, mut tape, h_n, h_n, h_n, .None, true, .Some(rope), 0u64)?
+        h = marrow_autograd.ag_add(mut ctx, mut tape, h, attn_out)?
+        let h_m = mn.forward(mut ctx, mut tape, h)?
+        let (moe_out, aux_i) = match lm.moes.get_view(i) {
+            .Some(mo) => mo.forward(mut ctx, mut tape, h_m)?
+            .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: lm.moes.len() }
+        }
+        h = marrow_autograd.ag_add(mut ctx, mut tape, h, moe_out)?
+        aux_opt = match aux_opt {
+            .Some(prev) => .Some(marrow_autograd.ag_add(mut ctx, mut tape, prev, aux_i)?)
+            .None => .Some(aux_i)
+        }
+    }
+    h = lm.norm.forward(mut ctx, mut tape, h)?
+    let logits = lm.lm_head.forward(mut ctx, mut tape, h)?
+    let aux = match aux_opt {
+        .Some(a) => a
+        .None => ctx.full_on_device([], 0.0f32, marrow_core.DType.F32, hm.device, false)?
+    }
+    (logits, aux)
+}

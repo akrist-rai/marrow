@@ -1,0 +1,386 @@
+/// Precompiled vocabulary token-bitmask, compact byte-trie, and LRU cache for fast grammar masking (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+struct TrieBuildNode {
+    child_bytes: Vec<u8>
+    child_targets: Vec<u32>
+    tok_ids: Vec<u32>
+}
+
+pub struct CompiledVocabMask {
+    pub vocab_size: u64
+    pub n_words: u64
+    // Precomputed bitset of tokens valid inside an unconstrained JSON string.
+    pub pure_str_bits: Vec<u64>
+    // Small (~5-10%) list of tokens containing '"', '\', or control bytes < 32.
+    pub str_special_ids: Vec<u32>
+    // First-byte inverted index: bucket[b] holds token IDs starting with byte b (0..255).
+    pub first_byte_toks: Vec<Vec<u32>>
+    // Compact CSR byte-trie for prefix-pruned DFS in non-string states.
+    node_edge_start: Vec<u32>
+    node_edge_len: Vec<u16>
+    node_tok_start: Vec<u32>
+    node_tok_len: Vec<u16>
+    edge_bytes: Vec<u8>
+    edge_targets: Vec<u32>
+    trie_tok_ids: Vec<u32>
+    // Reusable buffers to avoid per-step heap allocations.
+    scratch_bits: Vec<u64>
+    probe: ProbeScratch
+    // 64-entry LRU state-keyed bitmask cache.
+    cache_keys: Vec<u64>
+    cache_valid: Vec<bool>
+    cache_allowed: Vec<u64>
+    cache_ticks: Vec<u64>
+    cache_bits: Vec<Vec<u64>>
+    clock: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+}
+
+fn is_pure_json_str_bytes(bs: [u8]) -> bool {
+    if bs.is_empty() { return false }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 32u8 || b == 34u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+fn bit_set(mut bits: [u64], id: u64) {
+    let w = id / 64u64
+    bits[w] = bits[w] | (1u64 << (id % 64u64))
+}
+
+fn bit_get(bits: [u64], id: u64) -> bool {
+    ((bits[id / 64u64] >> (id % 64u64)) & 1u64) != 0u64
+}
+
+fn hash_mix(h: u64, x: u64) -> u64 {
+    let v = h ^ x
+    v.wrapping_mul(1099511628211u64)
+}
+
+fn state_fingerprint(st: view GrammarState) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = hash_mix(h, if st.failed { 1u64 } else { 0u64 })
+    h = hash_mix(h, if st.union_active { 3u64 } else { 0u64 })
+    for i in 0u64..st.stack.len() {
+        let f = st.stack[i]
+        let kc = match f.kind {
+            FrameKind.ExpectValue => 1u64
+            FrameKind.InObjectStart => 2u64
+            FrameKind.InObjectNextKey => 3u64
+            FrameKind.InObjectKey => 4u64
+            FrameKind.InObjectAfterKey => 5u64
+            FrameKind.InObjectColon => 6u64
+            FrameKind.InObjectAfterValue => 7u64
+            FrameKind.InArrayStart => 8u64
+            FrameKind.InArrayAfterValue => 9u64
+            FrameKind.InString => 10u64
+            FrameKind.InStringEscape => 11u64
+            FrameKind.InStringUnicode => 12u64
+            FrameKind.InEnumString => 13u64
+            FrameKind.InNumberSign => 14u64
+            FrameKind.InNumberInt0 => 15u64
+            FrameKind.InNumberInt => 16u64
+            FrameKind.InNumberFracStart => 17u64
+            FrameKind.InNumberFrac => 18u64
+            FrameKind.InNumberExpStart => 19u64
+            FrameKind.InNumberExpSign => 20u64
+            FrameKind.InNumberExp => 21u64
+            FrameKind.InLiteral => 22u64
+            FrameKind.Done => 23u64
+        }
+        h = hash_mix(h, kc)
+        h = hash_mix(h, f.schema_idx)
+        h = hash_mix(h, f.lit_kind.to_u64())
+        h = hash_mix(h, f.lit_pos.to_u64())
+        h = hash_mix(h, f.active_prop.to_u64())
+        h = hash_mix(h, if f.is_integer { 1u64 } else { 0u64 })
+        h = hash_mix(h, f.seen_bits[0u64])
+        h = hash_mix(h, f.seen_bits[1u64])
+        h = hash_mix(h, f.seen_bits[2u64])
+        h = hash_mix(h, f.seen_bits[3u64])
+        h = hash_mix(h, f.str_len)
+        h = hash_mix(h, f.arr_count)
+    }
+    for i in 0u64..st.key_buf.len() {
+        h = hash_mix(h, st.key_buf[i].to_u64())
+    }
+    for bi in 0u64..st.branches.len() {
+        if !st.branches[bi].alive { continue }
+        h = hash_mix(h, bi + 77u64)
+        for fi in 0u64..st.branches[bi].stack.len() {
+            let bf = st.branches[bi].stack[fi]
+            h = hash_mix(h, bf.schema_idx)
+            h = hash_mix(h, bf.seen_bits[0u64])
+            h = hash_mix(h, bf.active_prop.to_u64())
+        }
+        for ki in 0u64..st.branches[bi].key_buf.len() {
+            h = hash_mix(h, st.branches[bi].key_buf[ki].to_u64())
+        }
+    }
+    h
+}
+
+pub fn CompiledVocabMask.build(pieces: [str]) -> CompiledVocabMask {
+    let n = pieces.len()
+    let n_words = (n + 63u64) / 64u64
+    let pure_str_bits = Vec.with_capacity<u64>(n_words)
+    let scratch_bits = Vec.with_capacity<u64>(n_words)
+    for _w in 0u64..n_words {
+        pure_str_bits.push(0u64)
+        scratch_bits.push(0u64)
+    }
+    let str_special_ids = Vec.new<u32>()
+    let first_byte_toks = Vec.with_capacity<Vec<u32>>(256u64)
+    for _b in 0u64..256u64 { first_byte_toks.push(Vec.new<u32>()) }
+
+    let bnodes = Vec.new<TrieBuildNode>()
+    bnodes.push(TrieBuildNode {
+        child_bytes: Vec.new<u8>(),
+        child_targets: Vec.new<u32>(),
+        tok_ids: Vec.new<u32>(),
+    })
+
+    for i in 0u64..n {
+        let pb = std.bytes.of_str(pieces[i])
+        if pb.is_empty() { continue }
+        first_byte_toks[pb[0u64].to_u64()].push(i.to_u32())
+        if is_pure_json_str_bytes(pb) {
+            bit_set(mut pure_str_bits.view_of_mut(), i)
+        } else {
+            str_special_ids.push(i.to_u32())
+        }
+        let cur: u64 = 0u64
+        for j in 0u64..pb.len() {
+            let b = pb[j]
+            let found = false
+            let next_id: u64 = 0u64
+            let clen = bnodes[cur].child_bytes.len()
+            for ci in 0u64..clen {
+                if bnodes[cur].child_bytes[ci] == b {
+                    next_id = bnodes[cur].child_targets[ci].to_u64()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                next_id = bnodes.len()
+                bnodes.push(TrieBuildNode {
+                    child_bytes: Vec.new<u8>(),
+                    child_targets: Vec.new<u32>(),
+                    tok_ids: Vec.new<u32>(),
+                })
+                bnodes[cur].child_bytes.push(b)
+                bnodes[cur].child_targets.push(next_id.to_u32())
+            }
+            cur = next_id
+        }
+        bnodes[cur].tok_ids.push(i.to_u32())
+    }
+
+    let num_n = bnodes.len()
+    let node_edge_start = Vec.with_capacity<u32>(num_n)
+    let node_edge_len = Vec.with_capacity<u16>(num_n)
+    let node_tok_start = Vec.with_capacity<u32>(num_n)
+    let node_tok_len = Vec.with_capacity<u16>(num_n)
+    let edge_bytes = Vec.new<u8>()
+    let edge_targets = Vec.new<u32>()
+    let trie_tok_ids = Vec.new<u32>()
+
+    for ni in 0u64..num_n {
+        node_edge_start.push(edge_bytes.len().to_u32())
+        node_edge_len.push(bnodes[ni].child_bytes.len().to_u16())
+        for ci in 0u64..bnodes[ni].child_bytes.len() {
+            edge_bytes.push(bnodes[ni].child_bytes[ci])
+            edge_targets.push(bnodes[ni].child_targets[ci])
+        }
+        node_tok_start.push(trie_tok_ids.len().to_u32())
+        node_tok_len.push(bnodes[ni].tok_ids.len().to_u16())
+        for ti in 0u64..bnodes[ni].tok_ids.len() {
+            trie_tok_ids.push(bnodes[ni].tok_ids[ti])
+        }
+    }
+
+    let cap: u64 = 64u64
+    let cache_keys = Vec.with_capacity<u64>(cap)
+    let cache_valid = Vec.with_capacity<bool>(cap)
+    let cache_allowed = Vec.with_capacity<u64>(cap)
+    let cache_ticks = Vec.with_capacity<u64>(cap)
+    let cache_bits = Vec.with_capacity<Vec<u64>>(cap)
+    for _ci in 0u64..cap {
+        cache_keys.push(0u64)
+        cache_valid.push(false)
+        cache_allowed.push(0u64)
+        cache_ticks.push(0u64)
+        cache_bits.push(Vec.new<u64>())
+    }
+
+    CompiledVocabMask {
+        vocab_size: n,
+        n_words: n_words,
+        pure_str_bits: move pure_str_bits,
+        str_special_ids: move str_special_ids,
+        first_byte_toks: move first_byte_toks,
+        node_edge_start: move node_edge_start,
+        node_edge_len: move node_edge_len,
+        node_tok_start: move node_tok_start,
+        node_tok_len: move node_tok_len,
+        edge_bytes: move edge_bytes,
+        edge_targets: move edge_targets,
+        trie_tok_ids: move trie_tok_ids,
+        scratch_bits: move scratch_bits,
+        probe: ProbeScratch.new(),
+        cache_keys: move cache_keys,
+        cache_valid: move cache_valid,
+        cache_allowed: move cache_allowed,
+        cache_ticks: move cache_ticks,
+        cache_bits: move cache_bits,
+        clock: 0u64,
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+    }
+}
+
+fn apply_bitmask_to_logits(bits: [u64], mut logits: [f32], n: u64) {
+    let words = n / 64u64
+    for w in 0u64..words {
+        let mask = bits[w]
+        let base = w * 64u64
+        if mask == 0xFFFF_FFFF_FFFF_FFFFu64 { continue }
+        if mask == 0u64 {
+            for b in 0u64..64u64 { logits[base + b] = -1.0e30f32 }
+            continue
+        }
+        for b in 0u64..64u64 {
+            if ((mask >> b) & 1u64) == 0u64 { logits[base + b] = -1.0e30f32 }
+        }
+    }
+    let rem_base = words * 64u64
+    if rem_base < n {
+        let mask = bits[words]
+        for b in 0u64..(n - rem_base) {
+            if ((mask >> b) & 1u64) == 0u64 { logits[rem_base + b] = -1.0e30f32 }
+        }
+    }
+}
+
+fn trie_dfs_fill(
+    mut vm: CompiledVocabMask,
+    schema: view GrammarSchema,
+    st: view GrammarState,
+    node_id: u64,
+    depth: u64,
+    mut allowed: u64,
+) {
+    let es = vm.node_edge_start[node_id].to_u64()
+    let el = vm.node_edge_len[node_id].to_u64()
+    for ei in 0u64..el {
+        let b = vm.edge_bytes[es + ei]
+        if depth == 0u64 && !mask_has_byte(st.first_byte_mask, b) {
+            continue
+        }
+        let child = vm.edge_targets[es + ei].to_u64()
+        let next_st = st.clone_state()
+        if !step_byte_internal(schema, mut next_st, b) {
+            continue
+        }
+        // Mark all tokens terminating at this valid child node.
+        let ts = vm.node_tok_start[child].to_u64()
+        let tl = vm.node_tok_len[child].to_u64()
+        for ti in 0u64..tl {
+            let tid = vm.trie_tok_ids[ts + ti].to_u64()
+            if !bit_get(vm.scratch_bits.view_of(), tid) {
+                bit_set(mut vm.scratch_bits.view_of_mut(), tid)
+                allowed += 1u64
+            }
+        }
+        if vm.node_edge_len[child] > 0u16 {
+            trie_dfs_fill(mut vm, schema, next_st, child, depth + 1u64, mut allowed)
+        }
+    }
+}
+
+/// Fast logit masking using LRU state cache, precomputed `InString` bitset, and prefix-pruned byte-trie DFS.
+pub fn mask_logits_fast(
+    mut vm: CompiledVocabMask,
+    schema: view GrammarSchema,
+    st: view GrammarState,
+    pieces: [str],
+    mut logits: [f32],
+) -> u64 {
+    let n = if vm.vocab_size < logits.len() { vm.vocab_size } else { logits.len() }
+    if n == 0u64 || st.failed { return 0u64 }
+    vm.clock += 1u64
+    let key = state_fingerprint(st)
+
+    // 1. O(1) LRU cache lookup.
+    for ci in 0u64..vm.cache_keys.len() {
+        if vm.cache_valid[ci] && vm.cache_keys[ci] == key {
+            vm.cache_hits += 1u64
+            vm.cache_ticks[ci] = vm.clock
+            let al = vm.cache_allowed[ci]
+            if al > 0u64 { apply_bitmask_to_logits(vm.cache_bits[ci].view_of(), mut logits, n) }
+            return al
+        }
+    }
+    vm.cache_misses += 1u64
+
+    let allowed: u64 = 0u64
+    let is_fast_str = false
+    if !st.union_active && !st.stack.is_empty() {
+        let top = st.stack[st.stack.len() - 1u64]
+        let node = schema.nodes[top.schema_idx]
+        if top.kind == FrameKind.InString && node.pattern.is_empty() && node.max_len < 0i64 && node.min_len < 0i64 {
+            is_fast_str = true
+        }
+    }
+
+    if is_fast_str {
+        // 2. Copy precomputed safe-string bitset in bulk and probe only special tokens (~5-10% of vocab).
+        for w in 0u64..vm.n_words {
+            vm.scratch_bits[w] = vm.pure_str_bits[w]
+        }
+        // Count pure string tokens via popcount-like loop.
+        for i in 0u64..vm.vocab_size {
+            if bit_get(vm.pure_str_bits.view_of(), i) { allowed += 1u64 }
+        }
+        for si in 0u64..vm.str_special_ids.len() {
+            let tid = vm.str_special_ids[si].to_u64()
+            if tid >= n { continue }
+            let pb = std.bytes.of_str(pieces[tid])
+            if can_accept_piece_scratch(mut vm.probe, schema, st, pb) {
+                bit_set(mut vm.scratch_bits.view_of_mut(), tid)
+                allowed += 1u64
+            }
+        }
+    } else {
+        for w in 0u64..vm.n_words { vm.scratch_bits[w] = 0u64 }
+        // 3. Prefix-pruned trie DFS: prunes entire invalid subtrees at first rejecting byte!
+        if vm.node_edge_len[0u64] > 0u16 {
+            trie_dfs_fill(mut vm, schema, st, 0u64, 0u64, mut allowed)
+        }
+    }
+
+    // Store in LRU slot.
+    let evict: u64 = 0u64
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for ci in 0u64..vm.cache_keys.len() {
+        if !vm.cache_valid[ci] { evict = ci; break }
+        if vm.cache_ticks[ci] < oldest { oldest = vm.cache_ticks[ci]; evict = ci }
+    }
+    let saved = Vec.with_capacity<u64>(vm.n_words)
+    for w in 0u64..vm.n_words { saved.push(vm.scratch_bits[w]) }
+    vm.cache_keys[evict] = key
+    vm.cache_valid[evict] = true
+    vm.cache_allowed[evict] = allowed
+    vm.cache_ticks[evict] = vm.clock
+    vm.cache_bits[evict] = move saved
+
+    if allowed > 0u64 {
+        apply_bitmask_to_logits(vm.scratch_bits.view_of(), mut logits, n)
+    }
+    allowed
+}

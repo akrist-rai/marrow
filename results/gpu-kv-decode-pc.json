@@ -1,0 +1,73 @@
+{
+  "backend": "cuda",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "verify_cpu_and_leak": "VERIFY_OK backend=cuda max_diff_f32=0.0000720 max_diff_fp16=0.0004808 live_allocs=0",
+  "pytorch_parity": {
+    "tokens_exact": true,
+    "max_logit_diff": 2.980232238769531e-07,
+    "num_tokens": 32
+  },
+  "benchmarks": {
+    "llama_4l_d512": {
+      "marrow_f32": {
+        "mode": "f32",
+        "weight_bytes": 61097984,
+        "kv_bytes": 786432,
+        "prefill_ms": 0.8775,
+        "decode_ms": 47.1935,
+        "decode_tok_s": 2691.05,
+        "hash": 684059790
+      },
+      "pytorch_cuda_f32": {
+        "prefill_ms": 2.3418,
+        "decode_ms": 308.6503,
+        "decode_tok_s": 411.47
+      },
+      "marrow_fp16": {
+        "mode": "fp16",
+        "weight_bytes": 34752512,
+        "kv_bytes": 786432,
+        "prefill_ms": 0.8018,
+        "decode_ms": 35.3198,
+        "decode_tok_s": 3595.72,
+        "hash": 684059790
+      },
+      "pytorch_cuda_fp16": {
+        "prefill_ms": 2.5076,
+        "decode_ms": 373.4724,
+        "decode_tok_s": 340.05
+      }
+    },
+    "llama_8l_d768": {
+      "marrow_f32": {
+        "mode": "f32",
+        "weight_bytes": 251710464,
+        "kv_bytes": 3145728,
+        "prefill_ms": 2.3658,
+        "decode_ms": 132.6478,
+        "decode_tok_s": 957.42,
+        "hash": 141983708
+      },
+      "pytorch_cuda_f32": {
+        "prefill_ms": 4.2859,
+        "decode_ms": 645.3125,
+        "decode_tok_s": 196.8
+      },
+      "marrow_fp16": {
+        "mode": "fp16",
+        "weight_bytes": 138464256,
+        "kv_bytes": 3145728,
+        "prefill_ms": 1.7615,
+        "decode_ms": 88.4666,
+        "decode_tok_s": 1435.57,
+        "hash": 141983708
+      },
+      "pytorch_cuda_fp16": {
+        "prefill_ms": 4.6994,
+        "decode_ms": 592.8762,
+        "decode_tok_s": 214.21
+      }
+    }
+  }
+}

@@ -2,17 +2,21 @@
 namespace marrow_autograd
 
 fn custom_double_bwd(mut ctx: marrow_core.Context, _payload_id: u64, grad_out: marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError> {
-    try {
-        let out = ctx.mul_scalar(grad_out, 2.0f32)?
-        let grads = Vec.new<marrow_core.Tensor>()
-        grads.push(out)
-        grads
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let out = ctx.mul_scalar(grad_out, 2.0f32)?
+            let grads = Vec.new<marrow_core.Tensor>()
+            grads.push(out)
+            grads
+        }
     }
 }
 
 fn hook_scale_3x(mut ctx: marrow_core.Context, grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
-    try {
-        ctx.mul_scalar(grad, 3.0f32)?
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            ctx.mul_scalar(grad, 3.0f32)?
+        }
     }
 }
 

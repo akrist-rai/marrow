@@ -1,0 +1,85 @@
+/// Pure-Blood in-memory GPU-free `SimDecoderBackend` tests for prefix caching and speculative decode (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+// Stateless deterministic mock: next_token = (last_token + 1) % vocab, position tracked via pos_override.
+// Tests verify DecoderGenerator logic (prefix cache LCP, truncate_kv, speculative exact greedy parity) with zero GPU.
+layer SimDecoderBackend: DecoderInferBackend {
+    fn device() -> marrow_core.Device { marrow_core.Device.Cpu }
+    fn session_create(_shape: DecoderShape, _max_seq: u64, _mode: DecodeMode, _group_size: u64) -> Result<u64, marrow_core.MarrowError> {
+        .Ok(1u64)
+    }
+    fn session_set_weight_f32(_s: u64, _i: u64, _d: [f32]) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_weight_bf16(_s: u64, _i: u64, _r: [u8], _ro: u64, _co: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_weight_i8(_s: u64, _i: u64, _q: [u8], _sc: [f32], _ro: u64, _co: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_weight_i4(_s: u64, _i: u64, _p: [u8], _sc: [f32], _z: [f32], _ro: u64, _co: u64, _g: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_layer_aux(_s: u64, _l: u64, _k: u32, _d: [f32]) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_rope_scaling(_s: u64, _t: u32, _f: f32, _lo: f32, _hi: f32, _o: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_tied_lm_head(_s: u64, _t: bool) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_set_kv_dtype(_s: u64, _dt: KvDType) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_finalize(_s: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_reset(_s: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_truncate_kv(_s: u64, _new_pos: u64) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+    fn session_forward_logits(_s: u64, tokens: [u32], mut logits_out: [f32]) -> Result<(), marrow_core.MarrowError> {
+        let last = if tokens.is_empty() { 0u64 } else { tokens[tokens.len() - 1u64].to_u64() }
+        let target = (last + 1u64) % logits_out.len()
+        for i in 0u64..logits_out.len() {
+            logits_out[i] = if i == target { 10.0f32 } else { 0.0f32 }
+        }
+        .Ok(())
+    }
+    fn session_forward_greedy(_s: u64, tokens: [u32]) -> Result<u32, marrow_core.MarrowError> {
+        let last = if tokens.is_empty() { 0u32 } else { tokens[tokens.len() - 1u64] }
+        .Ok((last + 1u32) % 64u32)
+    }
+    fn session_decode_greedy_steps(_s: u64, first_token: u32, n_steps: u64, mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        let cur = first_token
+        for i in 0u64..n_steps {
+            cur = (cur + 1u32) % 64u32
+            out_tokens[i] = cur
+        }
+        .Ok(())
+    }
+    fn session_verify_greedy(_s: u64, tokens: [u32], mut out_tokens: [u32]) -> Result<(), marrow_core.MarrowError> {
+        for i in 0u64..tokens.len() {
+            out_tokens[i] = (tokens[i] + 1u32) % 64u32
+        }
+        .Ok(())
+    }
+    fn session_pos(_s: u64) -> u64 { 16u64 }
+    fn session_weight_bytes(_s: u64) -> u64 { 1024u64 }
+    fn session_kv_bytes(_s: u64) -> u64 { 512u64 }
+    fn session_close(_s: u64) {}
+}
+
+test "sim_backend_prefix_cache_and_speculative_parity" {
+    provide { SimDecoderBackend } {
+        let shape = DecoderShape.simple(2u64, 1u64, 64u64, 16u64, 32u64, 2u64, 2u64, 64u64, 1.0e-5f32, 10000.0f32)
+        let g = DecoderGenerator.from_shape_empty(shape, 64u64, DecodeMode.F32, 0u64) catch { _ => { assert(false); return } }
+
+        // Deterministic replay check.
+        let prompt = [1i64, 2i64, 3i64, 4i64, 5i64, 1i64, 2i64, 3i64]
+        let cfg = GenerateConfig.default(12u64)
+        let run1 = g.generate(prompt, cfg) catch { _ => { assert(false); return } }
+        let run2 = g.generate(prompt, cfg) catch { _ => { assert(false); return } }
+        assert(run1.len() == run2.len())
+        for i in 0u64..run1.len() { assert(run1[i] == run2[i]) }
+
+        // Speculative N-gram parity vs greedy (repeating sequence 1,2,3,4,5,... hits draft!).
+        let (spec_ids, stats) = g.generate_speculative_ngram(prompt, 12u64, [], SpeculativeConfig { ngram_n: 3u64, draft_k: 3u64 }) catch {
+            _ => { assert(false); return }
+        }
+        assert(spec_ids.len() == 12u64)
+        for i in 0u64..12u64 {
+            assert(spec_ids[i] == run1[prompt.len() + i])
+        }
+        assert(stats.accepted > 0u64)
+
+        // LCP prefix cache accounting check.
+        g.record_cached_tokens([10i64, 11i64, 12i64, 13i64, 14i64])
+        let reused = g.prepare_prefix_cache([10i64, 11i64, 12i64, 99i64]) catch { _ => { assert(false); return } }
+        assert(reused == 3u64 && g.prefix_hits() == 1u64)
+        assert(compute_lcp([1i64, 2i64, 3i64], [1i64, 2i64, 9i64]) == 2u64)
+
+        g.close() catch { _ => {} }
+    }
+}

@@ -1,0 +1,379 @@
+/// Pure-Blood weight-only INT8 per-channel and INT4 group-wise quantization + SIMD GEMM (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+pub struct QuantInt8Weight {
+    pub rows: u64
+    pub cols: u64
+    pub qdata: Vec<u8>
+    pub scales: Vec<f32>
+}
+
+pub struct QuantInt4Weight {
+    pub rows: u64
+    pub cols: u64
+    pub group_size: u64
+    pub packed: Vec<u8>
+    pub scales: Vec<f32>
+    pub zeros: Vec<f32>
+}
+
+pub fn QuantInt8Weight.byte_size(q: QuantInt8Weight) -> u64 {
+    q.qdata.len() + q.scales.len() * 4u64
+}
+
+pub fn QuantInt4Weight.byte_size(q: QuantInt4Weight) -> u64 {
+    q.packed.len() + (q.scales.len() + q.zeros.len()) * 4u64
+}
+
+fn round_clamp_i8(v: f32) -> u8 {
+    let r = if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { (v - 0.5f32).to_i32() }
+    let c = if r > 127i32 { 127i32 } else if r < -127i32 { -127i32 } else { r }
+    let u = if c < 0i32 { c + 256i32 } else { c }
+    u.to_u8()
+}
+
+fn round_clamp_u4(v: f32) -> u8 {
+    let r = if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { 0i32 }
+    let c = if r > 15i32 { 15i32 } else if r < 0i32 { 0i32 } else { r }
+    c.to_u8()
+}
+
+@overflow(wrap)
+fn decode_i8_byte(b: u8) -> f32 {
+    if b >= 128u8 { (b.to_i32() - 256i32).to_f32() } else { b.to_i32().to_f32() }
+}
+
+/// Symmetric per-output-channel INT8 quantization of row-major `[rows, cols]` weights.
+pub fn quantize_int8_per_channel(w: [f32], rows: u64, cols: u64) -> QuantInt8Weight fails { MarrowError } {
+    if rows == 0u64 || cols == 0u64 || w.len() != rows * cols {
+        fail MarrowError.ShapeMismatch { detail: "quantize_int8_per_channel expects rows*cols elements" }
+    }
+    let qdata = Vec.with_capacity<u8>(rows * cols)
+    let scales = Vec.with_capacity<f32>(rows)
+    for r in 0u64..rows {
+        let base = r * cols
+        let max_abs = 0.0f32
+        for c in 0u64..cols {
+            let a = std.f32.abs(w[base + c])
+            if a > max_abs { max_abs = a }
+        }
+        let scale = if max_abs > 0.0f32 { max_abs / 127.0f32 } else { 1.0f32 }
+        let inv = 1.0f32 / scale
+        scales.push(scale)
+        for c in 0u64..cols {
+            qdata.push(round_clamp_i8(w[base + c] * inv))
+        }
+    }
+    QuantInt8Weight { rows: rows, cols: cols, qdata: move qdata, scales: move scales }
+}
+
+/// Dequantize per-channel INT8 weights back to row-major `[rows, cols]` F32.
+pub fn dequantize_int8_per_channel(q: QuantInt8Weight) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(q.rows * q.cols)
+    for r in 0u64..q.rows {
+        let scale = q.scales[r]
+        let base = r * q.cols
+        for c in 0u64..q.cols {
+            out.push(decode_i8_byte(q.qdata[base + c]) * scale)
+        }
+    }
+    out
+}
+
+/// Asymmetric group-wise INT4 quantization (`w_hat = q * scale + zero`, `q in [0, 15]`).
+/// Packs adjacent columns `(even, odd)` into low/high nibbles of `[rows, cols / 2]` bytes.
+pub fn quantize_int4_groupwise(w: [f32], rows: u64, cols: u64, group_size: u64) -> QuantInt4Weight fails { MarrowError } {
+    if rows == 0u64 || cols == 0u64 || w.len() != rows * cols {
+        fail MarrowError.ShapeMismatch { detail: "quantize_int4_groupwise expects rows*cols elements" }
+    }
+    if group_size == 0u64 || (group_size % 2u64) != 0u64 || (cols % group_size) != 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "group_size ${group_size} must be positive, even, and divide cols ${cols}" }
+    }
+    let groups_per_row = cols / group_size
+    let packed = Vec.with_capacity<u8>(rows * (cols / 2u64))
+    let scales = Vec.with_capacity<f32>(rows * groups_per_row)
+    let zeros = Vec.with_capacity<f32>(rows * groups_per_row)
+    for r in 0u64..rows {
+        let row_base = r * cols
+        for g in 0u64..groups_per_row {
+            let g_base = row_base + g * group_size
+            let w_min = w[g_base]
+            let w_max = w[g_base]
+            for j in 1u64..group_size {
+                let v = w[g_base + j]
+                if v < w_min { w_min = v }
+                if v > w_max { w_max = v }
+            }
+            let span = w_max - w_min
+            let scale = if span > 0.0f32 { span / 15.0f32 } else { 1.0f32 }
+            let inv = 1.0f32 / scale
+            scales.push(scale)
+            zeros.push(w_min)
+            let pair = 0u64
+            while pair < group_size {
+                let q0 = round_clamp_u4((w[g_base + pair] - w_min) * inv)
+                let q1 = round_clamp_u4((w[g_base + pair + 1u64] - w_min) * inv)
+                packed.push((q0 & 0x0Fu8) | ((q1 & 0x0Fu8) << 4u8))
+                pair += 2u64
+            }
+        }
+    }
+    QuantInt4Weight {
+        rows: rows,
+        cols: cols,
+        group_size: group_size,
+        packed: move packed,
+        scales: move scales,
+        zeros: move zeros,
+    }
+}
+
+/// Dequantize group-wise INT4 packed weights back to row-major `[rows, cols]` F32.
+pub fn dequantize_int4_groupwise(q: QuantInt4Weight) -> Vec<f32> {
+    let groups_per_row = q.cols / q.group_size
+    let packed_cols = q.cols / 2u64
+    let out = Vec.with_capacity<f32>(q.rows * q.cols)
+    for r in 0u64..q.rows {
+        let p_row = r * packed_cols
+        let s_row = r * groups_per_row
+        for g in 0u64..groups_per_row {
+            let scale = q.scales[s_row + g]
+            let zero = q.zeros[s_row + g]
+            let half_g = q.group_size / 2u64
+            let p_base = p_row + g * half_g
+            for j in 0u64..half_g {
+                let byte_val = q.packed[p_base + j]
+                let q0 = (byte_val & 0x0Fu8).to_f32()
+                let q1 = (byte_val >> 4u8).to_f32()
+                out.push(q0 * scale + zero)
+                out.push(q1 * scale + zero)
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Blood SIMD weight-only INT8 per-channel GEMM: `out[m, n] = x[m, k] @ dequant(W[n, k])^T`.
+@overflow(wrap)
+pub fn quant_gemm_i8_simd_f32(
+    x: [f32],
+    qdata: [u8],
+    scales: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    mut out: [f32],
+) fails { MarrowError } {
+    if m == 0u64 || n == 0u64 || k == 0u64 {
+        return ()
+    }
+    if x.len() < m * k || qdata.len() < n * k || scales.len() < n || out.len() < m * n {
+        fail MarrowError.ShapeMismatch { detail: "quant_gemm_i8_simd_f32 slice length mismatch" }
+    }
+    let w_lane = [0.0f32; 8]
+    for row_x in 0u64..m {
+        let x_base = row_x * k
+        let o_base = row_x * n
+        for row_w in 0u64..n {
+            let w_base = row_w * k
+            let acc = std.simd.f32x8.splat(0.0f32)
+            let p = 0u64
+            while p + 8u64 <= k {
+                let x_vec = std.simd.f32x8.load_slice(x, x_base + p)
+                w_lane[0u64] = decode_i8_byte(qdata[w_base + p])
+                w_lane[1u64] = decode_i8_byte(qdata[w_base + p + 1u64])
+                w_lane[2u64] = decode_i8_byte(qdata[w_base + p + 2u64])
+                w_lane[3u64] = decode_i8_byte(qdata[w_base + p + 3u64])
+                w_lane[4u64] = decode_i8_byte(qdata[w_base + p + 4u64])
+                w_lane[5u64] = decode_i8_byte(qdata[w_base + p + 5u64])
+                w_lane[6u64] = decode_i8_byte(qdata[w_base + p + 6u64])
+                w_lane[7u64] = decode_i8_byte(qdata[w_base + p + 7u64])
+                let w_vec = std.simd.f32x8.load_slice(w_lane, 0u64)
+                acc = std.simd.f32x8.fma(x_vec, w_vec, acc)
+                p += 8u64
+            }
+            let total = std.simd.f32x8.reduce_add(acc)
+            while p < k {
+                total += x[x_base + p] * decode_i8_byte(qdata[w_base + p])
+                p += 1u64
+            }
+            out[o_base + row_w] = total * scales[row_w]
+        }
+    }
+}
+
+/// Pure-Blood SIMD weight-only INT4 group-wise GEMM: `out[m, n] = x[m, k] @ dequant(W[n, k])^T`.
+@overflow(wrap)
+pub fn quant_gemm_i4_simd_f32(
+    x: [f32],
+    packed: [u8],
+    scales: [f32],
+    zeros: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    group_size: u64,
+    mut out: [f32],
+) fails { MarrowError } {
+    if m == 0u64 || n == 0u64 || k == 0u64 {
+        return ()
+    }
+    if group_size == 0u64 || (group_size % 2u64) != 0u64 || (k % group_size) != 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "quant_gemm_i4_simd_f32 invalid group_size ${group_size} for k=${k}" }
+    }
+    let groups_per_row = k / group_size
+    let packed_cols = k / 2u64
+    let half_g = group_size / 2u64
+    if x.len() < m * k || packed.len() < n * packed_cols ||
+        scales.len() < n * groups_per_row || zeros.len() < n * groups_per_row || out.len() < m * n {
+        fail MarrowError.ShapeMismatch { detail: "quant_gemm_i4_simd_f32 slice length mismatch" }
+    }
+    let q_lane = [0.0f32; 8]
+    for row_x in 0u64..m {
+        let x_base = row_x * k
+        let o_base = row_x * n
+        for row_w in 0u64..n {
+            let p_row = row_w * packed_cols
+            let s_row = row_w * groups_per_row
+            let total = 0.0f32
+            for g in 0u64..groups_per_row {
+                let scale = scales[s_row + g]
+                let zero = zeros[s_row + g]
+                let xg_base = x_base + g * group_size
+                let pg_base = p_row + g * half_g
+                let dot_v = std.simd.f32x8.splat(0.0f32)
+                let sum_v = std.simd.f32x8.splat(0.0f32)
+                let c = 0u64
+                while c + 8u64 <= group_size {
+                    let b0 = packed[pg_base + c / 2u64]
+                    let b1 = packed[pg_base + c / 2u64 + 1u64]
+                    let b2 = packed[pg_base + c / 2u64 + 2u64]
+                    let b3 = packed[pg_base + c / 2u64 + 3u64]
+                    q_lane[0u64] = (b0 & 0x0Fu8).to_f32()
+                    q_lane[1u64] = (b0 >> 4u8).to_f32()
+                    q_lane[2u64] = (b1 & 0x0Fu8).to_f32()
+                    q_lane[3u64] = (b1 >> 4u8).to_f32()
+                    q_lane[4u64] = (b2 & 0x0Fu8).to_f32()
+                    q_lane[5u64] = (b2 >> 4u8).to_f32()
+                    q_lane[6u64] = (b3 & 0x0Fu8).to_f32()
+                    q_lane[7u64] = (b3 >> 4u8).to_f32()
+                    let x_vec = std.simd.f32x8.load_slice(x, xg_base + c)
+                    let q_vec = std.simd.f32x8.load_slice(q_lane, 0u64)
+                    dot_v = std.simd.f32x8.fma(x_vec, q_vec, dot_v)
+                    sum_v = std.simd.f32x8.add(sum_v, x_vec)
+                    c += 8u64
+                }
+                let dot_g = std.simd.f32x8.reduce_add(dot_v)
+                let sum_g = std.simd.f32x8.reduce_add(sum_v)
+                while c < group_size {
+                    let bv = packed[pg_base + c / 2u64]
+                    let x0 = x[xg_base + c]
+                    let x1 = x[xg_base + c + 1u64]
+                    dot_g += x0 * (bv & 0x0Fu8).to_f32() + x1 * (bv >> 4u8).to_f32()
+                    sum_g += x0 + x1
+                    c += 2u64
+                }
+                total += scale * dot_g + zero * sum_g
+            }
+            out[o_base + row_w] = total
+        }
+    }
+}
+
+/// Exact BitsAndBytes 16-level normal-float (NF4) codebook.
+pub const NF4_LUT: [f32; 16] = [
+    -1.0f32, -0.6961928009986877f32, -0.5250730514526367f32, -0.39491748809814453f32,
+    -0.28444138169288635f32, -0.18477343022823334f32, -0.09105003625154495f32, 0.0f32,
+    0.07958029955625534f32, 0.16093020141124725f32, 0.24611230194568634f32, 0.33791524171829224f32,
+    0.44070982933044434f32, 0.5626170039176941f32, 0.7229568362236023f32, 1.0f32,
+]
+
+pub struct QuantNf4Weight {
+    pub rows: u64
+    pub cols: u64
+    pub group_size: u64
+    pub packed: Vec<u8>
+    pub scales: Vec<f32>
+}
+
+pub fn QuantNf4Weight.byte_size(q: QuantNf4Weight) -> u64 {
+    q.packed.len() + q.scales.len() * 4u64
+}
+
+fn nearest_nf4_bin(norm_v: f32) -> u8 {
+    let best: u8 = 0u8
+    let best_d: f32 = 1.0e38f32
+    for i in 0u64..16u64 {
+        let d = std.f32.abs(norm_v - NF4_LUT[i])
+        if d < best_d {
+            best_d = d
+            best = i.to_u8()
+        }
+    }
+    best
+}
+
+/// Group-wise symmetric absmax NF4 quantization packing even/odd nibbles into `[rows, cols / 2]`.
+pub fn quantize_nf4_groupwise(w: [f32], rows: u64, cols: u64, group_size: u64) -> QuantNf4Weight fails { MarrowError } {
+    if rows == 0u64 || cols == 0u64 || w.len() != rows * cols {
+        fail MarrowError.ShapeMismatch { detail: "quantize_nf4_groupwise expects rows*cols elements" }
+    }
+    if group_size == 0u64 || (group_size % 2u64) != 0u64 || (cols % group_size) != 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "group_size ${group_size} must be positive, even, and divide cols ${cols}" }
+    }
+    let groups_per_row = cols / group_size
+    let packed = Vec.with_capacity<u8>(rows * (cols / 2u64))
+    let scales = Vec.with_capacity<f32>(rows * groups_per_row)
+    for r in 0u64..rows {
+        let row_base = r * cols
+        for g in 0u64..groups_per_row {
+            let g_base = row_base + g * group_size
+            let absmax = 0.0f32
+            for j in 0u64..group_size {
+                let a = std.f32.abs(w[g_base + j])
+                if a > absmax { absmax = a }
+            }
+            let scale = if absmax > 0.0f32 { absmax } else { 1.0f32 }
+            let inv = 1.0f32 / scale
+            scales.push(scale)
+            let pair = 0u64
+            while pair < group_size {
+                let q0 = nearest_nf4_bin(w[g_base + pair] * inv)
+                let q1 = nearest_nf4_bin(w[g_base + pair + 1u64] * inv)
+                packed.push((q0 & 0x0Fu8) | ((q1 & 0x0Fu8) << 4u8))
+                pair += 2u64
+            }
+        }
+    }
+    QuantNf4Weight {
+        rows: rows,
+        cols: cols,
+        group_size: group_size,
+        packed: move packed,
+        scales: move scales,
+    }
+}
+
+/// Dequantize group-wise NF4 packed weights back to row-major `[rows, cols]` F32.
+pub fn dequantize_nf4_groupwise(q: QuantNf4Weight) -> Vec<f32> {
+    let groups_per_row = q.cols / q.group_size
+    let packed_cols = q.cols / 2u64
+    let half_g = q.group_size / 2u64
+    let out = Vec.with_capacity<f32>(q.rows * q.cols)
+    for r in 0u64..q.rows {
+        let p_row = r * packed_cols
+        let s_row = r * groups_per_row
+        for g in 0u64..groups_per_row {
+            let scale = q.scales[s_row + g]
+            let p_base = p_row + g * half_g
+            for j in 0u64..half_g {
+                let byte_val = q.packed[p_base + j]
+                let q0 = (byte_val & 0x0Fu8).to_u64()
+                let q1 = (byte_val >> 4u8).to_u64()
+                out.push(NF4_LUT[q0] * scale)
+                out.push(NF4_LUT[q1] * scale)
+            }
+        }
+    }
+    out
+}

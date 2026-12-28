@@ -1,0 +1,242 @@
+/// N-gram prompt-lookup speculative decoding with KV rollback (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct SpeculativeConfig {
+    pub ngram_n: u64
+    pub draft_k: u64
+}
+
+pub fn SpeculativeConfig.default() -> SpeculativeConfig {
+    SpeculativeConfig { ngram_n: 3u64, draft_k: 4u64 }
+}
+
+@derive(Copy)
+pub struct SpeculativeStats {
+    pub proposed: u64
+    pub accepted: u64
+}
+
+/// Scan `history` for the most recent occurrence of the trailing `ngram_n` tokens prior to the end,
+/// returning up to `draft_k` continuation tokens as speculative drafts.
+pub fn propose_ngram_draft(history: [i64], ngram_n: u64, draft_k: u64) -> Vec<i64> {
+    let draft = Vec.new<i64>()
+    let hlen = history.len()
+    if ngram_n == 0u64 || draft_k == 0u64 || hlen <= ngram_n + 1u64 {
+        return draft
+    }
+    let pat_start = hlen - ngram_n
+    let search_end = pat_start - 1u64
+    for rev in 0u64..(search_end + 1u64) {
+        let pos = search_end - rev
+        let matched = true
+        for j in 0u64..ngram_n {
+            if history[pos + j] != history[pat_start + j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let cont_start = pos + ngram_n
+            for k in 0u64..draft_k {
+                if cont_start + k < pat_start {
+                    draft.push(history[cont_start + k])
+                }
+            }
+            return draft
+        }
+    }
+    draft
+}
+
+fn token_in_eos(tok: i64, eos_ids: [i64]) -> bool {
+    for i in 0u64..eos_ids.len() {
+        if eos_ids[i] == tok { return true }
+    }
+    false
+}
+
+/// Exact-greedy N-gram prompt-lookup speculative decode using `truncate_kv` rollback on mismatch.
+/// Guarantees 100% token-for-token identity with standard greedy decode.
+pub fn DecoderGenerator.generate_speculative_ngram(
+    mut g: DecoderGenerator,
+    prompt: [i64],
+    max_new_tokens: u64,
+    eos_ids: [i64],
+    spec: SpeculativeConfig,
+) -> (Vec<i64>, SpeculativeStats) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+    check_gen_device(g)?
+    if prompt.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "speculative decode needs non-empty prompt" }
+    }
+    g.reset()?
+    let history = Vec.with_capacity<i64>(prompt.len() + max_new_tokens)
+    for i in 0u64..prompt.len() { history.push(prompt[i]) }
+    let generated = Vec.with_capacity<i64>(max_new_tokens)
+    let stats = SpeculativeStats { proposed: 0u64, accepted: 0u64 }
+    if max_new_tokens == 0u64 { return (generated, stats) }
+
+    // Prefill prompt and emit first token.
+    let first_tok = g.step_greedy(prompt)?
+    generated.push(first_tok)
+    history.push(first_tok)
+    if token_in_eos(first_tok, eos_ids) {
+        return (generated, stats)
+    }
+
+    while generated.len() < max_new_tokens {
+        let rem = max_new_tokens - generated.len()
+        let draft = propose_ngram_draft(history.view_of(), spec.ngram_n, spec.draft_k)
+        if draft.is_empty() || rem == 1u64 {
+            let nxt = g.step_greedy([history[history.len() - 1u64]])?
+            generated.push(nxt)
+            history.push(nxt)
+            if token_in_eos(nxt, eos_ids) { break }
+            continue
+        }
+        let d_len = if draft.len() < rem - 1u64 { draft.len() } else { rem - 1u64 }
+        let base_pos = DecoderInferBackend.session_pos(g.session)
+        let verify_len = d_len + 1u64
+        let verify_in = Vec.with_capacity<u32>(verify_len)
+        verify_in.push(history[history.len() - 1u64].to_u32())
+        for j in 0u64..d_len { verify_in.push(draft[j].to_u32()) }
+        let verify_out = Vec.with_capacity<u32>(verify_len)
+        for _j in 0u64..verify_len { verify_out.push(0u32) }
+        match DecoderInferBackend.session_verify_greedy(g.session, verify_in.view_of(), mut verify_out.view_of_mut()) {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+        let accepted: u64 = 0u64
+        let hit_eos = false
+        for j in 0u64..d_len {
+            let target_tok = verify_out[j].to_i64()
+            stats.proposed += 1u64
+            if target_tok == draft[j] {
+                stats.accepted += 1u64
+                generated.push(target_tok)
+                history.push(target_tok)
+                accepted += 1u64
+                if token_in_eos(target_tok, eos_ids) {
+                    hit_eos = true
+                    break
+                }
+            } else {
+                // Roll back KV strictly past the accepted prefix and emit target's corrected token.
+                g.truncate_kv(base_pos + accepted + 1u64)?
+                generated.push(target_tok)
+                history.push(target_tok)
+                if token_in_eos(target_tok, eos_ids) { hit_eos = true }
+                break
+            }
+        }
+        if hit_eos { break }
+        if accepted == d_len && generated.len() < max_new_tokens {
+            // Free bonus token directly from the same batched verify pass!
+            let bonus_tok = verify_out[d_len].to_i64()
+            generated.push(bonus_tok)
+            history.push(bonus_tok)
+            if token_in_eos(bonus_tok, eos_ids) { break }
+        }
+    }
+    (generated, stats)
+}
+
+@derive(Copy)
+pub struct MtpSpecConfig {
+    pub enabled: bool
+    pub draft_k: u64
+    pub window_steps: u64
+    pub min_accept_rate: f64
+}
+
+pub fn MtpSpecConfig.default() -> MtpSpecConfig {
+    MtpSpecConfig {
+        enabled: true,
+        draft_k: 4u64,
+        window_steps: 8u64,
+        min_accept_rate: 0.35,
+    }
+}
+
+@derive(Copy)
+pub struct MtpSpecStats {
+    pub proposed: u64
+    pub accepted: u64
+    pub windows_checked: u64
+    pub auto_disabled: bool
+}
+
+/// Adaptive window gate that pauses speculative MTP drafting when acceptance drops below threshold.
+@derive(Copy)
+pub struct MtpAdaptiveGate {
+    pub cfg: MtpSpecConfig
+    pub total_proposed: u64
+    pub total_accepted: u64
+    pub window_steps_seen: u64
+    pub window_proposed: u64
+    pub window_accepted: u64
+    pub windows_checked: u64
+    pub disabled: bool
+}
+
+pub fn MtpAdaptiveGate.new(cfg: MtpSpecConfig) -> MtpAdaptiveGate {
+    MtpAdaptiveGate {
+        cfg: cfg,
+        total_proposed: 0u64,
+        total_accepted: 0u64,
+        window_steps_seen: 0u64,
+        window_proposed: 0u64,
+        window_accepted: 0u64,
+        windows_checked: 0u64,
+        disabled: !cfg.enabled || cfg.draft_k == 0u64,
+    }
+}
+
+pub fn MtpAdaptiveGate.should_draft(g: MtpAdaptiveGate) -> bool {
+    !g.disabled && g.cfg.enabled && g.cfg.draft_k > 0u64
+}
+
+pub fn MtpAdaptiveGate.accept_rate(g: MtpAdaptiveGate) -> f64 {
+    if g.total_proposed == 0u64 { return 0.0 }
+    g.total_accepted.to_f64() / g.total_proposed.to_f64()
+}
+
+pub fn MtpAdaptiveGate.reset(mut g: MtpAdaptiveGate) {
+    g.total_proposed = 0u64
+    g.total_accepted = 0u64
+    g.window_steps_seen = 0u64
+    g.window_proposed = 0u64
+    g.window_accepted = 0u64
+    g.windows_checked = 0u64
+    g.disabled = !g.cfg.enabled || g.cfg.draft_k == 0u64
+}
+
+pub fn MtpAdaptiveGate.record_step(mut g: MtpAdaptiveGate, accepted: u64, proposed: u64) {
+    if g.disabled || proposed == 0u64 { return }
+    let clamped = if accepted > proposed { proposed } else { accepted }
+    g.total_proposed += proposed
+    g.total_accepted += clamped
+    g.window_steps_seen += 1u64
+    g.window_proposed += proposed
+    g.window_accepted += clamped
+    if g.cfg.window_steps > 0u64 && g.window_steps_seen >= g.cfg.window_steps {
+        g.windows_checked += 1u64
+        let rate = g.window_accepted.to_f64() / g.window_proposed.to_f64()
+        let min_rate = g.cfg.min_accept_rate
+        if min_rate.is_nan() || rate < min_rate {
+            g.disabled = true
+        }
+        g.window_steps_seen = 0u64
+        g.window_proposed = 0u64
+        g.window_accepted = 0u64
+    }
+}
+
+pub fn MtpAdaptiveGate.stats(g: MtpAdaptiveGate) -> MtpSpecStats {
+    MtpSpecStats {
+        proposed: g.total_proposed,
+        accepted: g.total_accepted,
+        windows_checked: g.windows_checked,
+        auto_disabled: g.disabled && g.cfg.enabled && g.cfg.draft_k > 0u64,
+    }
+}

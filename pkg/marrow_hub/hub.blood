@@ -1,0 +1,146 @@
+/// Hugging Face Hub URI parsing, local cache lookup, and atomic curl download (`zero unsafe`).
+namespace marrow_hub
+
+pub struct HfRef {
+    pub org: str
+    pub repo: str
+    pub filename: str
+}
+
+fn find_byte(bs: [u8], target: u8, start: u64) -> i64 {
+    for i in start..bs.len() {
+        if bs[i] == target { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn slice_str(bs: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        if i < bs.len() { out.push_byte(bs[i]) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parse `hf://org/repo:filename` or `hf://org/repo` (default filename `model.safetensors`).
+pub fn parse_hf_uri(uri: str) -> HfRef fails { marrow_core.MarrowError } {
+    if !std.text.starts_with(uri.clone(), "hf://") {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "URI must start with hf://" }
+    }
+    let bs = std.bytes.of_str(uri)
+    let rest_start: u64 = 5u64
+    let slash = find_byte(bs, 47u8, rest_start)
+    if slash <= rest_start.to_i64() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[:file]" }
+    }
+    let org = slice_str(bs, rest_start, slash.to_u64())
+    let after_org = slash.to_u64() + 1u64
+    let colon = find_byte(bs, 58u8, after_org)
+    let repo: str = ""
+    let filename: str = "model.safetensors"
+    if colon >= 0i64 {
+        repo = slice_str(bs, after_org, colon.to_u64())
+        filename = slice_str(bs, colon.to_u64() + 1u64, bs.len())
+    } else {
+        repo = slice_str(bs, after_org, bs.len())
+    }
+    if org.is_empty() || repo.is_empty() || filename.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid hf:// URI components" }
+    }
+    HfRef { org: org, repo: repo, filename: filename }
+}
+
+fn cache_base(marrow: str, hf: str, home: str, temp: str) -> str {
+    if !marrow.is_empty() { return marrow.clone() }
+    if !hf.is_empty() { return hf.clone() }
+    if !home.is_empty() { return "${home}/.cache/marrow_hf" }
+    if !temp.is_empty() { return "${temp}/marrow_hf" }
+    ".marrow_cache"
+}
+
+/// Use an explicit cache root first. Otherwise choose the user cache scanned by the local CLIs.
+pub fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env } {
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    let home = if profile.is_empty() { std.sys.Env.var("HOME") ?? "" } else { profile }
+    let base = cache_base(
+        std.sys.Env.var("MARROW_CACHE_DIR") ?? "", std.sys.Env.var("HF_HOME") ?? "",
+        home, std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMPDIR") ?? ""),
+    )
+    let safe_file = std.bytes.Bytes.new()
+    let fb = std.bytes.of_str(h.filename.clone())
+    for i in 0u64..fb.len() {
+        let ch = fb[i]
+        if ch == 47u8 || ch == 92u8 { safe_file.push_byte(95u8) }
+        else { safe_file.push_byte(ch) }
+    }
+    let sf = std.bytes.Bytes.into_str_lossy(move safe_file)
+    "${base}/hub/${h.org}--${h.repo}/${sf}"
+}
+
+pub fn hf_download_url(h: view HfRef) -> str {
+    "https://huggingface.co/${h.org}/${h.repo}/resolve/main/${h.filename}"
+}
+
+/// Check local cache first; download via `curl` into `.tmp` and rename atomically on cache miss.
+pub fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
+    let h = parse_hf_uri(uri)?
+    let dst = resolve_cache_path(h)
+    let hit = std.sys.Fs.exists(dst.clone()) catch { _ => false }
+    if hit {
+        return (dst, true)
+    }
+    let url = hf_download_url(h)
+    let tmp = "${dst}.tmp"
+    let curl_bin = if std.os.windows() { "curl.exe" } else { "curl" }
+    let args = Vec.new<str>()
+    args.push("-fsSL")
+    args.push("--create-dirs")
+    args.push("-C")
+    args.push("-")
+    args.push("--retry")
+    args.push("3")
+    let tok = std.sys.Env.var("HF_TOKEN") ?? (std.sys.Env.var("HUGGING_FACE_HUB_TOKEN") ?? "")
+    let hdr_tmp = "${dst}.hdr.tmp"
+    let has_hdr_file = false
+    if !tok.is_empty() {
+        let hdr_body = "header = \"Authorization: Bearer ${tok}\"\n"
+        std.sys.Fs.write(hdr_tmp.clone(), std.bytes.of_str(hdr_body)) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "marrow_hub failed writing temp auth config" }
+        }
+        has_hdr_file = true
+        args.push("-K")
+        args.push(hdr_tmp.clone())
+    }
+    args.push("-o")
+    args.push(tmp.clone())
+    args.push(url)
+    let cmd = std.sys.Command {
+        program: curl_bin,
+        args: move args,
+        cwd: ".",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 3600000000000u64,
+        raw_win_args: .None,
+    }
+    let _out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { .. } => {
+            if has_hdr_file { std.sys.Fs.remove(hdr_tmp) catch { _ => {} } }
+            fail marrow_core.MarrowError.Io { detail: "marrow_hub curl returned non-zero exit status" }
+        }
+        std.sys.IoError { .. } => {
+            if has_hdr_file { std.sys.Fs.remove(hdr_tmp) catch { _ => {} } }
+            fail marrow_core.MarrowError.Io { detail: "marrow_hub curl io error" }
+        }
+    }
+    if has_hdr_file {
+        std.sys.Fs.remove(hdr_tmp) catch { _ => {} }
+    }
+    std.sys.Fs.rename(tmp, dst.clone()) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "marrow_hub atomic rename failed: ${std.text.show(err)}" }
+    }
+    (dst, false)
+}

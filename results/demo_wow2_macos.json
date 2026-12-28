@@ -1,0 +1,56 @@
+{
+  "platform": "macos",
+  "demo": "wow2_qlora_merge_serve",
+  "model_kind": "mini_qwen3",
+  "hidden_size": 128,
+  "steps": 12,
+  "seq_len": 64,
+  "rank": 8,
+  "marrow_finetune": {
+    "status": "ok",
+    "cmd": "finetune",
+    "device": "metal",
+    "qlora": true,
+    "grad_checkpoint": true,
+    "steps": 12,
+    "trainable_params": 56,
+    "first_loss": 5.51714,
+    "last_loss": 5.19667,
+    "tok_s": 744.33,
+    "peak_vram_bytes": 26755072,
+    "adapter_dir": "<temp>/adapter",
+    "cold_plus_train_ms": 1081.8,
+    "telemetry_bytes": 1543
+  },
+  "pytorch_rival": {
+    "status": "ok",
+    "device": "mps",
+    "dtype": "torch.float16",
+    "cold_start_ms": 4288.1,
+    "train_ms": 990.7,
+    "tok_s": 775.21,
+    "peak_vram_bytes": 2490624,
+    "first_loss": 5.70234,
+    "last_loss": 5.27981
+  },
+  "merge_lora": {
+    "status": "ok",
+    "cmd": "merge-lora",
+    "merged_layers": 28,
+    "out_dir": "<temp>/merged",
+    "merge_ms": 9.9
+  },
+  "marrow_serve": {
+    "quant": "f32",
+    "paged_batch": true,
+    "sse_8_clients_ms": 51.85,
+    "sse_8_total_chunks": 128,
+    "single_ttft_ms": 21.88,
+    "single_chunks": 32,
+    "single_decode_tok_s": 2027.52,
+    "tool_calls_status": 200,
+    "tool_calls_present": false,
+    "embedding_dim": 128,
+    "embedding_norm": 1.0
+  }
+}

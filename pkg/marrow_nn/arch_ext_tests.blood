@@ -1,0 +1,138 @@
+/// Unit tests for Wave C4 architecture extensions, LoRA, chunked CE, and FP8 E4M3 (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+test "arch_ext_geglu_unit_rmsnorm_softcap_swa_moe" {
+    let g = [0.0f32, 1.0f32, -1.0f32]
+    let u = [2.0f32, 2.0f32, 2.0f32]
+    let out = [0.0f32, 0.0f32, 0.0f32]
+    geglu_f32(g, u, mut out)
+    assert(out[0u64] == 0.0f32)
+    assert(out[1u64] > 1.6f32 && out[1u64] < 1.7f32)
+    assert(out[2u64] < 0.0f32 && out[2u64] > -0.35f32)
+
+    let x = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let w = [0.0f32, 0.5f32, 1.0f32, -0.5f32]
+    let nout = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    rmsnorm_unit_offset_f32(x, w, 1.0e-5f32, mut nout)
+    assert(std.f32.abs(nout[0u64] - 1.0f32) < 1.0e-3f32)
+    assert(std.f32.abs(nout[2u64] - 2.0f32) < 1.0e-3f32)
+
+    let sc = [100.0f32, -100.0f32, 0.0f32]
+    softcap_f32(mut sc, 30.0f32)
+    assert(sc[0u64] > 29.9f32 && sc[0u64] <= 30.0f32)
+    assert(sc[1u64] < -29.9f32 && sc[1u64] >= -30.0f32)
+    assert(sc[2u64] == 0.0f32)
+
+    assert(sliding_window_start(100u64, 32u64) == 69u64)
+    assert(sliding_window_start(10u64, 32u64) == 0u64)
+    assert(layer_uses_swa(0u64, 128u64, 6u64))
+    assert(!layer_uses_swa(5u64, 128u64, 6u64))
+
+    let (eidx, ewt) = moe_topk_route_f32([0.1f32, 2.0f32, 0.5f32, 3.0f32], 2u64)
+    assert(eidx[0u64] == 3u64 && eidx[1u64] == 1u64)
+    assert(std.f32.abs(ewt[0u64] + ewt[1u64] - 1.0f32) < 1.0e-5f32)
+}
+
+test "arch_ext_lora_and_chunked_ce" {
+    let x = [1.0f32, -0.5f32, 0.25f32, 0.5f32, 1.0f32, -1.0f32]
+    let w_frozen = [0.2f32, -0.1f32, 0.3f32, -0.2f32, 0.4f32, 0.1f32]
+    let target = [1.0f32, -1.0f32, -0.5f32, 0.5f32]
+    let adapter = LoraAdapter.new(3u64, 2u64, DecoderLoraConfig.default(2u64), 7u64)
+    let y0 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    adapter.forward(x, w_frozen, 2u64, mut y0)
+    let l0: f32 = 0.0f32
+    for i in 0u64..4u64 { let d = y0[i] - target[i]; l0 += d * d }
+    let w_copy = [0.2f32, -0.1f32, 0.3f32, -0.2f32, 0.4f32, 0.1f32]
+    for _step in 0u64..10u64 {
+        let yp = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        adapter.forward(x, w_frozen, 2u64, mut yp)
+        let dy = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..4u64 { dy[i] = 2.0f32 * (yp[i] - target[i]) }
+        adapter.sgd_step(x, dy, 2u64, 0.05f32)
+    }
+    let y1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    adapter.forward(x, w_frozen, 2u64, mut y1)
+    let l1: f32 = 0.0f32
+    for i in 0u64..4u64 { let d = y1[i] - target[i]; l1 += d * d }
+    assert(l1 < l0)
+    for i in 0u64..6u64 { assert(w_frozen[i] == w_copy[i]) }
+
+    let h = [0.2f32, -0.3f32, 0.5f32, -0.1f32, 0.4f32, 0.2f32, -0.2f32, 0.6f32]
+    let lm = [0.1f32, 0.2f32, -0.3f32, 0.4f32, 0.5f32, -0.2f32]
+    let tg = [1u32, 0u32, 2u32, 1u32]
+    let dh_full = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dh_chunk = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let loss_full = chunked_cross_entropy_f32(h, lm, tg, 4u64, 2u64, 3u64, 4u64, mut dh_full)
+    let loss_chunk = chunked_cross_entropy_f32(h, lm, tg, 4u64, 2u64, 3u64, 1u64, mut dh_chunk)
+    assert(std.f32.abs(loss_full - loss_chunk) < 1.0e-5f32)
+    for i in 0u64..8u64 {
+        assert(std.f32.abs(dh_full[i] - dh_chunk[i]) < 1.0e-5f32)
+    }
+
+    let fp8 = marrow_core.f32_to_f8e4m3(1.5f32)
+    assert(std.f32.abs(marrow_core.f8e4m3_to_f32(fp8) - 1.5f32) < 1.0e-4f32)
+    let fp8n = marrow_core.f32_to_f8e4m3(-4.0f32)
+    assert(std.f32.abs(marrow_core.f8e4m3_to_f32(fp8n) + 4.0f32) < 1.0e-4f32)
+}
+
+test "speculative_ngram_prompt_lookup" {
+    let hist = [10i64, 20i64, 30i64, 40i64, 50i64, 60i64, 10i64, 20i64, 30i64]
+    let draft = propose_ngram_draft(hist, 3u64, 3u64)
+    assert(draft.len() == 3u64)
+    assert(draft[0u64] == 40i64 && draft[1u64] == 50i64 && draft[2u64] == 60i64)
+    let none = propose_ngram_draft([1i64, 2i64, 3i64, 4i64, 5i64], 3u64, 2u64)
+    assert(none.is_empty())
+}
+
+test "mtp_adaptive_gate" {
+    let cfg = MtpSpecConfig {
+        enabled: true,
+        draft_k: 4u64,
+        window_steps: 2u64,
+        min_accept_rate: 0.5,
+    }
+    let gate = MtpAdaptiveGate.new(cfg)
+    assert(gate.should_draft())
+    assert(gate.accept_rate() == 0.0)
+    gate.record_step(3u64, 4u64)
+    gate.record_step(2u64, 4u64)
+    assert(gate.should_draft())
+    let s1 = gate.stats()
+    assert(s1.windows_checked == 1u64 && !s1.auto_disabled)
+    assert(std.f64.abs(gate.accept_rate() - 0.625) < 1.0e-6)
+    gate.record_step(0u64, 4u64)
+    gate.record_step(1u64, 4u64)
+    assert(!gate.should_draft())
+    let s2 = gate.stats()
+    assert(s2.windows_checked == 2u64 && s2.auto_disabled)
+    assert(s2.proposed == 16u64 && s2.accepted == 6u64)
+
+    let off = MtpAdaptiveGate.new(MtpSpecConfig {
+        enabled: false,
+        draft_k: 4u64,
+        window_steps: 2u64,
+        min_accept_rate: 0.5,
+    })
+    assert(!off.should_draft())
+    assert(!off.stats().auto_disabled)
+
+    // Edge cases: draft_k=0, proposed=0, accepted>proposed clamp, exact threshold, post-disable freeze, reset()
+    let zero_k = MtpAdaptiveGate.new(MtpSpecConfig { enabled: true, draft_k: 0u64, window_steps: 2u64, min_accept_rate: 0.5 })
+    assert(!zero_k.should_draft())
+
+    let edge = MtpAdaptiveGate.new(MtpSpecConfig { enabled: true, draft_k: 4u64, window_steps: 2u64, min_accept_rate: 0.5 })
+    edge.record_step(0u64, 0u64)
+    assert(edge.total_proposed == 0u64)
+    edge.record_step(9u64, 4u64) // clamped to 4/4
+    edge.record_step(0u64, 4u64) // window rate = 0.5 == threshold -> stays enabled
+    assert(edge.should_draft() && edge.total_accepted == 4u64 && edge.total_proposed == 8u64)
+
+    edge.record_step(0u64, 4u64)
+    edge.record_step(0u64, 4u64) // window rate = 0.0 -> auto-disabled
+    assert(!edge.should_draft())
+    let frozen_prop = edge.total_proposed
+    edge.record_step(4u64, 4u64) // ignored once disabled
+    assert(edge.total_proposed == frozen_prop)
+    edge.reset()
+    assert(edge.should_draft() && edge.total_proposed == 0u64 && edge.windows_checked == 0u64)
+}

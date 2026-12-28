@@ -1,0 +1,876 @@
+{
+  "order": [
+    "ABDC",
+    "BCAD",
+    "CDBA",
+    "DACB"
+  ],
+  "runners": {
+    "A": "marrow_metal_graph",
+    "B": "pytorch_mps_eager",
+    "C": "mlx_eager",
+    "D": "mlx_compile"
+  },
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "mlx_enable_tf32": false,
+  "warmup": 10,
+  "iters": 30,
+  "cases": {
+    "bge_small_en_v1_5_f32": {
+      "marrow_metal_graph": {
+        "median_ms": 2.8049999999999997,
+        "noisy": false,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.8185,
+            "host_p95_ms": 2.843,
+            "host_cv_pct": 0.5943,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 1.69,
+            "cosine_sim": 0.9999999999990833,
+            "relative_l2": 1.3651210498675986e-06,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.804,
+            "host_p95_ms": 2.823,
+            "host_cv_pct": 0.4942,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 1.69,
+            "cosine_sim": 0.9999999999990833,
+            "relative_l2": 1.3651210498675986e-06,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.806,
+            "host_p95_ms": 2.82,
+            "host_cv_pct": 0.5237,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 1.69,
+            "cosine_sim": 0.9999999999990833,
+            "relative_l2": 1.3651210498675986e-06,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 2.791,
+            "host_p95_ms": 2.805,
+            "host_cv_pct": 0.444,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 1.69,
+            "cosine_sim": 0.9999999999990833,
+            "relative_l2": 1.3651210498675986e-06,
+            "parity_pass": true
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "median_ms": 2.9890499999999998,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 2.9789,
+            "host_min_ms": 2.9324,
+            "host_p95_ms": 3.0581,
+            "host_cv_pct": 1.1616027385355676,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999995375,
+            "relative_l2": 9.621009219057172e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.9891,
+            "host_min_ms": 2.9408,
+            "host_p95_ms": 3.044,
+            "host_cv_pct": 0.9297259799913742,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999995375,
+            "relative_l2": 9.621009219057172e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.989,
+            "host_min_ms": 2.95,
+            "host_p95_ms": 3.1136,
+            "host_cv_pct": 2.3759995800042026,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999995375,
+            "relative_l2": 9.621009219057172e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.9972,
+            "host_min_ms": 2.9536,
+            "host_p95_ms": 3.0799,
+            "host_cv_pct": 1.0815255974781497,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999995375,
+            "relative_l2": 9.621009219057172e-07,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_eager": {
+        "median_ms": 3.5166000000000004,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 3.5165,
+            "host_min_ms": 3.4768,
+            "host_p95_ms": 3.5676,
+            "host_cv_pct": 5.9751004708181705,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.5167,
+            "host_min_ms": 3.4706,
+            "host_p95_ms": 3.5408,
+            "host_cv_pct": 0.5840208307432596,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.5169,
+            "host_min_ms": 3.4846,
+            "host_p95_ms": 3.5557,
+            "host_cv_pct": 2.129249247798113,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.5165,
+            "host_min_ms": 3.4868,
+            "host_p95_ms": 3.5708,
+            "host_cv_pct": 1.5964342622058973,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_compile": {
+        "median_ms": 3.31935,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 3.3073,
+            "host_min_ms": 3.2784,
+            "host_p95_ms": 3.3295,
+            "host_cv_pct": 0.4942249819046324,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.3167,
+            "host_min_ms": 3.2878,
+            "host_p95_ms": 3.3528,
+            "host_cv_pct": 0.5445158197315224,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.322,
+            "host_min_ms": 3.3001,
+            "host_p95_ms": 3.3495,
+            "host_cv_pct": 0.43732606793911694,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.3225,
+            "host_min_ms": 3.2821,
+            "host_p95_ms": 3.3447,
+            "host_cv_pct": 0.45679920883800573,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999994975,
+            "relative_l2": 1.002661144931747e-06,
+            "parity_pass": true
+          }
+        ]
+      }
+    },
+    "bge_small_en_v1_5_fp16": {
+      "marrow_metal_graph": {
+        "median_ms": 1.42475,
+        "noisy": true,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.4265,
+            "host_p95_ms": 1.511,
+            "host_cv_pct": 2.3261,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 0.84,
+            "cosine_sim": 0.9999991351746326,
+            "relative_l2": 0.001361627556222877,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.423,
+            "host_p95_ms": 1.5019,
+            "host_cv_pct": 2.5771,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 0.84,
+            "cosine_sim": 0.9999991351746326,
+            "relative_l2": 0.001361627556222877,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.4206,
+            "host_p95_ms": 1.516,
+            "host_cv_pct": 4.769,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 0.84,
+            "cosine_sim": 0.9999991351746326,
+            "relative_l2": 0.001361627556222877,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 1.4406,
+            "host_p95_ms": 2.055,
+            "host_cv_pct": 16.736,
+            "used_static_graph": true,
+            "mpp_encoder": true,
+            "mpp_prefill": false,
+            "arena_mb": 0.84,
+            "cosine_sim": 0.9999991351746326,
+            "relative_l2": 0.001361627556222877,
+            "parity_pass": true
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "median_ms": 2.09215,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 2.1002,
+            "host_min_ms": 2.0509,
+            "host_p95_ms": 2.1454,
+            "host_cv_pct": 1.718154243216908,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993637457371,
+            "relative_l2": 0.001161001266650735,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.0932,
+            "host_min_ms": 2.0557,
+            "host_p95_ms": 2.1905,
+            "host_cv_pct": 1.805591087638651,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993637457371,
+            "relative_l2": 0.001161001266650735,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.0911,
+            "host_min_ms": 2.0426,
+            "host_p95_ms": 2.1849,
+            "host_cv_pct": 1.777862439986835,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993637457371,
+            "relative_l2": 0.001161001266650735,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.0843,
+            "host_min_ms": 2.0214,
+            "host_p95_ms": 2.1701,
+            "host_cv_pct": 2.0592870183951355,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993637457371,
+            "relative_l2": 0.001161001266650735,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_eager": {
+        "median_ms": 2.5825,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 2.5815,
+            "host_min_ms": 2.5512,
+            "host_p95_ms": 2.64,
+            "host_cv_pct": 0.8685321592794532,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.5835,
+            "host_min_ms": 2.5492,
+            "host_p95_ms": 2.6253,
+            "host_cv_pct": 0.7495943945391681,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.5873,
+            "host_min_ms": 2.5477,
+            "host_p95_ms": 2.625,
+            "host_cv_pct": 0.9294824290110457,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 2.5777,
+            "host_min_ms": 2.5477,
+            "host_p95_ms": 2.6201,
+            "host_cv_pct": 0.751346884652412,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_compile": {
+        "median_ms": 3.64715,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 3.648,
+            "host_min_ms": 3.6053,
+            "host_p95_ms": 3.7027,
+            "host_cv_pct": 0.839206355401177,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.6521,
+            "host_min_ms": 3.5907,
+            "host_p95_ms": 3.7176,
+            "host_cv_pct": 0.9720641744807591,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.6463,
+            "host_min_ms": 3.5835,
+            "host_p95_ms": 3.692,
+            "host_cv_pct": 0.943052022243421,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 3.6254,
+            "host_min_ms": 3.5592,
+            "host_p95_ms": 3.6706,
+            "host_cv_pct": 0.8471639547173799,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.999998349208304,
+            "relative_l2": 0.0019052885210509346,
+            "parity_pass": true
+          }
+        ]
+      }
+    },
+    "llama_85m_prefill_f32": {
+      "marrow_metal_graph": {
+        "median_ms": 9.276250000000001,
+        "noisy": false,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 9.2725,
+            "host_p95_ms": 9.2889,
+            "host_cv_pct": 0.1271,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 16.0,
+            "cosine_sim": 0.9999999999997692,
+            "relative_l2": 6.487744553500568e-07,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 9.2795,
+            "host_p95_ms": 9.728,
+            "host_cv_pct": 2.4701,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 16.0,
+            "cosine_sim": 0.9999999999997692,
+            "relative_l2": 6.487744553500568e-07,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 9.276,
+            "host_p95_ms": 9.292,
+            "host_cv_pct": 0.11,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 16.0,
+            "cosine_sim": 0.9999999999997692,
+            "relative_l2": 6.487744553500568e-07,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "f32",
+            "host_med_ms": 9.2765,
+            "host_p95_ms": 9.3011,
+            "host_cv_pct": 0.6529,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 16.0,
+            "cosine_sim": 0.9999999999997692,
+            "relative_l2": 6.487744553500568e-07,
+            "parity_pass": true
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "median_ms": 10.7457,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 10.7343,
+            "host_min_ms": 10.64,
+            "host_p95_ms": 10.7953,
+            "host_cv_pct": 1.8539094128573228,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997711,
+            "relative_l2": 6.452915490066866e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.7317,
+            "host_min_ms": 10.6484,
+            "host_p95_ms": 10.7855,
+            "host_cv_pct": 0.31237944974958576,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997711,
+            "relative_l2": 6.452915490066866e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.7571,
+            "host_min_ms": 10.655,
+            "host_p95_ms": 10.8645,
+            "host_cv_pct": 0.6003788973616745,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997711,
+            "relative_l2": 6.452915490066866e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.7669,
+            "host_min_ms": 10.6806,
+            "host_p95_ms": 10.8685,
+            "host_cv_pct": 0.5124867843461087,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997711,
+            "relative_l2": 6.452915490066866e-07,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_eager": {
+        "median_ms": 10.081299999999999,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 10.0833,
+            "host_min_ms": 10.0076,
+            "host_p95_ms": 10.1386,
+            "host_cv_pct": 2.210720869371551,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.0952,
+            "host_min_ms": 10.0498,
+            "host_p95_ms": 10.1387,
+            "host_cv_pct": 0.6532227331698668,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.0699,
+            "host_min_ms": 10.0278,
+            "host_p95_ms": 10.3881,
+            "host_cv_pct": 1.952349530081419,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.0793,
+            "host_min_ms": 10.0337,
+            "host_p95_ms": 10.1574,
+            "host_cv_pct": 0.5483572147781024,
+            "tier": "eager",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_compile": {
+        "median_ms": 9.861350000000002,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 9.8671,
+            "host_min_ms": 9.8264,
+            "host_p95_ms": 9.8967,
+            "host_cv_pct": 0.19826484505130038,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 9.8682,
+            "host_min_ms": 9.8162,
+            "host_p95_ms": 9.9068,
+            "host_cv_pct": 0.23403173171045824,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 9.8556,
+            "host_min_ms": 9.8152,
+            "host_p95_ms": 9.8991,
+            "host_cv_pct": 0.20669836876862804,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 9.8548,
+            "host_min_ms": 9.8033,
+            "host_p95_ms": 9.8997,
+            "host_cv_pct": 0.24181589580388219,
+            "tier": "compiled",
+            "precision": "f32",
+            "cosine_sim": 0.9999999999997198,
+            "relative_l2": 7.205218954300901e-07,
+            "parity_pass": true
+          }
+        ]
+      }
+    },
+    "llama_85m_prefill_fp16": {
+      "marrow_metal_graph": {
+        "median_ms": 3.63475,
+        "noisy": false,
+        "runs": [
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 3.6321,
+            "host_p95_ms": 3.7169,
+            "host_cv_pct": 1.289,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 8.0,
+            "cosine_sim": 0.9999993193156321,
+            "relative_l2": 0.0011667781630599033,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 3.635,
+            "host_p95_ms": 3.682,
+            "host_cv_pct": 0.6198,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 8.0,
+            "cosine_sim": 0.9999993193156321,
+            "relative_l2": 0.0011667781630599033,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 3.6345,
+            "host_p95_ms": 3.821,
+            "host_cv_pct": 2.7753,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 8.0,
+            "cosine_sim": 0.9999993193156321,
+            "relative_l2": 0.0011667781630599033,
+            "parity_pass": true
+          },
+          {
+            "tier": "static_graph",
+            "precision": "fp16",
+            "host_med_ms": 3.6465,
+            "host_p95_ms": 3.7041,
+            "host_cv_pct": 0.8808,
+            "used_static_graph": true,
+            "mpp_encoder": false,
+            "mpp_prefill": true,
+            "arena_mb": 8.0,
+            "cosine_sim": 0.9999993193156321,
+            "relative_l2": 0.0011667781630599033,
+            "parity_pass": true
+          }
+        ]
+      },
+      "pytorch_mps_eager": {
+        "median_ms": 4.7774,
+        "noisy": true,
+        "runs": [
+          {
+            "host_med_ms": 4.7775,
+            "host_min_ms": 4.6745,
+            "host_p95_ms": 4.8522,
+            "host_cv_pct": 1.0109859782360784,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993090530044,
+            "relative_l2": 0.001175541102158558,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.7859,
+            "host_min_ms": 4.7316,
+            "host_p95_ms": 4.8912,
+            "host_cv_pct": 0.9728108688364594,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993090530044,
+            "relative_l2": 0.001175541102158558,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.7773,
+            "host_min_ms": 4.6888,
+            "host_p95_ms": 4.8458,
+            "host_cv_pct": 0.9806878056556882,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993090530044,
+            "relative_l2": 0.001175541102158558,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.7643,
+            "host_min_ms": 4.6665,
+            "host_p95_ms": 4.927,
+            "host_cv_pct": 17.059898970563538,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999993090530044,
+            "relative_l2": 0.001175541102158558,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_eager": {
+        "median_ms": 4.6523,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 4.6465,
+            "host_min_ms": 4.5518,
+            "host_p95_ms": 4.7258,
+            "host_cv_pct": 0.8338626325792946,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.6395,
+            "host_min_ms": 4.517,
+            "host_p95_ms": 4.6995,
+            "host_cv_pct": 0.8657329834306553,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.6581,
+            "host_min_ms": 4.587,
+            "host_p95_ms": 4.9111,
+            "host_cv_pct": 2.072313756666558,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 4.6635,
+            "host_min_ms": 4.6013,
+            "host_p95_ms": 4.7304,
+            "host_cv_pct": 0.6779012850309778,
+            "tier": "eager",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          }
+        ]
+      },
+      "mlx_compile": {
+        "median_ms": 10.04375,
+        "noisy": false,
+        "runs": [
+          {
+            "host_med_ms": 10.045,
+            "host_min_ms": 9.6889,
+            "host_p95_ms": 10.5697,
+            "host_cv_pct": 2.380665698536254,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.0425,
+            "host_min_ms": 9.7582,
+            "host_p95_ms": 10.5859,
+            "host_cv_pct": 2.4747200819299775,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 10.1285,
+            "host_min_ms": 9.8312,
+            "host_p95_ms": 10.774,
+            "host_cv_pct": 2.2719893188229365,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          },
+          {
+            "host_med_ms": 9.9773,
+            "host_min_ms": 9.8424,
+            "host_p95_ms": 10.4943,
+            "host_cv_pct": 1.7541313888666163,
+            "tier": "compiled",
+            "precision": "fp16",
+            "cosine_sim": 0.9999992979685824,
+            "relative_l2": 0.0011849322225841077,
+            "parity_pass": true
+          }
+        ]
+      }
+    }
+  }
+}

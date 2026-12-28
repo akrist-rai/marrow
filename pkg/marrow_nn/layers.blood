@@ -8,7 +8,7 @@ pub struct Linear {
     pub bias: Option<marrow_core.Tensor>
 }
 
-pub fn Linear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_features: u64, out_features: u64, use_bias: bool) -> Linear fails { marrow_core.MarrowError } {
+pub fn Linear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_features: u64, out_features: u64, use_bias: bool) -> Linear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([out_features, in_features], marrow_core.DType.F32, true)?
     kaiming_uniform_(mut ctx, w, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
@@ -41,7 +41,7 @@ pub struct LoRALinear {
     pub merged: bool
 }
 
-pub fn LoRALinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, base_weight: marrow_core.Tensor, base_bias: Option<marrow_core.Tensor>, rank: u64, alpha: f32) -> LoRALinear fails { marrow_core.MarrowError } {
+pub fn LoRALinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, base_weight: marrow_core.Tensor, base_bias: Option<marrow_core.Tensor>, rank: u64, alpha: f32) -> LoRALinear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let wm = ctx.resolve_meta(base_weight)?
     let out_features = wm.shape[0u64]
@@ -113,7 +113,7 @@ pub struct Embedding {
     pub weight: marrow_core.Tensor
 }
 
-pub fn Embedding.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_embeddings: u64, embedding_dim: u64) -> Embedding fails { marrow_core.MarrowError } {
+pub fn Embedding.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_embeddings: u64, embedding_dim: u64) -> Embedding needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([num_embeddings, embedding_dim], marrow_core.DType.F32, true)?
     normal_(mut ctx, w, 0.0f32, 1.0f32)?
@@ -121,7 +121,7 @@ pub fn Embedding.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move
     Embedding { mod_id: mod_id, weight: w }
 }
 
-pub fn Embedding.forward(layer: Embedding, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, indices: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn Embedding.forward(layer: Embedding, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, indices: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_embedding(mut ctx, mut tape, layer.weight, indices)?
 }
 
@@ -183,7 +183,7 @@ pub fn GroupNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move
     GroupNorm { mod_id: mod_id, num_groups: num_groups, num_channels: num_channels, weight: w, bias: b, eps: eps }
 }
 
-pub fn GroupNorm.forward(layer: GroupNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn GroupNorm.forward(layer: GroupNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
     if meta.rank < 2u8 || meta.shape[1u64] != layer.num_channels || layer.num_channels % layer.num_groups != 0u64 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "GroupNorm shape mismatch" }
@@ -225,8 +225,13 @@ pub fn BatchNorm2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, mo
     }
 }
 
-priv fn update_running_stats(mut ctx: marrow_core.Context, x: marrow_core.Tensor, running_mean: marrow_core.Tensor, running_var: marrow_core.Tensor, channels: u64, momentum: f32) fails { marrow_core.MarrowError } {
+priv fn update_running_stats(mut ctx: marrow_core.Context, x: marrow_core.Tensor, running_mean: marrow_core.Tensor, running_var: marrow_core.Tensor, channels: u64, momentum: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
+    if marrow_core.dev_is_gpu(meta.device) {
+        // GPU BatchNorm2d.forward passes running_mean/running_var to native_batch_norm
+        // which updates running stats on-device during training.
+        return ()
+    }
     let batch = meta.shape[0u64]
     let total = marrow_core.compute_numel(meta.shape, meta.rank)
     let spatial = total / (batch * channels)
@@ -258,7 +263,7 @@ priv fn update_running_stats(mut ctx: marrow_core.Context, x: marrow_core.Tensor
     ctx.write_f32_inplace(running_var, rv)?
 }
 
-pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
     if meta.rank != 4u8 || meta.shape[1u64] != layer.num_features {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "BatchNorm2d expects [N, C, H, W]" }
@@ -267,7 +272,7 @@ pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, mut
     if training {
         update_running_stats(mut ctx, x, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)?
     }
-    marrow_autograd.ag_batch_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.eps)?
+    marrow_autograd.ag_batch_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
 }
 
 @derive(Copy)
@@ -300,7 +305,7 @@ pub fn Conv2d.new_ext(
     dil_w: i64,
     groups: i64,
     use_bias: bool,
-) -> Conv2d fails { marrow_core.MarrowError } {
+) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let g = if groups < 1i64 { 1i64 } else { groups }
     let mod_id = reg.add_module(move name)
     let in_per_g = in_channels / g.to_u64()
@@ -331,7 +336,7 @@ pub fn Conv2d.new_ext(
     }
 }
 
-pub fn Conv2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_channels: u64, out_channels: u64, kernel_h: u64, kernel_w: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, use_bias: bool) -> Conv2d fails { marrow_core.MarrowError } {
+pub fn Conv2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_channels: u64, out_channels: u64, kernel_h: u64, kernel_w: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, use_bias: bool) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     Conv2d.new_ext(mut ctx, mut reg, move name, in_channels, out_channels, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, 1i64, 1i64, 1i64, use_bias)?
 }
 
@@ -356,7 +361,7 @@ pub fn Dropout.new(mut reg: ModuleRegistry, move name: str, p: f32) -> Dropout {
     Dropout { mod_id: mod_id, p: p }
 }
 
-pub fn Dropout.forward(layer: Dropout, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn Dropout.forward(layer: Dropout, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     marrow_autograd.ag_dropout(mut ctx, mut tape, x, layer.p, reg.is_training(layer.mod_id))?
 }
 
@@ -364,6 +369,8 @@ pub fn Dropout.forward(layer: Dropout, mut ctx: marrow_core.Context, mut tape: m
 pub struct TransformerBlock {
     pub mod_id: u32
     pub norm1: RMSNorm
+    pub q_norm: Option<RMSNorm>
+    pub k_norm: Option<RMSNorm>
     pub q_proj: Linear
     pub k_proj: Linear
     pub v_proj: Linear
@@ -375,16 +382,112 @@ pub struct TransformerBlock {
     pub heads: u64
     pub kv_heads: u64
     pub head_dim: u64
+    pub use_gelu: bool
 }
 
-pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, hidden_dim: u64, heads: u64, kv_heads: u64, eps: f32) -> TransformerBlock fails { marrow_core.MarrowError } {
+@derive(Copy)
+pub struct TransformerBlockConfig {
+    pub dim: u64
+    pub hidden: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub eps: f32
+    pub theta: f32
+    pub qkv_bias: bool
+    pub qk_norm: bool
+    pub use_gelu: bool
+}
+
+pub fn TransformerBlockConfig.llama(dim: u64, hidden: u64, heads: u64, kv_heads: u64) -> TransformerBlockConfig {
+    TransformerBlockConfig {
+        dim: dim,
+        hidden: hidden,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: dim / heads,
+        eps: 1.0e-5f32,
+        theta: 10000.0f32,
+        qkv_bias: false,
+        qk_norm: false,
+        use_gelu: false,
+    }
+}
+
+pub fn TransformerBlockConfig.qwen3(dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64) -> TransformerBlockConfig {
+    TransformerBlockConfig {
+        dim: dim,
+        hidden: hidden,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+        eps: 1.0e-6f32,
+        theta: 1000000.0f32,
+        qkv_bias: false,
+        qk_norm: true,
+        use_gelu: false,
+    }
+}
+
+pub fn TransformerBlockConfig.gemma(dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64) -> TransformerBlockConfig {
+    TransformerBlockConfig {
+        dim: dim,
+        hidden: hidden,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+        eps: 1.0e-6f32,
+        theta: 10000.0f32,
+        qkv_bias: false,
+        qk_norm: true,
+        use_gelu: true,
+    }
+}
+
+pub fn TransformerBlock.from_config(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: TransformerBlockConfig) -> TransformerBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let b = TransformerBlock.new_with_config(mut ctx, mut reg, move name, cfg.dim, cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.eps, cfg.qkv_bias, cfg.qk_norm)?
+    b.use_gelu = cfg.use_gelu
+    b
+}
+
+pub fn TransformerBlock.new_with_config(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    dim: u64,
+    hidden_dim: u64,
+    heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    eps: f32,
+    qkv_bias: bool,
+    has_qk_norm: bool,
+) -> TransformerBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if dim == 0u64 || hidden_dim == 0u64 || heads == 0u64 || kv_heads == 0u64 || head_dim == 0u64 || (heads % kv_heads) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid TransformerBlock dimensions" }
+    }
     let mod_id = reg.add_module(move name)
-    let head_dim = dim / heads
+    let q_dim = heads * head_dim
+    let kv_dim = kv_heads * head_dim
     let norm1 = RMSNorm.new(mut ctx, mut reg, "norm1", dim, eps)?
-    let q_proj = Linear.new(mut ctx, mut reg, "q_proj", dim, heads * head_dim, false)?
-    let k_proj = Linear.new(mut ctx, mut reg, "k_proj", dim, kv_heads * head_dim, false)?
-    let v_proj = Linear.new(mut ctx, mut reg, "v_proj", dim, kv_heads * head_dim, false)?
-    let o_proj = Linear.new(mut ctx, mut reg, "o_proj", heads * head_dim, dim, false)?
+    let q_proj = Linear.new(mut ctx, mut reg, "q_proj", dim, q_dim, qkv_bias)?
+    let k_proj = Linear.new(mut ctx, mut reg, "k_proj", dim, kv_dim, qkv_bias)?
+    let v_proj = Linear.new(mut ctx, mut reg, "v_proj", dim, kv_dim, qkv_bias)?
+    let o_proj = Linear.new(mut ctx, mut reg, "o_proj", q_dim, dim, false)?
+    let q_norm: Option<RMSNorm> = if has_qk_norm {
+        let qn = RMSNorm.new(mut ctx, mut reg, "q_norm", head_dim, eps)?
+        reg.register_child(mod_id, "q_norm", qn.mod_id)
+        .Some(qn)
+    } else {
+        .None
+    }
+    let k_norm: Option<RMSNorm> = if has_qk_norm {
+        let kn = RMSNorm.new(mut ctx, mut reg, "k_norm", head_dim, eps)?
+        reg.register_child(mod_id, "k_norm", kn.mod_id)
+        .Some(kn)
+    } else {
+        .None
+    }
     let norm2 = RMSNorm.new(mut ctx, mut reg, "norm2", dim, eps)?
     let gate_proj = Linear.new(mut ctx, mut reg, "gate_proj", dim, hidden_dim, false)?
     let up_proj = Linear.new(mut ctx, mut reg, "up_proj", dim, hidden_dim, false)?
@@ -401,6 +504,8 @@ pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistr
     TransformerBlock {
         mod_id: mod_id,
         norm1: norm1,
+        q_norm: q_norm,
+        k_norm: k_norm,
         q_proj: q_proj,
         k_proj: k_proj,
         v_proj: v_proj,
@@ -412,11 +517,19 @@ pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistr
         heads: heads,
         kv_heads: kv_heads,
         head_dim: head_dim,
+        use_gelu: false,
     }
 }
 
-priv fn repeat_kv_heads(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, t: marrow_core.Tensor, batch: u64, kv_heads: u64, n_rep: u64, seq_len: u64, head_dim: u64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    if n_rep == 1u64 {
+pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, hidden_dim: u64, heads: u64, kv_heads: u64, eps: f32) -> TransformerBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_block_dims(dim, hidden_dim, heads, kv_heads)?
+    TransformerBlock.new_with_config(mut ctx, mut reg, move name, dim, hidden_dim, heads, kv_heads, dim / heads, eps, false, false)?
+}
+
+priv fn repeat_kv_heads(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, t: marrow_core.Tensor, batch: u64, kv_heads: u64, n_rep: u64, seq_len: u64, head_dim: u64) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    // The inference kernel reads grouped K/V heads directly. Autograd needs the
+    // explicit expansion to sum repeated heads when propagating gradients.
+    if n_rep == 1u64 || !tape.grad_enabled {
         return t
     }
     let u = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, t, 2i64)?
@@ -444,7 +557,7 @@ pub fn TransformerBlock.forward_with_options(
     }
     let batch = x3m.shape[0u64]
     let seq = x3m.shape[1u64]
-    let dim = x3m.shape[2u64]
+    let q_dim = block.heads * block.head_dim
 
     let h = block.norm1.forward(mut ctx, mut tape, x3)?
     let q_flat = block.q_proj.forward(mut ctx, mut tape, h)?
@@ -454,6 +567,12 @@ pub fn TransformerBlock.forward_with_options(
     let q_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, q_flat, [batch, seq, block.heads, block.head_dim])?
     let k_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, k_flat, [batch, seq, block.kv_heads, block.head_dim])?
     let v_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, v_flat, [batch, seq, block.kv_heads, block.head_dim])?
+    if block.q_norm is .Some(qn) {
+        q_4d = qn.forward(mut ctx, mut tape, q_4d)?
+    }
+    if block.k_norm is .Some(kn) {
+        k_4d = kn.forward(mut ctx, mut tape, k_4d)?
+    }
     let q = marrow_autograd.ag_permute(mut ctx, mut tape, q_4d, [0i64, 2i64, 1i64, 3i64])?
     let k = marrow_autograd.ag_permute(mut ctx, mut tape, k_4d, [0i64, 2i64, 1i64, 3i64])?
     let v = marrow_autograd.ag_permute(mut ctx, mut tape, v_4d, [0i64, 2i64, 1i64, 3i64])?
@@ -468,13 +587,13 @@ pub fn TransformerBlock.forward_with_options(
     let scale = 1.0f32 / std.f32.sqrt(block.head_dim.to_f32())
     let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, attn_mask, is_causal, scale)?
     let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
-    let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq, dim])?
+    let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq, q_dim])?
     let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_cat)?
     let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x3, proj_out)?
 
     let h2 = block.norm2.forward(mut ctx, mut tape, x1)?
     let gate_lin = block.gate_proj.forward(mut ctx, mut tape, h2)?
-    let gate = marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)?
+    let gate = if block.use_gelu { marrow_autograd.ag_gelu(mut ctx, mut tape, gate_lin, true)? } else { marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)? }
     let up = block.up_proj.forward(mut ctx, mut tape, h2)?
     let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
     let ffn = block.down_proj.forward(mut ctx, mut tape, gated)?

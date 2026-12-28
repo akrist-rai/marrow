@@ -224,7 +224,7 @@ pub fn Context.logit(mut ctx: Context, a: Tensor, eps: f32) -> Tensor fails { Ma
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.expit(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.expit(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     ctx.sigmoid(a)?
 }
 

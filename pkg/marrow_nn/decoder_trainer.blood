@@ -1,0 +1,299 @@
+/// Resident optimizer state. Only the opt-in backend layers touch a native runtime.
+namespace marrow_nn
+
+@derive(Copy)
+pub struct DecoderParam {
+    pub p: u64
+    pub g: u64
+    pub m: u64
+    pub v: u64
+    pub n: u64
+}
+
+@derive(Copy)
+pub struct DecoderAdamW {
+    pub lr: f32
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    pub weight_decay: f32
+    pub fp16: bool
+    pub loss_scale: f32
+    pub grad_checkpoint: bool
+}
+
+pub fn DecoderAdamW.with_lr(lr: f32) -> DecoderAdamW {
+    DecoderAdamW { lr: lr, beta1: 0.9f32, beta2: 0.999f32, eps: 1e-8f32,
+        weight_decay: 0.01f32, fp16: false, loss_scale: 1.0f32, grad_checkpoint: false }
+}
+
+pub service DecoderBackend {
+    fn device() -> marrow_core.Device;
+    fn parameter(data: [f32]) -> Result<DecoderParam, marrow_core.MarrowError>;
+    fn buffer(n: u64) -> Result<u64, marrow_core.MarrowError>;
+    fn release(handle: u64);
+    fn upload(dst: u64, ids: [u32]) -> i32;
+    fn download(src: u64, mut data: [f32]) -> i32;
+    fn train(mut ctx: marrow_core.Context, shape: DecoderShape, params: [DecoderParam], tokens: u64, targets: u64, opt: DecoderAdamW, step: u64) -> Result<(f32, bool), marrow_core.MarrowError>;
+}
+
+pub struct DecoderTrainer {
+    plan: DecoderPlan
+    device: marrow_core.Device
+    params: Vec<DecoderParam>
+    versions: Vec<u32>
+    tokens: u64
+    targets: u64
+    ready: bool
+    closed: bool
+    steps: u64
+}
+
+pub fn DecoderTrainer.updates(t: DecoderTrainer) -> u64 { t.steps }
+
+fn check_device(t: DecoderTrainer) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    if t.closed || t.device != DecoderBackend.device() {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "trainer is closed or bound to a different device" }
+    }
+}
+
+pub fn DecoderTrainer.close(mut t: DecoderTrainer) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    if t.closed { return () }
+    check_device(t)?
+    if t.tokens != 0u64 { DecoderBackend.release(t.tokens) }
+    if t.targets != 0u64 { DecoderBackend.release(t.targets) }
+    for i in 0u64..t.params.len() {
+        let p = t.params[i]
+        DecoderBackend.release(p.p)
+        DecoderBackend.release(p.g)
+        DecoderBackend.release(p.m)
+        DecoderBackend.release(p.v)
+    }
+    t.closed = true
+    t.ready = false
+}
+
+fn attach_decoder(mut t: DecoderTrainer, ctx: marrow_core.Context) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    for i in 0u64..t.plan.weights.len() {
+        let w = t.plan.weights[i]
+        let data = ctx.to_f32_vec(w)?
+        let p = match DecoderBackend.parameter(data.view_of()) {
+            .Ok(param) => param
+            .Err(e) => fail e
+        }
+        t.params.push(p)
+        t.versions.push(ctx.storage_version(ctx.resolve_meta(w)?.storage_key_raw)?)
+    }
+    let n = t.plan.shape.batch * t.plan.shape.seq_len
+    t.tokens = match DecoderBackend.buffer(n) {
+        .Ok(ptr) => ptr
+        .Err(e) => fail e
+    }
+    t.targets = match DecoderBackend.buffer(n) {
+        .Ok(ptr) => ptr
+        .Err(e) => fail e
+    }
+}
+
+pub fn Sequential.trainer(seq: Sequential, ctx: marrow_core.Context, reg: ModuleRegistry, batch: u64, seq_len: u64) -> DecoderTrainer needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    let plan = seq.decoder_plan(ctx, reg, batch, seq_len)?
+    let t = DecoderTrainer { plan: move plan, device: DecoderBackend.device(), params: Vec.new<DecoderParam>(),
+        versions: Vec.new<u32>(), tokens: 0u64, targets: 0u64, ready: false, closed: false, steps: 0u64 }
+    attach_decoder(mut t, ctx) catch {
+        e => {
+            t.close()?
+            fail e
+        }
+    }
+    t
+}
+
+fn checked_token(ids: [i64], index: u64, vocab: u64) -> u32 fails { marrow_core.MarrowError } {
+    let value = ids[index]
+    if value < 0i64 || value.to_u64() >= vocab {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "token at index ${index} is outside the vocabulary" }
+    }
+    value.to_u32()
+}
+
+fn validated_ids(ids: [i64], shape: DecoderShape) -> Vec<u32> fails { marrow_core.MarrowError } {
+    if ids.len() != shape.batch * shape.seq_len {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected batch * seq_len token IDs" }
+    }
+    let values = Vec.with_capacity<u32>(ids.len())
+    for i in 0u64..ids.len() { values.push(checked_token(ids, i, shape.vocab)?) }
+    values
+}
+
+fn split_windows(ids: [i64], shape: DecoderShape) -> (Vec<u32>, Vec<u32>) fails { marrow_core.MarrowError } {
+    let stride = shape.seq_len + 1u64
+    if ids.len() != shape.batch * stride {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected batch rows of seq_len + 1 tokens each" }
+    }
+    let x = Vec.with_capacity<u32>(shape.batch * shape.seq_len)
+    let y = Vec.with_capacity<u32>(shape.batch * shape.seq_len)
+    for row in 0u64..shape.batch {
+        let start = row * stride
+        let token = checked_token(ids, start, shape.vocab)?
+        for col in 0u64..shape.seq_len {
+            x.push(token)
+            token = checked_token(ids, start + col + 1u64, shape.vocab)?
+            y.push(token)
+        }
+    }
+    (move x, move y)
+}
+
+fn upload_batch(mut t: DecoderTrainer, x: [u32], y: [u32]) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    if DecoderBackend.upload(t.tokens, x) != 0i32 || DecoderBackend.upload(t.targets, y) != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "decoder batch upload failed" }
+    }
+    t.ready = true
+}
+
+pub fn DecoderTrainer.set_batch(mut t: DecoderTrainer, tokens: [i64], targets: [i64]) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    check_device(t)?
+    t.ready = false
+    let x = validated_ids(tokens, t.plan.shape)?
+    let y = validated_ids(targets, t.plan.shape)?
+    upload_batch(mut t, x.view_of(), y.view_of())?
+}
+
+/// Each row contains seq_len + 1 IDs. Shift labels within each row independently.
+pub fn DecoderTrainer.set_windows(mut t: DecoderTrainer, ids: [i64]) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    check_device(t)?
+    t.ready = false
+    let (x, y) = split_windows(ids, t.plan.shape)?
+    upload_batch(mut t, x.view_of(), y.view_of())?
+}
+
+pub fn DecoderTrainer.train_next(mut t: DecoderTrainer, mut ctx: marrow_core.Context, ids: [i64], opt: DecoderAdamW) -> Option<f32> needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    t.set_windows(ids)?
+    t.step(mut ctx, opt)?
+}
+
+/// None means the gradient was nonfinite. The optimizer and update counter stay unchanged.
+pub fn DecoderTrainer.step(mut t: DecoderTrainer, mut ctx: marrow_core.Context, opt: DecoderAdamW) -> Option<f32> needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    check_device(t)?
+    if !t.ready { fail marrow_core.MarrowError.UnsupportedOp { name: "call set_batch or set_windows before step" } }
+    if !valid_positive(opt.lr) || !valid_positive(opt.eps) || !valid_positive(opt.loss_scale) ||
+        !(opt.beta1 >= 0.0f32 && opt.beta1 < 1.0f32 && opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32) ||
+        !(opt.weight_decay >= 0.0f32) || std.f32.is_infinite(opt.weight_decay) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid decoder AdamW settings" }
+    }
+    let (loss, overflow) = match DecoderBackend.train(mut ctx, t.plan.shape, t.params.view_of(), t.tokens, t.targets, opt, t.steps) {
+        .Ok(result) => result
+        .Err(e) => fail e
+    }
+    if overflow { return .None }
+    t.steps += 1u64
+    .Some(loss)
+}
+
+pub fn DecoderTrainer.train_batch(mut t: DecoderTrainer, mut ctx: marrow_core.Context, tokens: [i64], targets: [i64], opt: DecoderAdamW) -> Option<f32> needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    t.set_batch(tokens, targets)?
+    t.step(mut ctx, opt)?
+}
+
+/// Check every destination before the first write. CPU edits must never be silently lost.
+pub fn DecoderTrainer.sync_weights(mut t: DecoderTrainer, mut ctx: marrow_core.Context) needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    check_device(t)?
+    for i in 0u64..t.params.len() {
+        let meta = ctx.resolve_meta(t.plan.weights[i])?
+        let version = ctx.storage_version(meta.storage_key_raw)?
+        if version != t.versions[i] {
+            fail marrow_core.MarrowError.InplaceVersionConflict { expected: t.versions[i], got: version }
+        }
+        if !meta.requires_grad || meta.hook_id != 0u32 {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "CPU parameter changed during GPU training" }
+        }
+    }
+    for i in 0u64..t.params.len() {
+        let w = t.plan.weights[i]
+        let data = ctx.to_f32_vec(w)?
+        if DecoderBackend.download(t.params[i].p, mut data.view_of_mut()) != 0i32 {
+            fail marrow_core.MarrowError.Io { detail: "failed to download decoder weight ${i}" }
+        }
+        ctx.write_f32_inplace(w, data.view_of())?
+        t.versions[i] = ctx.storage_version(ctx.resolve_meta(w)?.storage_key_raw)?
+    }
+}
+
+/// Losses refer to the first and last updates. Unused pairs count the
+/// incomplete tail of one pass, regardless of how many epochs were run.
+@derive(Copy)
+pub struct DecoderFit {
+    pub updates: u64
+    pub unused_pairs: u64
+    pub first_loss: f32
+    pub last_loss: f32
+}
+
+/// Continue training on a new stream with the same AdamW state. Validate
+/// the entire consumed prefix before the first update. Weights stay on
+/// device until sync_weights. Report only the updates made by this call.
+pub fn DecoderTrainer.fit_tokens(mut t: DecoderTrainer, mut ctx: marrow_core.Context, ids: [i64],
+                                 epochs: u64, opt: DecoderAdamW) -> DecoderFit needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    check_device(t)?
+    t.ready = false
+    let n = t.plan.shape.batch * t.plan.shape.seq_len
+    if epochs == 0u64 || ids.len() <= n {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit_tokens needs positive epochs and at least batch * seq_len + 1 tokens" }
+    }
+    let batches = (ids.len() - 1u64) / n
+    let start = t.steps
+    if epochs > (18446744073709551615u64 - start) / batches {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit_tokens exceeds the update counter" }
+    }
+    let vocab = t.plan.shape.vocab
+    for i in 0u64..(batches * n + 1u64) { let _id = checked_token(ids, i, vocab)? }
+    // The target slice starts one element into the same staging buffer.
+    let window = Vec.with_capacity<u32>(n + 1u64)
+    for j in 0u64..(n + 1u64) { window.push(ids[j].to_u32()) }
+    let first = 0.0f32
+    let last = 0.0f32
+    for epoch in 0u64..epochs {
+        for i in 0u64..batches {
+            if batches > 1u64 || epoch == 0u64 {
+                if i != 0u64 || epoch != 0u64 {
+                    let base = i * n
+                    for j in 0u64..(n + 1u64) { window[j] = ids[base + j].to_u32() }
+                }
+                t.ready = false
+                upload_batch(mut t, window.view_of()[0u64..n], window.view_of()[1u64..(n + 1u64)])?
+            }
+            let .Some(loss) = t.step(mut ctx, opt)? else {
+                fail marrow_core.MarrowError.Io { detail: "gradient overflow at epoch ${epoch}, batch ${i}. Reduce loss_scale or use train_batch to handle skipped updates" }
+            }
+            if epoch == 0u64 && i == 0u64 { first = loss }
+            last = loss
+        }
+    }
+    DecoderFit { updates: t.steps - start, unused_pairs: (ids.len() - 1u64) % n, first_loss: first, last_loss: last }
+}
+
+fn fit_and_sync(mut t: DecoderTrainer, mut ctx: marrow_core.Context, ids: [i64],
+                epochs: u64, opt: DecoderAdamW) -> DecoderFit needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    let report = t.fit_tokens(mut ctx, ids, epochs, opt)?
+    t.sync_weights(mut ctx)?
+    report
+}
+
+/// Fit a continuous token stream with a fresh AdamW state. Each adjacent
+/// pair contributes once per epoch up to the last full batch. No wraparound.
+pub fn Sequential.fit_tokens(seq: Sequential, mut ctx: marrow_core.Context, reg: ModuleRegistry,
+                             ids: [i64], batch: u64, seq_len: u64, epochs: u64,
+                             opt: DecoderAdamW) -> DecoderFit needs { DecoderBackend } fails { marrow_core.MarrowError } {
+    if batch == 0u64 || seq_len == 0u64 || epochs == 0u64 || ids.len() < 2u64 || seq_len > (ids.len() - 1u64) / batch {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit_tokens needs positive epochs and at least batch * seq_len + 1 tokens" }
+    }
+    let t = seq.trainer(ctx, reg, batch, seq_len)?
+    let report = fit_and_sync(mut t, mut ctx, ids, epochs, opt) catch {
+        e => {
+            t.close()?
+            fail e
+        }
+    }
+    t.close()?
+    report
+}

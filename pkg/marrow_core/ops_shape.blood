@@ -173,8 +173,14 @@ pub fn Context.copy_from(mut ctx: Context, dst: Tensor, src: Tensor) fails { Mar
     ctx.write_f32_inplace(dst, vals.view_of())?
 }
 
-pub fn Context.to_dtype(mut ctx: Context, a: Tensor, target: DType) -> Tensor fails { MarrowError } {
+pub fn Context.to_dtype(mut ctx: Context, a: Tensor, target: DType) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        if meta.dtype == target {
+            return ctx.dev_clone_tensor(a)?
+        }
+        return ctx.dev_cast_dtype(a, target)?
+    }
     if meta.dtype == target {
         return ctx.clone_tensor(a)?
     }
@@ -239,13 +245,37 @@ pub fn Context.to_dtype(mut ctx: Context, a: Tensor, target: DType) -> Tensor fa
 pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fails { MarrowError } {
     let (sh, rk) = shape_from_slice(new_shape)?
     let numel = compute_numel(sh, rk)
-    let buf = Vec.with_capacity<f32>(numel)
-    for _i in 0u64..numel { buf.push(0.0f32) }
-    ctx.replace_f32_data(a, move buf)?
     let meta = ctx.resolve_meta(a)?
+    if meta.dtype != DType.F32 || meta.device != Device.Cpu {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    let .Some(s_key) = std.SlotMap.Key.from_raw<Storage>(meta.storage_key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: meta.storage_key_raw }
+    }
+    let .Some(s_idx) = ctx.storages.index_of(s_key) else {
+        fail MarrowError.StaleHandle { key_raw: meta.storage_key_raw }
+    }
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(a.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: a.key_raw }
     }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: a.key_raw }
+    }
+    let (buf, bucket) = ctx.pop_f32_buf(numel)
+    let storages_mut = ctx.storages.values_mut()
+    let prev_ver = storages_mut[s_idx].version
+    let next_ver = prev_ver + 1u32
+    let pinned = storages_mut[s_idx].pinned
+    let new_storage = Storage {
+        buf: StorageBuf.CpuF32 { data: move buf },
+        byte_len: numel * 4u64,
+        bucket: bucket,
+        device: Device.Cpu,
+        pinned: pinned,
+        version: next_ver,
+        ref_count: storages_mut[s_idx].ref_count,
+    }
+    storages_mut[s_idx] = move new_storage
     let new_meta = TensorMeta {
         storage_key_raw: meta.storage_key_raw,
         storage_offset: 0i64,
@@ -260,17 +290,17 @@ pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fai
         tape_gen: meta.tape_gen,
         hook_id: meta.hook_id,
         pinned: meta.pinned,
-        version_snapshot: ctx.storage_version(meta.storage_key_raw)?,
-    }
-    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
-        fail MarrowError.StaleHandle { key_raw: a.key_raw }
+        version_snapshot: next_ver,
     }
     let metas_mut = ctx.metas.values_mut()
     metas_mut[m_idx] = new_meta
 }
 
-pub fn Context.slice_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, start: i64, end_pos: i64, step: i64) -> Tensor fails { MarrowError } {
+pub fn Context.slice_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, start: i64, end_pos: i64, step: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_slice_copy(a, src, 1i64, dim, start, end_pos, step)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     let d_size = meta.shape[d].to_i64()
     let s0 = normalize_slice_bound(start, d_size)
@@ -287,7 +317,7 @@ pub fn Context.slice_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64,
             let coord = rem / src_strides[ax].to_u64()
             rem = rem % src_strides[ax].to_u64()
             let mapped = if ax == d { s0 + coord.to_i64() * step } else { coord.to_i64() }
-            if ax == d && mapped >= s1 {
+            if ax == d && (mapped < 0i64 || (step > 0i64 && mapped >= s1) || (step < 0i64 && mapped <= s1) || mapped >= d_size) {
                 fail MarrowError.OutOfBounds { index: mapped, size: meta.shape[d] }
             }
             dst_off += mapped * in_strides[ax]
@@ -299,8 +329,14 @@ pub fn Context.slice_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64,
     ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
 }
 
-pub fn Context.select_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, index: i64) -> Tensor fails { MarrowError } {
+pub fn Context.select_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, index: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let d = normalize_dim(dim, meta.rank)?
+        let d_size = meta.shape[d].to_i64()
+        let idx = if index < 0i64 { index + d_size } else { index }
+        return ctx.dev_slice_copy(a, src, 1i64, dim, idx, idx + 1i64, 1i64)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     let d_size = meta.shape[d].to_i64()
     let idx = if index < 0i64 { index + d_size } else { index }
@@ -351,8 +387,11 @@ pub fn Context.masked_scatter(mut ctx: Context, a: Tensor, mask: Tensor, src: Te
     ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
 }
 
-pub fn Context.index_select(mut ctx: Context, a: Tensor, dim: i64, indices: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.index_select(mut ctx: Context, a: Tensor, dim: i64, indices: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_index_select(a, dim, indices)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     let idx_v = ctx.to_i64_vec(indices)?
     let out_shape = meta.shape
@@ -384,16 +423,25 @@ pub fn Context.index_select(mut ctx: Context, a: Tensor, dim: i64, indices: Tens
     ctx.register_f32_tensor(move out_data, bucket, out_shape, meta.rank, false)
 }
 
-pub fn Context.gather(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.gather(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_gather(a, dim, index)?
+    }
     let im = ctx.resolve_meta(index)?
     let d = normalize_dim(dim, meta.rank)?
-    let src = ctx.to_f32_vec(a)?
+    if im.rank != meta.rank {
+        fail MarrowError.ShapeMismatch { detail: "gather input and index must have equal rank" }
+    }
+    let integral = meta.dtype == DType.I64
+    let src_i64 = if integral { ctx.to_i64_vec(a)? } else { Vec.new<i64>() }
+    let src = if integral { Vec.new<f32>() } else { ctx.to_f32_vec(a)? }
     let idx_v = ctx.to_i64_vec(index)?
     let in_strides = contiguous_strides(meta.shape, meta.rank)
     let out_strides = contiguous_strides(im.shape, im.rank)
     let out_numel = idx_v.len()
-    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    let out_i64 = Vec.with_capacity<i64>(if integral { out_numel } else { 0u64 })
+    let (out_data, bucket) = if integral { (Vec.new<f32>(), 0u64) } else { ctx.pop_f32_buf(out_numel) }
     for linear in 0u64..out_numel {
         let rem = linear
         let src_off: i64 = 0i64
@@ -406,9 +454,61 @@ pub fn Context.gather(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> T
             }
             src_off += mapped * in_strides[ax]
         }
-        out_data[linear] = src[src_off.to_u64()]
+        if integral { out_i64.push(src_i64[src_off.to_u64()]) }
+        else { out_data[linear] = src[src_off.to_u64()] }
     }
+    if integral { return store_i64_raw(mut ctx, out_i64.view_of(), im.shape, im.rank) }
     ctx.register_f32_tensor(move out_data, bucket, im.shape, im.rank, false)
+}
+
+/// Integer tensor indices for consecutive leading axes share a broadcast shape.
+pub fn Context.index_leading(mut ctx: Context, a: Tensor, indices: [Tensor]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.device != Device.Cpu {
+        fail MarrowError.DeviceMismatch { expected: Device.Cpu, got: meta.device }
+    }
+    let rank = meta.rank.to_u64()
+    if indices.is_empty() || indices.len() > rank {
+        fail MarrowError.ShapeMismatch { detail: "invalid count of leading tensor indices" }
+    }
+    let shape = zero_shape()
+    let ndim = 0u8
+    for k in 0u64..indices.len() {
+        let idx = ctx.resolve_meta(indices[k])?
+        let (s, r) = broadcast_shapes(shape, ndim, idx.shape, idx.rank)?
+        shape = s
+        ndim = r
+    }
+    let count = compute_numel(shape, ndim)
+    let dims = Vec.new<u64>()
+    for k in 0u64..ndim.to_u64() { dims.push(shape[k]) }
+    let offsets = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { offsets.push(0u64) }
+    for k in 0u64..indices.len() {
+        let idx = ctx.expand(indices[k], dims.view_of())?
+        let values = ctx.to_i64_vec(idx)?
+        let size = meta.shape[k]
+        for i in 0u64..count {
+            let raw = values[i]
+            let pos = if raw < 0i64 { raw + size.to_i64() } else { raw }
+            if pos < 0i64 || pos.to_u64() >= size {
+                fail MarrowError.OutOfBounds { index: raw, size: size }
+            }
+            offsets[i] = offsets[i] * size + pos.to_u64()
+        }
+    }
+    let block = meta.dtype.byte_size()
+    for k in indices.len()..rank {
+        dims.push(meta.shape[k])
+        block *= meta.shape[k]
+    }
+    let src = ctx.to_raw_bytes(a)?
+    let out = Vec.with_capacity<u8>(count * block)
+    for i in 0u64..count {
+        let start = offsets[i] * block
+        for b in 0u64..block { out.push(src[start + b]) }
+    }
+    ctx.from_raw_bytes(out.view_of(), dims.view_of(), meta.dtype, false)?
 }
 
 pub fn Context.scatter_src(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor fails { MarrowError } {
@@ -463,8 +563,12 @@ pub fn Context.scatter_value(mut ctx: Context, a: Tensor, dim: i64, index: Tenso
     ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
 }
 
-pub fn Context.scatter_add(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.scatter_add(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let added = ctx.dev_scatter_add(src, index, meta.shape, meta.rank, dim, true)?
+        return ctx.add(a, added)?
+    }
     let im = ctx.resolve_meta(index)?
     let d = normalize_dim(dim, meta.rank)?
     let out = ctx.to_f32_vec(a)?
@@ -542,7 +646,7 @@ pub fn Context.scatter_reduce(mut ctx: Context, a: Tensor, dim: i64, index: Tens
     ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
 }
 
-pub fn Context.index_tensor(mut ctx: Context, a: Tensor, idx: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.index_tensor(mut ctx: Context, a: Tensor, idx: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     ctx.index_select(a, 0i64, idx)?
 }
 

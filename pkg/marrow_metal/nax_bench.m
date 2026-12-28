@@ -87,8 +87,8 @@ static void bench_size(
         if (pso) {
             uint32_t mu = (uint32_t)M, nu = (uint32_t)N, ku = (uint32_t)K;
             NSUInteger sw = [pso threadExecutionWidth];
-            MTLSize tg = MTLSizeMake(sw * 4, 1, 1);
-            MTLSize grid = MTLSizeMake((N + 31) / 32, (M + 63) / 64, 1);
+            MTLSize tg = MTLSizeMake(sw * 2, 1, 1);
+            MTLSize grid = MTLSizeMake((N + 63) / 64, (M + 63) / 64, 1);
             for (int i = 0; i < warmup; ++i) {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -187,14 +187,14 @@ int main(int argc, char **argv) {
         id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
         id<MTLComputePipelineState> pso = nil;
         if (lib) {
-            id<MTLFunction> fn = [lib newFunctionWithName:@"nax_matmul_f16_64x32"];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"nax_matmul_f16_64x64"];
             if (fn) {
                 pso = [dev newComputePipelineStateWithFunction:fn error:&err];
                 if (!pso) {
                     fprintf(stderr, "nax_bench: PSO err: %s\n", [[err localizedDescription] UTF8String]);
                 }
             } else {
-                fprintf(stderr, "nax_bench: missing fn nax_matmul_f16_64x32\n");
+                fprintf(stderr, "nax_bench: missing fn nax_matmul_f16_64x64\n");
             }
         } else {
             fprintf(stderr, "nax_bench: metallib err: %s\n", [[err localizedDescription] UTF8String]);

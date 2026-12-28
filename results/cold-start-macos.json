@@ -1,0 +1,127 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "methodology": "docs/benchmark-methodology.md",
+  "warmup": 10,
+  "iters": 30,
+  "torch_version": "2.16.0",
+  "cuda_device": null,
+  "mps_available": true,
+  "ort_version": "1.32.0",
+  "ort_providers": [
+    "CoreMLExecutionProvider",
+    "AzureExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "mlx_version": "0.33.0",
+  "track3_cold_start": {
+    "footprint_mb": {
+      "marrow_run": 1.25,
+      "torch": 526.61,
+      "onnxruntime": 79.42,
+      "candle_bench": 3.73
+    },
+    "cases": {
+      "resnet18_224": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999999865,
+          "parity_pass": true,
+          "cold_med_ms": 113.76,
+          "cold_min_ms": 112.97,
+          "cold_p95_ms": 329.34,
+          "peak_rss_mb_med": 184.64
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.999999999999914,
+          "parity_pass": true,
+          "cold_med_ms": 120.37,
+          "cold_min_ms": 119.31,
+          "cold_p95_ms": 135.18,
+          "peak_rss_mb_med": 193.58
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 1.0000000000000002,
+          "parity_pass": true,
+          "cold_med_ms": 499.22,
+          "cold_min_ms": 495.87,
+          "cold_p95_ms": 575.76,
+          "peak_rss_mb_med": 299.73
+        },
+        "candle_metal": {
+          "min_cosine_sim": 0.9999999999999226,
+          "parity_pass": true,
+          "cold_med_ms": 57.58,
+          "cold_min_ms": 51.89,
+          "cold_p95_ms": 5084.67,
+          "peak_rss_mb_med": 124.56
+        },
+        "candle_cpu": {
+          "min_cosine_sim": 0.9999999999999758,
+          "parity_pass": true,
+          "cold_med_ms": 56.68,
+          "cold_min_ms": 56.62,
+          "cold_p95_ms": 58.31,
+          "peak_rss_mb_med": 143.88
+        },
+        "mlx_metal": {
+          "min_cosine_sim": 0.9999999999999841,
+          "parity_pass": true,
+          "cold_med_ms": 90.05,
+          "cold_min_ms": 87.97,
+          "cold_p95_ms": 111.17,
+          "peak_rss_mb_med": 95.95
+        }
+      },
+      "bge_small_en_v1_5": {
+        "marrow_run_cpu": {
+          "min_cosine_sim": 0.9999999999995306,
+          "parity_pass": true,
+          "cold_med_ms": 178.98,
+          "cold_min_ms": 178.66,
+          "cold_p95_ms": 179.33,
+          "peak_rss_mb_med": 468.59
+        },
+        "ort_cpu": {
+          "min_cosine_sim": 0.9999999999994049,
+          "parity_pass": true,
+          "cold_med_ms": 116.49,
+          "cold_min_ms": 115.92,
+          "cold_p95_ms": 121.81,
+          "peak_rss_mb_med": 236.41
+        },
+        "pytorch_cpu": {
+          "min_cosine_sim": 1.0000000000000002,
+          "parity_pass": true,
+          "cold_med_ms": 586.33,
+          "cold_min_ms": 584.53,
+          "cold_p95_ms": 658.38,
+          "peak_rss_mb_med": 461.92
+        },
+        "candle_metal": {
+          "min_cosine_sim": 0.9999999999990693,
+          "parity_pass": true,
+          "cold_med_ms": 62.74,
+          "cold_min_ms": 61.75,
+          "cold_p95_ms": 243.16,
+          "peak_rss_mb_med": 287.27
+        },
+        "candle_cpu": {
+          "min_cosine_sim": 0.9999999999993207,
+          "parity_pass": true,
+          "cold_med_ms": 87.74,
+          "cold_min_ms": 84.97,
+          "cold_p95_ms": 88.61,
+          "peak_rss_mb_med": 272.83
+        },
+        "mlx_metal": {
+          "min_cosine_sim": 0.9999971309041908,
+          "parity_pass": true,
+          "cold_med_ms": 92.25,
+          "cold_min_ms": 88.29,
+          "cold_p95_ms": 100.89,
+          "peak_rss_mb_med": 179.2
+        }
+      }
+    }
+  }
+}

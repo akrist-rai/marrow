@@ -1,0 +1,30 @@
+{
+  "status": "pass",
+  "onnx": {
+    "actual": [
+      3.5,
+      3.25,
+      0.0,
+      0.0
+    ],
+    "expected": [
+      3.5,
+      3.25,
+      0.0,
+      0.0
+    ],
+    "max_abs": 0.0
+  },
+  "speculative_ngram": {
+    "exact_match_tokens": 32,
+    "proposed": 24,
+    "accepted": 24,
+    "accept_rate": 1.0
+  },
+  "marrow_hub": {
+    "status": "ok",
+    "cache_path": ".marrow_cache/hub/Qwen--Qwen3-0.6B/config.json",
+    "url": "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json"
+  },
+  "python_wrapper": "0.2.1 1855455232"
+}

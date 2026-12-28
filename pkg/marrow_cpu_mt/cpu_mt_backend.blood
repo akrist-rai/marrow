@@ -1,0 +1,968 @@
+/// Opt-in multithreaded pure-Blood CPU Backend (`caps: [.Scheduler]`, zero `unsafe`).
+/// Features 16-wide packed B-panel `6x16` `f32x8` FMA GEMM, vectorized depthwise Conv2d,
+/// 1x1 direct-GEMM Conv2d, head-parallel SDPA, and row-parallel Q4_0/Q8_0 matmul.
+namespace marrow_cpu_mt
+
+const GEMM_NR: u64 = 16u64
+const GEMM_KC: u64 = 128u64
+const GEMM_MC: u64 = 48u64
+const GEMM_PAR_THRESHOLD: u64 = 65536u64
+
+@overflow(wrap)
+fn pack_b_panels(
+    trans_b: bool,
+    k: u64,
+    n: u64,
+    b: [f32],
+    ldb: u64,
+    p0: u64,
+    p_len: u64,
+    n_panels: u64,
+    mut packed: [f32],
+) {
+    let dst_base: u64 = 0u64
+    for jp in 0u64..n_panels {
+        let j0 = jp * GEMM_NR
+        let rem = n - j0
+        let valid_n = if rem < GEMM_NR { rem } else { GEMM_NR }
+        if !trans_b {
+            for p in 0u64..p_len {
+                let row = (p0 + p) * ldb + j0
+                let dst = dst_base + p * GEMM_NR
+                if valid_n == GEMM_NR {
+                    let v0 = std.simd.f32x8.load_slice(b, row)
+                    let v1 = std.simd.f32x8.load_slice(b, row + 8u64)
+                    std.simd.f32x8.store_slice(v0, mut packed, dst)
+                    std.simd.f32x8.store_slice(v1, mut packed, dst + 8u64)
+                } else {
+                    for jj in 0u64..valid_n {
+                        packed[dst + jj] = b[row + jj]
+                    }
+                    for jj in valid_n..GEMM_NR {
+                        packed[dst + jj] = 0.0f32
+                    }
+                }
+            }
+        } else {
+            for p in 0u64..p_len {
+                let pk = p0 + p
+                let dst = dst_base + p * GEMM_NR
+                for jj in 0u64..valid_n {
+                    packed[dst + jj] = b[(j0 + jj) * ldb + pk]
+                }
+                for jj in valid_n..GEMM_NR {
+                    packed[dst + jj] = 0.0f32
+                }
+            }
+        }
+        dst_base += p_len * GEMM_NR
+    }
+}
+
+@overflow(wrap)
+fn micro_6x16(
+    a_tile: [f32],
+    a_ld: u64,
+    packed_b: [f32],
+    p_len: u64,
+    mut out_tile: Vec<f32>,
+    out_row: u64,
+    out_col: u64,
+    n: u64,
+    valid_m: u64,
+    valid_n: u64,
+    alpha: f32,
+) {
+    if valid_m == 6u64 && valid_n == 16u64 {
+        let c00 = std.simd.f32x8.load_slice(out_tile, (out_row + 0u64) * n + out_col)
+        let c01 = std.simd.f32x8.load_slice(out_tile, (out_row + 0u64) * n + out_col + 8u64)
+        let c10 = std.simd.f32x8.load_slice(out_tile, (out_row + 1u64) * n + out_col)
+        let c11 = std.simd.f32x8.load_slice(out_tile, (out_row + 1u64) * n + out_col + 8u64)
+        let c20 = std.simd.f32x8.load_slice(out_tile, (out_row + 2u64) * n + out_col)
+        let c21 = std.simd.f32x8.load_slice(out_tile, (out_row + 2u64) * n + out_col + 8u64)
+        let c30 = std.simd.f32x8.load_slice(out_tile, (out_row + 3u64) * n + out_col)
+        let c31 = std.simd.f32x8.load_slice(out_tile, (out_row + 3u64) * n + out_col + 8u64)
+        let c40 = std.simd.f32x8.load_slice(out_tile, (out_row + 4u64) * n + out_col)
+        let c41 = std.simd.f32x8.load_slice(out_tile, (out_row + 4u64) * n + out_col + 8u64)
+        let c50 = std.simd.f32x8.load_slice(out_tile, (out_row + 5u64) * n + out_col)
+        let c51 = std.simd.f32x8.load_slice(out_tile, (out_row + 5u64) * n + out_col + 8u64)
+        for p in 0u64..p_len {
+            let bp = p * GEMM_NR
+            let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+            let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8u64)
+            let a0 = std.simd.f32x8.splat(alpha * a_tile[0u64 * a_ld + p])
+            c00 = std.simd.f32x8.fma(a0, b0, c00)
+            c01 = std.simd.f32x8.fma(a0, b1, c01)
+            let a1 = std.simd.f32x8.splat(alpha * a_tile[1u64 * a_ld + p])
+            c10 = std.simd.f32x8.fma(a1, b0, c10)
+            c11 = std.simd.f32x8.fma(a1, b1, c11)
+            let a2 = std.simd.f32x8.splat(alpha * a_tile[2u64 * a_ld + p])
+            c20 = std.simd.f32x8.fma(a2, b0, c20)
+            c21 = std.simd.f32x8.fma(a2, b1, c21)
+            let a3 = std.simd.f32x8.splat(alpha * a_tile[3u64 * a_ld + p])
+            c30 = std.simd.f32x8.fma(a3, b0, c30)
+            c31 = std.simd.f32x8.fma(a3, b1, c31)
+            let a4 = std.simd.f32x8.splat(alpha * a_tile[4u64 * a_ld + p])
+            c40 = std.simd.f32x8.fma(a4, b0, c40)
+            c41 = std.simd.f32x8.fma(a4, b1, c41)
+            let a5 = std.simd.f32x8.splat(alpha * a_tile[5u64 * a_ld + p])
+            c50 = std.simd.f32x8.fma(a5, b0, c50)
+            c51 = std.simd.f32x8.fma(a5, b1, c51)
+        }
+        std.simd.f32x8.store_slice(c00, mut out_tile, (out_row + 0u64) * n + out_col)
+        std.simd.f32x8.store_slice(c01, mut out_tile, (out_row + 0u64) * n + out_col + 8u64)
+        std.simd.f32x8.store_slice(c10, mut out_tile, (out_row + 1u64) * n + out_col)
+        std.simd.f32x8.store_slice(c11, mut out_tile, (out_row + 1u64) * n + out_col + 8u64)
+        std.simd.f32x8.store_slice(c20, mut out_tile, (out_row + 2u64) * n + out_col)
+        std.simd.f32x8.store_slice(c21, mut out_tile, (out_row + 2u64) * n + out_col + 8u64)
+        std.simd.f32x8.store_slice(c30, mut out_tile, (out_row + 3u64) * n + out_col)
+        std.simd.f32x8.store_slice(c31, mut out_tile, (out_row + 3u64) * n + out_col + 8u64)
+        std.simd.f32x8.store_slice(c40, mut out_tile, (out_row + 4u64) * n + out_col)
+        std.simd.f32x8.store_slice(c41, mut out_tile, (out_row + 4u64) * n + out_col + 8u64)
+        std.simd.f32x8.store_slice(c50, mut out_tile, (out_row + 5u64) * n + out_col)
+        std.simd.f32x8.store_slice(c51, mut out_tile, (out_row + 5u64) * n + out_col + 8u64)
+        return ()
+    }
+    for r in 0u64..valid_m {
+        let cr = (out_row + r) * n + out_col
+        for p in 0u64..p_len {
+            let av = alpha * a_tile[r * a_ld + p]
+            let bp = p * GEMM_NR
+            if valid_n == GEMM_NR {
+                let av8 = std.simd.f32x8.splat(av)
+                let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8u64)
+                let c0 = std.simd.f32x8.load_slice(out_tile, cr)
+                let c1 = std.simd.f32x8.load_slice(out_tile, cr + 8u64)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(av8, b0, c0), mut out_tile, cr)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(av8, b1, c1), mut out_tile, cr + 8u64)
+            } else {
+                for jj in 0u64..valid_n {
+                    out_tile[cr + jj] = out_tile[cr + jj] + av * packed_b[bp + jj]
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn pack_all_b(
+    trans_b: bool,
+    k: u64,
+    n: u64,
+    b: [f32],
+    ldb: u64,
+    n_panels: u64,
+) -> Vec<f32> {
+    let n_kblocks = (k + GEMM_KC - 1u64) / GEMM_KC
+    let total = n_panels * n_kblocks * GEMM_KC * GEMM_NR
+    let packed = Vec.with_capacity<f32>(total)
+    for _z in 0u64..total { packed.push(0.0f32) }
+    let kb_stride = n_panels * GEMM_KC * GEMM_NR
+    let kb: u64 = 0u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+        let base_off = kb * kb_stride
+        pack_b_panels(trans_b, k, n, b, ldb, p0, p_len, n_panels, mut packed[base_off..(base_off + n_panels * p_len * GEMM_NR)])
+        p0 += GEMM_KC
+        kb += 1u64
+    }
+    packed
+}
+
+@overflow(wrap)
+fn compute_gemm_tile_packed(
+    trans_a: bool,
+    tile_i0: u64,
+    tile_m: u64,
+    n: u64,
+    k: u64,
+    alpha: f32,
+    a: [f32],
+    lda: u64,
+    packed_all_b: [f32],
+    n_panels: u64,
+) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(tile_m * n)
+    for _z in 0u64..(tile_m * n) { out.push(0.0f32) }
+    let a_panel = Vec.with_capacity<f32>(tile_m * GEMM_KC)
+    for _z in 0u64..(tile_m * GEMM_KC) { a_panel.push(0.0f32) }
+    let kb_stride = n_panels * GEMM_KC * GEMM_NR
+
+    let kb: u64 = 0u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+        if !trans_a {
+            for r in 0u64..tile_m {
+                let src = (tile_i0 + r) * lda + p0
+                let dst = r * p_len
+                let p: u64 = 0u64
+                while p + 8u64 <= p_len {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, src + p), mut a_panel, dst + p)
+                    p += 8u64
+                }
+                while p < p_len {
+                    a_panel[dst + p] = a[src + p]
+                    p += 1u64
+                }
+            }
+        } else {
+            for r in 0u64..tile_m {
+                let col_a = tile_i0 + r
+                let dst = r * p_len
+                for p in 0u64..p_len {
+                    a_panel[dst + p] = a[(p0 + p) * lda + col_a]
+                }
+            }
+        }
+        let kb_off = kb * kb_stride
+        let pb_stride = p_len * GEMM_NR
+        for jp in 0u64..n_panels {
+            let j0 = jp * GEMM_NR
+            let valid_n = if n - j0 < GEMM_NR { n - j0 } else { GEMM_NR }
+            let pb_off = kb_off + jp * pb_stride
+            let pb_sl = packed_all_b[pb_off..(pb_off + pb_stride)]
+            let r: u64 = 0u64
+            while r < tile_m {
+                let valid_m = if tile_m - r < 6u64 { tile_m - r } else { 6u64 }
+                let a_off = r * p_len
+                let a_sl = a_panel[a_off..(a_off + valid_m * p_len)]
+                micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, j0, n, valid_m, valid_n, alpha)
+                r += 6u64
+            }
+        }
+        p0 += GEMM_KC
+        kb += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn gemm_f32_mt(
+    trans_a: bool,
+    trans_b: bool,
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f32,
+    a: [f32],
+    lda: u64,
+    b: [f32],
+    ldb: u64,
+    beta: f32,
+    mut c: [f32],
+    ldc: u64,
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 { return () }
+    if beta == 0.0f32 {
+        for r in 0u64..m {
+            let cr = r * ldc
+            for col in 0u64..n { c[cr + col] = 0.0f32 }
+        }
+    } else if beta != 1.0f32 {
+        for r in 0u64..m {
+            let cr = r * ldc
+            for col in 0u64..n { c[cr + col] = c[cr + col] * beta }
+        }
+    }
+    if k == 0u64 || alpha == 0.0f32 { return () }
+
+    if m < 12u64 && (n * k) >= 32768u64 && !trans_a {
+        let chunk_n: u64 = 64u64
+        let n_chunks = (n + chunk_n - 1u64) / chunk_n
+        let cids = Vec.with_capacity<u64>(n_chunks)
+        for ci in 0u64..n_chunks { cids.push(ci) }
+        let res_chunks = std.tasks.par_map(cids.view_of(), |ci: u64| {
+            let j0 = ci * chunk_n
+            let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+            let buf = Vec.with_capacity<f32>(m * jn)
+            for _z in 0u64..(m * jn) { buf.push(0.0f32) }
+            if trans_b {
+                for r in 0u64..m {
+                    let ar = r * lda
+                    for jj in 0u64..jn {
+                        let br = (j0 + jj) * ldb
+                        let acc = std.simd.f32x8.splat(0.0f32)
+                        let kk: u64 = 0u64
+                        while kk + 8u64 <= k {
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ar + kk), std.simd.f32x8.load_slice(b, br + kk), acc)
+                            kk += 8u64
+                        }
+                        let s = std.simd.f32x8.reduce_add(acc)
+                        while kk < k { s += a[ar + kk] * b[br + kk]; kk += 1u64 }
+                        buf[r * jn + jj] = alpha * s
+                    }
+                }
+            } else {
+                for r in 0u64..m {
+                    let ar = r * lda
+                    let ob = r * jn
+                    for kk in 0u64..k {
+                        let av = alpha * a[ar + kk]
+                        let a8 = std.simd.f32x8.splat(av)
+                        let br = kk * ldb + j0
+                        let jj: u64 = 0u64
+                        while jj + 8u64 <= jn {
+                            let ov = std.simd.f32x8.load_slice(buf.view_of(), ob + jj)
+                            let bv = std.simd.f32x8.load_slice(b, br + jj)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(a8, bv, ov), mut buf, ob + jj)
+                            jj += 8u64
+                        }
+                        while jj < jn {
+                            buf[ob + jj] = buf[ob + jj] + av * b[br + jj]
+                            jj += 1u64
+                        }
+                    }
+                }
+            }
+            buf
+        })
+        for ci in 0u64..n_chunks {
+            let j0 = ci * chunk_n
+            let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+            if res_chunks.get_view(ci) is .Some(chunk) {
+                for r in 0u64..m {
+                    let cr = r * ldc + j0
+                    let tr = r * jn
+                    for jj in 0u64..jn { c[cr + jj] = c[cr + jj] + chunk[tr + jj] }
+                }
+            }
+        }
+        return ()
+    }
+
+    let n_panels = (n + GEMM_NR - 1u64) / GEMM_NR
+    let packed_all_b = pack_all_b(trans_b, k, n, b, ldb, n_panels)
+    let use_par = (m * n * k) >= GEMM_PAR_THRESHOLD && m >= 12u64
+    if !use_par {
+        let tile = compute_gemm_tile_packed(trans_a, 0u64, m, n, k, alpha, a, lda, packed_all_b.view_of(), n_panels)
+        for r in 0u64..m {
+            let cr = r * ldc
+            let tr = r * n
+            let col: u64 = 0u64
+            while col + 8u64 <= n {
+                let cv = std.simd.f32x8.load_slice(c, cr + col)
+                let tv = std.simd.f32x8.load_slice(tile.view_of(), tr + col)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(cv, tv), mut c, cr + col)
+                col += 8u64
+            }
+            while col < n {
+                c[cr + col] = c[cr + col] + tile[tr + col]
+                col += 1u64
+            }
+        }
+        return ()
+    }
+    let tile_rows: u64 = if m <= 512u64 { 24u64 } else { GEMM_MC }
+    let n_tiles = (m + tile_rows - 1u64) / tile_rows
+    let tile_ids = Vec.with_capacity<u64>(n_tiles)
+    for tid in 0u64..n_tiles { tile_ids.push(tid) }
+    let results = std.tasks.par_map(tile_ids.view_of(), |tid: u64| {
+        let i0 = tid * tile_rows
+        let tm = if m - i0 < tile_rows { m - i0 } else { tile_rows }
+        compute_gemm_tile_packed(trans_a, i0, tm, n, k, alpha, a, lda, packed_all_b.view_of(), n_panels)
+    })
+    for tid in 0u64..n_tiles {
+        let i0 = tid * tile_rows
+        let tm = if m - i0 < tile_rows { m - i0 } else { tile_rows }
+        if results.get_view(tid) is .Some(tile) {
+            for r in 0u64..tm {
+                let cr = (i0 + r) * ldc
+                let tr = r * n
+                let col: u64 = 0u64
+                while col + 8u64 <= n {
+                    let cv = std.simd.f32x8.load_slice(c, cr + col)
+                    let tv = std.simd.f32x8.load_slice(tile.view_of(), tr + col)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(cv, tv), mut c, cr + col)
+                    col += 8u64
+                }
+                while col < n {
+                    c[cr + col] = c[cr + col] + tile[tr + col]
+                    col += 1u64
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn compute_dwconv_plane(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    has_bias: bool,
+    plane: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    kh: u64,
+    kw: u64,
+    stride_h: i64,
+    stride_w: i64,
+    pad_h: i64,
+    pad_w: i64,
+    dil_h: i64,
+    dil_w: i64,
+    h_out: u64,
+    w_out: u64,
+) -> Vec<f32> {
+    let ch = plane % c_in
+    let out = Vec.with_capacity<f32>(h_out * w_out)
+    let bv = if has_bias { bias[ch] } else { 0.0f32 }
+    for _i in 0u64..(h_out * w_out) { out.push(bv) }
+    let in_base = plane * h_in * w_in
+    let w_base = ch * kh * kw
+    for ky in 0u64..kh {
+        for kx in 0u64..kw {
+            let wv = weight[w_base + ky * kw + kx]
+            let w8 = std.simd.f32x8.splat(wv)
+            for oh in 0u64..h_out {
+                let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
+                if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                let in_row = in_base + ih.to_u64() * w_in
+                let out_row = oh * w_out
+                if stride_w == 1i64 {
+                    let iw0 = -pad_w + kx.to_i64() * dil_w
+                    let ow_start: u64 = if iw0 < 0i64 { (-iw0).to_u64() } else { 0u64 }
+                    let max_ow_i = w_in.to_i64() - iw0
+                    let ow_end: u64 = if max_ow_i <= 0i64 { 0u64 } else if max_ow_i.to_u64() < w_out { max_ow_i.to_u64() } else { w_out }
+                    let ow = ow_start
+                    while ow + 8u64 <= ow_end {
+                        let iv = std.simd.f32x8.load_slice(input, in_row + (ow.to_i64() + iw0).to_u64())
+                        let ov = std.simd.f32x8.load_slice(out, out_row + ow)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, w8, ov), mut out, out_row + ow)
+                        ow += 8u64
+                    }
+                    while ow < ow_end {
+                        out[out_row + ow] = out[out_row + ow] + input[in_row + (ow.to_i64() + iw0).to_u64()] * wv
+                        ow += 1u64
+                    }
+                } else {
+                    for ow in 0u64..w_out {
+                        let iw = ow.to_i64() * stride_w - pad_w + kx.to_i64() * dil_w
+                        if iw >= 0i64 && iw < w_in.to_i64() {
+                            out[out_row + ow] = out[out_row + ow] + input[in_row + iw.to_u64()] * wv
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) needs { std.tasks.Tasks } {
+    if cfg_ints.len() < 14u64 { return () }
+    let n = cfg_ints[0u64].to_u64()
+    let c_in = cfg_ints[1u64].to_u64()
+    let h_in = cfg_ints[2u64].to_u64()
+    let w_in = cfg_ints[3u64].to_u64()
+    let c_out = cfg_ints[4u64].to_u64()
+    let kh = cfg_ints[5u64].to_u64()
+    let kw = cfg_ints[6u64].to_u64()
+    let stride_h = cfg_ints[7u64]
+    let stride_w = cfg_ints[8u64]
+    let pad_h = cfg_ints[9u64]
+    let pad_w = cfg_ints[10u64]
+    let dil_h = cfg_ints[11u64]
+    let dil_w = cfg_ints[12u64]
+    let groups = cfg_ints[13u64].to_u64()
+    let h_out = ((h_in.to_i64() + 2i64 * pad_h - dil_h * (kh.to_i64() - 1i64) - 1i64) / stride_h + 1i64).to_u64()
+    let w_out = ((w_in.to_i64() + 2i64 * pad_w - dil_w * (kw.to_i64() - 1i64) - 1i64) / stride_w + 1i64).to_u64()
+    let has_bias = bias.len() >= c_out
+
+    if groups == c_in && c_in == c_out {
+        let total_planes = n * c_in
+        let pids = Vec.with_capacity<u64>(total_planes)
+        for p in 0u64..total_planes { pids.push(p) }
+        let planes = std.tasks.par_map(pids.view_of(), |p: u64| {
+            compute_dwconv_plane(input, weight, bias, has_bias, p, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, h_out, w_out)
+        })
+        let hw_out = h_out * w_out
+        for p in 0u64..total_planes {
+            if planes.get_view(p) is .Some(pv) {
+                let dst = p * hw_out
+                let pv_sl = pv.view_of()
+                let j: u64 = 0u64
+                while j + 8u64 <= hw_out {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(pv_sl, j), mut out, dst + j)
+                    j += 8u64
+                }
+                while j < hw_out {
+                    out[dst + j] = pv_sl[j]
+                    j += 1u64
+                }
+            }
+        }
+        return ()
+    }
+    if kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64 && groups == 1u64 {
+        let hw = h_in * w_in
+        for bi in 0u64..n {
+            let x_off = bi * c_in * hw
+            let y_off = bi * c_out * hw
+            gemm_f32_mt(false, false, c_out, hw, c_in, 1.0f32, weight, c_in, input[x_off..(x_off + c_in * hw)], hw, 0.0f32, mut out[y_off..(y_off + c_out * hw)], hw)
+            if has_bias {
+                for oc in 0u64..c_out {
+                    let bv = bias[oc]
+                    let row = y_off + oc * hw
+                    for j in 0u64..hw { out[row + j] = out[row + j] + bv }
+                }
+            }
+        }
+        return ()
+    }
+    // General im2col + packed GEMM per (batch, group).
+    let cipg = c_in / groups
+    let copg = c_out / groups
+    let k_col = cipg * kh * kw
+    let hw_out = h_out * w_out
+    let col = Vec.with_capacity<f32>(k_col * hw_out)
+    for _z in 0u64..(k_col * hw_out) { col.push(0.0f32) }
+    for bi in 0u64..n {
+        for g in 0u64..groups {
+            for icr in 0u64..cipg {
+                let ic = g * cipg + icr
+                for ky in 0u64..kh {
+                    for kx in 0u64..kw {
+                        let col_row = ((icr * kh + ky) * kw + kx) * hw_out
+                        for oh in 0u64..h_out {
+                            let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
+                            for ow in 0u64..w_out {
+                                let iw = ow.to_i64() * stride_w - pad_w + kx.to_i64() * dil_w
+                                let idx = col_row + oh * w_out + ow
+                                if ih >= 0i64 && ih < h_in.to_i64() && iw >= 0i64 && iw < w_in.to_i64() {
+                                    col[idx] = input[((bi * c_in + ic) * h_in + ih.to_u64()) * w_in + iw.to_u64()]
+                                } else {
+                                    col[idx] = 0.0f32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let w_off = g * copg * k_col
+            let y_off = (bi * c_out + g * copg) * hw_out
+            gemm_f32_mt(false, false, copg, hw_out, k_col, 1.0f32, weight[w_off..(w_off + copg * k_col)], k_col, col.view_of(), hw_out, 0.0f32, mut out[y_off..(y_off + copg * hw_out)], hw_out)
+            if has_bias {
+                for ocr in 0u64..copg {
+                    let bv = bias[g * copg + ocr]
+                    let row = y_off + ocr * hw_out
+                    for j in 0u64..hw_out { out[row + j] = out[row + j] + bv }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn compute_sdpa_head(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    h: u64,
+    group: u64,
+    seq_q: u64,
+    seq_k: u64,
+    head_dim: u64,
+    is_causal: bool,
+    scale: f32,
+) -> Vec<f32> {
+    let kv_h = h / group
+    let q_off = h * seq_q * head_dim
+    let k_off = kv_h * seq_k * head_dim
+    let v_off = kv_h * seq_k * head_dim
+    let out = Vec.with_capacity<f32>(seq_q * head_dim)
+    for _z in 0u64..(seq_q * head_dim) { out.push(0.0f32) }
+    let scores = Vec.with_capacity<f32>(seq_k)
+    for _z in 0u64..seq_k { scores.push(0.0f32) }
+    for sq in 0u64..seq_q {
+        let max_k = if is_causal && (sq + 1u64) < seq_k { sq + 1u64 } else { seq_k }
+        let q_row = q_off + sq * head_dim
+        let mx: f32 = -3.4028235e38f32
+        for sk in 0u64..max_k {
+            let k_row = k_off + sk * head_dim
+            let acc = std.simd.f32x8.splat(0.0f32)
+            let d: u64 = 0u64
+            while d + 8u64 <= head_dim {
+                acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q, q_row + d), std.simd.f32x8.load_slice(k, k_row + d), acc)
+                d += 8u64
+            }
+            let dot = std.simd.f32x8.reduce_add(acc)
+            while d < head_dim { dot += q[q_row + d] * k[k_row + d]; d += 1u64 }
+            let sc = dot * scale
+            scores[sk] = sc
+            if sc > mx { mx = sc }
+        }
+        let den: f32 = 0.0f32
+        for sk in 0u64..max_k {
+            let p = std.f32.exp(scores[sk] - mx)
+            scores[sk] = p
+            den += p
+        }
+        let inv_d = if den > 0.0f32 { 1.0f32 / den } else { 0.0f32 }
+        let o_row = sq * head_dim
+        for sk in 0u64..max_k {
+            let p = scores[sk] * inv_d
+            let p8 = std.simd.f32x8.splat(p)
+            let v_row = v_off + sk * head_dim
+            let d: u64 = 0u64
+            while d + 8u64 <= head_dim {
+                let ov = std.simd.f32x8.load_slice(out, o_row + d)
+                let vv = std.simd.f32x8.load_slice(v, v_row + d)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(p8, vv, ov), mut out, o_row + d)
+                d += 8u64
+            }
+            while d < head_dim {
+                out[o_row + d] = out[o_row + d] + p * v[v_row + d]
+                d += 1u64
+            }
+        }
+    }
+    out
+}
+
+/// Row-parallel Q8_0 / Q4_0 quantized GEMM helper (`w_bytes`: GGML blocks, `x`: `[m, k]`, `out`: `[m, n]`).
+@overflow(wrap)
+pub fn quant_gemm_f32_mt(
+    is_q4: bool,
+    w_bytes: [u8],
+    x: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 || k == 0u64 || (k % 32u64) != 0u64 { return () }
+    let nb = k / 32u64
+    let blk_sz: u64 = if is_q4 { 18u64 } else { 34u64 }
+    let row_bytes = nb * blk_sz
+    let rids = Vec.with_capacity<u64>(n)
+    for r in 0u64..n { rids.push(r) }
+    let cols = std.tasks.par_map(rids.view_of(), |row: u64| {
+        let res = Vec.with_capacity<f32>(m)
+        let rbase = row * row_bytes
+        for mi in 0u64..m {
+            let xbase = mi * k
+            let acc: f32 = 0.0f32
+            for b in 0u64..nb {
+                let boff = rbase + b * blk_sz
+                let d_bits = w_bytes[boff].to_u16() | (w_bytes[boff + 1u64].to_u16() << 8u16)
+                let scale = std.f16.to_f32(std.f16.from_bits(d_bits))
+                let xb = xbase + b * 32u64
+                let bsum: f32 = 0.0f32
+                if is_q4 {
+                    for j in 0u64..16u64 {
+                        let byte_v = w_bytes[boff + 2u64 + j]
+                        let q0 = (byte_v & 0x0Fu8).to_i32() - 8i32
+                        let q1 = (byte_v >> 4u8).to_i32() - 8i32
+                        bsum += q0.to_f32() * x[xb + j] + q1.to_f32() * x[xb + 16u64 + j]
+                    }
+                } else {
+                    for j in 0u64..32u64 {
+                        let qv = w_bytes[boff + 2u64 + j].to_i8().to_f32()
+                        bsum += qv * x[xb + j]
+                    }
+                }
+                acc += scale * bsum
+            }
+            res.push(acc)
+        }
+        res
+    })
+    for row in 0u64..n {
+        if cols.get_view(row) is .Some(rv) {
+            for mi in 0u64..m {
+                out[mi * n + row] = rv[mi]
+            }
+        }
+    }
+}
+
+/// Row-parallel SIMD INT8 per-channel GEMM (`w_q`: `[n, k]` i8 bytes, `scales`: `[n]`, `x`: `[m, k]`, `out`: `[m, n]`).
+@overflow(wrap)
+pub fn quant_gemm_i8_per_channel_f32_mt(
+    w_q: [u8],
+    scales: [f32],
+    x: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 || k == 0u64 { return () }
+    let chunk_n: u64 = 64u64
+    let n_chunks = (n + chunk_n - 1u64) / chunk_n
+    let cids = Vec.with_capacity<u64>(n_chunks)
+    for ci in 0u64..n_chunks { cids.push(ci) }
+    let cols = std.tasks.par_map(cids.view_of(), |ci: u64| {
+        let j0 = ci * chunk_n
+        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+        let res = Vec.with_capacity<f32>(m * jn)
+        for _z in 0u64..(m * jn) { res.push(0.0f32) }
+        for jj in 0u64..jn {
+            let row = j0 + jj
+            let rbase = row * k
+            let sc = scales[row]
+            for mi in 0u64..m {
+                let xbase = mi * k
+                let acc: f32 = 0.0f32
+                let kk: u64 = 0u64
+                while kk + 4u64 <= k {
+                    acc += w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
+                        + w_q[rbase + kk + 1u64].to_i8().to_f32() * x[xbase + kk + 1u64]
+                        + w_q[rbase + kk + 2u64].to_i8().to_f32() * x[xbase + kk + 2u64]
+                        + w_q[rbase + kk + 3u64].to_i8().to_f32() * x[xbase + kk + 3u64]
+                    kk += 4u64
+                }
+                while kk < k {
+                    acc += w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
+                    kk += 1u64
+                }
+                res[mi * jn + jj] = acc * sc
+            }
+        }
+        res
+    })
+    for ci in 0u64..n_chunks {
+        let j0 = ci * chunk_n
+        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+        if cols.get_view(ci) is .Some(rv) {
+            for mi in 0u64..m {
+                for jj in 0u64..jn { out[mi * n + j0 + jj] = rv[mi * jn + jj] }
+            }
+        }
+    }
+}
+
+/// Row-parallel groupwise INT4 GEMM (`packed`: `[n, k/2]`, `scales/zeros`: `[n, k/group_size]`, `x`: `[m, k]`, `out`: `[m, n]`).
+@overflow(wrap)
+pub fn quant_gemm_q4_groupwise_f32_mt(
+    packed: [u8],
+    scales: [f32],
+    zeros: [f32],
+    x: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    group_size: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 || k == 0u64 || group_size == 0u64 { return () }
+    let packed_cols = k / 2u64
+    let gpr = k / group_size
+    let chunk_n: u64 = 64u64
+    let n_chunks = (n + chunk_n - 1u64) / chunk_n
+    let cids = Vec.with_capacity<u64>(n_chunks)
+    for ci in 0u64..n_chunks { cids.push(ci) }
+    let cols = std.tasks.par_map(cids.view_of(), |ci: u64| {
+        let j0 = ci * chunk_n
+        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+        let res = Vec.with_capacity<f32>(m * jn)
+        for _z in 0u64..(m * jn) { res.push(0.0f32) }
+        for jj in 0u64..jn {
+            let row = j0 + jj
+            let pbase = row * packed_cols
+            let sbase = row * gpr
+            for mi in 0u64..m {
+                let xbase = mi * k
+                let acc: f32 = 0.0f32
+                for g in 0u64..gpr {
+                    let sc = scales[sbase + g]
+                    let zv = zeros[sbase + g]
+                    let col0 = g * group_size
+                    let pair0 = col0 / 2u64
+                    let pairs = group_size / 2u64
+                    let gsum_q: f32 = 0.0f32
+                    let gsum_x: f32 = 0.0f32
+                    for p in 0u64..pairs {
+                        let bv = packed[pbase + pair0 + p]
+                        let q0 = (bv & 0x0Fu8).to_f32()
+                        let q1 = (bv >> 4u8).to_f32()
+                        let x0 = x[xbase + col0 + p * 2u64]
+                        let x1 = x[xbase + col0 + p * 2u64 + 1u64]
+                        gsum_q += q0 * x0 + q1 * x1
+                        gsum_x += x0 + x1
+                    }
+                    acc += sc * gsum_q + zv * gsum_x
+                }
+                res[mi * jn + jj] = acc
+            }
+        }
+        res
+    })
+    for ci in 0u64..n_chunks {
+        let j0 = ci * chunk_n
+        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+        if cols.get_view(ci) is .Some(rv) {
+            for mi in 0u64..m {
+                for jj in 0u64..jn { out[mi * n + j0 + jj] = rv[mi * jn + jj] }
+            }
+        }
+    }
+}
+
+pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
+    fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
+        let n = out.len()
+        if n < 65536u64 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.add_f32(lhs, rhs, mut out) }
+            return ()
+        }
+        let chunk: u64 = 16384u64
+        let n_chunks = (n + chunk - 1u64) / chunk
+        let ids = Vec.with_capacity<u64>(n_chunks)
+        for ci in 0u64..n_chunks { ids.push(ci) }
+        let parts = std.tasks.par_map(ids.view_of(), |ci: u64| {
+            let s0 = ci * chunk
+            let sl = if n - s0 < chunk { n - s0 } else { chunk }
+            let buf = Vec.with_capacity<f32>(sl)
+            for _z in 0u64..sl { buf.push(0.0f32) }
+            let i: u64 = 0u64
+            while i + 8u64 <= sl {
+                let v = std.simd.f32x8.add(std.simd.f32x8.load_slice(lhs, s0 + i), std.simd.f32x8.load_slice(rhs, s0 + i))
+                std.simd.f32x8.store_slice(v, mut buf, i)
+                i += 8u64
+            }
+            while i < sl { buf[i] = lhs[s0 + i] + rhs[s0 + i]; i += 1u64 }
+            buf
+        })
+        for ci in 0u64..n_chunks {
+            let s0 = ci * chunk
+            if parts.get_view(ci) is .Some(p) {
+                for i in 0u64..p.len() { out[s0 + i] = p[i] }
+            }
+        }
+    }
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+        let cols = weight.len()
+        let rows = if cols > 0u64 { out.len() / cols } else { 0u64 }
+        if rows < 4u64 || out.len() < 16384u64 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.rmsnorm_f32(input, weight, eps, mut out) }
+            return ()
+        }
+        let rids = Vec.with_capacity<u64>(rows)
+        for r in 0u64..rows { rids.push(r) }
+        let parts = std.tasks.par_map(rids.view_of(), |r: u64| {
+            let base = r * cols
+            let sq: f32 = 0.0f32
+            for c in 0u64..cols { let v = input[base + c]; sq += v * v }
+            let inv = 1.0f32 / std.f32.sqrt(sq / cols.to_f32() + eps)
+            let buf = Vec.with_capacity<f32>(cols)
+            for c in 0u64..cols { buf.push(input[base + c] * inv * weight[c]) }
+            buf
+        })
+        for r in 0u64..rows {
+            if parts.get_view(r) is .Some(rv) {
+                let base = r * cols
+                for c in 0u64..cols { out[base + c] = rv[c] }
+            }
+        }
+    }
+    fn layernorm_f32(input: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32], mut mean_out: [f32], mut rstd_out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.layernorm_f32(input, weight, bias, eps, mut out, mut mean_out, mut rstd_out) }
+    }
+    fn softmax_f32(input: [f32], rows: u64, cols: u64, mut out: [f32]) {
+        if rows < 4u64 || rows * cols < 16384u64 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.softmax_f32(input, rows, cols, mut out) }
+            return ()
+        }
+        let rids = Vec.with_capacity<u64>(rows)
+        for r in 0u64..rows { rids.push(r) }
+        let parts = std.tasks.par_map(rids.view_of(), |r: u64| {
+            let base = r * cols
+            let mx: f32 = -3.4028235e38f32
+            for c in 0u64..cols { if input[base + c] > mx { mx = input[base + c] } }
+            let buf = Vec.with_capacity<f32>(cols)
+            let sm: f32 = 0.0f32
+            for c in 0u64..cols { let e = std.f32.exp(input[base + c] - mx); buf.push(e); sm += e }
+            let inv = if sm > 0.0f32 { 1.0f32 / sm } else { 0.0f32 }
+            for c in 0u64..cols { buf[c] = buf[c] * inv }
+            buf
+        })
+        for r in 0u64..rows {
+            if parts.get_view(r) is .Some(rv) {
+                let base = r * cols
+                for c in 0u64..cols { out[base + c] = rv[c] }
+            }
+        }
+    }
+    fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64) {
+        gemm_f32_mt(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+    }
+    fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]) {
+        if heads == 0u64 || kv_heads == 0u64 || seq_q == 0u64 || seq_k == 0u64 || head_dim == 0u64 { return () }
+        let group = heads / kv_heads
+        let hids = Vec.with_capacity<u64>(heads)
+        for h in 0u64..heads { hids.push(h) }
+        let results = std.tasks.par_map(hids.view_of(), |h: u64| {
+            compute_sdpa_head(q, k, v, h, group, seq_q, seq_k, head_dim, is_causal, scale)
+        })
+        let h_len = seq_q * head_dim
+        for h in 0u64..heads {
+            if results.get_view(h) is .Some(hv) {
+                let dst = h * h_len
+                for j in 0u64..h_len { out[dst + j] = hv[j] }
+            }
+        }
+    }
+    fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
+        conv2d_f32_mt(input, weight, bias, cfg_ints, mut out)
+    }
+    fn dev_alloc(device: marrow_core.Device, _byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "dev_alloc unsupported on CpuMt (${std.text.show(device)})" })
+    }
+    fn dev_free(_device: marrow_core.Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn dev_transfer(device: marrow_core.Device, _kind: u8, _dst_ptr: u64, _src_ptr: u64, _host_in: [u8], mut _host_out: [u8], _byte_len: u64) -> Result<(), marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "dev_transfer unsupported on CpuMt (${std.text.show(device)})" })
+    }
+    fn dev_exec(device: marrow_core.Device, op_id: u16, _dtype: marrow_core.DType, _ptrs: [u64], _ints: [i64], _floats: [f32]) -> Result<(), marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "dev_exec op=${op_id} unsupported on CpuMt (${std.text.show(device)})" })
+    }
+    fn dev_sync(_device: marrow_core.Device) -> Result<(), marrow_core.MarrowError> {
+        .Ok(())
+    }
+}
+
+test "wave_e3 CpuMt M=1 parallel GEMM and quantized I8/I4 parity" {
+    let n: u64 = 128u64
+    let k: u64 = 512u64
+    let x = Vec.with_capacity<f32>(k)
+    let w = Vec.with_capacity<f32>(n * k)
+    for i in 0u64..k { x.push(((i % 13u64).to_f32() - 6.0f32) * 0.1f32) }
+    for i in 0u64..(n * k) { w.push(((i % 17u64).to_f32() - 8.0f32) * 0.05f32) }
+    let out_mt = Vec.with_capacity<f32>(n)
+    let out_ref = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_mt.push(0.0f32); out_ref.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        gemm_f32_mt(false, true, 1u64, n, k, 1.0f32, x.view_of(), k, w.view_of(), k, 0.0f32, mut out_mt.view_of_mut(), n)
+    }
+    let max_e: f32 = 0.0f32
+    for row in 0u64..n {
+        let s: f32 = 0.0f32
+        for kk in 0u64..k { s += x[kk] * w[row * k + kk] }
+        out_ref[row] = s
+        let e = std.f32.abs(out_mt[row] - s)
+        if e > max_e { max_e = e }
+    }
+    assert(max_e < 1.0e-3f32)
+
+    let q8 = marrow_core.quantize_int8_per_channel(w.view_of(), n, k) catch { _ => { assert(false); return } }
+    let out_q8 = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_q8.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_i8_per_channel_f32_mt(q8.qdata.view_of(), q8.scales.view_of(), x.view_of(), 1u64, n, k, mut out_q8.view_of_mut())
+    }
+    for row in 0u64..n { assert(std.f32.abs(out_q8[row] - out_ref[row]) < 0.25f32) }
+
+    let q4 = marrow_core.quantize_int4_groupwise(w.view_of(), n, k, 64u64) catch { _ => { assert(false); return } }
+    let out_q4 = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_q4.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_q4_groupwise_f32_mt(q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), x.view_of(), 1u64, n, k, 64u64, mut out_q4.view_of_mut())
+    }
+    for row in 0u64..n { assert(std.f32.abs(out_q4[row] - out_ref[row]) < 0.5f32) }
+}

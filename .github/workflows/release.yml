@@ -25,7 +25,7 @@ jobs:
             target: windows-x86_64
             ext: ".exe"
     env:
-      BLOOD_VERSION: "0.0.22"
+      BLOOD_VERSION: "0.0.24"
     steps:
       - uses: actions/checkout@v4
 
@@ -90,14 +90,21 @@ jobs:
           mkdir -p dist
           OUT="dist/marrow_run-${{ matrix.target }}${{ matrix.ext }}"
           blood build marrow_run.main --release -o "$OUT"
+          PYTHON=python3
+          if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
+          "$PYTHON" tests/train_cli_regression.py "$OUT"
+          "$PYTHON" tests/new_project.py
           VER="$("$OUT" --version)"
           echo "$VER"
           echo "$VER" | grep -q "marrow_run ${GITHUB_REF_NAME#v}"
+          pushd dist >/dev/null
+          OUT="$(basename "$OUT")"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$OUT" > "${OUT}.sha256"
           else
             shasum -a 256 "$OUT" > "${OUT}.sha256"
           fi
+          popd >/dev/null
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4

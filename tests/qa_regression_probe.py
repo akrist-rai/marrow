@@ -24,7 +24,7 @@ def find_blood_bin() -> str:
     env_bin = os.environ.get("BLOOD_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    default_win = Path(r"D:\tools\blood-0.0.22\bin\blood.exe")
+    default_win = Path(r"D:\tools\blood-0.0.24\bin\blood.exe")
     if sys.platform == "win32" and default_win.exists():
         return str(default_win)
     found = shutil.which("blood.exe") if sys.platform == "win32" else shutil.which("blood")
@@ -36,7 +36,7 @@ def find_blood_bin() -> str:
 def blood_env() -> dict[str, str]:
     env = dict(os.environ)
     if sys.platform == "win32":
-        env["PATH"] = r"D:\tools\blood-0.0.22\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
+        env["PATH"] = r"D:\tools\blood-0.0.24\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
     return env
 
@@ -77,6 +77,16 @@ def test_marrow_run_cli(blood_bin: str) -> None:
     assert proc.returncode == 0, f"bf16_mlp export failed: {proc.stderr}"
     assert "note:" in proc.stderr and "float32" in proc.stderr, f"Missing bf16 save-input note: {proc.stderr}"
     assert np.load(bf16_in).dtype == np.float32
+
+    inspected = run_cmd([str(marrow_run), "--inspect", str(bf16_pt2)])
+    assert inspected.returncode == 0, inspected.stderr
+    signature = json.loads(inspected.stdout)
+    assert signature["inputs"][0]["dtype"] == "Bf16"
+    assert signature["inputs"][0]["shape"] == list(np.load(bf16_in).shape)
+    assert signature["outputs"] and signature["weights"] > 0 and signature["nodes"] > 0
+    forbidden_out = PROBE_DIR / "inspect_should_not_write.npy"
+    invalid = run_cmd([str(marrow_run), str(bf16_pt2), "--inspect", "--out", str(forbidden_out)])
+    assert invalid.returncode == 2 and not forbidden_out.exists()
 
     # #26: --help, -v, --version, no args
     h_proc = run_cmd([str(marrow_run), "--help"])
@@ -121,8 +131,16 @@ def test_marrow_run_cli(blood_bin: str) -> None:
         "--warmup", "1", "--iters", "2", "--bench",
     ])
     assert bench_proc.returncode == 0, f"bf16 bench failed: {bench_proc.stderr}"
-    assert "warning: input 0 expects Bf16; running with F32 CPU upcast" in bench_proc.stderr
     bench_json = json.loads(bench_proc.stdout.strip())
+    # Auto can select CUDA or Metal. Check its diagnostic and the CPU contract separately.
+    device = bench_json["device"]
+    label = "CPU" if device == "cpu" else device
+    assert f"warning: input 0 expects Bf16; running with F32 {label} upcast" in bench_proc.stderr
+    cpu_proc = run_cmd([
+        str(marrow_run), str(bf16_pt2), "--in", str(bf16_in), "--device", "cpu", "--bench",
+    ])
+    assert cpu_proc.returncode == 0 and json.loads(cpu_proc.stdout)["device"] == "cpu"
+    assert "warning: input 0 expects Bf16; running with F32 CPU upcast" in cpu_proc.stderr
     for key in ("load_ms", "warmup", "iters", "median_ms", "mean_ms", "min_ms", "nodes"):
         assert key in bench_json, f"Missing bench JSON key {key}: {bench_json}"
 
@@ -131,6 +149,27 @@ def test_marrow_run_cli(blood_bin: str) -> None:
     np.save(bad_dtype_npy, np.zeros((2, 8), dtype=np.int64))
     dt_proc = run_cmd([str(marrow_run), str(bf16_pt2), "--in", str(bad_dtype_npy)])
     assert dt_proc.returncode != 0 and "mismatch" in dt_proc.stderr
+
+    # Agent/human ergonomics: --info, --format json (success + error), and marrow_cli doctor --json
+    info_proc = run_cmd([str(marrow_run), "--info"])
+    assert info_proc.returncode == 0, info_proc.stderr
+    info_json = json.loads(info_proc.stdout.strip())
+    assert info_json["core_caps"] == [] and info_json["core_unsafe"] == 0 and ".pt2" in info_json["formats"]
+
+    json_ok = run_cmd([str(marrow_run), str(bf16_pt2), "--in", str(bf16_in), "--format", "json"])
+    assert json_ok.returncode == 0, json_ok.stderr
+    json_ok_obj = json.loads(json_ok.stdout.strip())
+    assert json_ok_obj["status"] == "ok" and json_ok_obj["outputs"] >= 1
+
+    json_err = run_cmd([str(marrow_run), "--format", "json"])
+    assert json_err.returncode == 2
+    json_err_obj = json.loads(json_err.stderr.strip())
+    assert json_err_obj["status"] == "error" and json_err_obj["code"] == 2
+
+    cli_doc = run_cmd([sys.executable, str(REPO_ROOT / "tools" / "marrow_cli.py"), "doctor", "--json"])
+    assert cli_doc.returncode == 0, cli_doc.stderr
+    cli_doc_obj = json.loads(cli_doc.stdout)
+    assert cli_doc_obj["core_caps"] == [] and cli_doc_obj["recommended_backend"] in ("cuda", "metal", "cpu_simd")
     print("    marrow_run CLI checks: PASS")
 
 
@@ -182,6 +221,11 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
 
     suffix = ".exe" if sys.platform == "win32" else ""
     marrow_run = PROBE_DIR / f"marrow_run{suffix}"
+    inspected = run_cmd([str(marrow_run), str(multi_pt2), "--inspect"])
+    assert inspected.returncode == 0, inspected.stderr
+    inputs = json.loads(inspected.stdout)["inputs"]
+    assert [item["dtype"] for item in inputs] == ["F32", "I64"]
+    assert [item["shape"] for item in inputs] == [[1, 3, 4], [1, 3]]
     x_npy = PROBE_DIR / "multi_x.npy"
     id_npy = PROBE_DIR / "multi_id.npy"
     out_npy = PROBE_DIR / "multi_out.npy"
@@ -214,7 +258,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA AOT alpha probe.\n'
         'Package {\n'
         '    name: "aot_alpha"\n'
-        '    version: "0.2.1"\n'
+        '    version: "0.3.0"\n'
         '    entry: "aot_alpha.main"\n'
         '    caps: [.Fs, .Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -295,7 +339,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA AOT scalar-LHS probe.\n'
         'Package {\n'
         '    name: "aot_scalar"\n'
-        '    version: "0.2.1"\n'
+        '    version: "0.3.0"\n'
         '    entry: "aot_scalar.main"\n'
         '    caps: [.Fs, .Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -420,7 +464,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA Llama-85M AOT resolve-depth check.\n'
         'Package {\n'
         '    name: "aot_llama"\n'
-        '    version: "0.2.1"\n'
+        '    version: "0.3.0"\n'
         '    entry: "aot_llama.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -457,8 +501,8 @@ def test_install_ps1_blood_cc() -> None:
     # Strip LLVM bin from PATH so clang.exe cannot be found via Get-Command, while setting BLOOD_CC.
     orig_parts = os.environ.get("PATH", "").split(";")
     clean_parts = [entry for entry in orig_parts if "llvm" not in entry.lower() and not (Path(entry) / "clang.exe").exists()]
-    if not any("blood-0.0.22" in entry.lower() for entry in clean_parts):
-        clean_parts.insert(0, r"D:\tools\blood-0.0.22\bin")
+    if not any("blood-0.0.24" in entry.lower() for entry in clean_parts):
+        clean_parts.insert(0, r"D:\tools\blood-0.0.24\bin")
     env = dict(os.environ)
     env["PATH"] = ";".join(clean_parts)
     env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
@@ -537,7 +581,7 @@ def test_perfetto_json_parse(blood_bin: str) -> None:
         '/// QA Perfetto JSON probe.\n'
         'Package {\n'
         '    name: "prof_probe"\n'
-        '    version: "0.2.1"\n'
+        '    version: "0.3.0"\n'
         '    entry: "prof_probe.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [Dep { name: "marrow_prof" }]\n'
@@ -563,7 +607,11 @@ def test_perfetto_json_parse(blood_bin: str) -> None:
     result = run_cmd([str(prof_exe)], cwd=prof_ws)
     assert result.returncode == 0, f"prof_probe failed: {result.stderr}"
     parsed = json.loads(result.stdout.strip())
-    event = parsed["traceEvents"][0]
+    events = parsed["traceEvents"]
+    metadata = [entry for entry in events if entry["ph"] == "M" and entry["name"] == "process_name"]
+    assert {entry["pid"]: entry["args"]["name"] for entry in metadata} == {1: "CPU", 2: "GPU"}
+    (event,) = [entry for entry in events if entry["ph"] == "X"]
+    assert event["ts"] == 10 and event["dur"] == 25
     assert event["name"] == 'op"\\name\n\t\x01\x1f'
     assert event["cat"] == "cat\r\x08\x0c"
     assert event["pid"] == 7 and event["tid"] == 42
@@ -601,7 +649,7 @@ def test_cuda_regression_suite(blood_bin: str) -> None:
         '/// Live RTX 3060 probe for marrow_cg_add_gemm d_b16==0 & d_bias16==0.\n'
         'Package {\n'
         '    name: "cg_probe"\n'
-        '    version: "0.2.1"\n'
+        '    version: "0.3.0"\n'
         '    entry: "cg_probe.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [\n'

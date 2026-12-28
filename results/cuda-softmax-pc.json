@@ -1,0 +1,194 @@
+{
+  "device": "RTX 3060",
+  "order": "AB BA AB BA",
+  "warmup": 10,
+  "iters": 30,
+  "unit": "ms",
+  "summary": "Median of four process medians. Check individual host_cv_pct before drawing conclusions.",
+  "cases": {
+    "bge_small_en_v1_5_fp16": {
+      "before": {
+        "host_med_ms": 1.37805,
+        "runs": [
+          {
+            "dev_med_ms": 1.3609,
+            "dev_min_ms": 1.3547,
+            "host_med_ms": 1.3847,
+            "host_p95_ms": 1.9189,
+            "host_cv_pct": 13.9443,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999997949024522
+          },
+          {
+            "dev_med_ms": 1.3553,
+            "dev_min_ms": 1.3507,
+            "host_med_ms": 1.3767,
+            "host_p95_ms": 2.1439,
+            "host_cv_pct": 19.5598,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999997949024522
+          },
+          {
+            "dev_med_ms": 1.3601,
+            "dev_min_ms": 1.3517,
+            "host_med_ms": 1.3794,
+            "host_p95_ms": 2.6434,
+            "host_cv_pct": 27.8853,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999997949024522
+          },
+          {
+            "dev_med_ms": 1.3331,
+            "dev_min_ms": 1.3261,
+            "host_med_ms": 1.3511,
+            "host_p95_ms": 1.7752,
+            "host_cv_pct": 11.51,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999997949024522
+          }
+        ]
+      },
+      "after": {
+        "host_med_ms": 1.2707,
+        "runs": [
+          {
+            "dev_med_ms": 1.2486,
+            "dev_min_ms": 1.246,
+            "host_med_ms": 1.2689,
+            "host_p95_ms": 1.4527,
+            "host_cv_pct": 6.6529,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999998612146559
+          },
+          {
+            "dev_med_ms": 1.2534,
+            "dev_min_ms": 1.2459,
+            "host_med_ms": 1.2725,
+            "host_p95_ms": 2.4887,
+            "host_cv_pct": 29.2956,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999998612146559
+          },
+          {
+            "dev_med_ms": 1.1534,
+            "dev_min_ms": 1.1479,
+            "host_med_ms": 1.1733,
+            "host_p95_ms": 1.5574,
+            "host_cv_pct": 11.3995,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999998612146559
+          },
+          {
+            "dev_med_ms": 1.2616,
+            "dev_min_ms": 1.246,
+            "host_med_ms": 1.2867,
+            "host_p95_ms": 2.9334,
+            "host_cv_pct": 33.0936,
+            "used_cuda_graph": 1,
+            "arena_bytes": 1769472,
+            "cos": 0.9999998612146559
+          }
+        ]
+      }
+    },
+    "llama_85m_prefill_fp16": {
+      "before": {
+        "host_med_ms": 3.6183,
+        "runs": [
+          {
+            "dev_med_ms": 3.5384,
+            "dev_min_ms": 3.5225,
+            "host_med_ms": 3.5742,
+            "host_p95_ms": 3.9559,
+            "host_cv_pct": 4.2789,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997827286683
+          },
+          {
+            "dev_med_ms": 3.5434,
+            "dev_min_ms": 3.2666,
+            "host_med_ms": 3.6624,
+            "host_p95_ms": 4.3728,
+            "host_cv_pct": 10.2676,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997827286683
+          },
+          {
+            "dev_med_ms": 3.5671,
+            "dev_min_ms": 3.5195,
+            "host_med_ms": 3.8432,
+            "host_p95_ms": 4.3573,
+            "host_cv_pct": 8.4731,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997827286683
+          },
+          {
+            "dev_med_ms": 3.5336,
+            "dev_min_ms": 3.5267,
+            "host_med_ms": 3.5427,
+            "host_p95_ms": 4.1958,
+            "host_cv_pct": 6.8316,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997827286683
+          }
+        ]
+      },
+      "after": {
+        "host_med_ms": 3.56635,
+        "runs": [
+          {
+            "dev_med_ms": 3.4237,
+            "dev_min_ms": 3.4068,
+            "host_med_ms": 3.4606,
+            "host_p95_ms": 3.8971,
+            "host_cv_pct": 4.145,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997830940042
+          },
+          {
+            "dev_med_ms": 3.4309,
+            "dev_min_ms": 3.157,
+            "host_med_ms": 3.574,
+            "host_p95_ms": 4.5675,
+            "host_cv_pct": 12.1502,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997830940042
+          },
+          {
+            "dev_med_ms": 3.4812,
+            "dev_min_ms": 3.4159,
+            "host_med_ms": 3.5587,
+            "host_p95_ms": 4.1186,
+            "host_cv_pct": 7.7675,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997830940042
+          },
+          {
+            "dev_med_ms": 3.5901,
+            "dev_min_ms": 3.3659,
+            "host_med_ms": 3.6254,
+            "host_p95_ms": 4.6001,
+            "host_cv_pct": 12.2161,
+            "used_cuda_graph": 1,
+            "arena_bytes": 16777216,
+            "cos": 0.9999997830940042
+          }
+        ]
+      }
+    }
+  }
+}

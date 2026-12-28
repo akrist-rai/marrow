@@ -1,0 +1,112 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "cpu_mt": {
+    "rc": 0,
+    "lines": [
+      "GEMM dim=512 ref_ms=7.432 mt_ms=1.007 speedup=7.38x diff=0.00000000 ok=true",
+      "GEMM dim=1024 ref_ms=35.079 mt_ms=5.481 speedup=6.40x diff=0.00000000 ok=true",
+      "DWCONV ref_ms=2.862 mt_ms=0.257 speedup=11.15x diff=0.00000048 ok=true",
+      "SDPA_DIFF=0.00000000 QUANT_Q8_DIFF=0.00000000 ok=true"
+    ]
+  },
+  "swage": {
+    "skipped": true,
+    "rc": 0
+  },
+  "marrow_run": {
+    "info": {
+      "tool": "marrow_run",
+      "version": "0.2.1",
+      "backend": "auto",
+      "devices": [
+        "cpu",
+        "metal",
+        "accelerate"
+      ],
+      "core_caps": [],
+      "core_unsafe": 0,
+      "formats": [
+        ".pt2",
+        ".safetensors",
+        ".gguf",
+        ".mckpt",
+        ".npy"
+      ],
+      "flags": [
+        "--device",
+        "--threads",
+        "--in",
+        "--out",
+        "--trace",
+        "--warmup",
+        "--iters",
+        "--bench",
+        "--inspect",
+        "--info",
+        "--format"
+      ]
+    },
+    "runs": {
+      "metal": {
+        "rc": 0,
+        "stdout": "{\"status\":\"ok\",\"device\":\"metal\",\"backend\":\"marrow_metal\",\"threads\":0,\"cuda_graph\":false,\"load_ms\":24.520,\"warmup\":2,\"iters\":20,\"median_ms\":27.453,\"mean_ms\":27.274,\"min_ms\":26.532,\"nodes\":252,\"outputs\":1}",
+        "bench": {
+          "status": "ok",
+          "device": "metal",
+          "backend": "marrow_metal",
+          "threads": 0,
+          "cuda_graph": false,
+          "load_ms": 24.52,
+          "warmup": 2,
+          "iters": 20,
+          "median_ms": 27.453,
+          "mean_ms": 27.274,
+          "min_ms": 26.532,
+          "nodes": 252,
+          "outputs": 1
+        },
+        "max_diff": 2.4423934519290924e-07
+      },
+      "accelerate": {
+        "rc": 0,
+        "stdout": "{\"status\":\"ok\",\"device\":\"accelerate\",\"backend\":\"Accelerate\",\"threads\":0,\"cuda_graph\":false,\"load_ms\":23.404,\"warmup\":2,\"iters\":20,\"median_ms\":44.881,\"mean_ms\":44.875,\"min_ms\":44.611,\"nodes\":252,\"outputs\":1}",
+        "bench": {
+          "status": "ok",
+          "device": "accelerate",
+          "backend": "Accelerate",
+          "threads": 0,
+          "cuda_graph": false,
+          "load_ms": 23.404,
+          "warmup": 2,
+          "iters": 20,
+          "median_ms": 44.881,
+          "mean_ms": 44.875,
+          "min_ms": 44.611,
+          "nodes": 252,
+          "outputs": 1
+        },
+        "max_diff": 1.5273690223693848e-07
+      },
+      "cpu": {
+        "rc": 0,
+        "stdout": "{\"status\":\"ok\",\"device\":\"cpu\",\"backend\":\"CpuSimd\",\"threads\":8,\"cuda_graph\":false,\"load_ms\":24.011,\"warmup\":2,\"iters\":20,\"median_ms\":119.436,\"mean_ms\":119.431,\"min_ms\":119.264,\"nodes\":252,\"outputs\":1}",
+        "bench": {
+          "status": "ok",
+          "device": "cpu",
+          "backend": "CpuSimd",
+          "threads": 8,
+          "cuda_graph": false,
+          "load_ms": 24.011,
+          "warmup": 2,
+          "iters": 20,
+          "median_ms": 119.436,
+          "mean_ms": 119.431,
+          "min_ms": 119.264,
+          "nodes": 252,
+          "outputs": 1
+        },
+        "max_diff": 1.4901161193847656e-07
+      }
+    }
+  }
+}

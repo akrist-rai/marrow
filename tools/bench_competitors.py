@@ -24,27 +24,28 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-# Preload CUDA/cuDNN DLLs on Windows before any InferenceSession to avoid LoadLibrary error 126.
+# Make the toolkit visible to child processes. Preload ORT dependencies
+# only inside its own CUDA runner so that PyTorch can load its own runtime.
 if os.name == "nt":
     _cuda_candidates = sorted(Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA").glob("v*/bin/x64"), reverse=True)
-    _torch_lib = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages" / "torch" / "lib"
+    # An overlay environment can put the interpreter and PyTorch in
+    # separate directories. Locate its cuDNN DLLs without importing torch.
+    from importlib.util import find_spec
+    _torch_spec = find_spec("torch")
+    _torch_lib = Path(_torch_spec.origin).parent / "lib" if _torch_spec and _torch_spec.origin else None
     _extra_dll_dirs = [str(path) for path in _cuda_candidates if path.exists()]
-    if _torch_lib.exists():
+    if _torch_lib is not None and _torch_lib.is_dir():
         _extra_dll_dirs.append(str(_torch_lib))
+    _dll_handles = []
     for _dll_dir in _extra_dll_dirs:
         os.environ["PATH"] = _dll_dir + os.pathsep + os.environ.get("PATH", "")
         if hasattr(os, "add_dll_directory"):
-            os.add_dll_directory(_dll_dir)
-    try:
-        import onnxruntime as _ort_preload
-        if hasattr(_ort_preload, "preload_dlls") and _cuda_candidates:
-            _ort_preload.preload_dlls(directory=str(_cuda_candidates[0]))
-    except Exception:
-        pass
+            _dll_handles.append(os.add_dll_directory(_dll_dir))
 
 import numpy as np
 
@@ -60,11 +61,11 @@ def find_blood_bin() -> str:
     if env_bin and Path(env_bin).exists():
         return env_bin
     if os.name == "nt":
-        candidate = Path(r"D:\tools\blood-0.0.22\bin\blood.exe")
+        candidate = Path(r"D:\tools\blood-0.0.24\bin\blood.exe")
         if candidate.exists():
             return str(candidate)
     else:
-        for candidate in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.22" / "blood"):
+        for candidate in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.24" / "blood"):
             if candidate.exists():
                 return str(candidate)
     found = shutil.which("blood")
@@ -77,7 +78,7 @@ def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if os.name == "nt":
         llvm_bin = r"D:\tools\llvm-21.1.8\bin"
-        env["PATH"] = f"D:\\tools\\blood-0.0.22\\bin;{llvm_bin};{env.get('PATH', '')}"
+        env["PATH"] = f"D:\\tools\\blood-0.0.24\\bin;{llvm_bin};{env.get('PATH', '')}"
         env["BLOOD_CC"] = os.path.join(llvm_bin, "clang.exe")
     else:
         hb_bin = os.path.join(os.sep, "opt", "homebrew", "bin")
@@ -92,30 +93,67 @@ def cosine_sim(left: np.ndarray, right: np.ndarray) -> float:
     denom = float(np.linalg.norm(flat_left) * np.linalg.norm(flat_right))
     if denom == 0.0:
         return 0.0
-    return float(np.dot(flat_left, flat_right) / denom)
+    return float(np.clip(np.dot(flat_left, flat_right) / denom, -1.0, 1.0))
+
+
+def timing_trace(host, device=None):
+    """Keep every sample in launch order. Report jitter separately from latency."""
+    host = np.asarray(host, dtype=np.float64)
+    trace = {"host_ms": host.tolist()}
+    if device is not None:
+        device = np.asarray(device, dtype=np.float64)
+        if device.shape != host.shape or not np.all(np.isfinite(device) & (device >= 0)):
+            raise ValueError("invalid paired device samples")
+        trace["device_ms"] = device.tolist()
+        if len(device) > 1 and device.mean() > 0:
+            trace["device_cv_pct"] = float(device.std(ddof=1) / device.mean() * 100)
+            trace["host_minus_device_std_ms"] = float((host - device).std(ddof=1))
+    return trace
 
 
 def summarize_times(host_samples: list[float], dev_samples: list[float] | None = None) -> dict:
     host_arr = np.asarray(host_samples, dtype=np.float64)
+    if not host_arr.size or not np.all(np.isfinite(host_arr) & (host_arr > 0)):
+        raise ValueError("host timings must be finite and positive")
     mean_val = float(np.mean(host_arr))
     std_val = float(np.std(host_arr, ddof=1)) if len(host_arr) > 1 else 0.0
     entry = {
         "host_med_ms": round(float(np.median(host_arr)), 4),
         "host_min_ms": round(float(np.min(host_arr)), 4),
-        "host_p95_ms": round(float(np.percentile(host_arr, 95)), 4),
-        "host_cv_pct": round((std_val / mean_val * 100.0) if mean_val > 0.0 else 0.0, 2),
+        "host_p95_ms": round(float(np.percentile(host_arr, 95, method="inverted_cdf")), 4),
+        "host_cv_pct": std_val / mean_val * 100.0,
     }
-    if dev_samples:
+    if dev_samples is not None:
         dev_arr = np.asarray(dev_samples, dtype=np.float64)
+        if dev_arr.shape != host_arr.shape or not np.all(np.isfinite(dev_arr) & (dev_arr >= 0)):
+            raise ValueError("device timings must match host samples and be finite and nonnegative")
         entry["dev_med_ms"] = round(float(np.median(dev_arr)), 4)
         entry["dev_min_ms"] = round(float(np.min(dev_arr)), 4)
+    if os.environ.get("MARROW_BENCH_TRACE"):
+        entry["timing_trace"] = timing_trace(host_samples, dev_samples)
     return entry
 
 
 def check_accuracy_gate(precision: str, cos_val: float) -> bool:
-    if precision == "f32":
-        return cos_val >= 0.9999
-    return cos_val >= 0.999
+    threshold = 0.9999 if precision == "f32" else 0.999
+    return threshold <= cos_val <= 1.0 + 1e-12
+
+
+def inference_quality(actual: np.ndarray, reference: np.ndarray, precision: str) -> dict:
+    if actual.shape != reference.shape or not np.isfinite(actual).all() or not np.isfinite(reference).all():
+        return {"parity_pass": False, "error": "output shape mismatch or nonfinite values"}
+    expected = reference.astype(np.float64).reshape(-1)
+    denominator = float(np.linalg.norm(expected))
+    if denominator == 0:
+        return {"parity_pass": False, "error": "zero reference norm"}
+    relative_l2 = float(np.linalg.norm(actual.reshape(-1) - expected)) / denominator
+    cosine = cosine_sim(actual, reference)
+    limit = 0.02 if precision == "f32" else 0.05
+    return {
+        "cosine_sim": cosine,
+        "relative_l2": relative_l2,
+        "parity_pass": check_accuracy_gate(precision, cosine) and relative_l2 <= limit,
+    }
 
 
 def cooldown(seconds: float = 1.0) -> None:
@@ -124,18 +162,16 @@ def cooldown(seconds: float = 1.0) -> None:
 
 
 def run_with_cv_guard(bench_callable, max_cv_pct: float = 10.0, cooldown_s: float = 3.0) -> dict:
-    """Retry a GPU benchmark once if host CV spikes above max_cv_pct (thermal/background jitter)."""
+    """Keep the first measurement. A diagnostic retry never replaces a noisy result."""
     first = bench_callable()
     if "error" in first or float(first.get("host_cv_pct", 0.0)) <= max_cv_pct:
         return first
     cooldown(cooldown_s)
-    second = bench_callable()
-    if "error" in second:
-        return first
-    chosen = second if float(second.get("host_cv_pct", 999.0)) < float(first.get("host_cv_pct", 999.0)) else first
-    chosen["retried"] = True
-    chosen["first_cv_pct"] = first.get("host_cv_pct")
-    return chosen
+    try:
+        retry = bench_callable()
+    except Exception as exc:
+        retry = {"error": str(exc)[:240]}
+    return {**first, "retried": True, "first_cv_pct": first["host_cv_pct"], "retry": retry}
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +336,7 @@ def build_marrow_train_dual_runner() -> Path:
     llayer_ty = "marrow_cuda.LlamaLayerGpu" if is_win else "marrow_metal.MtLlamaLayerGpu"
     lmodel_ty = "marrow_cuda.LlamaModelGpu" if is_win else "marrow_metal.MtLlamaModelGpu"
     lstep_fn = "marrow_cuda.llama_gpu_train_step_ex" if is_win else "marrow_metal.mt_llama_gpu_train_step_ex"
+    report_mpp = "" if is_win else 'say("MPP_HITS=${marrow_metal.MetalTrainSys.get_mpp_hits()}")'
     rcfg_ty = "marrow_cuda.ResNetTrainConfig" if is_win else "marrow_metal.MtResNetTrainConfig"
     rmodel_ty = "marrow_cuda.ResNetModelGpu" if is_win else "marrow_metal.MtResNetModelGpu"
     rstep_fn = "marrow_cuda.resnet_gpu_train_step" if is_win else "marrow_metal.mt_resnet_gpu_train_step"
@@ -425,6 +462,8 @@ fn run_llama(mut ctx: marrow_core.Context, data_dir: str) -> u8 needs {{ std.sys
         let host_ms = (t1 - t0).to_f64() * 1e-6
         say("SAMPLE ${{fmt_f(host_ms)}} ${{fmt_f(dev_ms)}} ${{fmt_f(loss_val.to_f64())}}")
     }}
+    say("UPDATES=${{model.step}}")
+    {report_mpp}
     model.free()
     {sys_mod}.free(d_tok)
     {sys_mod}.free(d_tgt)
@@ -511,6 +550,7 @@ fn run_resnet(mut ctx: marrow_core.Context, data_dir: str) -> u8 needs {{ std.sy
         let host_ms = (t1 - t0).to_f64() * 1e-6
         say("SAMPLE ${{fmt_f(host_ms)}} ${{fmt_f(dev_ms)}} ${{fmt_f(loss_val.to_f64())}}")
     }}
+    say("UPDATES=${{model.step}}")
     model.free()
     {sys_mod}.free(d_x)
     {sys_mod}.free(d_tgt)
@@ -615,9 +655,8 @@ def bench_pytorch_inf(model_name: str, device: str, precision: str, warmup: int,
             if use_cuda_events:
                 dev_samples.append(float(ev_start.elapsed_time(ev_end)))
         out_np = out.detach().float().cpu().numpy()
-    cos_val = cosine_sim(out_np, ref_out)
     result = summarize_times(host_samples, dev_samples if use_cuda_events else None)
-    result.update({"tier": "eager", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    result.update({"tier": "eager", "precision": precision, **inference_quality(out_np, ref_out, precision)})
     return result
 
 
@@ -672,9 +711,8 @@ def bench_pytorch_cuda_graph(model_name: str, precision: str, warmup: int, iters
         host_samples.append((t1 - t0) * 1000.0)
         dev_samples.append(float(ev_start.elapsed_time(ev_end)))
     out_np = static_out.detach().float().cpu().numpy()
-    cos_val = cosine_sim(out_np, ref_out)
     result = summarize_times(host_samples, dev_samples)
-    result.update({"tier": "static_graph", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    result.update({"tier": "static_graph", "precision": precision, **inference_quality(out_np, ref_out, precision)})
     return result
 
 
@@ -719,35 +757,48 @@ def bench_pytorch_cuda_compile(model_name: str, precision: str, warmup: int, ite
             host_samples.append((t1 - t0) * 1000.0)
             dev_samples.append(float(ev_start.elapsed_time(ev_end)))
         out_np = out.detach().float().cpu().numpy()
-    cos_val = cosine_sim(out_np, ref_out)
     result = summarize_times(host_samples, dev_samples)
-    result.update({"tier": "compiled", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    result.update({"tier": "compiled", "precision": precision, **inference_quality(out_np, ref_out, precision)})
     return result
 
 
 def bench_ort(model_name: str, provider_kind: str, precision: str, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
     import onnxruntime as ort
 
-    onnx_path = COMP_DIR / f"{model_name}_{precision}.onnx"
+    model_precision = "f32" if precision == "tf32" else precision
+    onnx_path = COMP_DIR / f"{model_name}_{model_precision}.onnx"
     if not onnx_path.exists():
         return {"error": f"missing {onnx_path.name}"}
     sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     if provider_kind == "cuda_graph":
-        providers = [("CUDAExecutionProvider", {"enable_cuda_graph": True, "cudnn_conv_algo_search": "EXHAUSTIVE"}), "CPUExecutionProvider"]
+        if os.name == "nt" and _cuda_candidates and hasattr(ort, "preload_dlls"):
+            ort.preload_dlls(directory=str(_cuda_candidates[0]))
+        providers = [("CUDAExecutionProvider", {
+            "enable_cuda_graph": True,
+            "cudnn_conv_algo_search": "EXHAUSTIVE",
+            "use_tf32": int(precision == "tf32"),
+        }), "CPUExecutionProvider"]
     elif provider_kind == "coreml":
         providers = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "ALL"}), "CPUExecutionProvider"]
-        opts.enable_profiling = True
     else:
         providers = ["CPUExecutionProvider"]
     sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
     active_providers = sess.get_providers()
+    required = {"cuda_graph": "CUDAExecutionProvider", "coreml": "CoreMLExecutionProvider", "cpu": "CPUExecutionProvider"}[provider_kind]
+    if required not in active_providers:
+        return {"error": f"missing {required}", "active_providers": active_providers}
+    if provider_kind == "cuda_graph":
+        options = sess.get_provider_options()[required]
+        for key, expected in (("use_tf32", precision == "tf32"), ("enable_cuda_graph", True)):
+            if str(options.get(key)).lower() not in {str(int(expected)), str(expected).lower()}:
+                return {"error": f"could not verify {required} {key}={expected}", "active_providers": active_providers}
     out_meta = sess.get_outputs()[0]
     out_name = out_meta.name
 
     host_samples: list[float] = []
-    if provider_kind == "cuda_graph" and "CUDAExecutionProvider" in active_providers:
+    if provider_kind == "cuda_graph":
         in_ort = ort.OrtValue.ortvalue_from_numpy(sample_np, "cuda", 0)
         out_ort = ort.OrtValue.ortvalue_from_shape_and_type(list(ref_out.shape), np.float32, "cuda", 0)
         binding = sess.io_binding()
@@ -755,9 +806,11 @@ def bench_ort(model_name: str, provider_kind: str, precision: str, warmup: int, 
         binding.bind_ortvalue_output(out_name, out_ort)
         for _ in range(warmup):
             sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
         for _ in range(iters):
             t0 = time.perf_counter()
             sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
             t1 = time.perf_counter()
             host_samples.append((t1 - t0) * 1000.0)
         out_np = out_ort.numpy()
@@ -772,26 +825,27 @@ def bench_ort(model_name: str, provider_kind: str, precision: str, warmup: int, 
 
     provider_node_counts: dict[str, int] = {}
     if provider_kind == "coreml":
-        try:
-            prof_path = sess.end_profiling()
-            events = json.loads(Path(prof_path).read_text(encoding="utf-8"))
-            for evt in events:
-                prov = evt.get("args", {}).get("provider")
-                if prov:
-                    provider_node_counts[prov] = provider_node_counts.get(prov, 0) + 1
-            Path(prof_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+        # Avoid instrumenting the measured session. CoreML may leave every op on CPU.
+        with tempfile.TemporaryDirectory(prefix="marrow_ort_profile_") as directory:
+            opts.enable_profiling = True
+            opts.profile_file_prefix = str(Path(directory) / "coreml")
+            probe = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+            probe.run([out_name], {"input": sample_np})
+            events = json.loads(Path(probe.end_profiling()).read_text(encoding="utf-8"))
+            for event in events:
+                provider = event.get("args", {}).get("provider")
+                if provider:
+                    provider_node_counts[provider] = provider_node_counts.get(provider, 0) + 1
+            if not provider_node_counts.get(required):
+                return {"error": "no CoreML nodes", "provider_node_counts": provider_node_counts}
 
-    cos_val = cosine_sim(out_np, ref_out)
     tier = "static_graph" if provider_kind == "cuda_graph" else "compiled"
     result = summarize_times(host_samples, None)
     result.update({
         "tier": tier,
         "precision": precision,
         "active_providers": active_providers,
-        "cosine_sim": round(cos_val, 7),
-        "parity_pass": check_accuracy_gate(precision, cos_val),
+        **inference_quality(out_np, ref_out, precision),
     })
     if provider_node_counts:
         result["provider_node_counts"] = provider_node_counts
@@ -930,13 +984,11 @@ def bench_mlx_inf(model_name: str, precision: str, compiled: bool, warmup: int, 
         t1 = time.perf_counter()
         host_samples.append((t1 - t0) * 1000.0)
     out_np = np.array(out, copy=False)
-    cos_val = cosine_sim(out_np, ref_out)
     result = summarize_times(host_samples, None)
     result.update({
         "tier": "compiled" if compiled else "eager",
         "precision": precision,
-        "cosine_sim": round(cos_val, 7),
-        "parity_pass": check_accuracy_gate(precision, cos_val),
+        **inference_quality(out_np, ref_out, precision),
     })
     return result
 
@@ -957,24 +1009,27 @@ def bench_candle_inf(model_name: str, device: str, precision: str, warmup: int, 
         str(warmup),
         str(iters),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        return {"error": proc.stderr.strip()[-400:]}
-    parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-    cos_val = float(parsed["cosine_sim"])
+    with tempfile.TemporaryDirectory(prefix="marrow_candle_") as directory:
+        output_path = Path(directory) / "out.npy"
+        proc = subprocess.run([*cmd, str(output_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            return {"error": proc.stderr.strip()[-400:]}
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        out_np = np.load(output_path)
+        ref_out = np.load(COMP_DIR / f"{model_name}_ref_out.npy")
     return {
         "tier": "native_binary",
         "precision": precision,
         "host_med_ms": round(float(parsed["host_med_ms"]), 4),
         "host_min_ms": round(float(parsed["host_min_ms"]), 4),
         "host_p95_ms": round(float(parsed["host_p95_ms"]), 4),
-        "host_cv_pct": round(float(parsed["host_cv_pct"]), 2),
-        "cosine_sim": round(cos_val, 7),
-        "parity_pass": check_accuracy_gate(precision, cos_val),
+        "host_cv_pct": float(parsed["host_cv_pct"]),
+        **inference_quality(out_np, ref_out, precision),
     }
 
 
-def bench_marrow_inf(runner_exe: Path, model_name: str, mode_id: int, precision: str, warmup: int, iters: int) -> dict:
+def bench_marrow_inf(runner_exe: Path, model_name: str, mode_id: int, precision: str,
+                     warmup: int, iters: int, *, cuda_cubin: Path | None = None) -> dict:
     is_win = os.name == "nt"
     pt2_path = COMP_DIR / f"{model_name}.pt2"
     in_path = COMP_DIR / f"{model_name}_input.npy"
@@ -982,32 +1037,75 @@ def bench_marrow_inf(runner_exe: Path, model_name: str, mode_id: int, precision:
     with tempfile.TemporaryDirectory(prefix="marrow_p12_") as tmp_dir:
         out_npy = Path(tmp_dir) / "out.npy"
         if is_win:
-            cmd = [str(runner_exe), str(pt2_path), str(in_path), str(out_npy), str(REPO_ROOT / "build" / "marrow_cuda_graph_ops.cubin"), str(mode_id), str(warmup), str(iters)]
+            cmd = [str(runner_exe), str(pt2_path), str(in_path), str(out_npy), str(cuda_cubin or REPO_ROOT / "build" / "marrow_cuda_graph_ops.cubin"), str(mode_id), str(warmup), str(iters)]
         else:
             cmd = [str(runner_exe), str(pt2_path), str(in_path), str(out_npy), str(mode_id), str(warmup), str(iters)]
-        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        env = blood_env()
+        env["MARROW_CUDA_REPORT_PATH" if is_win else "MARROW_METAL_REPORT_PATH"] = "1"
+        if os.environ.get("MARROW_BENCH_TRACE"):
+            env["MARROW_CUDA_TIMING_TRACE" if is_win else "MARROW_METAL_TIMING_TRACE"] = "1"
+        started = time.perf_counter()
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             return {"error": proc.stderr.strip()[-400:]}
+        process_ms = (time.perf_counter() - started) * 1000
         parsed = json.loads(proc.stdout.strip().splitlines()[-1])
         out_arr = np.load(out_npy)
         ref_arr = np.load(ref_path)
-    cos_val = cosine_sim(out_arr, ref_arr)
+    details = {}
+    if os.environ.get("MARROW_BENCH_TRACE"):
+        pairs = re.findall(r"marrow_timing_ms=([0-9.]+),([0-9.]+)", proc.stderr)
+        if pairs:
+            if len(pairs) != iters:
+                raise ValueError("incomplete timing trace")
+            host, device = np.asarray(pairs, dtype=np.float64).T
+            details["timing_trace"] = timing_trace(host, device if is_win else None)
+    # The Blood graph ABI serializes a single contiguous vector.
+    if out_arr.shape == (ref_arr.size,):
+        out_arr = out_arr.reshape(ref_arr.shape)
     return {
         "tier": "static_graph",
         "precision": precision,
         "host_med_ms": round(float(parsed["host_med_ms"]), 4),
         "host_p95_ms": round(float(parsed["host_p95_ms"]), 4),
-        "host_cv_pct": round(float(parsed["host_cv_pct"]), 2),
-        "dev_med_ms": round(float(parsed["dev_med_ms"]), 4),
-        "dev_min_ms": round(float(parsed["dev_min_ms"]), 4),
+        "host_cv_pct": float(parsed["host_cv_pct"]),
+        # MPSGraph may split a submission across command buffers. Its fallback
+        # elapsed time includes host work, so it is not a device event duration.
+        **({"dev_med_ms": round(float(parsed["dev_med_ms"]), 4),
+            "dev_min_ms": round(float(parsed["dev_min_ms"]), 4)} if os.name == "nt" else {}),
+        "process_ms_including_all_iterations": process_ms,
+        **details,
         "used_static_graph": bool(parsed["used_cuda_graph"]),
+        **({"mpp_encoder": "marrow_metal_encoder=mpp" in proc.stderr,
+            "mpp_prefill": "marrow_metal_prefill=mpp" in proc.stderr} if not is_win else {
+            "half_columns": "marrow_cuda_conv=half_columns" in proc.stderr,
+            "float_columns": "marrow_cuda_conv=float_columns" in proc.stderr,
+            "conv_relu": "marrow_cuda_conv=relu" in proc.stderr,
+            "conv_residual_relu": "marrow_cuda_conv=relu residual=1" in proc.stderr,
+            "short_sdpa": "marrow_cuda_sdpa=mma" in proc.stderr,
+            "grouped_sdpa": any(int(n) > 1 for n in re.findall(r"marrow_cuda_sdpa=mma group=(\d+)", proc.stderr)),
+            "packed_sdpa": "marrow_cuda_sdpa=mma group=1 packed=1" in proc.stderr,
+            "strided_sdpa": "marrow_cuda_sdpa=strided packed=1" in proc.stderr,
+            "rotary_heads": "marrow_cuda_rotary=fused strided=1" in proc.stderr,
+            "total_weight_half_bytes": max(map(int, re.findall(r"marrow_cuda_weight_half_bytes=(\d+)", proc.stderr)), default=0),
+            "shared_weight_bytes": max(map(int, re.findall(r"marrow_cuda_shared_weight_bytes=(\d+)", proc.stderr)), default=0),
+            "warp_value": "marrow_cuda_value=warp" in proc.stderr,
+            "packed_weight_bytes": max(map(int, re.findall(r"marrow_cuda_packed_bytes=(\d+)", proc.stderr)), default=0),
+            "projection_choices": re.findall(r"marrow_cuda_projection=([0-9,]+ choice=\d+)", proc.stderr),
+            "rotary": "marrow_cuda_rotary=fused" in proc.stderr,
+            "packed_rotary": "marrow_cuda_rotary=fused packed=1" in proc.stderr,
+            "packed_gate": "marrow_cuda_cast=swiglu packed=1" in proc.stderr,
+            "fused_float_norm": "marrow_cuda_norm=fused" in proc.stderr,
+            "norm_cast": "marrow_cuda_cast=norm" in proc.stderr,
+            "gelu_cast": "marrow_cuda_cast=gelu" in proc.stderr,
+            "swiglu_cast": "marrow_cuda_cast=swiglu" in proc.stderr,
+        }),
         "arena_mb": round(float(parsed["arena_bytes"]) / (1024 * 1024), 2),
-        "cosine_sim": round(cos_val, 7),
-        "parity_pass": check_accuracy_gate(precision, cos_val),
+        **inference_quality(out_arr, ref_arr, precision),
     }
 
 
-def run_track1(warmup: int, iters: int) -> dict:
+def run_track1(warmup: int, iters: int, cuda_repeat: bool = False) -> dict:
     is_win = os.name == "nt"
     runner_exe = build_marrow_inf_dual_runner()
     models = ["bge_small_en_v1_5", "llama_85m_prefill", "resnet18_224"]
@@ -1016,101 +1114,45 @@ def run_track1(warmup: int, iters: int) -> dict:
         print(f"\n=== Track 1: {model_name} (warmup={warmup}, iters={iters}) ===")
         ref_out = np.load(COMP_DIR / f"{model_name}_ref_out.npy")
         entry: dict = {}
-        if is_win:
-            for mode_id, prec in ((0, "f32"), (1, "tf32"), (2, "fp16")):
-                result = bench_marrow_inf(runner_exe, model_name, mode_id, prec, warmup, iters)
-                entry[f"marrow_cuda_graph_{prec}"] = result
-                print(f"  marrow_cuda_graph_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for prec in ("f32", "tf32", "fp16"):
-                try:
-                    result = bench_pytorch_inf(model_name, "cuda", prec, warmup, iters, ref_out)
-                except Exception as exc:
-                    result = {"error": str(exc)}
-                entry[f"pytorch_cuda_eager_{prec}"] = result
-                print(f"  pytorch_cuda_eager_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for prec in ("f32", "tf32", "fp16"):
-                try:
-                    result = bench_pytorch_cuda_graph(model_name, prec, warmup, iters, ref_out)
-                except Exception as exc:
-                    result = {"error": str(exc)}
-                entry[f"pytorch_cuda_graph_{prec}"] = result
-                print(f"  pytorch_cuda_graph_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for prec in ("tf32", "fp16"):
-                try:
-                    result = bench_pytorch_cuda_compile(model_name, prec, warmup, iters, ref_out)
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[f"pytorch_cuda_compile_{prec}"] = result
-                print(f"  pytorch_cuda_compile_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for prec in ("f32", "fp16"):
-                try:
-                    result = bench_ort(model_name, "cuda_graph", prec, warmup, iters, ref_out)
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[f"ort_cuda_graph_{prec}"] = result
-                print(f"  ort_cuda_graph_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for label, runner_fn in (
-                ("pytorch_cpu_f32", lambda: bench_pytorch_inf(model_name, "cpu", "f32", 3, 10, ref_out)),
-                ("ort_cpu_f32", lambda: bench_ort(model_name, "cpu", "f32", 3, 10, ref_out)),
-            ):
-                try:
-                    result = runner_fn()
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[label] = result
-                print(f"  {label:24s}: {json.dumps(result)}")
-        else:
-            for mode_id, prec in ((0, "f32"), (1, "fp16")):
-                result = run_with_cv_guard(lambda cur_mode=mode_id, cur_prec=prec: bench_marrow_inf(runner_exe, model_name, cur_mode, cur_prec, warmup, iters))
-                entry[f"marrow_metal_graph_{prec}"] = result
-                print(f"  marrow_metal_graph_{prec:4s}: {json.dumps(result)}")
-                cooldown(1.5)
-            for prec in ("f32", "fp16"):
-                try:
-                    result = run_with_cv_guard(lambda cur_prec=prec: bench_pytorch_inf(model_name, "mps", cur_prec, warmup, iters, ref_out))
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[f"pytorch_mps_eager_{prec}"] = result
-                print(f"  pytorch_mps_eager_{prec:4s}: {json.dumps(result)}")
-                cooldown(1.5)
-            for compiled, tag in ((False, "eager"), (True, "compile")):
-                for prec in ("f32", "fp16"):
-                    try:
-                        result = run_with_cv_guard(lambda cur_prec=prec, is_compiled=compiled: bench_mlx_inf(model_name, cur_prec, is_compiled, warmup, iters, ref_out))
-                    except Exception as exc:
-                        result = {"error": str(exc)[:240]}
-                    entry[f"mlx_{tag}_{prec}"] = result
-                    print(f"  mlx_{tag}_{prec:4s}: {json.dumps(result)}")
-                    cooldown(1.2)
-            for prec in ("f32", "fp16"):
-                try:
-                    result = bench_ort(model_name, "coreml", prec, warmup, iters, ref_out)
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[f"ort_coreml_{prec}"] = result
-                print(f"  ort_coreml_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for prec in ("f32", "fp16"):
-                result = bench_candle_inf(model_name, "metal", prec, warmup, iters)
-                entry[f"candle_metal_{prec}"] = result
-                print(f"  candle_metal_{prec:4s}: {json.dumps(result)}")
-                cooldown(0.5)
-            for label, runner_fn in (
-                ("pytorch_cpu_f32", lambda: bench_pytorch_inf(model_name, "cpu", "f32", 3, 10, ref_out)),
-                ("ort_cpu_f32", lambda: bench_ort(model_name, "cpu", "f32", 3, 10, ref_out)),
-                ("candle_cpu_f32", lambda: bench_candle_inf(model_name, "cpu", "f32", 3, 10)),
-            ):
-                try:
-                    result = runner_fn()
-                except Exception as exc:
-                    result = {"error": str(exc)[:240]}
-                entry[label] = result
-                print(f"  {label:24s}: {json.dumps(result)}")
+        jobs = []
+        modes = ("f32", "tf32", "fp16") if is_win else ("f32", "fp16")
+        backend = "cuda" if is_win else "metal"
+        device = "cuda" if is_win else "mps"
+        for mode, precision in enumerate(modes):
+            shared = (warmup, iters, ref_out)
+            jobs.extend([
+                (f"marrow_{backend}_graph_{precision}", bench_marrow_inf, (runner_exe, model_name, mode, precision, warmup, iters)),
+                (f"pytorch_{device}_eager_{precision}", bench_pytorch_inf, (model_name, device, precision, *shared)),
+            ])
+            if is_win:
+                jobs.extend([
+                    (f"pytorch_cuda_graph_{precision}", bench_pytorch_cuda_graph, (model_name, precision, *shared)),
+                    (f"pytorch_cuda_compile_{precision}", bench_pytorch_cuda_compile, (model_name, precision, *shared)),
+                    (f"ort_cuda_graph_{precision}", bench_ort, (model_name, "cuda_graph", precision, *shared)),
+                ])
+            else:
+                jobs.extend([
+                    (f"mlx_eager_{precision}", bench_mlx_inf, (model_name, precision, False, *shared)),
+                    (f"mlx_compile_{precision}", bench_mlx_inf, (model_name, precision, True, *shared)),
+                    (f"ort_coreml_{precision}", bench_ort, (model_name, "coreml", precision, *shared)),
+                    (f"candle_metal_{precision}", bench_candle_inf, (model_name, "metal", precision, warmup, iters)),
+                ])
+        cpu_args = (model_name, "cpu", "f32", warmup, iters, ref_out)
+        jobs.extend([("pytorch_cpu_f32", bench_pytorch_inf, cpu_args), ("ort_cpu_f32", bench_ort, cpu_args)])
+        if not is_win:
+            jobs.append(("candle_cpu_f32", bench_candle_inf, cpu_args[:-1]))
+        if cuda_repeat:
+            jobs = [job for job in jobs if job[0].startswith((
+                "marrow_cuda_graph_", "pytorch_cuda_graph_", "pytorch_cuda_compile_",
+            ))]
+        for label, benchmark, args in jobs:
+            try:
+                result = run_with_cv_guard(lambda: benchmark(*args))
+            except Exception as exc:
+                result = {"error": str(exc)[:240]}
+            entry[label] = {**result, "warmup": warmup, "iters": iters}
+            print(f"  {label:24s}: {json.dumps(result)}", flush=True)
+            cooldown(0.5 if is_win else 1.5)
         results[model_name] = entry
     return results
 
@@ -1256,9 +1298,12 @@ def bench_torch_train(model_name: str, config: dict, data_dir: Path, device: str
         model, inp, targets = make_fair_torch_resnet(config, data_dir, device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
-    use_amp = (precision == "amp_fp16")
-    use_scaler = (use_amp and device == "cuda")
-    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    use_amp = precision in ("fp16", "amp_fp16")
+    scaler = None
+    if precision == "amp_fp16":
+        scaler = torch.amp.GradScaler(device, init_scale=128.0, growth_interval=warmup + iters + 1)
+        if not scaler.is_enabled():
+            return {"error": "AMP scaling unavailable"}
     use_events = (device == "cuda")
 
     def compute_loss() -> torch.Tensor:
@@ -1290,6 +1335,7 @@ def bench_torch_train(model_name: str, config: dict, data_dir: Path, device: str
     ev_end = torch.cuda.Event(enable_timing=True) if use_events else None
     host_samples: list[float] = []
     dev_samples: list[float] = []
+    losses = []
     for _ in range(iters):
         t0 = time.perf_counter()
         if use_events:
@@ -1306,38 +1352,80 @@ def bench_torch_train(model_name: str, config: dict, data_dir: Path, device: str
         if use_events:
             ev_end.record()
         sync_torch_device(torch, device)
+        loss_value = float(loss.item())
         t1 = time.perf_counter()
+        losses.append(loss_value)
         host_samples.append((t1 - t0) * 1000.0)
         if use_events:
             dev_samples.append(float(ev_start.elapsed_time(ev_end)))
     result = summarize_times(host_samples, dev_samples if use_events else None)
-    result.update({"tier": "eager", "precision": precision, "loss0": round(loss0, 6)})
+    update_counts = {int(state["step"].item()) for state in optimizer.state.values()}
+    if len(update_counts) != 1 or (scaler is not None and scaler.get_scale() != 128.0):
+        return {"error": "inconsistent optimizer steps or skipped AMP updates"}
+    result.update({"tier": "eager", "precision": precision, "loss0": loss0,
+                   "loss_samples": losses, "updates": update_counts.pop()})
+    return result
+
+
+def measure_mlx_training(params, loss_fn, running, precision: str, warmup: int, iters: int) -> dict:
+    import mlx.core as mx
+    import mlx.optimizers as mlx_opt
+
+    initial_loss, running = loss_fn(params, running)
+    loss0 = float(initial_loss.item())
+    optimizer = mlx_opt.AdamW(learning_rate=1e-3, betas=[0.9, 0.999], eps=1e-8,
+                              weight_decay=0.01, bias_correction=True)
+    grad_fn = mx.value_and_grad(loss_fn, argnums=0)
+
+    @mx.compile
+    def train_step(cur_params, opt_state, buffers):
+        optimizer.state = opt_state
+        (loss_val, next_buffers), grads = grad_fn(cur_params, buffers)
+        next_params = optimizer.apply_gradients(grads, cur_params)
+        return loss_val, next_params, optimizer.state, next_buffers
+
+    optimizer.init(params)
+    opt_state = optimizer.state
+    mx.eval(params, opt_state, running)
+    host_samples = []
+    losses = []
+    for step in range(warmup + iters):
+        start = time.perf_counter()
+        loss, params, opt_state, running = train_step(params, opt_state, running)
+        mx.eval(loss, params, opt_state, running)
+        loss_value = float(loss.item())
+        elapsed = (time.perf_counter() - start) * 1000.0
+        if step >= warmup:
+            host_samples.append(elapsed)
+            losses.append(loss_value)
+    result = summarize_times(host_samples)
+    result.update({"tier": "compiled", "precision": precision, "loss0": loss0,
+                   "loss_samples": losses, "updates": int(opt_state["step"].item())})
     return result
 
 
 def bench_mlx_train_llama(config: dict, data_dir: Path, precision: str, warmup: int, iters: int) -> dict:
     import mlx.core as mx
     import mlx.nn as mlx_nn
-    import mlx.optimizers as mlx_opt
 
     target_dt = mx.float16 if precision == "fp16" else mx.float32
     model_dim = config["dim"]
     q_dim = config["heads"] * config["head_dim"]
     kv_dim = config["kv_heads"] * config["head_dim"]
     hidden_dim = config["hidden_dim"]
-    params = {"tok_emb": mx.array(np.fromfile(data_dir / "tok_emb.bin", dtype=np.float32).reshape(config["vocab"], model_dim)).astype(target_dt)}
+    params = {"tok_emb": mx.array(np.fromfile(data_dir / "tok_emb.bin", dtype=np.float32).reshape(config["vocab"], model_dim))}
     for li in range(config["n_layers"]):
-        params[f"l{li}_rms_att"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_att.bin", dtype=np.float32)).astype(target_dt)
-        params[f"l{li}_wq"] = mx.array(np.fromfile(data_dir / f"l{li}_wq.bin", dtype=np.float32).reshape(q_dim, model_dim)).astype(target_dt)
-        params[f"l{li}_wk"] = mx.array(np.fromfile(data_dir / f"l{li}_wk.bin", dtype=np.float32).reshape(kv_dim, model_dim)).astype(target_dt)
-        params[f"l{li}_wv"] = mx.array(np.fromfile(data_dir / f"l{li}_wv.bin", dtype=np.float32).reshape(kv_dim, model_dim)).astype(target_dt)
-        params[f"l{li}_wo"] = mx.array(np.fromfile(data_dir / f"l{li}_wo.bin", dtype=np.float32).reshape(model_dim, q_dim)).astype(target_dt)
-        params[f"l{li}_rms_ffn"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_ffn.bin", dtype=np.float32)).astype(target_dt)
-        params[f"l{li}_w_gate"] = mx.array(np.fromfile(data_dir / f"l{li}_w_gate.bin", dtype=np.float32).reshape(hidden_dim, model_dim)).astype(target_dt)
-        params[f"l{li}_w_up"] = mx.array(np.fromfile(data_dir / f"l{li}_w_up.bin", dtype=np.float32).reshape(hidden_dim, model_dim)).astype(target_dt)
-        params[f"l{li}_w_down"] = mx.array(np.fromfile(data_dir / f"l{li}_w_down.bin", dtype=np.float32).reshape(model_dim, hidden_dim)).astype(target_dt)
-    params["rms_final"] = mx.array(np.fromfile(data_dir / "rms_final.bin", dtype=np.float32)).astype(target_dt)
-    params["lm_head"] = mx.array(np.fromfile(data_dir / "lm_head.bin", dtype=np.float32).reshape(config["vocab"], model_dim)).astype(target_dt)
+        params[f"l{li}_rms_att"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_att.bin", dtype=np.float32))
+        params[f"l{li}_wq"] = mx.array(np.fromfile(data_dir / f"l{li}_wq.bin", dtype=np.float32).reshape(q_dim, model_dim))
+        params[f"l{li}_wk"] = mx.array(np.fromfile(data_dir / f"l{li}_wk.bin", dtype=np.float32).reshape(kv_dim, model_dim))
+        params[f"l{li}_wv"] = mx.array(np.fromfile(data_dir / f"l{li}_wv.bin", dtype=np.float32).reshape(kv_dim, model_dim))
+        params[f"l{li}_wo"] = mx.array(np.fromfile(data_dir / f"l{li}_wo.bin", dtype=np.float32).reshape(model_dim, q_dim))
+        params[f"l{li}_rms_ffn"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_ffn.bin", dtype=np.float32))
+        params[f"l{li}_w_gate"] = mx.array(np.fromfile(data_dir / f"l{li}_w_gate.bin", dtype=np.float32).reshape(hidden_dim, model_dim))
+        params[f"l{li}_w_up"] = mx.array(np.fromfile(data_dir / f"l{li}_w_up.bin", dtype=np.float32).reshape(hidden_dim, model_dim))
+        params[f"l{li}_w_down"] = mx.array(np.fromfile(data_dir / f"l{li}_w_down.bin", dtype=np.float32).reshape(model_dim, hidden_dim))
+    params["rms_final"] = mx.array(np.fromfile(data_dir / "rms_final.bin", dtype=np.float32))
+    params["lm_head"] = mx.array(np.fromfile(data_dir / "lm_head.bin", dtype=np.float32).reshape(config["vocab"], model_dim))
 
     tokens = mx.array(np.fromfile(data_dir / "tokens.bin", dtype=np.uint32).astype(np.int32).reshape(config["batch"], config["seq_len"]))
     targets = mx.array(np.fromfile(data_dir / "targets.bin", dtype=np.uint32).astype(np.int32).reshape(config["batch"], config["seq_len"]))
@@ -1351,7 +1439,9 @@ def bench_mlx_train_llama(config: dict, data_dir: Path, precision: str, warmup: 
     sin = mx.array(np.sin(freqs)[None, None, :, :]).astype(target_dt)
     scale = 1.0 / math.sqrt(float(head_dim))
 
-    def loss_fn(model_params):
+    def loss_fn(model_params, running):
+        if precision == "fp16":
+            model_params = {key: value.astype(target_dt) for key, value in model_params.items()}
         hidden = model_params["tok_emb"][tokens]
         batch = config["batch"]
         for li in range(config["n_layers"]):
@@ -1370,40 +1460,15 @@ def bench_mlx_train_llama(config: dict, data_dir: Path, precision: str, warmup: 
             swiglu = mlx_nn.silu(norm2 @ model_params[f"l{li}_w_gate"].T) * (norm2 @ model_params[f"l{li}_w_up"].T)
             hidden = mid + swiglu @ model_params[f"l{li}_w_down"].T
         logits = mx.fast.rms_norm(hidden, model_params["rms_final"], config["eps"]) @ model_params["lm_head"].T
-        return mx.mean(mlx_nn.losses.cross_entropy(logits.reshape(-1, config["vocab"]).astype(mx.float32), targets.reshape(-1)))
+        loss = mx.mean(mlx_nn.losses.cross_entropy(logits.reshape(-1, config["vocab"]).astype(mx.float32), targets.reshape(-1)))
+        return loss, running
 
-    loss0 = float(loss_fn(params).item())
-    optimizer = mlx_opt.AdamW(learning_rate=1e-3, betas=[0.9, 0.999], eps=1e-8, weight_decay=0.01)
-    grad_fn = mx.value_and_grad(loss_fn)
-
-    @mx.compile
-    def train_step(cur_params, opt_state):
-        optimizer.state = opt_state
-        loss_val, grads = grad_fn(cur_params)
-        next_params = optimizer.apply_gradients(grads, cur_params)
-        return loss_val, next_params, optimizer.state
-
-    optimizer.init(params)
-    opt_state = optimizer.state
-    for _ in range(warmup):
-        loss_val, params, opt_state = train_step(params, opt_state)
-        mx.eval(loss_val, params, opt_state)
-    host_samples: list[float] = []
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        loss_val, params, opt_state = train_step(params, opt_state)
-        mx.eval(loss_val, params, opt_state)
-        t1 = time.perf_counter()
-        host_samples.append((t1 - t0) * 1000.0)
-    result = summarize_times(host_samples, None)
-    result.update({"tier": "compiled", "precision": precision, "loss0": round(loss0, 6)})
-    return result
+    return measure_mlx_training(params, loss_fn, (), precision, warmup, iters)
 
 
 def bench_mlx_train_resnet(config: dict, data_dir: Path, precision: str, warmup: int, iters: int) -> dict:
     import mlx.core as mx
     import mlx.nn as mlx_nn
-    import mlx.optimizers as mlx_opt
 
     target_dt = mx.float16 if precision == "fp16" else mx.float32
     c_in, c_hid, n_cls = config["c_in"], config["c_hid"], config["num_classes"]
@@ -1411,39 +1476,48 @@ def bench_mlx_train_resnet(config: dict, data_dir: Path, precision: str, warmup:
 
     def load_conv_nhwc(name: str, out_c: int, in_c: int):
         weights_arr = np.fromfile(data_dir / f"{name}.bin", dtype=np.float32).reshape(out_c, in_c, 3, 3)
-        return mx.array(np.transpose(weights_arr, (0, 2, 3, 1)).copy()).astype(target_dt)
+        return mx.array(np.transpose(weights_arr, (0, 2, 3, 1)).copy())
 
     params = {
         "stem_w": load_conv_nhwc("stem_w", c_hid, c_in),
-        "stem_bn_w": mx.array(np.fromfile(data_dir / "stem_bn_w.bin", dtype=np.float32)).astype(target_dt),
-        "stem_bn_b": mx.array(np.fromfile(data_dir / "stem_bn_b.bin", dtype=np.float32)).astype(target_dt),
+        "stem_bn_w": mx.array(np.fromfile(data_dir / "stem_bn_w.bin", dtype=np.float32)),
+        "stem_bn_b": mx.array(np.fromfile(data_dir / "stem_bn_b.bin", dtype=np.float32)),
         "b1_c1_w": load_conv_nhwc("b1_c1_w", c_hid, c_hid),
-        "b1_bn1_w": mx.array(np.fromfile(data_dir / "b1_bn1_w.bin", dtype=np.float32)).astype(target_dt),
-        "b1_bn1_b": mx.array(np.fromfile(data_dir / "b1_bn1_b.bin", dtype=np.float32)).astype(target_dt),
+        "b1_bn1_w": mx.array(np.fromfile(data_dir / "b1_bn1_w.bin", dtype=np.float32)),
+        "b1_bn1_b": mx.array(np.fromfile(data_dir / "b1_bn1_b.bin", dtype=np.float32)),
         "b1_c2_w": load_conv_nhwc("b1_c2_w", c_hid, c_hid),
-        "b1_bn2_w": mx.array(np.fromfile(data_dir / "b1_bn2_w.bin", dtype=np.float32)).astype(target_dt),
-        "b1_bn2_b": mx.array(np.fromfile(data_dir / "b1_bn2_b.bin", dtype=np.float32)).astype(target_dt),
+        "b1_bn2_w": mx.array(np.fromfile(data_dir / "b1_bn2_w.bin", dtype=np.float32)),
+        "b1_bn2_b": mx.array(np.fromfile(data_dir / "b1_bn2_b.bin", dtype=np.float32)),
         "b2_c1_w": load_conv_nhwc("b2_c1_w", c_hid, c_hid),
-        "b2_bn1_w": mx.array(np.fromfile(data_dir / "b2_bn1_w.bin", dtype=np.float32)).astype(target_dt),
-        "b2_bn1_b": mx.array(np.fromfile(data_dir / "b2_bn1_b.bin", dtype=np.float32)).astype(target_dt),
+        "b2_bn1_w": mx.array(np.fromfile(data_dir / "b2_bn1_w.bin", dtype=np.float32)),
+        "b2_bn1_b": mx.array(np.fromfile(data_dir / "b2_bn1_b.bin", dtype=np.float32)),
         "b2_c2_w": load_conv_nhwc("b2_c2_w", c_hid, c_hid),
-        "b2_bn2_w": mx.array(np.fromfile(data_dir / "b2_bn2_w.bin", dtype=np.float32)).astype(target_dt),
-        "b2_bn2_b": mx.array(np.fromfile(data_dir / "b2_bn2_b.bin", dtype=np.float32)).astype(target_dt),
-        "fc_w": mx.array(np.fromfile(data_dir / "fc_w.bin", dtype=np.float32).reshape(n_cls, c_hid)).astype(target_dt),
-        "fc_b": mx.array(np.fromfile(data_dir / "fc_b.bin", dtype=np.float32)).astype(target_dt),
+        "b2_bn2_w": mx.array(np.fromfile(data_dir / "b2_bn2_w.bin", dtype=np.float32)),
+        "b2_bn2_b": mx.array(np.fromfile(data_dir / "b2_bn2_b.bin", dtype=np.float32)),
+        "fc_w": mx.array(np.fromfile(data_dir / "fc_w.bin", dtype=np.float32).reshape(n_cls, c_hid)),
+        "fc_b": mx.array(np.fromfile(data_dir / "fc_b.bin", dtype=np.float32)),
     }
     x_nchw = np.fromfile(data_dir / "x.bin", dtype=np.float32).reshape(config["batch"], c_in, config["h"], config["w"])
     img = mx.array(np.transpose(x_nchw, (0, 2, 3, 1)).copy()).astype(target_dt)
     targets = mx.array(np.fromfile(data_dir / "targets.bin", dtype=np.uint32).astype(np.int32))
 
-    def bn_nhwc(tensor, gamma, beta):
-        work = tensor.astype(mx.float32)
-        mean = mx.mean(work, axis=(0, 1, 2), keepdims=True)
-        var = mx.mean((work - mean) * (work - mean), axis=(0, 1, 2), keepdims=True)
-        normed = (work - mean) * mx.rsqrt(var + eps)
-        return (normed * gamma.astype(mx.float32).reshape(1, 1, 1, -1) + beta.astype(mx.float32).reshape(1, 1, 1, -1)).astype(target_dt)
+    count = config["batch"] * config["h"] * config["w"]
+    momentum = config["momentum"]
 
-    def loss_fn(model_params):
+    def loss_fn(model_params, running):
+        if precision == "fp16":
+            model_params = {key: value.astype(target_dt) if "bn" not in key else value
+                            for key, value in model_params.items()}
+        observations = []
+
+        def bn_nhwc(tensor, gamma, beta):
+            work = tensor.astype(mx.float32)
+            mean = mx.mean(work, axis=(0, 1, 2), keepdims=True)
+            var = mx.mean((work - mean) * (work - mean), axis=(0, 1, 2), keepdims=True)
+            observations.extend((mean.reshape(-1), var.reshape(-1) * (count / (count - 1))))
+            normed = (work - mean) * mx.rsqrt(var + eps)
+            return (normed * gamma.astype(mx.float32).reshape(1, 1, 1, -1) + beta.astype(mx.float32).reshape(1, 1, 1, -1)).astype(target_dt)
+
         stem = mlx_nn.relu(bn_nhwc(mx.conv2d(img, model_params["stem_w"], stride=1, padding=1), model_params["stem_bn_w"], model_params["stem_bn_b"]))
         r1 = mlx_nn.relu(bn_nhwc(mx.conv2d(stem, model_params["b1_c1_w"], stride=1, padding=1), model_params["b1_bn1_w"], model_params["b1_bn1_b"]))
         b1 = mlx_nn.relu(bn_nhwc(mx.conv2d(r1, model_params["b1_c2_w"], stride=1, padding=1), model_params["b1_bn2_w"], model_params["b1_bn2_b"]) + stem)
@@ -1451,34 +1525,11 @@ def bench_mlx_train_resnet(config: dict, data_dir: Path, precision: str, warmup:
         b2 = mlx_nn.relu(bn_nhwc(mx.conv2d(r2, model_params["b2_c2_w"], stride=1, padding=1), model_params["b2_bn2_w"], model_params["b2_bn2_b"]) + b1)
         gap = mx.mean(b2, axis=(1, 2))
         logits = gap @ model_params["fc_w"].T + model_params["fc_b"]
-        return mx.mean(mlx_nn.losses.cross_entropy(logits.astype(mx.float32), targets))
+        loss = mx.mean(mlx_nn.losses.cross_entropy(logits.astype(mx.float32), targets))
+        return loss, (1.0 - momentum) * running + momentum * mx.stack(observations)
 
-    loss0 = float(loss_fn(params).item())
-    optimizer = mlx_opt.AdamW(learning_rate=1e-3, betas=[0.9, 0.999], eps=1e-8, weight_decay=0.01)
-    grad_fn = mx.value_and_grad(loss_fn)
-
-    @mx.compile
-    def train_step(cur_params, opt_state):
-        optimizer.state = opt_state
-        loss_val, grads = grad_fn(cur_params)
-        next_params = optimizer.apply_gradients(grads, cur_params)
-        return loss_val, next_params, optimizer.state
-
-    optimizer.init(params)
-    opt_state = optimizer.state
-    for _ in range(warmup):
-        loss_val, params, opt_state = train_step(params, opt_state)
-        mx.eval(loss_val, params, opt_state)
-    host_samples: list[float] = []
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        loss_val, params, opt_state = train_step(params, opt_state)
-        mx.eval(loss_val, params, opt_state)
-        t1 = time.perf_counter()
-        host_samples.append((t1 - t0) * 1000.0)
-    result = summarize_times(host_samples, None)
-    result.update({"tier": "compiled", "precision": precision, "loss0": round(loss0, 6)})
-    return result
+    running = mx.stack([mx.zeros((c_hid,)), mx.ones((c_hid,))] * 5)
+    return measure_mlx_training(params, loss_fn, running, precision, warmup, iters)
 
 
 def bench_marrow_train(
@@ -1501,13 +1552,20 @@ def bench_marrow_train(
     if proc.returncode != 0:
         return {"error": f"rc={proc.returncode} {proc.stderr.strip()[-300:]}"}
     loss0 = None
+    updates = None
+    losses = []
     f16_hits = 0
     f32_hits = 0
+    mpp_hits = None
     host_samples: list[float] = []
     dev_samples: list[float] = []
     for line in proc.stdout.splitlines():
         if line.startswith("LOSS0="):
             loss0 = float(line.split("=", 1)[1])
+        elif line.startswith("UPDATES="):
+            updates = int(line.split("=", 1)[1])
+        elif line.startswith("MPP_HITS="):
+            mpp_hits = int(line.split("=", 1)[1])
         elif line.startswith("PREC_HITS "):
             parts = line.split()
             for part in parts[1:]:
@@ -1519,85 +1577,106 @@ def bench_marrow_train(
             parts = line.split()
             host_samples.append(float(parts[1]))
             dev_samples.append(float(parts[2]))
-    result = summarize_times(host_samples, dev_samples)
+            losses.append(float(parts[3]))
+    result = summarize_times(host_samples, dev_samples if os.name == "nt" else None)
     eff_prec = "f32" if prec_code == 0 else ("tf32" if prec_code == 1 else ("fp16" if f16_hits > 0 else "f32_routed"))
     result.update({
         "tier": "native_binary",
-        "loss0": round(loss0, 6) if loss0 is not None else None,
+        "loss0": loss0,
+        "updates": updates,
+        "loss_samples": losses,
         "f16_hits": f16_hits,
         "f32_hits": f32_hits,
+        **({"mpp_hits": mpp_hits} if mpp_hits is not None else {}),
         "effective_precision": eff_prec,
     })
     return result
 
 
-def run_track2(warmup: int, iters: int) -> dict:
-    is_win = os.name == "nt"
-    runner_exe = build_marrow_train_dual_runner()
+def gate_training(entries: dict, reference_name: str, warmup: int, iters: int) -> None:
+    """Validate the same saved batch before updates and at every measured step."""
+    def complete(row):
+        values = row.get("loss_samples", [])
+        return (
+            "error" not in row and row.get("updates") == warmup + iters and len(values) == iters
+            and row.get("loss0") is not None and math.isfinite(row["loss0"])
+            and all(math.isfinite(value) for value in values)
+        )
+
+    reference = entries.get(reference_name, {})
+    valid_reference = complete(reference)
+    for row in entries.values():
+        row.update({"parity_pass": False, "reference": reference_name, "warmup": warmup, "iters": iters})
+        if not complete(row):
+            row["parity_error"] = "missing or nonfinite loss, incomplete updates or samples"
+            continue
+        if not valid_reference:
+            row["parity_error"] = "no valid PyTorch F32 reference"
+            continue
+        scale = max(1.0, abs(reference["loss0"]))
+        initial_error = abs(row["loss0"] - reference["loss0"])
+        trajectory_error = max(abs(x - y) for x, y in zip(row["loss_samples"], reference["loss_samples"]))
+        initial_limit = 1e-4 if row["precision"] == "f32" else 1e-3 * scale
+        row.update({
+            "loss0_abs_error": initial_error,
+            "max_loss_abs_error": trajectory_error,
+            "parity_pass": initial_error <= initial_limit and trajectory_error <= 0.01 * scale,
+        })
+
+
+def cuda_convolution(mode):
+    if mode in (1, 2) and os.environ.get("MARROW_CUDNN") == "1":
+        return "cudnn9"
+    return "im2col"
+
+
+def training_cases():
     lbcfg = {"n_layers": 4, "batch": 4, "seq_len": 64, "dim": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "hidden_dim": 688, "vocab": 1024, "eps": 1e-5, "rope_theta": 10000.0}
     rbcfg = {"batch": 16, "c_in": 3, "c_hid": 32, "h": 32, "w": 32, "num_classes": 10, "eps": 1e-5, "momentum": 0.1}
     lbdir = P10_DIR / "llama_bench_in"
     rbdir = P10_DIR / "resnet_bench_in"
     llama_meta = [lbcfg["n_layers"], lbcfg["batch"], lbcfg["seq_len"], lbcfg["dim"], lbcfg["heads"], lbcfg["kv_heads"], lbcfg["head_dim"], lbcfg["hidden_dim"], lbcfg["vocab"], lbcfg["eps"], lbcfg["rope_theta"]]
     resnet_meta = [rbcfg["batch"], rbcfg["c_in"], rbcfg["c_hid"], rbcfg["h"], rbcfg["w"], rbcfg["num_classes"], rbcfg["eps"], rbcfg["momentum"]]
+    return (
+        ("llama_4l", "llama", lbdir, lbcfg, llama_meta, bench_mlx_train_llama),
+        ("resnet_mini", "resnet", rbdir, rbcfg, resnet_meta, bench_mlx_train_resnet),
+    )
+
+
+def run_track2(warmup: int, iters: int) -> dict:
+    is_win = os.name == "nt"
+    runner_exe = build_marrow_train_dual_runner()
 
     results: dict[str, dict] = {"llama_4l": {}, "resnet_mini": {}}
     print(f"\n=== Track 2: Training (warmup={warmup}, iters={iters}) ===")
-    if is_win:
-        for prec_name, prec_code, ls_val, chk_inf in (("f32", 0, 1.0, False), ("tf32", 1, 1.0, False), ("fp16", 2, 1.0, False), ("amp_fp16", 2, 128.0, True)):
-            result = run_with_cv_guard(lambda cur_code=prec_code, cur_scale=ls_val, cur_check=chk_inf: bench_marrow_train(runner_exe, "llama", lbdir, llama_meta, cur_code, warmup, iters, loss_scale=cur_scale, check_inf_nan=cur_check))
-            result["precision"] = prec_name
-            results["llama_4l"][f"marrow_cuda_train_{prec_name}"] = result
-            print(f"  llama marrow_cuda_{prec_name}: {json.dumps(result)}")
-            if prec_name != "amp_fp16":
-                res_r = run_with_cv_guard(lambda cur_code=prec_code: bench_marrow_train(runner_exe, "resnet", rbdir, resnet_meta, cur_code, warmup, iters))
-                res_r["precision"] = prec_name
-                results["resnet_mini"][f"marrow_cuda_train_{prec_name}"] = res_r
-                print(f"  resnet marrow_cuda_{prec_name}: {json.dumps(res_r)}")
-        for prec in ("f32", "tf32", "amp_fp16"):
-            result = run_with_cv_guard(lambda cur_prec=prec: bench_torch_train("llama_4l", lbcfg, lbdir, "cuda", cur_prec, warmup, iters))
-            results["llama_4l"][f"pytorch_cuda_train_{prec}"] = result
-            print(f"  llama pytorch_cuda_{prec}: {json.dumps(result)}")
-            res_r = run_with_cv_guard(lambda cur_prec=prec: bench_torch_train("resnet_mini", rbcfg, rbdir, "cuda", cur_prec, warmup, iters))
-            results["resnet_mini"][f"pytorch_cuda_train_{prec}"] = res_r
-            print(f"  resnet pytorch_cuda_{prec}: {json.dumps(res_r)}")
-    else:
-        for prec_name, prec_code, ls_val, chk_inf in (("f32", 0, 1.0, False), ("fp16", 2, 1.0, False), ("amp_fp16", 2, 128.0, True)):
-            result = run_with_cv_guard(lambda cur_code=prec_code, cur_scale=ls_val, cur_check=chk_inf: bench_marrow_train(runner_exe, "llama", lbdir, llama_meta, cur_code, warmup, iters, loss_scale=cur_scale, check_inf_nan=cur_check))
-            result["precision"] = prec_name
-            results["llama_4l"][f"marrow_metal_train_{prec_name}"] = result
-            print(f"  llama marrow_metal_{prec_name}: {json.dumps(result)}")
-            if prec_name != "amp_fp16":
-                res_r = run_with_cv_guard(lambda cur_code=prec_code: bench_marrow_train(runner_exe, "resnet", rbdir, resnet_meta, cur_code, warmup, iters))
-                res_r["precision"] = prec_name
-                results["resnet_mini"][f"marrow_metal_train_{prec_name}"] = res_r
-                print(f"  resnet marrow_metal_{prec_name}: {json.dumps(res_r)}")
-        for prec in ("f32", "amp_fp16"):
-            try:
-                result = run_with_cv_guard(lambda cur_prec=prec: bench_torch_train("llama_4l", lbcfg, lbdir, "mps", cur_prec, warmup, iters))
-            except Exception as exc:
-                result = {"error": str(exc)[:240]}
-            results["llama_4l"][f"pytorch_mps_train_{prec}"] = result
-            print(f"  llama pytorch_mps_{prec}: {json.dumps(result)}")
-            try:
-                res_r = run_with_cv_guard(lambda cur_prec=prec: bench_torch_train("resnet_mini", rbcfg, rbdir, "mps", cur_prec, warmup, iters))
-            except Exception as exc:
-                res_r = {"error": str(exc)[:240]}
-            results["resnet_mini"][f"pytorch_mps_train_{prec}"] = res_r
-            print(f"  resnet pytorch_mps_{prec}: {json.dumps(res_r)}")
-        for prec in ("f32", "fp16"):
-            try:
-                result = run_with_cv_guard(lambda cur_prec=prec: bench_mlx_train_llama(lbcfg, lbdir, cur_prec, warmup, iters))
-            except Exception as exc:
-                result = {"error": str(exc)[:240]}
-            results["llama_4l"][f"mlx_metal_train_{prec}"] = result
-            print(f"  llama mlx_metal_{prec}: {json.dumps(result)}")
-            try:
-                res_r = run_with_cv_guard(lambda cur_prec=prec: bench_mlx_train_resnet(rbcfg, rbdir, cur_prec, warmup, iters))
-            except Exception as exc:
-                res_r = {"error": str(exc)[:240]}
-            results["resnet_mini"][f"mlx_metal_train_{prec}"] = res_r
-            print(f"  resnet mlx_metal_{prec}: {json.dumps(res_r)}")
+    backend = "cuda" if is_win else "metal"
+    device = "cuda" if is_win else "mps"
+    modes = {"f32": 0, "tf32": 1, "fp16": 2, "amp_fp16": 2}
+    for model_name, tag, data_dir, config, meta, mlx_runner in training_cases():
+        entries = results[model_name]
+        for precision, mode in modes.items():
+            if precision == "tf32" and not is_win:
+                continue
+            amp = precision == "amp_fp16"
+            jobs = [(f"pytorch_{device}", bench_torch_train, (model_name, config, data_dir, device, precision, warmup, iters))]
+            if tag == "llama" or not amp:
+                native_args = (runner_exe, tag, data_dir, meta, mode, warmup, iters, 128.0 if amp else 1.0, amp)
+                jobs.append((f"marrow_{backend}", bench_marrow_train, native_args))
+            if not is_win and not amp:
+                jobs.append(("mlx_metal", mlx_runner, (config, data_dir, precision, warmup, iters)))
+            for label, benchmark, args in jobs:
+                name = f"{label}_train_{precision}"
+                try:
+                    row = run_with_cv_guard(lambda: benchmark(*args))
+                except Exception as exc:
+                    row = {"error": str(exc)[:240]}
+                row.update({"precision": precision, "master_dtype": "f32", "adamw_bias_correction": True})
+                if label == "marrow_cuda" and tag == "resnet":
+                    row["convolution"] = cuda_convolution(mode)
+                entries[name] = row
+                print(f"  {model_name} {name}: {json.dumps(row)}", flush=True)
+                cooldown(0.5 if is_win else 1.5)
+        gate_training(entries, f"pytorch_{device}_train_f32", warmup, iters)
     return results
 
 
@@ -1609,30 +1688,13 @@ def measure_cmd_cold(cmd: list[str], is_python_win: bool = False) -> tuple[float
     if os.name == "nt":
         from ctypes import wintypes
 
-        if is_python_win and len(cmd) >= 3 and cmd[1] == "-c":
-            wrapped = (
-                cmd[2]
-                + "\nimport ctypes, ctypes.wintypes as _wt\n"
-                "class _PMC(ctypes.Structure):\n"
-                "    _fields_=[('cb',_wt.DWORD),('pf',_wt.DWORD),('pws',ctypes.c_size_t),('ws',ctypes.c_size_t),"
-                "('qppp',ctypes.c_size_t),('qpp',ctypes.c_size_t),('qpnp',ctypes.c_size_t),('qnp',ctypes.c_size_t),"
-                "('pfu',ctypes.c_size_t),('ppfu',ctypes.c_size_t)]\n"
-                "_c=_PMC(); _c.cb=ctypes.sizeof(_c)\n"
-                "_k=ctypes.windll.kernel32; _k.GetCurrentProcess.restype=ctypes.c_void_p\n"
-                "_k.K32GetProcessMemoryInfo.argtypes=[ctypes.c_void_p,ctypes.c_void_p,_wt.DWORD]\n"
-                "_k.K32GetProcessMemoryInfo(_k.GetCurrentProcess(), ctypes.byref(_c), _c.cb)\n"
-                "print(f'__PEAK_RSS_BYTES__={_c.pws}')\n"
-            )
-            t0 = time.perf_counter()
-            proc = subprocess.run([cmd[0], "-c", wrapped], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if proc.returncode != 0:
-                raise RuntimeError(f"Cold python cmd failed rc={proc.returncode}: {proc.stderr[-300:]}")
-            peak_bytes = 0
-            for line in proc.stdout.splitlines():
-                if line.startswith("__PEAK_RSS_BYTES__="):
-                    peak_bytes = int(line.split("=", 1)[1].strip())
-            return elapsed_ms, peak_bytes / (1024.0 * 1024.0)
+        # A venv's python.exe is a launcher. Probe the actual interpreter handle
+        # and preserve its venv exactly as CPython's Windows launcher does.
+        env = None
+        interpreter = getattr(sys, "_base_executable", sys.executable)
+        if is_python_win and cmd[0] == sys.executable and interpreter != sys.executable:
+            env = {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+            cmd = [interpreter, *cmd[1:]]
 
         class ProcessMemoryCounters(ctypes.Structure):
             _fields_ = [
@@ -1646,18 +1708,18 @@ def measure_cmd_cold(cmd: list[str], is_python_win: bool = False) -> tuple[float
         counters = ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
         t0 = time.perf_counter()
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        rc = proc.wait()
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _, stderr = proc.communicate()
+        rc = proc.returncode
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)), ctypes.byref(counters), counters.cb)
         if not ok:
             ok = ctypes.windll.kernel32.K32GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)), ctypes.byref(counters), counters.cb)
-        err_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        if proc.stderr:
-            proc.stderr.close()
         if rc != 0:
-            raise RuntimeError(f"Cold cmd failed rc={rc}: {err_text}")
-        return elapsed_ms, (int(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)) if ok else 0.0
+            raise RuntimeError(f"Cold cmd failed rc={rc}: {stderr.decode('utf-8', errors='replace')}")
+        if not ok or not counters.PeakWorkingSetSize:
+            raise RuntimeError("missing peak working set")
+        return elapsed_ms, int(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
 
     t0 = time.perf_counter()
     proc = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -1671,6 +1733,8 @@ def measure_cmd_cold(cmd: list[str], is_python_win: bool = False) -> tuple[float
             if parts and parts[0].isdigit():
                 peak_bytes = int(parts[0])
                 break
+    if not peak_bytes:
+        raise RuntimeError("missing peak resident set")
     return elapsed_ms, peak_bytes / (1024.0 * 1024.0)
 
 
@@ -1689,14 +1753,19 @@ def measure_dir_mb(path: Path) -> float:
     return round(total / (1024.0 * 1024.0), 2)
 
 
-def run_track3(cold_runs: int) -> dict:
+def run_track3(cold_runs: int, include_accelerate: bool = False) -> dict:
     is_win = os.name == "nt"
     marrow_exe = REPO_ROOT / "build" / ("marrow_run.exe" if is_win else "marrow_run")
+    accelerated = REPO_ROOT / "build" / "marrow_run_accelerate"
+    if include_accelerate and (sys.platform != "darwin" or not accelerated.is_file()):
+        raise RuntimeError("Build the optional macOS runner with tools/build_accelerate.py first")
     py_exe = sys.executable
     tmp_dir = Path(tempfile.mkdtemp(prefix="marrow_p12_cold_"))
     print(f"\n=== Track 3: Fair Cold-Start, Peak RSS, Footprint (runs={cold_runs}) ===")
     try:
         footprint_mb = {"marrow_run": measure_dir_mb(marrow_exe)}
+        if include_accelerate:
+            footprint_mb["marrow_run_accelerate"] = measure_dir_mb(accelerated)
         for mod_name in ("torch", "onnxruntime", "mlx"):
             try:
                 mod = __import__(mod_name)
@@ -1716,6 +1785,7 @@ def run_track3(cold_runs: int) -> dict:
             st_path = COMP_DIR / f"{model_name}.safetensors"
             ref_path = COMP_DIR / f"{model_name}_ref_out.npy"
             out_path = tmp_dir / f"{model_name}_out.npy"
+            reference = np.load(ref_path, allow_pickle=False)
             entry: dict = {}
 
             commands: list[tuple[str, list[str]]] = [
@@ -1732,18 +1802,9 @@ def run_track3(cold_runs: int) -> dict:
                     f"m = real_models.{'ResNet18' if model_name == 'resnet18_224' else 'BgeSmallEncoder'}().eval(); "
                     f"m.load_state_dict(load_file(r'{st_path}'), strict=True); "
                     f"x = torch.from_numpy(np.load(r'{in_path}')); "
-                    f"y = m(x).detach().numpy() if hasattr(m, 'forward') else None; "
+                    f"y = torch.inference_mode()(m)(x).numpy(); "
                     f"np.save(r'{out_path}', y)"]),
             ]
-            # Wrap PyTorch snippet with inference_mode cleanly
-            commands[2] = ("pytorch_cpu", [py_exe, "-c",
-                f"import sys, numpy as np, torch; from safetensors.torch import load_file; "
-                f"sys.path.insert(0, r'{REPO_ROOT / 'tools'}'); import bench_real_models as real_models; "
-                f"m = real_models.{'ResNet18' if model_name == 'resnet18_224' else 'BgeSmallEncoder'}().eval(); "
-                f"m.load_state_dict(load_file(r'{st_path}'), strict=True); "
-                f"x = torch.from_numpy(np.load(r'{in_path}')); "
-                f"with_ctx = torch.inference_mode(); with_ctx.__enter__(); y = m(x).detach().numpy(); with_ctx.__exit__(None,None,None); "
-                f"np.save(r'{out_path}', y)"])
             if not is_win:
                 if candle_bin.exists():
                     commands.append(("candle_metal", [str(candle_bin), model_name, str(st_path), str(in_path), str(ref_path), "f32", "metal", "0", "1", str(out_path)]))
@@ -1753,42 +1814,80 @@ def run_track3(cold_runs: int) -> dict:
                     f"mx, bench_fn, x = bc.mlx_load_and_build('{model_name}', 'f32'); "
                     f"y = bench_fn(x); mx.eval(y); np.save(r'{out_path}', np.array(y, copy=False))"]))
 
-            for label, cmd in commands:
-                ms_list: list[float] = []
-                rss_list: list[float] = []
-                try:
-                    is_py_cmd = (cmd[0] == py_exe)
-                    for _ in range(cold_runs):
-                        ms_val, rss_val = measure_cmd_cold(cmd, is_python_win=is_py_cmd)
-                        ms_list.append(ms_val)
-                        rss_list.append(rss_val)
+            if include_accelerate:
+                commands.append(("marrow_accelerate_cpu", [str(accelerated), *commands[0][1][1:]]))
+            samples = {label: [] for label, _ in commands}
+            for index in range(cold_runs):
+                offset = index % len(commands)
+                for label, cmd in commands[offset:] + commands[:offset]:
+                    if label in entry:
+                        continue
+                    try:
+                        out_path.unlink(missing_ok=True)
+                        ms_val, rss_val = measure_cmd_cold(cmd, is_python_win=cmd[0] == py_exe)
+                        # Only accept the output from this process. Verify outside its timer.
+                        actual = np.load(out_path, allow_pickle=False)
+                        quality = inference_quality(actual, reference, "f32")
+                        if not quality["parity_pass"]:
+                            raise ValueError(f"cold F32 output mismatch: {quality}")
+                        samples[label].append((ms_val, rss_val, quality["cosine_sim"], quality["relative_l2"]))
+                    except Exception as exc:
+                        entry[label] = {"error": str(exc)[:240], "parity_pass": False}
+            for label, values in samples.items():
+                if label not in entry:
+                    ms_list, rss_list, similarities, distances = zip(*values)
+                    stats = summarize_times(list(ms_list))
                     entry[label] = {
-                        "cold_med_ms": round(float(np.median(ms_list)), 2),
-                        "cold_min_ms": round(float(np.min(ms_list)), 2),
-                        "cold_p95_ms": round(float(np.percentile(ms_list, 95)), 2),
+                        "min_cosine_sim": min(similarities),
+                        "max_relative_l2": max(distances),
+                        "parity_pass": True,
+                        "samples_ms": list(ms_list),
+                        "samples_rss_mb": list(rss_list),
+                        "host_cv_pct": stats["host_cv_pct"],
+                        "cold_med_ms": stats["host_med_ms"],
+                        "cold_min_ms": stats["host_min_ms"],
+                        "cold_p95_ms": stats["host_p95_ms"],
                         "peak_rss_mb_med": round(float(np.median(rss_list)), 2),
                     }
-                except Exception as exc:
-                    entry[label] = {"error": str(exc)[:240]}
                 print(f"  [{model_name}] {label:16s}: {json.dumps(entry[label])}")
             cases[model_name] = entry
-        return {"footprint_mb": footprint_mb, "cases": cases}
+        return {"cold_runs": cold_runs, "footprint_mb": footprint_mb, "cases": cases}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def json_safe(value):
+    """Keep failed/nonfinite observations in the receipt as JSON null."""
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--track", choices=["all", "1", "2", "3"], default="all")
+    parser.add_argument("--track", choices=["all", "1", "2", "3", "cuda-compile"], default="all")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--cold-runs", type=int, default=5)
+    parser.add_argument("--include-accelerate", action="store_true",
+                        help="Add the optional Accelerate runner to the macOS cold-start comparison")
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
+    if args.warmup < 1 or args.iters < 2 or args.cold_runs < 1:
+        parser.error("use at least one warmup, two timed samples and one cold launch")
 
     os_tag = "pc" if os.name == "nt" else "macos"
     out_path = Path(args.out) if args.out else (RESULTS_DIR / f"competitor-benchmarks-{os_tag}.json")
-    payload = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+    # MLX reads this once during initialization. On M5, the default may use
+    # reduced mantissas for GEMM even when both buffers have dtype float32.
+    if "mlx.core" in sys.modules and os.environ.get("MLX_ENABLE_TF32") != "0":
+        parser.error("launch a fresh process with MLX_ENABLE_TF32=0")
+    os.environ["MLX_ENABLE_TF32"] = "0"
+    payload = {"protocol": 2}
     payload["platform"] = platform.platform()
     payload["machine"] = platform.machine()
     payload["methodology"] = "docs/benchmark-methodology.md"
@@ -1810,18 +1909,37 @@ def main() -> int:
     try:
         import mlx.core as mx
         payload["mlx_version"] = getattr(mx, "__version__", "installed")
+        payload["mlx_enable_tf32"] = False
     except Exception:
         pass
 
-    if args.track in ("all", "1"):
-        payload["track1_inference"] = run_track1(args.warmup, args.iters)
+    if args.track == "cuda-compile":
+        if os.name != "nt" or not args.out or not payload.get("cuda_device"):
+            parser.error("cuda-compile requires Windows CUDA and a distinct --out file")
+        import triton
+        from importlib.metadata import version
+
+        payload["scope"] = "CUDA graphs and torch.compile repeat"
+        payload["triton"] = triton.__version__
+        payload["triton_windows"] = version("triton-windows")
+        payload["compile_threads"] = os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")
+
+    if args.track != "all" and out_path.exists():
+        previous = json.loads(out_path.read_text(encoding="utf-8"))
+        metadata = {key: value for key, value in previous.items() if not key.startswith("track")}
+        if metadata != payload:
+            parser.error("existing receipt metadata differs, choose a new --out file")
+        payload = previous
+
+    if args.track in ("all", "1", "cuda-compile"):
+        payload["track1_inference"] = run_track1(args.warmup, args.iters, args.track == "cuda-compile")
     if args.track in ("all", "2"):
         payload["track2_training"] = run_track2(args.warmup, args.iters)
     if args.track in ("all", "3"):
-        payload["track3_cold_start"] = run_track3(args.cold_runs)
+        payload["track3_cold_start"] = run_track3(args.cold_runs, args.include_accelerate)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(json_safe(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"\nSAVED -> {out_path}")
     return 0
 

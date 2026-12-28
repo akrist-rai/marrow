@@ -172,7 +172,18 @@ fn collect_named(reg: ModuleRegistry, mod_id: u32, prefix: str, include_buffers:
 pub fn ModuleRegistry.named_parameters(reg: ModuleRegistry, root_id: u32) -> Vec<NamedParam> {
     let out = Vec.new<NamedParam>()
     collect_named(reg, root_id, "", false, mut out)
-    out
+    // A shared layer may have many checkpoint paths but only one optimizer slot.
+    let seen = Map.new<u64, bool>()
+    let unique = Vec.with_capacity<NamedParam>(out.len())
+    for i in 0u64..out.len() {
+        if out.get_view(i) is .Some(p) {
+            if !seen.contains(p.tensor.key_raw) {
+                seen.insert(p.tensor.key_raw, true)
+                unique.push(NamedParam { name: p.name.clone(), tensor: p.tensor })
+            }
+        }
+    }
+    unique
 }
 
 pub fn ModuleRegistry.parameters(reg: ModuleRegistry, root_id: u32) -> Vec<marrow_core.Tensor> {
@@ -184,6 +195,17 @@ pub fn ModuleRegistry.parameters(reg: ModuleRegistry, root_id: u32) -> Vec<marro
         }
     }
     out
+}
+
+/// Select parameters that currently require gradients, preserving registration order.
+pub fn ModuleRegistry.trainable_parameters(reg: ModuleRegistry, ctx: marrow_core.Context, root_id: u32) -> Vec<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let params = reg.parameters(root_id)
+    let active = Vec.new<marrow_core.Tensor>()
+    for i in 0u64..params.len() {
+        let meta = ctx.resolve_meta(params[i])?
+        if meta.requires_grad { active.push(params[i]) }
+    }
+    active
 }
 
 pub fn ModuleRegistry.freeze(reg: ModuleRegistry, mut ctx: marrow_core.Context, root_id: u32) fails { marrow_core.MarrowError } {
@@ -233,7 +255,14 @@ pub fn ModuleRegistry.load_state_dict(reg: ModuleRegistry, mut ctx: marrow_core.
             let dst_t = current.get(key.clone()) catch {
                 NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing current key: ${key}" }
             }
-            ctx.copy_tensor_data_inplace(dst_t, src_t)?
+            ctx.check_tensor_copy(dst_t, src_t) catch {
+                err => {
+                    if err is marrow_core.MarrowError.ShapeMismatch { detail: message } {
+                        fail marrow_core.MarrowError.ShapeMismatch { detail: "${key}: ${message}" }
+                    }
+                    fail marrow_autograd.clone_marrow_error(err)
+                }
+            }
         } else if strict {
             fail marrow_core.MarrowError.InvalidArchive { detail: "missing key in state_dict: ${key}" }
         }
@@ -244,6 +273,15 @@ pub fn ModuleRegistry.load_state_dict(reg: ModuleRegistry, mut ctx: marrow_core.
             let key = in_keys[i].clone()
             if !current.contains(key.clone()) {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected key in state_dict: ${key}" }
+            }
+        }
+    }
+    // Validate every name and shape before touching any live weight.
+    for i in 0u64..cur_keys.len() {
+        let key = cur_keys[i].clone()
+        if incoming.lookup(key.clone()) is .Some(src_t) {
+            if current.lookup(key.clone()) is .Some(dst_t) {
+                ctx.copy_tensor_data_inplace(dst_t, src_t)?
             }
         }
     }
@@ -307,5 +345,85 @@ pub fn ModuleRegistry.to_device(
     }
     for i in 0u64..child_ids.len() {
         reg.to_device(mut ctx, child_ids[i], target)?
+    }
+}
+
+/// Moves every parameter and buffer in the module subtree to `target` in place via `Backend`.
+pub fn ModuleRegistry.to_device_backend(
+    mut reg: ModuleRegistry,
+    mut ctx: marrow_core.Context,
+    root_id: u32,
+    target: marrow_core.Device,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let idx = root_id.to_u64()
+    let param_tensors = Vec.new<marrow_core.Tensor>()
+    let buffer_tensors = Vec.new<marrow_core.Tensor>()
+    let child_ids = Vec.new<u32>()
+    if reg.modules.get_view(idx) is .Some(m) {
+        for i in 0u64..m.params.len() {
+            if m.params.get_view(i) is .Some(p) { param_tensors.push(p.tensor) }
+        }
+        for i in 0u64..m.buffers.len() {
+            if m.buffers.get_view(i) is .Some(b) { buffer_tensors.push(b.tensor) }
+        }
+        for i in 0u64..m.children.len() {
+            if m.children.get_view(i) is .Some(ch) { child_ids.push(ch.1) }
+        }
+    }
+    for i in 0u64..param_tensors.len() {
+        let pm = ctx.resolve_meta(param_tensors[i])?
+        ctx.move_tensor_inplace_backend(param_tensors[i], target, pm.dtype)?
+    }
+    for i in 0u64..buffer_tensors.len() {
+        let bm = ctx.resolve_meta(buffer_tensors[i])?
+        ctx.move_tensor_inplace_backend(buffer_tensors[i], target, bm.dtype)?
+    }
+    for i in 0u64..child_ids.len() {
+        reg.to_device_backend(mut ctx, child_ids[i], target)?
+    }
+}
+
+/// Casts floating parameters and buffers in the module subtree to `target_dtype` in place.
+/// Keeps BatchNorm `running_mean` and `running_var` in `F32` for numerical stability.
+pub fn ModuleRegistry.to_dtype_backend(
+    mut reg: ModuleRegistry,
+    mut ctx: marrow_core.Context,
+    root_id: u32,
+    target_dtype: marrow_core.DType,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let idx = root_id.to_u64()
+    let param_tensors = Vec.new<marrow_core.Tensor>()
+    let buffer_tensors = Vec.new<marrow_core.Tensor>()
+    let buffer_keep_f32 = Vec.new<bool>()
+    let child_ids = Vec.new<u32>()
+    if reg.modules.get_view(idx) is .Some(m) {
+        for i in 0u64..m.params.len() {
+            if m.params.get_view(i) is .Some(p) { param_tensors.push(p.tensor) }
+        }
+        for i in 0u64..m.buffers.len() {
+            if m.buffers.get_view(i) is .Some(b) {
+                buffer_tensors.push(b.tensor)
+                let keep = b.name == "running_mean" || b.name == "running_var"
+                buffer_keep_f32.push(keep)
+            }
+        }
+        for i in 0u64..m.children.len() {
+            if m.children.get_view(i) is .Some(ch) { child_ids.push(ch.1) }
+        }
+    }
+    for i in 0u64..param_tensors.len() {
+        let pm = ctx.resolve_meta(param_tensors[i])?
+        if pm.dtype.is_float() {
+            ctx.move_tensor_inplace_backend(param_tensors[i], pm.device, target_dtype)?
+        }
+    }
+    for i in 0u64..buffer_tensors.len() {
+        let bm = ctx.resolve_meta(buffer_tensors[i])?
+        if bm.dtype.is_float() && !buffer_keep_f32[i] {
+            ctx.move_tensor_inplace_backend(buffer_tensors[i], bm.device, target_dtype)?
+        }
+    }
+    for i in 0u64..child_ids.len() {
+        reg.to_dtype_backend(mut ctx, child_ids[i], target_dtype)?
     }
 }

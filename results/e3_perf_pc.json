@@ -1,0 +1,32 @@
+{
+  "platform": "win32",
+  "gpu_e3_probe": {
+    "passed": true,
+    "output": "GPU_E3_OK emb=0.000000 sm=0.00050 rope=0.00391 red_ms=0.24 conv_err=0.000025 conv_ms=30.23 bmm_err=0.000000 bmm_ms=3.73 muon_ms=0.56 leak=0"
+  },
+  "decode_checks": {
+    "mini_cpu_gpu_parity": true,
+    "mini_gpu_device": "cuda",
+    "mini_token_ids": [
+      24,
+      24,
+      24,
+      24,
+      24,
+      24,
+      24,
+      24
+    ],
+    "mini_cpu_i4_tokens": 8,
+    "qwen3_hf_i4": {
+      "device": "cuda",
+      "decode_tok_s": 333.42,
+      "prefill_ms": 58.29,
+      "weight_bytes": 586649600,
+      "kv_bytes": 234881024,
+      "generated_tokens": 64,
+      "text_preview": " The compiler is responsible for translating source code into machine code. The compiler translates source code into machine code. The compiler translates sourc"
+    }
+  },
+  "status": "pass"
+}

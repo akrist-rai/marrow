@@ -1,0 +1,14 @@
+/// Flagship Demo WOW 1: agent-authored custom residual CNN using ModelCtx and GraphBuilder.
+Package {
+    name: "marrow_demo_wow1"
+    version: "0.3.0"
+    entry: "marrow_demo_wow1.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
+        Dep { name: "marrow_io" }
+    ]
+}

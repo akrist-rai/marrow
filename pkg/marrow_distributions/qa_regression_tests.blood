@@ -126,3 +126,28 @@ test "qa_reg challenger1 distribution log_prob rejects mismatched param and valu
     }
     assert(b_val_err)
 }
+
+test "wave_e1 differentiable log_prob_ag and entropy_ag match analytical values" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(706u64)
+        let tape = marrow_autograd.Tape.new()
+        let loc = ctx.from_f32_slice([0.0f32, 1.0f32], [2u64], true) catch { _ => { assert(false); return } }
+        let scale = ctx.from_f32_slice([1.0f32, 2.0f32], [2u64], true) catch { _ => { assert(false); return } }
+        let val = ctx.from_f32_slice([0.5f32, 1.5f32], [2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(loc, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(scale, true) catch { _ => { assert(false); return } }
+        let nd = Normal { loc: loc, scale: scale }
+        let lp_ag = nd.log_prob_ag(mut ctx, mut tape, val) catch { _ => { assert(false); return } }
+        let lp_ref = nd.log_prob(mut ctx, val) catch { _ => { assert(false); return } }
+        let v_ag = ctx.to_f32_vec(lp_ag) catch { _ => { assert(false); return } }
+        let v_ref = ctx.to_f32_vec(lp_ref) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(v_ag[0u64] - v_ref[0u64]) < 1e-4f32)
+        assert(std.f32.abs(v_ag[1u64] - v_ref[1u64]) < 1e-4f32)
+        let ent = nd.entropy_ag(mut ctx, mut tape) catch { _ => { assert(false); return } }
+        let sum_t = marrow_autograd.ag_add(mut ctx, mut tape, lp_ag, ent) catch { _ => { assert(false); return } }
+        let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, sum_t) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(loc) catch { _ => { assert(false); return } }).is_some())
+        assert((ctx.get_grad(scale) catch { _ => { assert(false); return } }).is_some())
+    }
+}

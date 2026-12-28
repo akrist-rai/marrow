@@ -1,0 +1,72 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "workloads": {
+    "llama_4l_d512": {
+      "pytorch_mps_fp16": {
+        "prefill_ms": 1.0573,
+        "decode_ms": 88.37,
+        "decode_tok_s": 1437.14
+      },
+      "mlx_fp16": {
+        "prefill_ms": 0.6278,
+        "decode_ms": 65.5703,
+        "decode_tok_s": 1936.85
+      },
+      "mlx_int8_g64": {
+        "prefill_ms": 0.9926,
+        "decode_ms": 54.8662,
+        "decode_tok_s": 2314.72
+      },
+      "mlx_int4_g64": {
+        "prefill_ms": 0.9808,
+        "decode_ms": 48.3464,
+        "decode_tok_s": 2626.88
+      }
+    },
+    "llama_8l_d768": {
+      "pytorch_mps_fp16": {
+        "prefill_ms": 2.4376,
+        "decode_ms": 196.4971,
+        "decode_tok_s": 646.32
+      },
+      "mlx_fp16": {
+        "prefill_ms": 1.5729,
+        "decode_ms": 166.3049,
+        "decode_tok_s": 763.66
+      },
+      "mlx_int8_g64": {
+        "prefill_ms": 1.525,
+        "decode_ms": 115.0918,
+        "decode_tok_s": 1103.47
+      },
+      "mlx_int4_g64": {
+        "prefill_ms": 1.4783,
+        "decode_ms": 88.5676,
+        "decode_tok_s": 1433.93
+      }
+    },
+    "llama_12l_d1024": {
+      "pytorch_mps_fp16": {
+        "prefill_ms": 4.6528,
+        "decode_ms": 387.822,
+        "decode_tok_s": 327.47
+      },
+      "mlx_fp16": {
+        "prefill_ms": 3.2509,
+        "decode_ms": 352.1324,
+        "decode_tok_s": 360.66
+      },
+      "mlx_int8_g64": {
+        "prefill_ms": 2.5617,
+        "decode_ms": 220.5855,
+        "decode_tok_s": 575.74
+      },
+      "mlx_int4_g64": {
+        "prefill_ms": 2.1165,
+        "decode_ms": 152.2974,
+        "decode_tok_s": 833.89
+      }
+    }
+  }
+}

@@ -1,6 +1,104 @@
 /// Unit tests for `.pt2` `PyTree` protocol `1` parsing and pickle rejection.
 namespace marrow_io
 
+test "pt2 expand resolves minus one against trailing input dimensions" {
+    let ctx = marrow_core.Context.default(0u64)
+    let t = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+    let dims = expand_dimensions(ctx, t, [2i64, 4i64, -1i64]) catch { _ => { assert(false); return } }
+    assert(dims.len() == 3u64 && dims[0u64] == 2u64 && dims[1u64] == 4u64 && dims[2u64] == 3u64)
+    let rejected = try {
+        let _negative = expand_dimensions(ctx, t, [-1i64, 1i64, 3i64])?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected)
+}
+
+test "pt2 preserves integer gather values and broadcast boolean indices" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(0u64)
+        let x = ctx.from_i64_slice([9i64, 16777217i64], [1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let order = ctx.from_i64_slice([1i64, 0i64], [1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let selected = ctx.gather(x, 1i64, order) catch { _ => { assert(false); return } }
+        let values = ctx.to_i64_vec(selected) catch { _ => { assert(false); return } }
+        assert(values[0u64] == 16777217i64 && values[1u64] == 9i64)
+        let mask = ctx.from_bool_slice([false, true, true, false], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let rows = ctx.from_i64_slice([0i64, 1i64], [2u64, 1u64], false) catch { _ => { assert(false); return } }
+        let gathered = ctx.index_leading(mask, [rows, order]) catch { _ => { assert(false); return } }
+        let bits = ctx.to_bool_vec(gathered) catch { _ => { assert(false); return } }
+        assert(bits.len() == 4u64 && bits[0u64] && !bits[1u64] && !bits[2u64] && bits[3u64])
+    }
+}
+
+test "pt2 reads exported little endian float16 samples" {
+    let ctx = marrow_core.Context.default(0u64)
+    let t = ctx.from_raw_bytes([0u8, 60u8, 0u8, 192u8], [2u64], marrow_core.DType.F16, false) catch { _ => { assert(false); return } }
+    let npy = write_npy_tensor(ctx, t) catch { _ => { assert(false); return } }
+    let restored = read_npy_tensor(mut ctx, npy.view_of(), false) catch { _ => { assert(false); return } }
+    let vals = ctx.to_f32_vec(restored) catch { _ => { assert(false); return } }
+    assert(vals.len() == 2u64 && vals[0u64] == 1.0f32 && vals[1u64] == -2.0f32)
+}
+
+test "pt2 resolves named batch size before view" {
+    let graph = std.bytes.of_str("{\"graph_module\":{\"signature\":{\"input_specs\":[{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}}],\"output_specs\":[{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"y\"}}}}]},\"graph\":{\"nodes\":[{\"target\":\"torch.ops.aten.sym_size.int\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"dim\",\"arg\":{\"as_int\":0}}],\"outputs\":[{\"as_sym_int\":{\"as_name\":\"batch\"}}]},{\"target\":\"torch.ops.aten.view.default\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"size\",\"arg\":{\"as_sym_ints\":[{\"as_name\":\"batch\"},{\"as_int\":6}]}}],\"outputs\":[{\"as_tensor\":{\"name\":\"y\"}}]}]}}}")
+    let weights = Map.new<str, marrow_core.Tensor>()
+    let prog = build_pt2_from_model_bytes("flat", graph.view_of(), move weights) catch { _ => { assert(false); return } }
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(0u64)
+        for batch in 1u64..4u64 {
+            let values = Vec.new<f32>()
+            for i in 0u64..(batch * 6u64) { values.push(i.to_f32()) }
+            let x = ctx.from_f32_slice(values.view_of(), [batch, 2u64, 3u64], true) catch { _ => { assert(false); return } }
+            let out = prog.run(mut ctx, [x]) catch { _ => { assert(false); return } }
+            let meta = ctx.resolve_meta(out[0u64]) catch { _ => { assert(false); return } }
+            assert(meta.rank == 2u8 && meta.shape[0u64] == batch && meta.shape[1u64] == 6u64)
+            let actual = ctx.to_f32_vec(out[0u64]) catch { _ => { assert(false); return } }
+            for i in 0u64..values.len() { assert(values[i] == actual[i]) }
+        }
+    }
+}
+
+test "pt2 checks stored weight CRC and decodes deflated weights" {
+    let cfg = std.bytes.of_str("{\"config\":{\"w\":{\"path_name\":\"blob\",\"tensor_meta\":{\"dtype\":7,\"sizes\":[1]}}}}")
+    let raw = [0u8, 0, 128, 63]
+    for case_id in 0u64..3u64 {
+        let archive = zip.Archive.new()
+        archive.put("config.json", cfg.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+        if case_id == 2u64 {
+            let corrupt = zip.Entry {
+                path: "weights/blob",
+                method: zip.Method.Stored,
+                crc32: 0u32,
+                uncompressed_size: 4u64,
+                raw_compressed: std.bytes.of_str("abcd"),
+            }
+            archive.put_entry(move corrupt) catch { _ => { assert(false); return } }
+        } else {
+            let method = if case_id == 0u64 { zip.Method.Stored } else { zip.Method.Deflated }
+            archive.put("weights/blob", raw, method) catch { _ => { assert(false); return } }
+        }
+        let ctx = marrow_core.Context.default(1u64)
+        let weights = Map.new<str, marrow_core.Tensor>()
+        let accepted = try {
+            load_weights_config_into(mut ctx, archive, zip.Options.default(), "config.json", "weights", true, mut weights)?
+            true
+        } catch {
+            marrow_core.MarrowError.InvalidArchive { .. } => false
+            _ => { assert(false); return }
+        }
+        if case_id == 2u64 {
+            assert(!accepted)
+        } else {
+            assert(accepted)
+            let t = weights.get("w") catch { _ => { assert(false); return } }
+            let values = ctx.to_f32_vec(t) catch { _ => { assert(false); return } }
+            assert(values.len() == 1u64 && values[0u64] == 1.0f32)
+        }
+    }
+}
+
 test "PyTree protocol 1 parses NestedPyTree in_spec and out_spec" {
     let in_spec = "[1, {\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": \"builtins.dict\", \"context\": \"[\\\"x\\\", \\\"mask\\\"]\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}, {\"type\": null, \"context\": null, \"children_spec\": []}]}, {\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}]}]}, {\"type\": \"builtins.dict\", \"context\": \"[]\", \"children_spec\": []}]}]"
     let out_spec = "[1, {\"type\": \"builtins.dict\", \"context\": \"[\\\"logits\\\", \\\"loss\\\"]\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}, {\"type\": null, \"context\": null, \"children_spec\": []}]}]"
@@ -139,4 +237,40 @@ test "plan_static_arena marks weights and inputs PT2_NO_SLOT and avoids in-place
     assert(offsets[4u64] != PT2_NO_SLOT)
     assert(offsets[2u64] != offsets[3u64])
     assert(offsets[3u64] != offsets[4u64])
+}
+
+test "pt2 zero-copy load and inspect_only match on stored and deflated archives" {
+    let raw_w = [0u8, 0, 128, 63, 0, 0, 0, 64]
+    let fmt = std.bytes.of_str("pt2")
+    let ver = std.bytes.of_str("0")
+    let bo = std.bytes.of_str("little")
+    let cfg = std.bytes.of_str("{\"config\":{\"w0\":{\"path_name\":\"w0\",\"tensor_meta\":{\"dtype\":7,\"sizes\":[{\"as_int\":2}]}}}}")
+    let model = std.bytes.of_str("{\"graph_module\":{\"signature\":{\"input_specs\":[{\"parameter\":{\"arg\":{\"name\":\"p_w0\"},\"parameter_name\":\"w0\"}},{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}}],\"output_specs\":[{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"out\"}}}}]},\"graph\":{\"tensor_values\":{\"x\":{\"dtype\":7,\"sizes\":[{\"as_int\":2}]}},\"nodes\":[{\"target\":\"aten.add.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"p_w0\"}}}],\"outputs\":[{\"as_tensor\":{\"name\":\"out\"}}]}]}}}")
+    for case_id in 0u64..2u64 {
+        let method = if case_id == 0u64 { zip.Method.Stored } else { zip.Method.Deflated }
+        let archive = zip.Archive.new()
+        archive.put("m/archive_format", fmt.view_of(), method) catch { _ => { assert(false); return } }
+        archive.put("m/archive_version", ver.view_of(), method) catch { _ => { assert(false); return } }
+        archive.put("m/byteorder", bo.view_of(), method) catch { _ => { assert(false); return } }
+        archive.put("m/data/weights/m_weights_config.json", cfg.view_of(), method) catch { _ => { assert(false); return } }
+        archive.put("m/data/weights/w0", raw_w, method) catch { _ => { assert(false); return } }
+        archive.put("m/models/m.json", model.view_of(), method) catch { _ => { assert(false); return } }
+        let packed = archive.to_bytes()
+
+        let summary = Pt2Program.inspect_only(packed.view_of()) catch { _ => { assert(false); return } }
+        assert(summary.weight_count == 1u64)
+        assert(summary.node_count == 1u64)
+        assert(summary.user_input_expects.len() == 1u64)
+        assert(summary.output_names.len() == 1u64)
+
+        let ctx = marrow_core.Context.default(1u64)
+        let prog = Pt2Program.load(mut ctx, packed.view_of(), true) catch { _ => { assert(false); return } }
+        assert(prog.weights.len() == 1u64 && prog.nodes.len() == 1u64)
+        let x = ctx.from_f32_slice([3.0f32, 4.0f32], [2u64], false) catch { _ => { assert(false); return } }
+        provide { marrow_core.Backend.CpuSimd } {
+            let outs = prog.run(mut ctx, [x]) catch { _ => { assert(false); return } }
+            let vals = ctx.to_f32_vec(outs[0u64]) catch { _ => { assert(false); return } }
+            assert(vals.len() == 2u64 && vals[0u64] == 4.0f32 && vals[1u64] == 6.0f32)
+        }
+    }
 }

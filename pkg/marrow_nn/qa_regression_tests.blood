@@ -6,7 +6,7 @@ fn qa_failing_step(mut _ctx: marrow_core.Context, mut _tape: marrow_autograd.Tap
 }
 
 test "qa_reg #9 ModuleRegistry.to_device moves Linear BatchNorm2d and offset view in place" {
-    provide { MockNnDeviceTransfer } {
+    provide { MockNnDeviceTransfer, marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(409u64)
         let reg = ModuleRegistry.new()
         let root = reg.add_module("net")
@@ -82,15 +82,8 @@ test "qa_reg #11 KVCache.update over 10 steps and reset_with leaks zero pinned b
 test "qa_reg #12 generate restores tape.grad_enabled when step_fn fails" {
     let ctx = marrow_core.Context.default(412u64)
     let tape = marrow_autograd.Tape.new()
-    let cfg = GenerateConfig {
-        max_new_tokens: 4u64,
-        temperature: 0.0f32,
-        top_k: 0u64,
-        top_p: 1.0f32,
-        repetition_penalty: 1.0f32,
-        eos_token_id: -1i64,
-        seed: 1u64,
-    }
+    let cfg = GenerateConfig.default(4u64)
+    cfg.seed = 1u64
     let failed = try {
         let _ids = generate(mut ctx, mut tape, [1i64, 2i64], 1u64, cfg, qa_failing_step)?
         false
@@ -124,22 +117,24 @@ test "qa_reg #17 fuse_conv_bn_eval requires eval mode and sets requires_grad fal
 }
 
 test "qa_reg #29 einops_reduce rejects ambiguous LHS axes and unknown RHS axis" {
-    let ctx = marrow_core.Context.default(429u64)
-    let tape = marrow_autograd.Tape.new()
-    let x = ctx.ones_f32([6u64, 4u64], false) catch { _ => { assert(false); return } }
-    let axes = Map.new<str, u64>()
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(429u64)
+        let tape = marrow_autograd.Tape.new()
+        let x = ctx.ones_f32([6u64, 4u64], false) catch { _ => { assert(false); return } }
+        let axes = Map.new<str, u64>()
 
-    let ambig = try { let _r = einops_reduce(mut ctx, mut tape, x, "(a b) c -> a c", "mean", axes)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
-    }
-    assert(ambig)
+        let ambig = try { let _r = einops_reduce(mut ctx, mut tape, x, "(a b) c -> a c", "mean", axes)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(ambig)
 
-    let unk_rhs = try { let _r = einops_reduce(mut ctx, mut tape, x, "a b -> a z", "mean", axes)?; false } catch {
-        marrow_core.MarrowError.ShapeMismatch { .. } => true
-        _ => false
+        let unk_rhs = try { let _r = einops_reduce(mut ctx, mut tape, x, "a b -> a z", "mean", axes)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(unk_rhs)
     }
-    assert(unk_rhs)
 }
 
 test "qa_reg #31 Dropout1d in Sequential and Conv3d.forward_tape" {
@@ -192,18 +187,40 @@ test "qa_reg #32a/b/c RotaryEmbedding offset backward, odd head_dim, sample_next
 
         // #32b: sample_next_token heapsort top_k / greedy
         let logits = [-10.0f32, 0.5, 12.0, -5.0, 1.0, 2.0]
-        let cfg_greedy = GenerateConfig {
-            max_new_tokens: 1u64, temperature: 0.0f32, top_k: 0u64, top_p: 1.0f32,
-            repetition_penalty: 1.0f32, eos_token_id: -1i64, seed: 7u64,
-        }
+        let cfg_greedy = GenerateConfig.default(1u64)
+        cfg_greedy.seed = 7u64
         let rng = marrow_core.PhiloxState { seed: 7u64, offset: 0u64 }
         assert(sample_next_token(logits, [], cfg_greedy, mut rng) == 2i64)
-        let cfg_topk = GenerateConfig {
-            max_new_tokens: 1u64, temperature: 0.5f32, top_k: 2u64, top_p: 1.0f32,
-            repetition_penalty: 1.0f32, eos_token_id: -1i64, seed: 7u64,
-        }
+        let cfg_topk = GenerateConfig.default(1u64)
+        cfg_topk.temperature = 0.5f32
+        cfg_topk.top_k = 2u64
+        cfg_topk.seed = 7u64
         let tok = sample_next_token(logits, [], cfg_topk, mut rng)
         assert(tok == 2i64 || tok == 5i64)
+
+        // Wave C1: min_p, presence/frequency penalty, repeat_last_n, and stop_token_ids
+        let cfg_pen = GenerateConfig.default(1u64)
+        cfg_pen.presence_penalty = 5.0f32
+        cfg_pen.frequency_penalty = 2.0f32
+        cfg_pen.repeat_last_n = 2u64
+        // Token 2 is penalized out of top spot when present in recent window
+        assert(sample_next_token([1.0f32, 3.0f32, 4.0f32], [2i64, 2i64], cfg_pen, mut rng) == 1i64)
+        // Token 2 outside repeat_last_n=1 window stays top
+        cfg_pen.repeat_last_n = 1u64
+        assert(sample_next_token([1.0f32, 3.0f32, 4.0f32], [2i64, 0i64], cfg_pen, mut rng) == 2i64)
+
+        let cfg_minp = GenerateConfig.default(1u64)
+        cfg_minp.temperature = 1.0f32
+        cfg_minp.min_p = 0.5f32
+        cfg_minp.seed = 99u64
+        assert(sample_next_token([0.0f32, 0.0f32, 10.0f32], [], cfg_minp, mut rng) == 2i64)
+
+        let cfg_stop = GenerateConfig.default(1u64)
+        cfg_stop.eos_token_id = 151645i64
+        cfg_stop.stop_token_ids.push(151643i64)
+        assert(is_stop_token(151645i64, cfg_stop))
+        assert(is_stop_token(151643i64, cfg_stop))
+        assert(!is_stop_token(42i64, cfg_stop))
 
         // #32c: MoELayer skips zero-token experts cleanly
         tape.clear()
@@ -223,5 +240,100 @@ test "qa_reg #32a/b/c RotaryEmbedding offset backward, odd head_dim, sample_next
         // Unselected expert 3 receives no gradient when skipped
         assert((ctx.get_grad(moe.experts[0u64].gate_proj.weight) catch { _ => { assert(false); return } }).is_some())
         assert((ctx.get_grad(moe.experts[3u64].gate_proj.weight) catch { _ => { assert(false); return } }).is_none())
+    }
+}
+
+test "wave_e1 GraphBuilder DAG and all 6 Model Zoo architectures forward and backward" {
+    provide { marrow_core.Backend.CpuSimd } {
+        // 1. ModelCtx + GraphBuilder residual CNN
+        let m = ModelCtx.new(703u64, "g_cnn")
+        let g = GraphBuilder.new()
+        let gx = g.input()
+        let s0 = g.conv2d(mut m, "c1", gx, 3u64, 4u64, 3u64, 1i64, 1i64, false) catch { _ => { assert(false); return } }
+        let s1 = g.bn2d(mut m, "bn1", s0, 4u64) catch { _ => { assert(false); return } }
+        let s = g.relu(s1)
+        let b0 = g.conv2d(mut m, "c2", s, 4u64, 4u64, 3u64, 1i64, 1i64, false) catch { _ => { assert(false); return } }
+        let r = g.relu(g.add(b0, s))
+        let fl = g.flatten(g.adaptive_avg_pool2d(r, 1u64, 1u64), 1i64, -1i64)
+        let out_n = g.linear(mut m, "head", fl, 4u64, 3u64, true) catch { _ => { assert(false); return } }
+        let img = m.ctx.randn_f32([2u64, 3u64, 6u64, 6u64], false) catch { _ => { assert(false); return } }
+        let gy = g.forward_node(mut m, img, out_n) catch { _ => { assert(false); return } }
+        let gym = m.ctx.resolve_meta(gy) catch { _ => { assert(false); return } }
+        assert(gym.shape[0u64] == 2u64 && gym.shape[1u64] == 3u64)
+
+        // 2. ResNet, ConvNeXt, ViT, UNet, CausalLM (llama/qwen3/gemma), MoELM
+        let ctx = marrow_core.Context.default(704u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let img8 = ctx.randn_f32([1u64, 3u64, 8u64, 8u64], false) catch { _ => { assert(false); return } }
+
+        let rn = ResNet.new(mut ctx, mut reg, "rn", ResNetConfig { in_channels: 3u64, base_channels: 4u64, num_classes: 3u64 }) catch { _ => { assert(false); return } }
+        let rn_y = rn.forward(mut ctx, mut tape, reg, img8) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(rn_y) catch { _ => { assert(false); return } }).shape[1u64] == 3u64)
+
+        let cn = ConvNeXt.new(mut ctx, mut reg, "cn", ConvNeXtConfig { in_channels: 3u64, dim: 8u64, depth: 1u64, patch_size: 2u64, num_classes: 5u64 }) catch { _ => { assert(false); return } }
+        let cn_y = cn.forward(mut ctx, mut tape, img8) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(cn_y) catch { _ => { assert(false); return } }).shape[1u64] == 5u64)
+
+        let vit = ViT.new(mut ctx, mut reg, "vit", ViTConfig { in_channels: 3u64, image_size: 8u64, patch_size: 4u64, dim: 8u64, depth: 1u64, heads: 2u64, mlp_dim: 16u64, num_classes: 4u64 }) catch { _ => { assert(false); return } }
+        let vit_y = vit.forward(mut ctx, mut tape, img8) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(vit_y) catch { _ => { assert(false); return } }).shape[1u64] == 4u64)
+
+        let un = UNet.new(mut ctx, mut reg, "un", UNetConfig { in_channels: 3u64, base_channels: 4u64, out_channels: 2u64 }) catch { _ => { assert(false); return } }
+        let un_y = un.forward(mut ctx, mut tape, img8) catch { _ => { assert(false); return } }
+        let un_m = ctx.resolve_meta(un_y) catch { _ => { assert(false); return } }
+        assert(un_m.shape[1u64] == 2u64 && un_m.shape[2u64] == 8u64 && un_m.shape[3u64] == 8u64)
+
+        let ids = ctx.from_i64_slice([1i64, 2i64, 3i64], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let clm = CausalLM.new(mut ctx, mut reg, "qwen", CausalLMConfig.qwen3(16u64, 8u64, 16u64, 1u64, 2u64, 1u64, 4u64)) catch { _ => { assert(false); return } }
+        let clm_y = clm.forward(mut ctx, mut tape, ids) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(clm_y) catch { _ => { assert(false); return } }).shape[2u64] == 16u64)
+
+        let moe = MoELM.new(mut ctx, mut reg, "moe", MoELMConfig { vocab: 16u64, dim: 8u64, hidden: 16u64, depth: 1u64, heads: 2u64, kv_heads: 1u64, num_experts: 2u64, top_k: 1u64, eps: 1.0e-5f32, theta: 10000.0f32 }) catch { _ => { assert(false); return } }
+        let (moe_y, _aux) = moe.forward(mut ctx, mut tape, ids) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(moe_y) catch { _ => { assert(false); return } }).shape[2u64] == 16u64)
+    }
+}
+
+test "wave_e2 LoraCausalLM QLoRA grad_checkpoint parity, PEFT roundtrip, and UnifiedTrainer" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let sctx = marrow_core.Context.default(802u64)
+        let sreg = ModuleRegistry.new()
+        let cfg = CausalLMConfig.qwen3(16u64, 16u64, 32u64, 2u64, 2u64, 1u64, 8u64)
+        let base = CausalLM.new(mut sctx, mut sreg, "base", cfg) catch { _ => { assert(false); return } }
+        let lcfg = LoraConfig.qlora(4u64, marrow_core.DType.F32)
+        lcfg.qlora_group_size = 8u64
+
+        let ctx = marrow_core.Context.default(803u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let lm = LoraCausalLM.from_causal_lm(mut ctx, mut reg, "qlora", mut sctx, base, cfg, lcfg, marrow_core.Device.Cpu) catch { _ => { assert(false); return } }
+        let params = lm.trainable_params(reg)
+        assert(params.len() > 0u64)
+        let ids = ctx.from_i64_slice([1i64, 2i64, 3i64, 4i64], [1u64, 4u64], true) catch { _ => { assert(false); return } }
+        let tgt = ctx.from_i64_slice([2i64, 3i64, -100i64, 5i64], [1u64, 4u64], true) catch { _ => { assert(false); return } }
+
+        let l_ref = lm.forward_backward_step(mut ctx, mut tape, ids, tgt, -100i64, 0.0f32, 2u64, false, 1.0f32) catch { _ => { assert(false); return } }
+        let g_ref = Vec.new<f32>()
+        if (ctx.get_grad(params[0u64]) catch { _ => { assert(false); return } }) is .Some(g0) {
+            g_ref = ctx.to_f32_vec(g0) catch { _ => { assert(false); return } }
+        }
+        for i in 0u64..params.len() { ctx.zero_grad_backend(params[i]) catch { _ => { assert(false); return } } }
+        let l_ckpt = lm.forward_backward_step(mut ctx, mut tape, ids, tgt, -100i64, 0.0f32, 2u64, true, 1.0f32) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(l_ref - l_ckpt) < 1.0e-4f32)
+        if (ctx.get_grad(params[0u64]) catch { _ => { assert(false); return } }) is .Some(g1) {
+            let gv1 = ctx.to_f32_vec(g1) catch { _ => { assert(false); return } }
+            for i in 0u64..g_ref.len() { assert(std.f32.abs(g_ref[i] - gv1[i]) < 1.0e-4f32) }
+        }
+        // PEFT export + config json + UnifiedTrainer telemetry
+        let peft = lm.export_peft_tensors(mut ctx) catch { _ => { assert(false); return } }
+        assert(peft.len() == params.len())
+        let pjson = lm.encode_peft_config_json("demo/model")
+        assert(std.text.contains(pjson, "\"peft_type\":\"LORA\""))
+        let opt = marrow_optim.AdamW.with_lr(ctx, params.view_of(), 0.01f32) catch { _ => { assert(false); return } }
+        let tr = UnifiedTrainer.new(TrainConfig.default(4u64, 0.01f32), AmpContext.disabled(), marrow_optim.SchedulerKind.Wsd { max_lr: 0.01f32, min_lr: 0.001f32, warmup_steps: 1u64, stable_steps: 1u64, decay_steps: 2u64 })
+        let mo = tr.finish_micro_step(mut ctx, mut opt, l_ckpt, 100.0f64, 0u64) catch { _ => { assert(false); return } }
+        assert(mo.is_some())
+        assert(std.text.contains(tr.telemetry_jsonl(), "\"loss\":"))
     }
 }

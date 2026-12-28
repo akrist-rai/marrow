@@ -157,6 +157,15 @@ pub fn Context.convolution(
         let dw = if dilation.len() > 1u64 { dilation[1u64] } else { dh }
         return ctx.conv2d(input, weight, bias, sh, sw, ph, pw, dh, dw, groups)?
     }
+    if im.rank == 4u8 && transposed && dev_is_gpu(im.device) {
+        let sh = if !stride.is_empty() { stride[0u64] } else { 1i64 }
+        let sw = if stride.len() > 1u64 { stride[1u64] } else { sh }
+        let ph = if !padding.is_empty() { padding[0u64] } else { 0i64 }
+        let pw = if padding.len() > 1u64 { padding[1u64] } else { ph }
+        let dh = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
+        let dw = if dilation.len() > 1u64 { dilation[1u64] } else { dh }
+        return ctx.dev_conv_tr2d_fwd(input, weight, bias, sh, sw, ph, pw, dh, dw, groups)?
+    }
     let iv = ctx.to_f32_vec(input)?
     let wv = ctx.to_f32_vec(weight)?
     let has_b = bias.is_some()
@@ -197,7 +206,6 @@ pub fn Context.convolution(
         let sl = sl_i.to_u64()
         let pl = pl_i.to_u64()
         let dl = dl_i.to_u64()
-        let opl = opl_i.to_u64()
         let out_l = if transposed {
             if in_l == 0u64 { fail MarrowError.ShapeMismatch { detail: "conv_transpose1d empty input" } }
             let ol_i = (in_l.to_i64() - 1i64) * sl_i + dl_i * (k_l.to_i64() - 1i64) + opl_i + 1i64 - 2i64 * pl_i
@@ -496,8 +504,11 @@ pub fn Context.adaptive_avg_pool1d(mut ctx: Context, x: Tensor, out_l: u64) -> T
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 3u8, false)
 }
 
-pub fn Context.adaptive_avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64) -> Tensor fails { MarrowError } {
+pub fn Context.adaptive_avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    if dev_is_gpu(gm.device) {
+        return ctx.dev_pool2d_bwd(grad_out, .None, DEV_POOL_ADAPTIVE_AVG, in_h, in_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
+    }
     let batch = gm.shape[0u64]
     let channels = gm.shape[1u64]
     let out_h = gm.shape[2u64]

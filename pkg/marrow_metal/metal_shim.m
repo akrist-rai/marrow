@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 static id<MTLDevice> g_device = nil;
@@ -2358,6 +2359,12 @@ typedef struct {
     size_t op_count;
     size_t op_cap;
     int32_t has_mps_graph;
+    size_t stack_checked, stack_begin, stack_end, stack_bytes, packed_projections;
+    void *prefill_plan;
+    void *encoder_buffers;
+    void *stack_tmp;
+    uint64_t stack_result;
+    void *stack_constants, *stack_exec, *stack_inputs, *stack_outputs;
     void *mps_objs;     /* retained NSMutableArray* keeping MPS objects alive */
 } MarrowMetalGraph;
 
@@ -2688,11 +2695,18 @@ int32_t marrow_mg_add_ext(
     return 0;
 }
 
+static void mmg_invalidate_constant(MarrowMetalGraph *g, uint64_t ptr) {
+    if (g->stack_end && [(__bridge NSSet *)g->stack_constants containsObject:@(mmg_buf_idx(ptr))]) {
+        g->stack_end = 0;
+    }
+}
+
 int32_t marrow_mg_update_f32(uint64_t handle, uint64_t ptr, const float *src, uint64_t numel) {
     MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
     if (!g || numel == 0 || !src) return 0;
     id<MTLBuffer> buf = mmg_get_buf(g, ptr);
     if (!buf) return -1;
+    mmg_invalidate_constant(g, ptr);
     memcpy((uint8_t *)[buf contents] + mmg_buf_off(ptr), src, (size_t)(numel * sizeof(float)));
     return 0;
 }
@@ -2702,6 +2716,7 @@ int32_t marrow_mg_update_f16_from_f32(uint64_t handle, uint64_t ptr, const float
     if (!g || numel == 0 || !src) return 0;
     id<MTLBuffer> buf = mmg_get_buf(g, ptr);
     if (!buf) return -1;
+    mmg_invalidate_constant(g, ptr);
     uint16_t *dst = (uint16_t *)((uint8_t *)[buf contents] + mmg_buf_off(ptr));
     for (uint64_t i = 0; i < numel; ++i) dst[i] = f32_to_f16(src[i]);
     return 0;
@@ -2712,6 +2727,7 @@ int32_t marrow_mg_update_bytes(uint64_t handle, uint64_t ptr, const uint8_t *src
     if (!g || bytes == 0 || !src) return 0;
     id<MTLBuffer> buf = mmg_get_buf(g, ptr);
     if (!buf) return -1;
+    mmg_invalidate_constant(g, ptr);
     memcpy((uint8_t *)[buf contents] + mmg_buf_off(ptr), src, (size_t)bytes);
     return 0;
 }
@@ -2997,11 +3013,207 @@ static inline void mmg_read_output_f32(MarrowMetalGraph *g, uint64_t d_out, floa
     }
 }
 
-static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb, MPSCommandBuffer *mcb) {
+// Compile a single-input convolution stack once. Only the changing input is a feed.
+// Mutating a constant via any update API switches back to the unfused path.
+static NSUInteger mmg_elements(NSArray<NSNumber *> *shape) {
+    NSUInteger count = 1;
+    for (NSNumber *dim in shape) count *= dim.unsignedIntegerValue;
+    return count;
+}
+
+static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
+    if (g->stack_checked == g->op_count) return;
+    g->stack_checked = g->op_count;
+    g->stack_end = 0;
+    g->stack_begin = 0;
+    g->stack_tmp = NULL;
+    if (g->op_count < 2 || g->ops[0].kind != MMG_OP_CONV2D_MPS) return;
+    NSUInteger end = g->op_count;
+    MmgOp *last = &g->ops[end - 1];
+    // Fuse complete stacks and stacks followed by spatial reduction + classifier.
+    // The suffix must consume only the final stack value and independent weights.
+    if (end >= 5 && last->kind == MMG_OP_GEMM && g->ops[end - 2].kind == MMG_OP_COPY &&
+        g->ops[end - 3].kind == MMG_OP_REDUCE_AXIS) {
+        MmgOp *copy = &g->ops[end - 2];
+        MmgOp *reduce = &g->ops[end - 3];
+        if (last->p0 != copy->p1 || copy->p0 != reduce->p1 || mmg_buf_off(last->p1) ||
+            mmg_buf_idx(last->p1) == mmg_buf_idx(g->arena_handle) ||
+            (last->p4 && mmg_buf_idx(last->p4) == mmg_buf_idx(g->arena_handle))) return;
+        end -= 3;
+    }
+    @try {
+        MPSDataType dt = g->dtype_mode == 1 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+        MPSGraph *graph = [MPSGraph new];
+        NSMutableDictionary *types = [NSMutableDictionary dictionary];
+        NSMutableDictionary *feeds = [NSMutableDictionary dictionary];
+        NSMutableSet *constants = [NSMutableSet set];
+        NSMutableSet *written = [NSMutableSet set];
+        NSMutableDictionary *values = [NSMutableDictionary dictionary];
+        MPSGraphTensor *(^feed)(uint64_t, NSArray *) = ^MPSGraphTensor *(uint64_t handle, NSArray *shape) {
+            id<MTLBuffer> buf = mmg_get_buf(g, handle);
+            if (!buf || mmg_buf_off(handle) || [buf length] < mmg_elements(shape) * (g->dtype_mode ? 2 : 4)) return nil;
+            if (g->dtype_mode && mmg_is_buf_f32(g, handle)) return nil;
+            if (handle != g->ops[0].p0) {
+                NSNumber *key = @(mmg_buf_idx(handle));
+                if (mmg_buf_idx(handle) == mmg_buf_idx(g->arena_handle) ||
+                    mmg_buf_idx(handle) == mmg_buf_idx(g->scratch_handle) ||
+                    [written containsObject:key] || ![buf contents]) return nil;
+                [constants addObject:key];
+                NSData *bytes = [NSData dataWithBytes:[buf contents] length:mmg_elements(shape) * (g->dtype_mode ? 2 : 4)];
+                return [graph constantWithData:bytes shape:shape dataType:dt];
+            }
+            MPSGraphTensor *t = [graph placeholderWithShape:shape dataType:dt name:nil];
+            types[t] = [[MPSGraphShapedType alloc] initWithShape:shape dataType:dt];
+            feeds[t] = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:shape dataType:dt];
+            return t;
+        };
+        uint64_t output = 0;
+        MPSGraphTensor *y = nil;
+        NSUInteger convolutions = 0;
+        for (NSUInteger idx = 0; idx < end; idx++) {
+            MmgOp *op = &g->ops[idx];
+            uint64_t *u = op->u;
+            int32_t *i = op->i;
+            MPSGraphTensor *x = values[@(op->p0)];
+            if (idx && !x) return;
+            switch (op->kind) {
+                case MMG_OP_CONV2D_MPS: {
+                    NSArray *shape = @[@(u[0]), @(u[1]), @(u[2]), @(u[3])];
+                    if (!idx) x = feed(op->p0, shape);
+                    if (!x || ![x.shape isEqual:shape] || i[6] <= 0) return;
+                    MPSGraphTensor *w = feed(op->p1, @[@(u[4]), @(u[1]/i[6]), @(u[5]), @(u[6])]);
+                    if (!w) return;
+                    MPSGraphConvolution2DOpDescriptor *cd = [MPSGraphConvolution2DOpDescriptor
+                        descriptorWithStrideInX:i[1] strideInY:i[0] dilationRateInX:i[5] dilationRateInY:i[4]
+                        groups:i[6] paddingLeft:i[3] paddingRight:i[3] paddingTop:i[2] paddingBottom:i[2]
+                        paddingStyle:MPSGraphPaddingStyleExplicit dataLayout:MPSGraphTensorNamedDataLayoutNCHW
+                        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+                    y = [graph convolution2DWithSourceTensor:x weightsTensor:w descriptor:cd name:nil];
+                    if (i[7] & 1) {
+                        MPSGraphTensor *bias = feed(op->p2, @[@1, @(u[4]), @1, @1]);
+                        if (!bias) return;
+                        y = [graph additionWithPrimaryTensor:y secondaryTensor:bias name:nil];
+                    }
+                    if (i[7] & 2) y = [graph reLUWithTensor:y name:nil];
+                    if (![y.shape isEqual:@[@(u[0]), @(u[4]), @(u[7]), @(u[8])]]) return;
+                    output = op->p3;
+                    convolutions++;
+                    break;
+                }
+                case MMG_OP_MAXPOOL2D: {
+                    if (![x.shape isEqual:@[@(u[0]), @(u[1]), @(u[2]), @(u[3])]]) return;
+                    MPSGraphPooling2DOpDescriptor *pd = [MPSGraphPooling2DOpDescriptor
+                        descriptorWithKernelWidth:u[5] kernelHeight:u[4] strideInX:i[1] strideInY:i[0]
+                        dilationRateInX:1 dilationRateInY:1 paddingLeft:i[3] paddingRight:i[3]
+                        paddingTop:i[2] paddingBottom:i[2] paddingStyle:MPSGraphPaddingStyleExplicit
+                        dataLayout:MPSGraphTensorNamedDataLayoutNCHW];
+                    y = [graph maxPooling2DWithSourceTensor:x descriptor:pd name:nil];
+                    if (![y.shape isEqual:@[@(u[0]), @(u[1]), @(u[6]), @(u[7])]]) return;
+                    output = op->p1;
+                    break;
+                }
+                case MMG_OP_BIN: {
+                    MPSGraphTensor *rhs = values[@(op->p1)];
+                    if (u[2] || !rhs || ![x.shape isEqual:rhs.shape] || u[0] != u[1] || mmg_elements(x.shape) != u[0]) return;
+                    y = [graph additionWithPrimaryTensor:x secondaryTensor:rhs name:nil];
+                    output = op->p2;
+                    break;
+                }
+                case MMG_OP_RELU:
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    y = [graph reLUWithTensor:x name:nil];
+                    output = op->p1;
+                    break;
+                default: return;
+            }
+            NSNumber *key = @(mmg_buf_idx(output));
+            if (!y || !output || [constants containsObject:key] ||
+                mmg_buf_idx(output) == mmg_buf_idx(g->ops[0].p0)) return;
+            [written addObject:key];
+            values[@(output)] = y;
+        }
+        if (convolutions < 2 || !output || mmg_buf_off(output)) return;
+        if (end < g->op_count) {
+            if (g->ops[end].p0 != output || [written containsObject:@(mmg_buf_idx(last->p1))] ||
+                [written containsObject:@(mmg_buf_idx(last->p4))]) return;
+            uint64_t suffix[] = {g->ops[end].p1, g->ops[end + 1].p1, last->p2};
+            for (size_t n = 0; n < 3; n++) {
+                if ([constants containsObject:@(mmg_buf_idx(suffix[n]))]) return;
+            }
+        }
+        id<MTLBuffer> result = mmg_get_buf(g, output);
+        if (!result || [result length] < mmg_elements(y.shape) * (g->dtype_mode ? 2 : 4)) return;
+        MPSGraphExecutable *exe = [graph compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:g_device]
+            feeds:types targetTensors:@[y] targetOperations:nil compilationDescriptor:nil];
+        if (!exe || exe.feedTensors.count != types.count) return;
+        NSMutableArray *in = [NSMutableArray array];
+        for (MPSGraphTensor *t in exe.feedTensors) {
+            if (!feeds[t]) return;
+            [in addObject:feeds[t]];
+        }
+        NSArray *out = @[[[MPSGraphTensorData alloc] initWithMTLBuffer:result shape:y.shape dataType:dt]];
+        mmg_keep_obj(g, constants);
+        g->stack_constants = (__bridge void *)constants;
+        mmg_keep_obj(g, exe);
+        mmg_keep_obj(g, in);
+        mmg_keep_obj(g, out);
+        g->stack_exec = (__bridge void *)exe;
+        g->stack_inputs = (__bridge void *)in;
+        g->stack_outputs = (__bridge void *)out;
+        g->stack_end = end;
+        g->stack_result = end == g->op_count ? output : last->p2;
+    } @catch (NSException *exception) {
+        // Unsupported graph shape on this OS. The individual kernels remain available.
+        g->stack_end = 0;
+    }
+}
+
+// Preserve a process-level reference path for parity tests and profiling.
+static BOOL mmg_compile_enabled(void) {
+    const char *value = getenv("MARROW_METAL_COMPILE");
+    return !value || strcmp(value, "0") != 0;
+}
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+static BOOL mp_prepare(MarrowMetalGraph *g, size_t start, size_t end) API_AVAILABLE(macos(26.0));
+static BOOL mp_encode(MarrowMetalGraph *g, id<MTLCommandBuffer> cb) API_AVAILABLE(macos(26.0));
+static BOOL mi_prepare(MarrowMetalGraph *g, size_t start, size_t end) API_AVAILABLE(macos(26.0));
+static BOOL mi_encode(MarrowMetalGraph *g, id<MTLCommandBuffer> cb) API_AVAILABLE(macos(26.0));
+#endif
+#include "metal_transformer.h"
+
+static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb, MPSCommandBuffer *mcb, uint64_t result) {
     int32_t f16 = (g->dtype_mode == 1) ? 1 : 0;
     id<MTLComputeCommandEncoder> enc = nil;
-
     for (size_t idx = 0; idx < g->op_count; ++idx) {
+        if (idx == g->stack_begin && g->stack_end && mcb && g->stack_result == result) {
+            if (enc) { [enc endEncoding]; enc = nil; }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+            if (@available(macOS 26.0, *)) {
+                if (g->prefill_plan) {
+                    if (!mp_encode(g, cb)) return -10;
+                    idx = g->stack_end - 1;
+                    continue;
+                }
+                if (g->encoder_buffers) {
+                    if (!mi_encode(g, cb)) return -10;
+                    idx = g->stack_end - 1;
+                    continue;
+                }
+            }
+#endif
+            MPSGraphExecutable *exec = (__bridge MPSGraphExecutable *)g->stack_exec;
+            [exec encodeToCommandBuffer:mcb inputsArray:(__bridge NSArray *)g->stack_inputs
+                 resultsArray:(__bridge NSArray *)g->stack_outputs executionDescriptor:nil];
+            if (g->stack_tmp) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:(__bridge id<MTLBuffer>)g->stack_tmp sourceOffset:0
+                    toBuffer:mmg_get_buf(g, g->arena_handle) destinationOffset:0 size:g->stack_bytes];
+                [blit endEncoding];
+            }
+            idx = g->stack_end - 1;
+            continue;
+        }
         MmgOp *op = &g->ops[idx];
         switch (op->kind) {
             case MMG_OP_GEMM: {
@@ -3523,12 +3735,23 @@ static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb, MPSC
     return 0;
 }
 
-static int32_t mmg_run_one_cb(MarrowMetalGraph *g, double *out_dev_ms, double *out_host_ms) {
+static int32_t mmg_run_one_cb(MarrowMetalGraph *g, uint64_t result, double *out_dev_ms, double *out_host_ms) {
     @autoreleasepool {
-        double t0 = CFAbsoluteTimeGetCurrent();
-        MPSCommandBuffer *mcb = g->has_mps_graph ? [MPSCommandBuffer commandBufferFromCommandQueue:g_queue] : nil;
+        if (g->has_mps_graph) mmg_prepare_conv_stack(g);
+        else if (g->stack_checked != g->op_count) {
+            g->stack_checked = g->op_count;
+            g->stack_end = 0;
+            g->encoder_buffers = NULL;
+            g->prefill_plan = NULL;
+            if (@available(macOS 15.0, *)) {
+                if (mmg_compile_enabled()) mmg_prepare_transformer(g);
+            }
+        }
+        BOOL useGraph = g->has_mps_graph || (g->stack_end && g->stack_result == result);
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        MPSCommandBuffer *mcb = useGraph ? [MPSCommandBuffer commandBufferFromCommandQueue:g_queue] : nil;
         id<MTLCommandBuffer> cb = mcb ? (id<MTLCommandBuffer>)mcb : [g_queue commandBuffer];
-        if (mmg_encode_all(g, cb, mcb) != 0) return -10;
+        if (mmg_encode_all(g, cb, mcb, result) != 0) return -10;
         if (mcb) {
             [mcb commit];
             [mcb waitUntilCompleted];
@@ -3536,14 +3759,14 @@ static int32_t mmg_run_one_cb(MarrowMetalGraph *g, double *out_dev_ms, double *o
             [cb commit];
             [cb waitUntilCompleted];
         }
-        double t1 = CFAbsoluteTimeGetCurrent();
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         id<MTLCommandBuffer> final_cb = mcb ? mcb.commandBuffer : cb;
         if ([final_cb status] != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "marrow_mg: CB failed: %s\n", [[[final_cb error] localizedDescription] UTF8String]);
             return -5;
         }
-        double host_s = t1 - t0;
-        double gpu_s = (g->has_mps_graph != 0 || (mcb && mcb.rootCommandBuffer != mcb.commandBuffer))
+        double host_s = (double)(t1 - t0) * 1e-9;
+        double gpu_s = (useGraph || (mcb && mcb.rootCommandBuffer != mcb.commandBuffer))
             ? host_s
             : ([final_cb GPUEndTime] - [final_cb GPUStartTime]);
         if (out_dev_ms) *out_dev_ms = ((gpu_s > 0.0) ? gpu_s : host_s) * 1000.0;
@@ -3567,13 +3790,13 @@ int32_t marrow_mg_compile_and_run(
         if (!g) return -1;
         int32_t w = warmup > 0 ? warmup : 1;
         for (int32_t i = 0; i < w; ++i) {
-            int32_t rc = mmg_run_one_cb(g, NULL, NULL);
+            int32_t rc = mmg_run_one_cb(g, d_out, NULL, NULL);
             if (rc != 0) return rc;
         }
         int32_t n = iters > 0 ? iters : 1;
         double *times = (double *)malloc((size_t)n * sizeof(double));
         for (int32_t i = 0; i < n; ++i) {
-            int32_t rc = mmg_run_one_cb(g, &times[i], NULL);
+            int32_t rc = mmg_run_one_cb(g, d_out, &times[i], NULL);
             if (rc != 0) { free(times); return rc; }
         }
         qsort(times, (size_t)n, sizeof(double), mmg_cmp_double);
@@ -3591,7 +3814,7 @@ int32_t marrow_mg_compile(uint64_t handle) {
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return -1;
-        return mmg_run_one_cb(g, NULL, NULL);
+        return mmg_run_one_cb(g, 0, NULL, NULL);
     }
 }
 
@@ -3605,7 +3828,7 @@ int32_t marrow_mg_run_once(
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return -1;
-        int32_t rc = mmg_run_one_cb(g, out_elapsed_ms, NULL);
+        int32_t rc = mmg_run_one_cb(g, d_out, out_elapsed_ms, NULL);
         if (rc != 0) return rc;
         mmg_read_output_f32(g, d_out, host_out, out_numel);
         return 0;
@@ -3630,7 +3853,7 @@ int32_t marrow_mg_compile_and_run_dual(
         if (!g) return -1;
         int32_t w = warmup > 0 ? warmup : 1;
         for (int32_t i = 0; i < w; ++i) {
-            int32_t rc = mmg_run_one_cb(g, NULL, NULL);
+            int32_t rc = mmg_run_one_cb(g, d_out, NULL, NULL);
             if (rc != 0) return rc;
         }
         int32_t n = iters > 0 ? iters : 1;
@@ -3638,9 +3861,13 @@ int32_t marrow_mg_compile_and_run_dual(
         double *host_ms = (double *)malloc((size_t)n * sizeof(double));
         double h_sum = 0.0;
         for (int32_t i = 0; i < n; ++i) {
-            int32_t rc = mmg_run_one_cb(g, &dev_ms[i], &host_ms[i]);
+            int32_t rc = mmg_run_one_cb(g, d_out, &dev_ms[i], &host_ms[i]);
             if (rc != 0) { free(dev_ms); free(host_ms); return rc; }
             h_sum += host_ms[i];
+        }
+        if (getenv("MARROW_METAL_TIMING_TRACE")) {
+            for (int32_t i = 0; i < n; ++i)
+                fprintf(stderr, "marrow_timing_ms=%.8f,%.8f\n", host_ms[i], dev_ms[i]);
         }
         double h_mean = h_sum / (double)n;
         double h_var = 0.0;
@@ -3854,42 +4081,40 @@ static NSString *const kMarrowTrainMslSource = @
 "    }\n"
 "}\n"
 "struct MtSdpaP { ulong batch; ulong heads; ulong kv_heads; ulong seq_q; ulong seq_k; ulong head_dim; int is_causal; float scale; };\n"
+"// One 32-lane SIMD group per row on Apple GPUs. Keep two elements per lane up to dimension 64.\n"
 "kernel void mt_sdpa_fwd(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* out [[buffer(3)]], device float* lse [[buffer(4)]], constant MtSdpaP& p [[buffer(5)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
-"    threadgroup float smem[64];\n"
 "    ulong idx = ulong(bid); ulong total = p.batch * p.heads * p.seq_q;\n"
 "    if (idx >= total || p.kv_heads == 0 || p.head_dim == 0) return;\n"
 "    ulong sq = idx % p.seq_q; ulong bh = idx / p.seq_q; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
 "    ulong group = p.heads / p.kv_heads; ulong kv_h = h / group;\n"
 "    ulong q_base = idx * p.head_dim; ulong kv_base = (b * p.kv_heads + kv_h) * p.seq_k * p.head_dim;\n"
 "    ulong max_sk = (p.is_causal != 0 && (sq + 1) < p.seq_k) ? (sq + 1) : p.seq_k;\n"
-"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    bool in_registers = (p.head_dim <= 64);\n"
 "    float q0 = (ulong(tid) < p.head_dim) ? q[q_base + tid] : 0.0f;\n"
-"    float q1 = (ulong(tid + 64) < p.head_dim) ? q[q_base + tid + 64] : 0.0f;\n"
+"    float q1 = (ulong(tid + 32) < p.head_dim) ? q[q_base + tid + 32] : 0.0f;\n"
 "    float o0 = 0.0f; float o1 = 0.0f;\n"
-"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] = 0.0f; }\n"
+"    if (!in_registers) { for (ulong d = ulong(tid); d < p.head_dim; d += 32) out[q_base + d] = 0.0f; }\n"
 "    float row_max = -3.4028235e38f; float denom = 0.0f;\n"
 "    for (ulong sk = 0; sk < max_sk; ++sk) {\n"
 "        ulong kr = kv_base + sk * p.head_dim; float dot = 0.0f;\n"
-"        if (fast_d128) {\n"
+"        if (in_registers) {\n"
 "            if (ulong(tid) < p.head_dim) dot += q0 * k[kr + tid];\n"
-"            if (ulong(tid + 64) < p.head_dim) dot += q1 * k[kr + tid + 64];\n"
-"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dot += q[q_base + d] * k[kr + d]; }\n"
-"        smem[tid] = dot; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"        for (uint s = 32; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
-"        float sc = smem[0] * p.scale; float nmax = sc > row_max ? sc : row_max;\n"
+"            if (ulong(tid + 32) < p.head_dim) dot += q1 * k[kr + tid + 32];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) dot += q[q_base + d] * k[kr + d]; }\n"
+"        float sc = simd_sum(dot) * p.scale; float nmax = sc > row_max ? sc : row_max;\n"
 "        float corr = exp(row_max - nmax); float pr = exp(sc - nmax);\n"
 "        denom = denom * corr + pr;\n"
-"        if (fast_d128) {\n"
+"        if (in_registers) {\n"
 "            if (ulong(tid) < p.head_dim) o0 = o0 * corr + pr * v[kr + tid];\n"
-"            if (ulong(tid + 64) < p.head_dim) o1 = o1 * corr + pr * v[kr + tid + 64];\n"
-"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] = out[q_base + d] * corr + pr * v[kr + d]; }\n"
+"            if (ulong(tid + 32) < p.head_dim) o1 = o1 * corr + pr * v[kr + tid + 32];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) out[q_base + d] = out[q_base + d] * corr + pr * v[kr + d]; }\n"
 "        row_max = nmax;\n"
 "    }\n"
 "    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;\n"
-"    if (fast_d128) {\n"
+"    if (in_registers) {\n"
 "        if (ulong(tid) < p.head_dim) out[q_base + tid] = o0 * inv;\n"
-"        if (ulong(tid + 64) < p.head_dim) out[q_base + tid + 64] = o1 * inv;\n"
-"    } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] *= inv; }\n"
+"        if (ulong(tid + 32) < p.head_dim) out[q_base + tid + 32] = o1 * inv;\n"
+"    } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) out[q_base + d] *= inv; }\n"
 "    if (tid == 0) lse[idx] = row_max + log(denom > 0.0f ? denom : 1.0f);\n"
 "}\n"
 "kernel void mt_sdpa_bwd_delta(device const float* dout [[buffer(0)]], device const float* out [[buffer(1)]], device float* delta [[buffer(2)]], constant MtSdpaP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
@@ -3899,74 +4124,68 @@ static NSString *const kMarrowTrainMslSource = @
 "    delta[idx] = acc;\n"
 "}\n"
 "kernel void mt_sdpa_bwd_dq(device const float* dout [[buffer(0)]], device const float* q [[buffer(1)]], device const float* k [[buffer(2)]], device const float* v [[buffer(3)]], device const float* lse [[buffer(4)]], device const float* delta [[buffer(5)]], device float* dq [[buffer(6)]], constant MtSdpaP& p [[buffer(7)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
-"    threadgroup float sm_qk[64]; threadgroup float sm_dv[64];\n"
 "    ulong idx = ulong(bid); if (idx >= p.batch * p.heads * p.seq_q || p.kv_heads == 0 || p.head_dim == 0) return;\n"
 "    ulong sq = idx % p.seq_q; ulong bh = idx / p.seq_q; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
 "    ulong group = p.heads / p.kv_heads; ulong kv_h = h / group;\n"
 "    ulong q_base = idx * p.head_dim; ulong kv_base = (b * p.kv_heads + kv_h) * p.seq_k * p.head_dim;\n"
 "    ulong max_sk = (p.is_causal != 0 && (sq + 1) < p.seq_k) ? (sq + 1) : p.seq_k;\n"
 "    float rl = lse[idx]; float rd = delta[idx];\n"
-"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    bool in_registers = (p.head_dim <= 64);\n"
 "    float q0 = (ulong(tid) < p.head_dim) ? q[q_base + tid] : 0.0f;\n"
 "    float do0 = (ulong(tid) < p.head_dim) ? dout[q_base + tid] : 0.0f;\n"
 "    float dq0 = 0.0f;\n"
-"    float q1 = (ulong(tid + 64) < p.head_dim) ? q[q_base + tid + 64] : 0.0f;\n"
-"    float do1 = (ulong(tid + 64) < p.head_dim) ? dout[q_base + tid + 64] : 0.0f;\n"
+"    float q1 = (ulong(tid + 32) < p.head_dim) ? q[q_base + tid + 32] : 0.0f;\n"
+"    float do1 = (ulong(tid + 32) < p.head_dim) ? dout[q_base + tid + 32] : 0.0f;\n"
 "    float dq1 = 0.0f;\n"
-"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dq[q_base + d] = 0.0f; }\n"
+"    if (!in_registers) { for (ulong d = ulong(tid); d < p.head_dim; d += 32) dq[q_base + d] = 0.0f; }\n"
 "    for (ulong sk = 0; sk < max_sk; ++sk) {\n"
 "        ulong kr = kv_base + sk * p.head_dim; float dqk = 0.0f; float ddv = 0.0f;\n"
-"        if (fast_d128) {\n"
+"        if (in_registers) {\n"
 "            if (ulong(tid) < p.head_dim) { dqk += q0 * k[kr + tid]; ddv += do0 * v[kr + tid]; }\n"
-"            if (ulong(tid + 64) < p.head_dim) { dqk += q1 * k[kr + tid + 64]; ddv += do1 * v[kr + tid + 64]; }\n"
-"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dqk += q[q_base + d] * k[kr + d]; ddv += dout[q_base + d] * v[kr + d]; } }\n"
-"        sm_qk[tid] = dqk; sm_dv[tid] = ddv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"        for (uint s = 32; s > 0; s >>= 1) { if (tid < s) { sm_qk[tid] += sm_qk[tid + s]; sm_dv[tid] += sm_dv[tid + s]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
-"        float pr = exp(sm_qk[0] * p.scale - rl); float ds = pr * (sm_dv[0] - rd) * p.scale;\n"
-"        if (fast_d128) {\n"
+"            if (ulong(tid + 32) < p.head_dim) { dqk += q1 * k[kr + tid + 32]; ddv += do1 * v[kr + tid + 32]; }\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) { dqk += q[q_base + d] * k[kr + d]; ddv += dout[q_base + d] * v[kr + d]; } }\n"
+"        float pr = exp(simd_sum(dqk) * p.scale - rl); float ds = pr * (simd_sum(ddv) - rd) * p.scale;\n"
+"        if (in_registers) {\n"
 "            if (ulong(tid) < p.head_dim) dq0 += ds * k[kr + tid];\n"
-"            if (ulong(tid + 64) < p.head_dim) dq1 += ds * k[kr + tid + 64];\n"
-"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dq[q_base + d] += ds * k[kr + d]; }\n"
+"            if (ulong(tid + 32) < p.head_dim) dq1 += ds * k[kr + tid + 32];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) dq[q_base + d] += ds * k[kr + d]; }\n"
 "    }\n"
-"    if (fast_d128) {\n"
+"    if (in_registers) {\n"
 "        if (ulong(tid) < p.head_dim) dq[q_base + tid] = dq0;\n"
-"        if (ulong(tid + 64) < p.head_dim) dq[q_base + tid + 64] = dq1;\n"
+"        if (ulong(tid + 32) < p.head_dim) dq[q_base + tid + 32] = dq1;\n"
 "    }\n"
 "}\n"
 "kernel void mt_sdpa_bwd_dkv(device const float* dout [[buffer(0)]], device const float* q [[buffer(1)]], device const float* k [[buffer(2)]], device const float* v [[buffer(3)]], device const float* lse [[buffer(4)]], device const float* delta [[buffer(5)]], device float* dk [[buffer(6)]], device float* dv [[buffer(7)]], constant MtSdpaP& p [[buffer(8)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
-"    threadgroup float sm_qk[64]; threadgroup float sm_dv[64];\n"
 "    ulong idx = ulong(bid); if (idx >= p.batch * p.kv_heads * p.seq_k || p.kv_heads == 0 || p.head_dim == 0) return;\n"
 "    ulong sk = idx % p.seq_k; ulong bkv = idx / p.seq_k; ulong kv_h = bkv % p.kv_heads; ulong b = bkv / p.kv_heads;\n"
 "    ulong group = p.heads / p.kv_heads; ulong kv_row = idx * p.head_dim;\n"
 "    ulong min_sq = (p.is_causal != 0) ? sk : 0;\n"
-"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    bool in_registers = (p.head_dim <= 64);\n"
 "    float k0 = (ulong(tid) < p.head_dim) ? k[kv_row + tid] : 0.0f;\n"
 "    float v0 = (ulong(tid) < p.head_dim) ? v[kv_row + tid] : 0.0f;\n"
 "    float dk0 = 0.0f; float dv0 = 0.0f;\n"
-"    float k1 = (ulong(tid + 64) < p.head_dim) ? k[kv_row + tid + 64] : 0.0f;\n"
-"    float v1 = (ulong(tid + 64) < p.head_dim) ? v[kv_row + tid + 64] : 0.0f;\n"
+"    float k1 = (ulong(tid + 32) < p.head_dim) ? k[kv_row + tid + 32] : 0.0f;\n"
+"    float v1 = (ulong(tid + 32) < p.head_dim) ? v[kv_row + tid + 32] : 0.0f;\n"
 "    float dk1 = 0.0f; float dv1 = 0.0f;\n"
-"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dk[kv_row + d] = 0.0f; dv[kv_row + d] = 0.0f; } }\n"
+"    if (!in_registers) { for (ulong d = ulong(tid); d < p.head_dim; d += 32) { dk[kv_row + d] = 0.0f; dv[kv_row + d] = 0.0f; } }\n"
 "    for (ulong g = 0; g < group; ++g) {\n"
 "        ulong h = kv_h * group + g; ulong q_head = (b * p.heads + h) * p.seq_q;\n"
 "        for (ulong sq = min_sq; sq < p.seq_q; ++sq) {\n"
 "            ulong q_gid = q_head + sq; ulong qr = q_gid * p.head_dim; float dqk = 0.0f; float ddv = 0.0f;\n"
-"            if (fast_d128) {\n"
+"            if (in_registers) {\n"
 "                if (ulong(tid) < p.head_dim) { dqk += q[qr + tid] * k0; ddv += dout[qr + tid] * v0; }\n"
-"                if (ulong(tid + 64) < p.head_dim) { dqk += q[qr + tid + 64] * k1; ddv += dout[qr + tid + 64] * v1; }\n"
-"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dqk += q[qr + d] * k[kv_row + d]; ddv += dout[qr + d] * v[kv_row + d]; } }\n"
-"            sm_qk[tid] = dqk; sm_dv[tid] = ddv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"            for (uint s = 32; s > 0; s >>= 1) { if (tid < s) { sm_qk[tid] += sm_qk[tid + s]; sm_dv[tid] += sm_dv[tid + s]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
-"            float pr = exp(sm_qk[0] * p.scale - lse[q_gid]); float ds = pr * (sm_dv[0] - delta[q_gid]) * p.scale;\n"
-"            if (fast_d128) {\n"
+"                if (ulong(tid + 32) < p.head_dim) { dqk += q[qr + tid + 32] * k1; ddv += dout[qr + tid + 32] * v1; }\n"
+"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) { dqk += q[qr + d] * k[kv_row + d]; ddv += dout[qr + d] * v[kv_row + d]; } }\n"
+"            float pr = exp(simd_sum(dqk) * p.scale - lse[q_gid]); float ds = pr * (simd_sum(ddv) - delta[q_gid]) * p.scale;\n"
+"            if (in_registers) {\n"
 "                if (ulong(tid) < p.head_dim) { dv0 += pr * dout[qr + tid]; dk0 += ds * q[qr + tid]; }\n"
-"                if (ulong(tid + 64) < p.head_dim) { dv1 += pr * dout[qr + tid + 64]; dk1 += ds * q[qr + tid + 64]; }\n"
-"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dv[kv_row + d] += pr * dout[qr + d]; dk[kv_row + d] += ds * q[qr + d]; } }\n"
+"                if (ulong(tid + 32) < p.head_dim) { dv1 += pr * dout[qr + tid + 32]; dk1 += ds * q[qr + tid + 32]; }\n"
+"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 32) { dv[kv_row + d] += pr * dout[qr + d]; dk[kv_row + d] += ds * q[qr + d]; } }\n"
 "        }\n"
 "    }\n"
-"    if (fast_d128) {\n"
+"    if (in_registers) {\n"
 "        if (ulong(tid) < p.head_dim) { dk[kv_row + tid] = dk0; dv[kv_row + tid] = dv0; }\n"
-"        if (ulong(tid + 64) < p.head_dim) { dk[kv_row + tid + 64] = dk1; dv[kv_row + tid + 64] = dv1; }\n"
+"        if (ulong(tid + 32) < p.head_dim) { dk[kv_row + tid + 32] = dk1; dv[kv_row + tid + 32] = dv1; }\n"
 "    }\n"
 "}\n"
 "struct MtQkvP { ulong batch; ulong seq_len; ulong heads; ulong head_dim; };\n"
@@ -4124,6 +4343,10 @@ static MtSlot *g_mt_slots = NULL;
 static int32_t g_mt_slot_len = 0;
 static int32_t g_mt_slot_cap = 0;
 static uint64_t g_mt_live_allocs = 0;
+// Keep decoder temporaries across steps, release them with the last trainer.
+static NSArray *g_md_shape;
+static NSMutableArray *g_md_workspace;
+static uint64_t g_mt_mpp_hits = 0;
 static uint64_t g_mt_f16_hits = 0;
 static uint64_t g_mt_f32_hits = 0;
 static id<MTLBuffer> g_mt_a16 = nil;
@@ -4158,7 +4381,7 @@ static id<MTLComputePipelineState> mt_build_pso(NSString *name) {
 }
 
 static id<MTLBuffer> mt_buf(uint64_t handle) {
-    if (handle == 0 || handle > (uint64_t)g_mt_slot_len) return nil;
+    if (handle == 0 || handle > (uint64_t)g_mt_slot_len || !g_mt_slots[handle-1].in_use) return nil;
     return (__bridge id<MTLBuffer>)g_mt_slots[handle - 1u].buf;
 }
 
@@ -4289,6 +4512,10 @@ void marrow_metal_train_free(uint64_t ptr) {
     if (g_mt_slots[ptr - 1u].in_use) {
         g_mt_slots[ptr - 1u].in_use = 0;
         if (g_mt_live_allocs > 0) g_mt_live_allocs -= 1u;
+        if (!g_mt_live_allocs) {
+            g_md_shape = nil;
+            g_md_workspace = nil;
+        }
     }
 }
 
@@ -4297,8 +4524,8 @@ uint64_t marrow_metal_train_live_allocs(void) { return g_mt_live_allocs; }
 static double g_mt_cb_t0 = 0.0;
 static int32_t g_mt_cb_used_mpsgraph = 0;
 
-static void mt_flush_cb(void) {
-    if (!g_mt_cb) return;
+static int32_t mt_flush_cb(void) {
+    if (!g_mt_cb) return 0;
     mt_end_enc();
     double t0 = CFAbsoluteTimeGetCurrent();
     [g_mt_cb commit];
@@ -4309,51 +4536,54 @@ static void mt_flush_cb(void) {
         : 0.0;
     double fallback_s = (g_mt_cb_t0 > 0.0) ? (t1 - g_mt_cb_t0) : (t1 - t0);
     g_mt_accum_ms += ((gs > 0.0) ? gs : fallback_s) * 1000.0;
+    int32_t status = g_mt_cb.commandBuffer.status == MTLCommandBufferStatusCompleted ? 0 : -1;
     g_mt_cb = nil;
     g_mt_cb_t0 = 0.0;
     g_mt_cb_used_mpsgraph = 0;
+    return status;
 }
 
 int32_t marrow_metal_train_begin_step(void) {
-    if (g_mt_cb) mt_flush_cb();
+    if (mt_flush_cb() != 0) return -1;
     g_mt_accum_ms = 0.0;
     g_mt_cb_used_mpsgraph = 0;
     g_mt_cb_t0 = CFAbsoluteTimeGetCurrent();
     g_mt_cb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
     g_mt_enc = nil;
-    return 0;
+    return g_mt_cb ? 0 : -1;
 }
 
 int32_t marrow_metal_train_end_step(double *out_ms) {
-    mt_flush_cb();
+    int32_t status = mt_flush_cb();
     if (out_ms) *out_ms = g_mt_accum_ms;
-    return 0;
+    return status;
 }
 
 int32_t marrow_metal_train_sync(void) {
-    mt_flush_cb();
-    return 0;
+    return mt_flush_cb();
 }
 
 int32_t marrow_metal_train_h2d_f32(uint64_t dst, const float *src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
+    if (numel > b.length/4) return -2;
     memcpy([b contents], src, (size_t)numel * 4u);
     return 0;
 }
 
 int32_t marrow_metal_train_h2d_u32(uint64_t dst, const uint32_t *src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
+    if (numel > b.length/4) return -2;
     memcpy([b contents], src, (size_t)numel * 4u);
     return 0;
 }
 
 int32_t marrow_metal_train_h2d_bytes(uint64_t dst, const uint8_t *src, uint64_t bytes) {
     if (bytes == 0 || !src) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
     if ((uint64_t)[b length] < bytes) return -2;
     memcpy([b contents], src, (size_t)bytes);
@@ -4362,23 +4592,25 @@ int32_t marrow_metal_train_h2d_bytes(uint64_t dst, const uint8_t *src, uint64_t 
 
 int32_t marrow_metal_train_d2h_f32(float *dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
+    if (numel > b.length/4) return -2;
     memcpy(dst, [b contents], (size_t)numel * 4u);
     return 0;
 }
 
 int32_t marrow_metal_train_d2h_u32(uint32_t *dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
+    if (numel > b.length/4) return -2;
     memcpy(dst, [b contents], (size_t)numel * 4u);
     return 0;
 }
 
 int32_t marrow_metal_train_d2h_bytes(uint8_t *dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0 || !dst) return 0;
-    mt_flush_cb();
+    if (mt_flush_cb() != 0) return -3;
     id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
     if ((uint64_t)[b length] < bytes) return -2;
     memcpy(dst, [b contents], (size_t)bytes);
@@ -4387,9 +4619,15 @@ int32_t marrow_metal_train_d2h_bytes(uint8_t *dst, uint64_t src, uint64_t bytes)
 
 int32_t marrow_metal_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0 || dst == src) return 0;
-    mt_flush_cb();
     id<MTLBuffer> bd = mt_buf(dst), bs = mt_buf(src); if (!bd || !bs) return -1;
-    memcpy([bd contents], [bs contents], (size_t)bytes);
+    if (bytes > bd.length || bytes > bs.length) return -2;
+    if (!g_mt_cb) g_mt_cb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
+    if (!g_mt_cb) return -3;
+    mt_end_enc();
+    id<MTLBlitCommandEncoder> blit = [g_mt_cb blitCommandEncoder];
+    if (!blit) return -4;
+    [blit copyFromBuffer:bs sourceOffset:0 toBuffer:bd destinationOffset:0 size:(NSUInteger)bytes];
+    [blit endEncoding];
     return 0;
 }
 
@@ -4538,7 +4776,12 @@ static id<MTLBuffer> mt_ensure_f16(id<MTLBuffer> __strong *slot, size_t need) {
     return *slot;
 }
 
-void marrow_metal_train_reset_prec_stats(void) { g_mt_f16_hits = 0u; g_mt_f32_hits = 0u; }
+void marrow_metal_train_reset_prec_stats(void) {
+    g_mt_mpp_hits = 0u;
+    g_mt_f16_hits = 0u;
+    g_mt_f32_hits = 0u;
+}
+uint64_t marrow_metal_train_get_mpp_hits(void) { return g_mt_mpp_hits; }
 uint64_t marrow_metal_train_get_f16_hits(void) { return g_mt_f16_hits; }
 uint64_t marrow_metal_train_get_f32_hits(void) { return g_mt_f32_hits; }
 
@@ -4727,7 +4970,7 @@ void marrow_metal_train_sdpa_fwd(uint64_t q, uint64_t k, uint64_t v, uint64_t ou
     [e setBuffer:mt_buf(v) offset:0 atIndex:2]; [e setBuffer:mt_buf(out) offset:0 atIndex:3];
     [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
     [e setComputePipelineState:g_mt_sdpa_f];
-    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 void marrow_metal_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kvh, uint64_t sq, uint64_t sk, uint64_t hd, int32_t ic, float sc) {
     struct { uint64_t batch, heads, kv_heads, seq_q, seq_k, head_dim; int32_t is_causal; float scale; } p = { batch, heads, kvh, sq, sk, hd, ic, sc };
@@ -4740,14 +4983,14 @@ void marrow_metal_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64
     [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBuffer:mt_buf(delta) offset:0 atIndex:5];
     [e setBuffer:mt_buf(dq) offset:0 atIndex:6]; [e setBytes:&p length:sizeof(p) atIndex:7];
     [e setComputePipelineState:g_mt_sdpa_dq];
-    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(q) offset:0 atIndex:1];
     [e setBuffer:mt_buf(k) offset:0 atIndex:2]; [e setBuffer:mt_buf(v) offset:0 atIndex:3];
     [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBuffer:mt_buf(delta) offset:0 atIndex:5];
     [e setBuffer:mt_buf(dk) offset:0 atIndex:6]; [e setBuffer:mt_buf(dv) offset:0 atIndex:7];
     [e setBytes:&p length:sizeof(p) atIndex:8];
     [e setComputePipelineState:g_mt_sdpa_dkv];
-    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * kvh * sk), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * kvh * sk), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 void marrow_metal_train_qkv_split(uint64_t inp, uint64_t out, uint64_t b, uint64_t sl, uint64_t h, uint64_t hd) {
     struct { uint64_t b, s, h, d; } p = { b, sl, h, hd };
@@ -5004,3 +5247,33 @@ int32_t marrow_metal_train_conv2d_bwd(
         return 0;
     }
 }
+
+
+#include "metal_training_graph.h"
+#include "metal_kv_decode.h"
+#include "metal_kv_paged.h"
+
+static int32_t g_mt_active_dev_idx = 0;
+
+int32_t marrow_metal_device_count(void) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        return devs ? (int32_t)[devs count] : (g_device ? 1 : 0);
+    }
+}
+
+int32_t marrow_metal_current_device(void) {
+    return g_mt_active_dev_idx;
+}
+
+int32_t marrow_metal_set_device(int32_t dev_idx) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        int32_t count = devs ? (int32_t)[devs count] : 0;
+        if (dev_idx < 0 || dev_idx >= count) return -19;
+        if (dev_idx == g_mt_active_dev_idx) return 0;
+        g_mt_active_dev_idx = dev_idx;
+        return 0;
+    }
+}
+#include "metal_device_ops.h"

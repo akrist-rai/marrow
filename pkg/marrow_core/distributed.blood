@@ -1,0 +1,132 @@
+/// Pure-Blood distributed collective seam, ring all-reduce simulator, and TP/DDP contracts (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+@derive(Copy, Eq)
+pub enum ReduceOp {
+    Sum
+    Mean
+    Max
+    Min
+}
+
+pub struct ProcessGroupConfig {
+    pub world_size: u32
+    pub rank: u32
+    pub local_rank: u32
+    pub backend: str
+}
+
+pub fn ProcessGroupConfig.single() -> ProcessGroupConfig {
+    ProcessGroupConfig { world_size: 1u32, rank: 0u32, local_rank: 0u32, backend: "local" }
+}
+
+pub service Collective default Collective.Local {
+    fn world_size() -> u32
+    fn rank() -> u32
+    fn all_reduce_f32(mut ctx: Context, t: Tensor, op: ReduceOp) -> Result<Tensor, MarrowError>
+    fn all_gather_f32(mut ctx: Context, t: Tensor, dim: i64) -> Result<Tensor, MarrowError>
+    fn broadcast_f32(mut ctx: Context, t: Tensor, src_rank: u32) -> Result<Tensor, MarrowError>
+    fn barrier() -> Result<(), MarrowError>
+}
+
+pub layer Collective.Local: Collective {
+    fn world_size() -> u32 { 1u32 }
+    fn rank() -> u32 { 0u32 }
+    fn all_reduce_f32(mut _ctx: Context, t: Tensor, _op: ReduceOp) -> Result<Tensor, MarrowError> {
+        .Ok(t)
+    }
+    fn all_gather_f32(mut _ctx: Context, t: Tensor, _dim: i64) -> Result<Tensor, MarrowError> {
+        .Ok(t)
+    }
+    fn broadcast_f32(mut _ctx: Context, t: Tensor, _src_rank: u32) -> Result<Tensor, MarrowError> {
+        .Ok(t)
+    }
+    fn barrier() -> Result<(), MarrowError> { .Ok(()) }
+}
+
+/// Pure-Blood ring all-reduce simulator over `world_size` equal-length F32 shards.
+pub fn simulate_ring_all_reduce_f32(shards: [Vec<f32>], op: ReduceOp) -> Vec<f32> fails { MarrowError } {
+    if shards.is_empty() {
+        return Vec.new<f32>()
+    }
+    let world = shards.len()
+    let numel = shards[0u64].len()
+    for r in 1u64..world {
+        if shards[r].len() != numel {
+            fail MarrowError.ShapeMismatch { detail: "ring all-reduce shard length mismatch" }
+        }
+    }
+    let acc = Vec.with_capacity<f32>(numel)
+    for i in 0u64..numel {
+        acc.push(shards[0u64][i])
+    }
+    for r in 1u64..world {
+        for i in 0u64..numel {
+            let v = shards[r][i]
+            match op {
+                ReduceOp.Sum => { acc[i] = acc[i] + v }
+                ReduceOp.Mean => { acc[i] = acc[i] + v }
+                ReduceOp.Max => { if v > acc[i] { acc[i] = v } }
+                ReduceOp.Min => { if v < acc[i] { acc[i] = v } }
+            }
+        }
+    }
+    if op == ReduceOp.Mean && world > 1u64 {
+        let inv = 1.0f32 / world.to_f32()
+        for i in 0u64..numel {
+            acc[i] = acc[i] * inv
+        }
+    }
+    acc
+}
+
+/// Pure-Blood all-gather simulator concatenating `shards` along axis `dim`.
+pub fn simulate_all_gather_f32(shards: [Vec<f32>], shapes: [[u64; 8]], rank: u8, dim: u64) -> Vec<f32> fails { MarrowError } {
+    if shards.is_empty() || shapes.len() != shards.len() || dim >= rank.to_u64() {
+        fail MarrowError.ShapeMismatch { detail: "invalid all-gather inputs" }
+    }
+    let r_u = rank.to_u64()
+    let outer: u64 = 1u64
+    let inner: u64 = 1u64
+    for ax in 0u64..dim { outer = outer * shapes[0u64][ax] }
+    for ax in (dim + 1u64)..r_u { inner = inner * shapes[0u64][ax] }
+    let total_dim: u64 = 0u64
+    for s_idx in 0u64..shards.len() {
+        total_dim += shapes[s_idx][dim]
+    }
+    let out = Vec.with_capacity<f32>(outer * total_dim * inner)
+    for o in 0u64..outer {
+        for s_idx in 0u64..shards.len() {
+            let chunk = shapes[s_idx][dim] * inner
+            let base = o * chunk
+            for c in 0u64..chunk {
+                out.push(shards[s_idx][base + c])
+            }
+        }
+    }
+    out
+}
+
+test "distributed_ring_and_gather" {
+    let s0 = Vec.new<f32>(); s0.push(1.0f32); s0.push(4.0f32); s0.push(-2.0f32)
+    let s1 = Vec.new<f32>(); s1.push(3.0f32); s1.push(2.0f32); s1.push(6.0f32)
+    let both = Vec.new<Vec<f32>>()
+    both.push(s0); both.push(s1)
+    let sum_v = simulate_ring_all_reduce_f32(both.view_of(), ReduceOp.Sum) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(sum_v[0u64] - 4.0f32) < 1e-6f32 && std.f32.abs(sum_v[2u64] - 4.0f32) < 1e-6f32)
+    let mean_v = simulate_ring_all_reduce_f32(both.view_of(), ReduceOp.Mean) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(mean_v[0u64] - 2.0f32) < 1e-6f32 && std.f32.abs(mean_v[1u64] - 3.0f32) < 1e-6f32)
+    let max_v = simulate_ring_all_reduce_f32(both.view_of(), ReduceOp.Max) catch { _ => { assert(false); return } }
+    assert(max_v[0u64] == 3.0f32 && max_v[1u64] == 4.0f32 && max_v[2u64] == 6.0f32)
+    let min_v = simulate_ring_all_reduce_f32(both.view_of(), ReduceOp.Min) catch { _ => { assert(false); return } }
+    assert(min_v[0u64] == 1.0f32 && min_v[1u64] == 2.0f32 && min_v[2u64] == -2.0f32)
+
+    // Gather [2, 2] + [2, 2] along dim=1 -> [2, 4]
+    let g0 = Vec.new<f32>(); g0.push(1.0f32); g0.push(2.0f32); g0.push(5.0f32); g0.push(6.0f32)
+    let g1 = Vec.new<f32>(); g1.push(3.0f32); g1.push(4.0f32); g1.push(7.0f32); g1.push(8.0f32)
+    let gs = Vec.new<Vec<f32>>(); gs.push(g0); gs.push(g1)
+    let sh0: [u64; 8] = [2u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let shapes = Vec.new<[u64; 8]>(); shapes.push(sh0); shapes.push(sh0)
+    let cat = simulate_all_gather_f32(gs.view_of(), shapes.view_of(), 2u8, 1u64) catch { _ => { assert(false); return } }
+    assert(cat.len() == 8u64 && cat[2u64] == 3.0f32 && cat[4u64] == 5.0f32 && cat[7u64] == 8.0f32)
+}

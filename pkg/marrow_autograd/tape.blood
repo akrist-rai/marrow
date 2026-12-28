@@ -4,9 +4,17 @@ namespace marrow_autograd
 @derive(Copy, Eq)
 pub enum UnaryKind {
     Neg
+    Abs
     Exp
+    Expm1
     Log
+    Log1p
     Sqrt
+    Rsqrt
+    Reciprocal
+    Sin
+    Cos
+    Erf
     Tanh
     Sigmoid
     Relu
@@ -52,6 +60,11 @@ pub struct CustomBackwardFn {
 }
 
 @derive(Copy)
+pub struct CustomBackwardV2Fn {
+    pub func: fn(mut marrow_core.Context, u64, [marrow_core.Tensor], marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>
+}
+
+@derive(Copy)
 pub struct TensorHookFn {
     pub func: fn(mut marrow_core.Context, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
 }
@@ -71,6 +84,38 @@ pub struct LeafHookEntry {
 @derive(Copy)
 pub struct CheckpointForwardFn {
     pub func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
+}
+
+@derive(Copy)
+pub struct CheckpointForwardV2Fn {
+    pub func: fn(mut marrow_core.Context, mut Tape, u64, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
+}
+
+/// Effectful service for GPU-capable activation checkpoint recomputation (`Backend` allowed in `layer`).
+pub service CheckpointRunner default CheckpointRunner.None {
+    fn run(fn_id: u32, payload_id: u64, mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> marrow_core.Tensor fails { marrow_core.MarrowError }
+}
+
+pub layer CheckpointRunner.None: CheckpointRunner {
+    fn run(_fn_id: u32, _payload_id: u64, mut _ctx: marrow_core.Context, mut _tape: Tape, _inputs: [marrow_core.Tensor]) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "CheckpointRunner not provided; wrap backward_with_runners in provide { Backend, MyCheckpointRunner }" }
+    }
+}
+
+/// Effectful service for GPU-capable custom backward ops (`Backend` allowed in `layer`).
+pub service CustomOpRunner default CustomOpRunner.None {
+    fn backward(op_id: u32, payload_id: u64, mut ctx: marrow_core.Context, inputs: [marrow_core.Tensor], grad_out: marrow_core.Tensor) -> Vec<marrow_core.Tensor> fails { marrow_core.MarrowError }
+}
+
+pub layer CustomOpRunner.None: CustomOpRunner {
+    fn backward(_op_id: u32, _payload_id: u64, mut _ctx: marrow_core.Context, _inputs: [marrow_core.Tensor], _grad_out: marrow_core.Tensor) -> Vec<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "CustomOpRunner not provided; wrap backward_with_runners in provide { Backend, MyCustomOpRunner }" }
+    }
+}
+
+/// Linear RAII guard for `tape.no_grad()`, consumed by `tape.restore_grad(move guard)`.
+pub linear struct NoGradGuard {
+    pub prev_enabled: bool
 }
 
 pub struct SavedTensor {
@@ -107,8 +152,8 @@ pub enum GradNode {
     MseLoss { pred: SavedTensor, target: SavedTensor }
     L1Loss { pred: SavedTensor, target: SavedTensor }
     BceWithLogits { logits: SavedTensor, target: SavedTensor }
-    Custom { op_id: u32, payload_id: u64, inputs: Vec<SavedTensor> }
-    Checkpoint { fn_id: u32, saved_rng: marrow_core.PhiloxState, inputs: Vec<SavedTensor> }
+    Custom { op_id: u32, payload_id: u64, inputs: Vec<SavedTensor>, use_service: bool, is_v2: bool }
+    Checkpoint { fn_id: u32, payload_id: u64, saved_rng: marrow_core.PhiloxState, inputs: Vec<SavedTensor>, use_service: bool, is_v2: bool }
     MulScalar { input: SavedTensor, scalar: f32 }
     AddScalar { input: SavedTensor, scalar: f32 }
     ActExt { op: ActExtKind, input: SavedTensor }
@@ -119,7 +164,7 @@ pub enum GradNode {
     Conv2d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sh: u64, sw: u64, ph: u64, pw: u64, dh: u64, dw: u64, groups: u64 }
     Conv3d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sd: u64, sh: u64, sw: u64, pd: u64, ph: u64, pw: u64, dd: u64, dh: u64, dw: u64, groups: u64 }
     ConvTranspose2d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sh: u64, sw: u64, ph: u64, pw: u64, dh: u64, dw: u64, groups: u64 }
-    BatchNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, mean: SavedTensor, rstd: SavedTensor, eps: f32 }
+    BatchNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, mean: SavedTensor, rstd: SavedTensor, eps: f32, training: bool }
     GroupNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, mean: SavedTensor, rstd: SavedTensor, groups: u64 }
     MaxPool2d { input: SavedTensor, indices: SavedTensor }
     AvgPool2d { input: SavedTensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64 }
@@ -142,6 +187,12 @@ pub enum GradNode {
     VarDim { input: SavedTensor, dim: i64, keepdim: bool, correction: f64 }
     TopK { input: SavedTensor, indices: SavedTensor, dim: i64 }
     LossExt { kind: LossExtKind, a: SavedTensor, b: SavedTensor, c: Option<SavedTensor> }
+    ToDtype { input: SavedTensor, src_dtype: marrow_core.DType }
+    MaskedFill { input: SavedTensor, mask: SavedTensor }
+    ScatterAdd { input: SavedTensor, index: SavedTensor, src: SavedTensor, dim: i64 }
+    TriMask { input: SavedTensor, diagonal: i64, upper: bool }
+    FrozenQuantLinear { input: SavedTensor, packed: SavedTensor, scales: SavedTensor, zeros: Option<SavedTensor>, rows: u64, cols: u64, group_size: u64, is_nf4: bool, compute_dtype: marrow_core.DType }
+    ChunkedCrossEntropy { hidden: SavedTensor, lm_head: SavedTensor, targets: SavedTensor, ignore_index: i64, label_smoothing: f32, chunk_size: u64 }
 }
 
 pub fn clone_marrow_error(err: marrow_core.MarrowError) -> marrow_core.MarrowError {
@@ -192,8 +243,8 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.MseLoss { pred, target } => GradNode.MseLoss { pred: pred, target: target }
         GradNode.L1Loss { pred, target } => GradNode.L1Loss { pred: pred, target: target }
         GradNode.BceWithLogits { logits, target } => GradNode.BceWithLogits { logits: logits, target: target }
-        GradNode.Custom { op_id, payload_id, inputs } => GradNode.Custom { op_id: op_id, payload_id: payload_id, inputs: clone_saved_vec(inputs) }
-        GradNode.Checkpoint { fn_id, saved_rng, inputs } => GradNode.Checkpoint { fn_id: fn_id, saved_rng: saved_rng, inputs: clone_saved_vec(inputs) }
+        GradNode.Custom { op_id, payload_id, inputs, use_service, is_v2 } => GradNode.Custom { op_id: op_id, payload_id: payload_id, inputs: clone_saved_vec(inputs), use_service: use_service, is_v2: is_v2 }
+        GradNode.Checkpoint { fn_id, payload_id, saved_rng, inputs, use_service, is_v2 } => GradNode.Checkpoint { fn_id: fn_id, payload_id: payload_id, saved_rng: saved_rng, inputs: clone_saved_vec(inputs), use_service: use_service, is_v2: is_v2 }
         GradNode.MulScalar { input, scalar } => GradNode.MulScalar { input: input, scalar: scalar }
         GradNode.AddScalar { input, scalar } => GradNode.AddScalar { input: input, scalar: scalar }
         GradNode.ActExt { op, input } => GradNode.ActExt { op: op, input: input }
@@ -204,7 +255,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.Conv2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => GradNode.Conv2d { input: input, weight: weight, bias: bias, sh: sh, sw: sw, ph: ph, pw: pw, dh: dh, dw: dw, groups: groups }
         GradNode.Conv3d { input, weight, bias, sd, sh, sw, pd, ph, pw, dd, dh, dw, groups } => GradNode.Conv3d { input: input, weight: weight, bias: bias, sd: sd, sh: sh, sw: sw, pd: pd, ph: ph, pw: pw, dd: dd, dh: dh, dw: dw, groups: groups }
         GradNode.ConvTranspose2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => GradNode.ConvTranspose2d { input: input, weight: weight, bias: bias, sh: sh, sw: sw, ph: ph, pw: pw, dh: dh, dw: dw, groups: groups }
-        GradNode.BatchNorm { input, weight, bias, mean, rstd, eps } => GradNode.BatchNorm { input: input, weight: weight, bias: bias, mean: mean, rstd: rstd, eps: eps }
+        GradNode.BatchNorm { input, weight, bias, mean, rstd, eps, training } => GradNode.BatchNorm { input: input, weight: weight, bias: bias, mean: mean, rstd: rstd, eps: eps, training: training }
         GradNode.GroupNorm { input, weight, bias, mean, rstd, groups } => GradNode.GroupNorm { input: input, weight: weight, bias: bias, mean: mean, rstd: rstd, groups: groups }
         GradNode.MaxPool2d { input, indices } => GradNode.MaxPool2d { input: input, indices: indices }
         GradNode.AvgPool2d { input, kh, kw, sh, sw, ph, pw } => GradNode.AvgPool2d { input: input, kh: kh, kw: kw, sh: sh, sw: sw, ph: ph, pw: pw }
@@ -227,6 +278,12 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.VarDim { input, dim, keepdim, correction } => GradNode.VarDim { input: input, dim: dim, keepdim: keepdim, correction: correction }
         GradNode.TopK { input, indices, dim } => GradNode.TopK { input: input, indices: indices, dim: dim }
         GradNode.LossExt { kind, a, b, c } => GradNode.LossExt { kind: kind, a: a, b: b, c: c }
+        GradNode.ToDtype { input, src_dtype } => GradNode.ToDtype { input: input, src_dtype: src_dtype }
+        GradNode.MaskedFill { input, mask } => GradNode.MaskedFill { input: input, mask: mask }
+        GradNode.ScatterAdd { input, index, src, dim } => GradNode.ScatterAdd { input: input, index: index, src: src, dim: dim }
+        GradNode.TriMask { input, diagonal, upper } => GradNode.TriMask { input: input, diagonal: diagonal, upper: upper }
+        GradNode.FrozenQuantLinear { input, packed, scales, zeros, rows, cols, group_size, is_nf4, compute_dtype } => GradNode.FrozenQuantLinear { input: input, packed: packed, scales: scales, zeros: zeros, rows: rows, cols: cols, group_size: group_size, is_nf4: is_nf4, compute_dtype: compute_dtype }
+        GradNode.ChunkedCrossEntropy { hidden, lm_head, targets, ignore_index, label_smoothing, chunk_size } => GradNode.ChunkedCrossEntropy { hidden: hidden, lm_head: lm_head, targets: targets, ignore_index: ignore_index, label_smoothing: label_smoothing, chunk_size: chunk_size }
     }
 }
 
@@ -235,10 +292,12 @@ pub struct Tape {
     pub grad_enabled: bool
     pub generation: u64
     pub custom_ops: Vec<CustomBackwardFn>
+    pub custom_ops_v2: Vec<CustomBackwardV2Fn>
     pub tensor_hooks: Vec<TensorHookFn>
     pub node_hooks: Vec<NodeHookEntry>
     pub leaf_hooks: Vec<LeafHookEntry>
     pub checkpoint_fns: Vec<CheckpointForwardFn>
+    pub checkpoint_fns_v2: Vec<CheckpointForwardV2Fn>
 }
 
 pub fn Tape.new() -> Tape {
@@ -247,10 +306,12 @@ pub fn Tape.new() -> Tape {
         grad_enabled: true,
         generation: 1u64,
         custom_ops: Vec.new<CustomBackwardFn>(),
+        custom_ops_v2: Vec.new<CustomBackwardV2Fn>(),
         tensor_hooks: Vec.new<TensorHookFn>(),
         node_hooks: Vec.new<NodeHookEntry>(),
         leaf_hooks: Vec.new<LeafHookEntry>(),
         checkpoint_fns: Vec.new<CheckpointForwardFn>(),
+        checkpoint_fns_v2: Vec.new<CheckpointForwardV2Fn>(),
     }
 }
 
@@ -266,6 +327,17 @@ pub fn Tape.set_grad_enabled(mut tape: Tape, enabled: bool) {
     tape.grad_enabled = enabled
 }
 
+pub fn Tape.no_grad(mut tape: Tape) -> NoGradGuard {
+    let prev = tape.grad_enabled
+    tape.grad_enabled = false
+    NoGradGuard { prev_enabled: prev }
+}
+
+pub fn Tape.restore_grad(mut tape: Tape, move guard: NoGradGuard) {
+    let NoGradGuard { prev_enabled } = move guard
+    tape.grad_enabled = prev_enabled
+}
+
 pub fn Tape.push_node(mut tape: Tape, move node: GradNode) -> u64 {
     let idx = tape.nodes.len()
     tape.nodes.push(move node)
@@ -277,7 +349,7 @@ pub fn Tape.ensure_leaf_node(mut tape: Tape, mut ctx: marrow_core.Context, t: ma
     if !meta.requires_grad {
         return marrow_core.NO_GRAD_NODE
     }
-    if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
+    if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation && meta.grad_node_idx < tape.nodes.len() {
         return meta.grad_node_idx
     }
     let idx = tape.push_node(GradNode.AccumulateGrad { leaf: t })
@@ -288,6 +360,12 @@ pub fn Tape.ensure_leaf_node(mut tape: Tape, mut ctx: marrow_core.Context, t: ma
 pub fn Tape.register_custom_op(mut tape: Tape, func: fn(mut marrow_core.Context, u64, marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>) -> u32 {
     let op_id = tape.custom_ops.len().to_u32()
     tape.custom_ops.push(CustomBackwardFn { func: func })
+    op_id
+}
+
+pub fn Tape.register_custom_op_v2(mut tape: Tape, func: fn(mut marrow_core.Context, u64, [marrow_core.Tensor], marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>) -> u32 {
+    let op_id = tape.custom_ops_v2.len().to_u32()
+    tape.custom_ops_v2.push(CustomBackwardV2Fn { func: func })
     op_id
 }
 
@@ -322,6 +400,12 @@ pub fn Tape.register_tensor_hook(mut tape: Tape, mut ctx: marrow_core.Context, t
 pub fn Tape.register_checkpoint_fn(mut tape: Tape, func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 {
     let fn_id = tape.checkpoint_fns.len().to_u32()
     tape.checkpoint_fns.push(CheckpointForwardFn { func: func })
+    fn_id
+}
+
+pub fn Tape.register_checkpoint_fn_v2(mut tape: Tape, func: fn(mut marrow_core.Context, mut Tape, u64, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 {
+    let fn_id = tape.checkpoint_fns_v2.len().to_u32()
+    tape.checkpoint_fns_v2.push(CheckpointForwardV2Fn { func: func })
     fn_id
 }
 

@@ -1,0 +1,195 @@
+/// Opt-in dynamic `swage_native` CUDA LLM backend wrapper with clean fallback reporting (`caps: []`, zero `unsafe`).
+namespace marrow_swage
+
+pub extern service SwageSys {
+    fn load(@ptr explicit_path: [u8], path_len: u64) -> i32 = "marrow_swage_load"
+    fn is_loaded() -> i32 = "marrow_swage_is_loaded"
+    fn loaded_path(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_swage_loaded_path"
+    fn last_error(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_swage_last_error"
+    fn identity(@ptr mut dst: [u8], cap: u64, mut out_len: u64, mut out_abi: i32) -> i32 = "marrow_swage_identity"
+    fn has_vendor() -> i32 = "marrow_swage_has_vendor"
+    fn supports_qk_norm() -> i32 = "marrow_swage_supports_qk_norm"
+    fn create(
+        mut out_handle: u64,
+        @ptr cfg: [i32],
+        cfg_len: u64,
+        quant_mode: i32,
+        rms_eps: f32,
+        rope_theta: f32,
+        attn_scale: f32,
+        max_seq: i32,
+        tied_emb: i32,
+        head_dim_override: i32,
+        qk_norm: i32,
+    ) -> i32 = "marrow_swage_create"
+    fn tensor_v2(handle: u64, slot: i32, @ptr data: [u8], rows: i32, cols: i32, dtype_code: i32) -> i32 = "marrow_swage_tensor_v2"
+    fn check_base(handle: u64) -> i32 = "marrow_swage_check_base"
+    fn prefill(handle: u64, @ptr tokens: [i32], n_tokens: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_swage_prefill"
+    fn decode_greedy(handle: u64, token_id: i32, mut out_next: i32) -> i32 = "marrow_swage_decode_greedy"
+    fn decode_step(handle: u64, token_id: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_swage_decode_step"
+    fn kv_len(handle: u64) -> i32 = "marrow_swage_kv_len"
+    fn kv_truncate(handle: u64, new_len: i32) -> i32 = "marrow_swage_kv_truncate"
+    fn close(handle: u64) = "marrow_swage_close"
+}
+
+pub struct SwageBackendChoice {
+    pub backend: str
+    pub loaded: bool
+    pub path: str
+    pub identity: str
+    pub abi: i32
+    pub supports_qk_norm: bool
+    pub reason: str
+}
+
+@overflow(wrap)
+fn read_str_buf(buf: [u8], n: u64) -> str {
+    let cap = if n < buf.len() { n } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap { out.push_byte(buf[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn get_last_error() -> str needs { SwageSys } {
+    let buf = Vec.with_capacity<u8>(1024u64)
+    for _i in 0u64..1024u64 { buf.push(0u8) }
+    let n: u64 = 0u64
+    let _rc = SwageSys.last_error(mut buf, 1024u64, mut n)
+    read_str_buf(buf.view_of(), n)
+}
+
+pub fn get_loaded_path() -> str needs { SwageSys } {
+    let buf = Vec.with_capacity<u8>(1024u64)
+    for _i in 0u64..1024u64 { buf.push(0u8) }
+    let n: u64 = 0u64
+    let _rc = SwageSys.loaded_path(mut buf, 1024u64, mut n)
+    read_str_buf(buf.view_of(), n)
+}
+
+pub fn get_identity() -> (str, i32) needs { SwageSys } {
+    let buf = Vec.with_capacity<u8>(1024u64)
+    for _i in 0u64..1024u64 { buf.push(0u8) }
+    let n: u64 = 0u64
+    let abi: i32 = 0i32
+    let _rc = SwageSys.identity(mut buf, 1024u64, mut n, mut abi)
+    (read_str_buf(buf.view_of(), n), abi)
+}
+
+/// Attempts to dynamically load `swage_native` (via explicit path, `SWAGE_NATIVE_LIB`, exe dir, or default dirs).
+/// Returns explicit backend choice reporting `"swage_native"` when loaded or `fallback_backend` with reason when absent.
+pub fn resolve_lm_backend(requested: str, explicit_lib: str, fallback_backend: str) -> SwageBackendChoice needs { SwageSys } {
+    if requested == "cpu" || requested == "marrow_cuda" || requested == "marrow_metal" || requested == "metal" || requested == "cuda" {
+        return SwageBackendChoice {
+            backend: requested.clone(),
+            loaded: false,
+            path: "",
+            identity: "",
+            abi: 0i32,
+            supports_qk_norm: false,
+            reason: "explicit backend override",
+        }
+    }
+    let pb = std.bytes.of_str(explicit_lib)
+    let rc = SwageSys.load(pb.view_of(), pb.len())
+    if rc == 0i32 {
+        let (ident, abi) = get_identity()
+        return SwageBackendChoice {
+            backend: "swage_native",
+            loaded: true,
+            path: get_loaded_path(),
+            identity: ident,
+            abi: abi,
+            supports_qk_norm: SwageSys.supports_qk_norm() != 0i32,
+            reason: "ok",
+        }
+    }
+    SwageBackendChoice {
+        backend: fallback_backend.clone(),
+        loaded: false,
+        path: "",
+        identity: "",
+        abi: 0i32,
+        supports_qk_norm: false,
+        reason: get_last_error(),
+    }
+}
+
+pub struct SwageSession {
+    pub handle: u64
+    pub vocab: u64
+}
+
+pub fn SwageSession.create(
+    cfg: [i32],
+    dtype_code: i32,
+    rms_eps: f32,
+    rope_theta: f32,
+    attn_scale: f32,
+    max_seq: i32,
+    kv_quant: i32,
+    head_dim_override: i32,
+    qk_norm: i32,
+    vocab: u64,
+) -> SwageSession needs { SwageSys } fails { marrow_core.MarrowError } {
+    let h: u64 = 0u64
+    let rc = SwageSys.create(mut h, cfg, cfg.len(), dtype_code, rms_eps, rope_theta, attn_scale, max_seq, kv_quant, head_dim_override, qk_norm)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage create failed (${rc}): ${get_last_error()}" }
+    }
+    SwageSession { handle: h, vocab: vocab }
+}
+
+pub fn SwageSession.load_tensor(sess: SwageSession, slot: i32, data: [u8], rows: i32, cols: i32, dtype_code: i32) needs { SwageSys } fails { marrow_core.MarrowError } {
+    let rc = SwageSys.tensor_v2(sess.handle, slot, data, rows, cols, dtype_code)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage tensor_v2 slot=${slot} failed (${rc}): ${get_last_error()}" }
+    }
+}
+
+pub fn SwageSession.check_base(sess: SwageSession) needs { SwageSys } fails { marrow_core.MarrowError } {
+    let rc = SwageSys.check_base(sess.handle)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage check_base failed (${rc}): ${get_last_error()}" }
+    }
+}
+
+pub fn SwageSession.prefill(sess: SwageSession, tokens: [i32], mut out_logits: [f32]) needs { SwageSys } fails { marrow_core.MarrowError } {
+    let rc = SwageSys.prefill(sess.handle, tokens, tokens.len().to_i32(), mut out_logits)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage prefill failed (${rc}): ${get_last_error()}" }
+    }
+}
+
+pub fn SwageSession.decode_greedy(sess: SwageSession, token_id: i32) -> i32 needs { SwageSys } fails { marrow_core.MarrowError } {
+    let next_id: i32 = 0i32
+    let rc = SwageSys.decode_greedy(sess.handle, token_id, mut next_id)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage decode_greedy failed (${rc}): ${get_last_error()}" }
+    }
+    next_id
+}
+
+pub fn SwageSession.decode_step(sess: SwageSession, token_id: i32, mut out_logits: [f32]) needs { SwageSys } fails { marrow_core.MarrowError } {
+    let rc = SwageSys.decode_step(sess.handle, token_id, mut out_logits)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage decode_step failed (${rc}): ${get_last_error()}" }
+    }
+}
+
+pub fn SwageSession.kv_len(sess: SwageSession) -> i32 needs { SwageSys } {
+    SwageSys.kv_len(sess.handle)
+}
+
+pub fn SwageSession.kv_truncate(sess: SwageSession, new_len: i32) needs { SwageSys } fails { marrow_core.MarrowError } {
+    let rc = SwageSys.kv_truncate(sess.handle, new_len)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "swage kv_truncate failed (${rc}): ${get_last_error()}" }
+    }
+}
+
+pub fn SwageSession.close(mut sess: SwageSession) needs { SwageSys } {
+    if sess.handle != 0u64 {
+        SwageSys.close(sess.handle)
+        sess.handle = 0u64
+    }
+}

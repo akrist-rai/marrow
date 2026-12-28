@@ -1,0 +1,9 @@
+/// Zero-capability constrained decoding grammar engine (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_grammar"
+    version: "0.3.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+    ]
+}

@@ -1,0 +1,23 @@
+{
+  "platform": "darwin",
+  "gpu_e3_probe": {
+    "passed": true,
+    "output": "GPU_E3_OK emb=0.000000 sm=0.00050 rope=0.00391 red_ms=2.17 conv_err=0.000011 conv_ms=3.44 bmm_err=0.000000 bmm_ms=8.96 muon_ms=36.77 leak=0"
+  },
+  "decode_checks": {
+    "mini_cpu_gpu_parity": true,
+    "mini_gpu_device": "metal",
+    "mini_token_ids": [
+      24,
+      24,
+      24,
+      24,
+      24,
+      24,
+      24,
+      24
+    ],
+    "mini_cpu_i4_tokens": 8
+  },
+  "status": "pass"
+}

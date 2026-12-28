@@ -19,6 +19,83 @@ pub enum ChatFormat {
     Qwen
     ChatML
     Gemma
+    Phi3
+    Mistral
+    Llama2
+    Plain
+}
+
+fn str_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn to_lower_ascii(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    for i in 0u64..sb.len() {
+        let ch = sb[i]
+        if ch >= 65u8 && ch <= 90u8 { out.push_byte(ch + 32u8) } else { out.push_byte(ch) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn str_starts_with_ascii(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+/// Parses an explicit chat format name (`llama3`, `qwen`, `chatml`, `gemma`, `phi3`, `mistral`, `llama2`, `plain`).
+pub fn parse_chat_format(name: str) -> Option<ChatFormat> {
+    let low = to_lower_ascii(name)
+    if low == "llama3" || low == "llama" { return .Some(ChatFormat.Llama3) }
+    if low == "qwen" || low == "qwen2" || low == "qwen3" || low == "qwen35" { return .Some(ChatFormat.Qwen) }
+    if low == "chatml" { return .Some(ChatFormat.ChatML) }
+    if low == "gemma" || low == "gemma2" || low == "gemma3" || low == "gemma4" { return .Some(ChatFormat.Gemma) }
+    if low == "phi3" || low == "phi-3" { return .Some(ChatFormat.Phi3) }
+    if low == "mistral" || low == "mistral3" { return .Some(ChatFormat.Mistral) }
+    if low == "llama2" { return .Some(ChatFormat.Llama2) }
+    if low == "plain" || low == "raw" { return .Some(ChatFormat.Plain) }
+    .None
+}
+
+/// Auto-detects the chat format from model type and optional tokenizer template hint.
+pub fn detect_chat_format(model_type: str, template_hint: str) -> ChatFormat {
+    let low = to_lower_ascii(model_type)
+    if str_contains(template_hint, "<|start_header_id|>") { return ChatFormat.Llama3 }
+    if str_contains(template_hint, "<|im_start|>") { return ChatFormat.ChatML }
+    if str_contains(template_hint, "<start_of_turn>") { return ChatFormat.Gemma }
+    if str_contains(template_hint, "<|user|>") && str_contains(template_hint, "<|end|>") { return ChatFormat.Phi3 }
+    if str_contains(template_hint, "[INST]") {
+        if str_starts_with_ascii(low, "mistral") { return ChatFormat.Mistral }
+        return ChatFormat.Llama2
+    }
+    if str_starts_with_ascii(low, "qwen") { return ChatFormat.Qwen }
+    if str_starts_with_ascii(low, "gemma") { return ChatFormat.Gemma }
+    if str_starts_with_ascii(low, "phi3") || str_starts_with_ascii(low, "phi-3") { return ChatFormat.Phi3 }
+    if str_starts_with_ascii(low, "mistral") { return ChatFormat.Mistral }
+    if str_starts_with_ascii(low, "llama2") { return ChatFormat.Llama2 }
+    if str_starts_with_ascii(low, "llama") { return ChatFormat.Llama3 }
+    ChatFormat.ChatML
 }
 
 fn role_name(role: ChatRole) -> str {
@@ -117,6 +194,166 @@ pub fn format_chat(format: ChatFormat, messages: [ChatMessage], add_generation_p
                 out.push_str("<start_of_turn>model\n")
             }
         }
+        ChatFormat.Phi3 => {
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                out.push_str("<|")
+                out.push_str(role_name(message.role))
+                out.push_str("|>\n")
+                out.push_str(message.content)
+                out.push_str("<|end|>\n")
+            }
+            if add_generation_prompt {
+                out.push_str("<|assistant|>\n")
+            }
+        }
+        ChatFormat.Mistral => {
+            out.push_str("<s>")
+            let sys_text = ""
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                match message.role {
+                    ChatRole.System => {
+                        if sys_text.is_empty() { sys_text = message.content.clone() }
+                        else { sys_text = "${sys_text}\n${message.content}" }
+                    }
+                    ChatRole.User => {
+                        out.push_str("[INST] ")
+                        if !sys_text.is_empty() {
+                            out.push_str(sys_text)
+                            out.push_str("\n\n")
+                            sys_text = ""
+                        }
+                        out.push_str(message.content)
+                        out.push_str(" [/INST]")
+                    }
+                    ChatRole.Assistant => {
+                        if !sys_text.is_empty() {
+                            out.push_str("[INST] ")
+                            out.push_str(sys_text)
+                            out.push_str(" [/INST]")
+                            sys_text = ""
+                        }
+                        out.push_str(" ")
+                        out.push_str(message.content)
+                        out.push_str("</s>")
+                    }
+                }
+            }
+            if !sys_text.is_empty() {
+                out.push_str("[INST] ")
+                out.push_str(sys_text)
+                out.push_str(" [/INST]")
+            }
+            if add_generation_prompt {
+                out.push_str(" ")
+            }
+        }
+        ChatFormat.Llama2 => {
+            out.push_str("<s>")
+            let sys_text = ""
+            let need_bos = false
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                match message.role {
+                    ChatRole.System => {
+                        if sys_text.is_empty() { sys_text = message.content.clone() }
+                        else { sys_text = "${sys_text}\n${message.content}" }
+                    }
+                    ChatRole.User => {
+                        if need_bos {
+                            out.push_str("<s>")
+                            need_bos = false
+                        }
+                        out.push_str("[INST] ")
+                        if !sys_text.is_empty() {
+                            out.push_str("<<SYS>>\n")
+                            out.push_str(sys_text)
+                            out.push_str("\n<</SYS>>\n\n")
+                            sys_text = ""
+                        }
+                        out.push_str(message.content)
+                        out.push_str(" [/INST]")
+                    }
+                    ChatRole.Assistant => {
+                        if need_bos {
+                            out.push_str("<s>")
+                            need_bos = false
+                        }
+                        if !sys_text.is_empty() {
+                            out.push_str("[INST] <<SYS>>\n")
+                            out.push_str(sys_text)
+                            out.push_str("\n<</SYS>> [/INST]")
+                            sys_text = ""
+                        }
+                        out.push_str(" ")
+                        out.push_str(message.content)
+                        out.push_str(" </s>")
+                        need_bos = true
+                    }
+                }
+            }
+            if !sys_text.is_empty() {
+                if need_bos { out.push_str("<s>") }
+                out.push_str("[INST] <<SYS>>\n")
+                out.push_str(sys_text)
+                out.push_str("\n<</SYS>> [/INST]")
+            }
+            if add_generation_prompt {
+                out.push_str(" ")
+            }
+        }
+        ChatFormat.Plain => {
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                out.push_str(role_name(message.role))
+                out.push_str(": ")
+                out.push_str(message.content)
+                out.push_str("\n")
+            }
+            if add_generation_prompt {
+                out.push_str("assistant: ")
+            }
+        }
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "chat_template_extended" {
+    assert(detect_chat_format("qwen35", "") == ChatFormat.Qwen)
+    assert(detect_chat_format("Qwen3", "") == ChatFormat.Qwen)
+    assert(detect_chat_format("phi-3", "") == ChatFormat.Phi3)
+    assert(detect_chat_format("mistral_nemo", "") == ChatFormat.Mistral)
+    assert(detect_chat_format("gemma4", "") == ChatFormat.Gemma)
+    assert(detect_chat_format("llama2-7b", "") == ChatFormat.Llama2)
+    assert(detect_chat_format("custom", "<|start_header_id|>user") == ChatFormat.Llama3)
+    let .Some(pf) = parse_chat_format("phi3") else { assert(false); return }
+    assert(pf == ChatFormat.Phi3)
+    let .Some(gf) = parse_chat_format("gemma2") else { assert(false); return }
+    assert(gf == ChatFormat.Gemma)
+    let .Some(rf) = parse_chat_format("raw") else { assert(false); return }
+    assert(rf == ChatFormat.Plain)
+
+    let l2 = format_chat(ChatFormat.Llama2, [
+        ChatMessage { role: ChatRole.System, content: "Be brief." },
+        ChatMessage { role: ChatRole.User, content: "Hi" },
+        ChatMessage { role: ChatRole.Assistant, content: "Hello" },
+    ], false)
+    assert(!str_contains(l2, "</s><s>"))
+    assert(str_contains(l2, "<<SYS>>\nBe brief.\n<</SYS>>"))
+
+    let l2_sys_only = format_chat(ChatFormat.Llama2, [
+        ChatMessage { role: ChatRole.System, content: "Only sys" },
+    ], true)
+    assert(str_contains(l2_sys_only, "Only sys"))
+
+    let mis_sys_only = format_chat(ChatFormat.Mistral, [
+        ChatMessage { role: ChatRole.System, content: "Sys rule" },
+    ], true)
+    assert(str_contains(mis_sys_only, "Sys rule"))
+
+    let plain = format_chat(ChatFormat.Plain, [
+        ChatMessage { role: ChatRole.User, content: "Yo" },
+    ], true)
+    assert(str_contains(plain, "assistant: "))
 }

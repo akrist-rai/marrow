@@ -1,0 +1,91 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "model": "llama_85m_prefill",
+  "precision": "fp16",
+  "warmup": 10,
+  "iters": 30,
+  "runs": [
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": false,
+      "host_med_ms": 4.8981,
+      "host_cv_pct": 1.4282,
+      "peak_rss_bytes": 1964867584
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": true,
+      "host_med_ms": 4.4,
+      "host_cv_pct": 1.4622,
+      "peak_rss_bytes": 2003189760
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": true,
+      "host_med_ms": 4.3775,
+      "host_cv_pct": 2.1286,
+      "peak_rss_bytes": 2002894848
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": false,
+      "host_med_ms": 4.792,
+      "host_cv_pct": 1.7047,
+      "peak_rss_bytes": 1965342720
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": true,
+      "host_med_ms": 4.369,
+      "host_cv_pct": 1.4006,
+      "peak_rss_bytes": 2003075072
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": false,
+      "host_med_ms": 4.842,
+      "host_cv_pct": 1.6904,
+      "peak_rss_bytes": 1964900352
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": false,
+      "host_med_ms": 4.822,
+      "host_cv_pct": 1.4342,
+      "peak_rss_bytes": 1964752896
+    },
+    {
+      "cosine_sim": 0.9999993524537778,
+      "relative_l2": 0.0011380238999693412,
+      "parity_pass": true,
+      "packed": true,
+      "host_med_ms": 4.395,
+      "host_cv_pct": 1.2555,
+      "peak_rss_bytes": 2002665472
+    }
+  ],
+  "separate": {
+    "median_ms": 4.832,
+    "median_peak_rss_bytes": 1964883968.0,
+    "noisy": false
+  },
+  "packed": {
+    "median_ms": 4.38625,
+    "median_peak_rss_bytes": 2002984960.0,
+    "noisy": false
+  }
+}

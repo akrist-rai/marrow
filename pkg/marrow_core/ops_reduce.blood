@@ -52,8 +52,43 @@ fn map_in_to_out_linear(in_linear: u64, in_shape: [u64; 8], in_rank: u8, reduce_
     out_idx.to_u64()
 }
 
-pub fn Context.sum_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+fn dev_reduce_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool, kind: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let cur = a
+    let r = meta.rank.to_u64()
+    let step: u64 = 0u64
+    while step < r {
+        let ax = r - 1u64 - step
+        if flags[ax] {
+            let next_t = ctx.dev_reduce_axis(cur, ax.to_i64(), keepdim, kind)?
+            if cur.key_raw != a.key_raw {
+                ctx.unpin_and_release(cur)?
+                ctx.drain_external_frees_backend()
+            }
+            cur = next_t
+        }
+        step += 1u64
+    }
+    if cur.key_raw == a.key_raw {
+        return ctx.dev_clone_tensor(a)?
+    }
+    if out_rank == 0u8 && !keepdim {
+        let cm = ctx.resolve_meta(cur)?
+        let out_strides = zero_strides()
+        let v = ctx.register_view(cm.storage_key_raw, cm.storage_offset, out_shape, out_strides, 0u8, cm.dtype, cm.device, false)?
+        ctx.unpin_and_release(cur)?
+        ctx.drain_external_frees_backend()
+        return v
+    }
+    cur
+}
+
+pub fn Context.sum_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return dev_reduce_dims(mut ctx, a, dims, keepdim, DEV_REDUCE_SUM)?
+    }
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)
@@ -69,8 +104,11 @@ pub fn Context.sum_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool)
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
 }
 
-pub fn Context.mean_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.mean_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return dev_reduce_dims(mut ctx, a, dims, keepdim, DEV_REDUCE_MEAN)?
+    }
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)
@@ -181,8 +219,11 @@ pub fn Context.amin(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> 
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
 }
 
-priv fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) fails { MarrowError } {
+priv fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_minmax_dim(a, dim, keepdim, pick_max)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [d.to_i64()], keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
@@ -217,17 +258,24 @@ priv fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, 
     (val_t, idx_t)
 }
 
-pub fn Context.max_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) fails { MarrowError } {
+pub fn Context.max_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     minmax_dim_helper(mut ctx, a, dim, keepdim, true)?
 }
 
-pub fn Context.min_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) fails { MarrowError } {
+pub fn Context.min_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
 }
 
-pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     if dim_opt is .Some(dim) {
         let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, true)?
+        return idx_t
+    }
+    let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let numel = compute_numel(meta.shape, meta.rank)
+        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
+        let (_v, idx_t) = ctx.dev_minmax_dim(flat, 0i64, false, true)?
         return idx_t
     }
     let src = ctx.to_f32_vec(a)?
@@ -242,9 +290,16 @@ pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim
     ctx.from_i64_slice([best_idx], [], false)?
 }
 
-pub fn Context.argmin(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.argmin(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     if dim_opt is .Some(dim) {
         let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
+        return idx_t
+    }
+    let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        let numel = compute_numel(meta.shape, meta.rank)
+        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
+        let (_v, idx_t) = ctx.dev_minmax_dim(flat, 0i64, false, false)?
         return idx_t
     }
     let src = ctx.to_f32_vec(a)?
@@ -377,8 +432,11 @@ pub fn Context.sort_dim(mut ctx: Context, a: Tensor, dim: i64, descending: bool)
     (val_t, idx_t)
 }
 
-pub fn Context.topk(mut ctx: Context, a: Tensor, k: u64, dim: i64, largest: bool, _sorted: bool) -> (Tensor, Tensor) fails { MarrowError } {
+pub fn Context.topk(mut ctx: Context, a: Tensor, k: u64, dim: i64, largest: bool, _sorted: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return ctx.dev_topk(a, k, dim, largest)?
+    }
     let d = normalize_dim(dim, meta.rank)?
     if k > meta.shape[d] {
         fail MarrowError.OutOfBounds { index: k.to_i64(), size: meta.shape[d] }

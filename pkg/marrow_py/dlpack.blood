@@ -63,6 +63,7 @@ pub fn dtype_to_dlpack(dt: marrow_core.DType) -> DLDataType {
         marrow_core.DType.U64 => DLDataType { code: K_DL_UINT, bits: 64u8, lanes: 1u16 }
         marrow_core.DType.Bool => DLDataType { code: K_DL_BOOL, bits: 8u8, lanes: 1u16 }
         marrow_core.DType.C64 => DLDataType { code: K_DL_COMPLEX, bits: 64u8, lanes: 1u16 }
+        marrow_core.DType.F8E4M3 => DLDataType { code: K_DL_FLOAT, bits: 8u8, lanes: 1u16 }
     }
 }
 
@@ -84,5 +85,46 @@ pub fn dlpack_to_dtype(dl: DLDataType) -> Option<marrow_core.DType> {
     if dl.code == K_DL_UINT && dl.bits == 64u8 { return .Some(marrow_core.DType.U64) }
     if dl.code == K_DL_BOOL && dl.bits == 8u8 { return .Some(marrow_core.DType.Bool) }
     if dl.code == K_DL_COMPLEX && dl.bits == 64u8 { return .Some(marrow_core.DType.C64) }
+    if dl.code == K_DL_FLOAT && dl.bits == 8u8 { return .Some(marrow_core.DType.F8E4M3) }
     .None
+}
+
+pub extern service DlpackSys {
+    fn live_handles() -> u64 = "marrow_py_live_handles"
+    fn create_f32(@ptr data: [f32], @ptr shape: [i64], ndim: i32) -> u64 = "marrow_py_tensor_create_f32"
+    fn free_handle(handle: u64) = "marrow_py_tensor_free"
+    fn ndim(handle: u64) -> i32 = "marrow_py_tensor_ndim"
+    fn add(lhs: u64, rhs: u64) -> u64 = "marrow_py_tensor_add"
+    fn matmul(lhs: u64, rhs: u64) -> u64 = "marrow_py_tensor_matmul"
+    fn copy_f32(handle: u64, @ptr mut out_data: [f32], max_numel: u64) -> i32 = "marrow_py_tensor_copy_f32"
+    fn to_dlpack(handle: u64) -> u64 = "marrow_py_to_dlpack"
+    fn from_dlpack(managed_ptr: u64) -> u64 = "marrow_py_from_dlpack"
+}
+
+test "dlpack_bridge_roundtrip_and_refcount" {
+    provide { DlpackSys } {
+        let shape: [i64; 2] = [2i64, 2i64]
+        let vals_a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let vals_b: [f32; 4] = [2.0f32, 0.0f32, 1.0f32, 3.0f32]
+        let base_live = DlpackSys.live_handles()
+        let ha = DlpackSys.create_f32(vals_a, shape, 2i32)
+        let hb = DlpackSys.create_f32(vals_b, shape, 2i32)
+        assert(ha != 0u64 && hb != 0u64)
+        let managed = DlpackSys.to_dlpack(ha)
+        assert(managed != 0u64)
+        // Deleter runs inside from_dlpack, dropping ha's extra refcount cleanly.
+        let ha_copy = DlpackSys.from_dlpack(managed)
+        assert(ha_copy != 0u64)
+        let hc = DlpackSys.matmul(ha_copy, hb)
+        assert(hc != 0u64)
+        let out_v = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        assert(DlpackSys.copy_f32(hc, mut out_v, 4u64) == 0i32)
+        // [[1,2],[3,4]] @ [[2,0],[1,3]] = [[4,6],[10,12]]
+        assert(out_v[0u64] == 4.0f32 && out_v[1u64] == 6.0f32 && out_v[2u64] == 10.0f32 && out_v[3u64] == 12.0f32)
+        DlpackSys.free_handle(ha)
+        DlpackSys.free_handle(hb)
+        DlpackSys.free_handle(ha_copy)
+        DlpackSys.free_handle(hc)
+        assert(DlpackSys.live_handles() == base_live)
+    }
 }

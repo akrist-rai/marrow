@@ -1,0 +1,70 @@
+/// Shared, capability-free parser for the tab-separated records from marrow_fs_scan_models.
+namespace marrow_io
+
+pub const MODEL_LIST_CAPACITY: u64 = 131072u64
+
+pub struct LocalModel {
+    pub name: str
+    pub fmt: str
+    pub bytes: u64
+    pub path: str
+}
+
+fn model_key(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn parse_model_listing(bytes: [u8]) -> Vec<LocalModel> {
+    let models = Vec.new<LocalModel>()
+    let start = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] != 10u8 { continue }
+        let line = std.text.from_utf8_slice(bytes[start..i]) catch { _ => "" }
+        start = i + 1u64
+        let fields = line.split("\t")
+        if fields.len() != 4u64 { continue }
+        let size = std.num.parse_u64(fields[2u64]) catch { _ => continue }
+        models.push(LocalModel {
+            name: fields[0u64].clone(), fmt: fields[1u64].clone(), bytes: size,
+            path: fields[3u64].clone(),
+        })
+    }
+    models
+}
+
+/// Prefer the first exact match in scan order, then accept only a unique substring.
+pub fn resolve_cached_model(req: str, models: [LocalModel]) -> Result<str, str> {
+    if req.is_empty() { return .Err("empty model name or path") }
+    let q = model_key(req.clone())
+    for i in 0u64..models.len() {
+        if model_key(models[i].name.clone()) == q {
+            return .Ok(models[i].path.clone())
+        }
+    }
+    let match_idx: i64 = -1i64
+    let match_count: u64 = 0u64
+    let cands = std.bytes.Bytes.new()
+    for i in 0u64..models.len() {
+        let nm = model_key(models[i].name.clone())
+        if nm.contains(q) {
+            if match_count > 0u64 { cands.push_str(", ") }
+            cands.push_str(models[i].name.clone())
+            match_idx = i.to_i64()
+            match_count += 1u64
+        }
+    }
+    if match_count == 1u64 {
+        return .Ok(models[match_idx.to_u64()].path.clone())
+    }
+    if match_count > 1u64 {
+        let cs = std.bytes.Bytes.into_str_lossy(move cands)
+        return .Err("ambiguous model '${req}', matches: ${cs}")
+    }
+    .Err("model not found '${req}' (run `marrow_run models` to list cached local models)")
+}

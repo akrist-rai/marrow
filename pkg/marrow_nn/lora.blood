@@ -1,0 +1,895 @@
+/// GPU-native LoRA / QLoRA layers, per-layer activation checkpointing, and PEFT export (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct LoraConfig {
+    pub rank: u64
+    pub alpha: f32
+    pub dropout: f32
+    pub target_qkv: bool
+    pub target_o: bool
+    pub target_ffn: bool
+    pub use_qlora: bool
+    pub qlora_nf4: bool
+    pub qlora_group_size: u64
+    pub compute_dtype: marrow_core.DType
+}
+
+pub fn LoraConfig.default(rank: u64) -> LoraConfig {
+    LoraConfig {
+        rank: rank,
+        alpha: rank.to_f32() * 2.0f32,
+        dropout: 0.0f32,
+        target_qkv: true,
+        target_o: true,
+        target_ffn: true,
+        use_qlora: false,
+        qlora_nf4: true,
+        qlora_group_size: 64u64,
+        compute_dtype: marrow_core.DType.F32,
+    }
+}
+
+pub fn LoraConfig.qlora(rank: u64, compute_dtype: marrow_core.DType) -> LoraConfig {
+    LoraConfig {
+        rank: rank,
+        alpha: rank.to_f32() * 2.0f32,
+        dropout: 0.0f32,
+        target_qkv: true,
+        target_o: true,
+        target_ffn: true,
+        use_qlora: true,
+        qlora_nf4: true,
+        qlora_group_size: 64u64,
+        compute_dtype: compute_dtype,
+    }
+}
+
+pub struct LoraLinear {
+    pub mod_id: u32
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub scale: f32
+    pub is_quantized: bool
+    pub is_nf4: bool
+    pub group_size: u64
+    pub compute_dtype: marrow_core.DType
+    pub has_lora: bool
+    pub base_weight: Option<marrow_core.Tensor>
+    pub bias: Option<marrow_core.Tensor>
+    pub q_packed: Option<marrow_core.Tensor>
+    pub q_scales: Option<marrow_core.Tensor>
+    pub q_zeros: Option<marrow_core.Tensor>
+    pub lora_a: Option<marrow_core.Tensor>
+    pub lora_b: Option<marrow_core.Tensor>
+}
+
+/// Constructs a frozen (dense or 4-bit NF4/INT4) linear layer with optional trainable LoRA A/B adapters.
+pub fn LoraLinear.from_f32_weight(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    w_f32: [f32],
+    rows: u64,
+    cols: u64,
+    bias_f32: Option<[f32]>,
+    cfg: LoraConfig,
+    enable_lora: bool,
+    target_dev: marrow_core.Device,
+) -> LoraLinear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let is_q = cfg.use_qlora && (cols % cfg.qlora_group_size) == 0u64 && (cfg.qlora_group_size % 2u64) == 0u64
+    let base_w: Option<marrow_core.Tensor> = .None
+    let qp: Option<marrow_core.Tensor> = .None
+    let qs: Option<marrow_core.Tensor> = .None
+    let qz: Option<marrow_core.Tensor> = .None
+
+    if is_q {
+        if cfg.qlora_nf4 {
+            let q = marrow_core.quantize_nf4_groupwise(w_f32, rows, cols, cfg.qlora_group_size)?
+            let groups_per_row = cols / cfg.qlora_group_size
+            let p_cpu = ctx.from_raw_bytes(q.packed.view_of(), [rows, cols / 2u64], marrow_core.DType.U8, true)?
+            let s_cpu = ctx.from_f32_slice(q.scales.view_of(), [rows, groups_per_row], true)?
+            let p_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(p_cpu, target_dev)?
+                ctx.unpin_and_release(p_cpu)?
+                d
+            } else { p_cpu }
+            let s_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(s_cpu, target_dev)?
+                ctx.unpin_and_release(s_cpu)?
+                d
+            } else { s_cpu }
+            ctx.set_requires_grad(p_dev, false)?
+            ctx.set_requires_grad(s_dev, false)?
+            qp = .Some(p_dev)
+            qs = .Some(s_dev)
+        } else {
+            let q = marrow_core.quantize_int4_groupwise(w_f32, rows, cols, cfg.qlora_group_size)?
+            let groups_per_row = cols / cfg.qlora_group_size
+            let p_cpu = ctx.from_raw_bytes(q.packed.view_of(), [rows, cols / 2u64], marrow_core.DType.U8, true)?
+            let s_cpu = ctx.from_f32_slice(q.scales.view_of(), [rows, groups_per_row], true)?
+            let z_cpu = ctx.from_f32_slice(q.zeros.view_of(), [rows, groups_per_row], true)?
+            let p_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(p_cpu, target_dev)?
+                ctx.unpin_and_release(p_cpu)?
+                d
+            } else { p_cpu }
+            let s_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(s_cpu, target_dev)?
+                ctx.unpin_and_release(s_cpu)?
+                d
+            } else { s_cpu }
+            let z_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(z_cpu, target_dev)?
+                ctx.unpin_and_release(z_cpu)?
+                d
+            } else { z_cpu }
+            ctx.set_requires_grad(p_dev, false)?
+            ctx.set_requires_grad(s_dev, false)?
+            ctx.set_requires_grad(z_dev, false)?
+            qp = .Some(p_dev)
+            qs = .Some(s_dev)
+            qz = .Some(z_dev)
+        }
+    } else {
+        let w_cpu = ctx.from_f32_slice(w_f32, [rows, cols], true)?
+        let w_dev = if marrow_core.dev_is_gpu(target_dev) {
+            let d = ctx.to_device_backend(w_cpu, target_dev)?
+            ctx.unpin_and_release(w_cpu)?
+            if cfg.compute_dtype != marrow_core.DType.F32 {
+                ctx.move_tensor_inplace_backend(d, target_dev, cfg.compute_dtype)?
+            }
+            d
+        } else {
+            w_cpu
+        }
+        ctx.set_requires_grad(w_dev, false)?
+        base_w = .Some(w_dev)
+    }
+
+    let b_opt: Option<marrow_core.Tensor> = match bias_f32 {
+        .Some(bv) => {
+            let b_cpu = ctx.from_f32_slice(bv, [rows], true)?
+            let b_dev = if marrow_core.dev_is_gpu(target_dev) {
+                let d = ctx.to_device_backend(b_cpu, target_dev)?
+                ctx.unpin_and_release(b_cpu)?
+                d
+            } else { b_cpu }
+            ctx.set_requires_grad(b_dev, false)?
+            .Some(b_dev)
+        }
+        .None => .None
+    }
+
+    let a_opt: Option<marrow_core.Tensor> = .None
+    let b_lora_opt: Option<marrow_core.Tensor> = .None
+    let scale = if enable_lora && cfg.rank > 0u64 { cfg.alpha / cfg.rank.to_f32() } else { 0.0f32 }
+    if enable_lora && cfg.rank > 0u64 {
+        let a_cpu = ctx.zeros([cfg.rank, cols], marrow_core.DType.F32, true)?
+        let bound = 1.0f32 / std.f32.sqrt(cols.to_f32())
+        uniform_(mut ctx, a_cpu, -bound, bound)?
+        let b_cpu = ctx.zeros([rows, cfg.rank], marrow_core.DType.F32, true)?
+        let a_dev = if marrow_core.dev_is_gpu(target_dev) {
+            let d = ctx.to_device_backend(a_cpu, target_dev)?
+            ctx.unpin_and_release(a_cpu)?
+            d
+        } else { a_cpu }
+        let b_dev = if marrow_core.dev_is_gpu(target_dev) {
+            let d = ctx.to_device_backend(b_cpu, target_dev)?
+            ctx.unpin_and_release(b_cpu)?
+            d
+        } else { b_cpu }
+        ctx.set_requires_grad(a_dev, true)?
+        ctx.set_requires_grad(b_dev, true)?
+        reg.register_param(mut ctx, mod_id, "lora_A", a_dev)?
+        reg.register_param(mut ctx, mod_id, "lora_B", b_dev)?
+        a_opt = .Some(a_dev)
+        b_lora_opt = .Some(b_dev)
+    }
+
+    LoraLinear {
+        mod_id: mod_id,
+        in_features: cols,
+        out_features: rows,
+        rank: cfg.rank,
+        scale: scale,
+        is_quantized: is_q,
+        is_nf4: cfg.qlora_nf4,
+        group_size: cfg.qlora_group_size,
+        compute_dtype: cfg.compute_dtype,
+        has_lora: enable_lora && cfg.rank > 0u64,
+        base_weight: base_w,
+        bias: b_opt,
+        q_packed: qp,
+        q_scales: qs,
+        q_zeros: qz,
+        lora_a: a_opt,
+        lora_b: b_lora_opt,
+    }
+}
+
+pub fn LoraLinear.from_linear(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    mut src_ctx: marrow_core.Context,
+    linear: Linear,
+    cfg: LoraConfig,
+    enable_lora: bool,
+    target_dev: marrow_core.Device,
+) -> LoraLinear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let wm = src_ctx.resolve_meta(linear.weight)?
+    let w_cpu = if marrow_core.dev_is_gpu(wm.device) {
+        let local = src_ctx.begin_scope()
+        let c = src_ctx.to_device_backend(linear.weight, marrow_core.Device.Cpu)?
+        let v = src_ctx.to_f32_vec(c)?
+        src_ctx.end_scope_backend(local)
+        v
+    } else {
+        src_ctx.to_f32_vec(linear.weight)?
+    }
+    let b_opt: Option<Vec<f32>> = match linear.bias {
+        .Some(bt) => {
+            let bm = src_ctx.resolve_meta(bt)?
+            if marrow_core.dev_is_gpu(bm.device) {
+                let local = src_ctx.begin_scope()
+                let c = src_ctx.to_device_backend(bt, marrow_core.Device.Cpu)?
+                let v = src_ctx.to_f32_vec(c)?
+                src_ctx.end_scope_backend(local)
+                .Some(v)
+            } else {
+                .Some(src_ctx.to_f32_vec(bt)?)
+            }
+        }
+        .None => .None
+    }
+    match b_opt {
+        .Some(bv) => LoraLinear.from_f32_weight(mut ctx, mut reg, move name, w_cpu.view_of(), wm.shape[0u64], wm.shape[1u64], .Some(bv.view_of()), cfg, enable_lora, target_dev)?
+        .None => LoraLinear.from_f32_weight(mut ctx, mut reg, move name, w_cpu.view_of(), wm.shape[0u64], wm.shape[1u64], .None, cfg, enable_lora, target_dev)?
+    }
+}
+
+pub fn LoraLinear.forward(
+    layer: LoraLinear,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let base_out = if layer.is_quantized {
+        let p = match layer.q_packed { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing q_packed" } }
+        let s = match layer.q_scales { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing q_scales" } }
+        marrow_autograd.ag_frozen_quant_linear(
+            mut ctx, mut tape, x, p, s, layer.q_zeros, layer.bias,
+            layer.out_features, layer.in_features, layer.group_size, layer.is_nf4, layer.compute_dtype,
+        )?
+    } else {
+        let w = match layer.base_weight { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing base_weight" } }
+        let wm = ctx.resolve_meta(w)?
+        if marrow_core.dev_is_gpu(xm.device) && xm.dtype != wm.dtype {
+            let xc = marrow_autograd.ag_to_dtype(mut ctx, mut tape, x, wm.dtype)?
+            let bc: Option<marrow_core.Tensor> = match layer.bias {
+                .Some(bt) => .Some(marrow_autograd.ag_to_dtype(mut ctx, mut tape, bt, wm.dtype)?)
+                .None => .None
+            }
+            let yc = marrow_autograd.ag_linear(mut ctx, mut tape, xc, w, bc)?
+            marrow_autograd.ag_to_dtype(mut ctx, mut tape, yc, xm.dtype)?
+        } else {
+            marrow_autograd.ag_linear(mut ctx, mut tape, x, w, layer.bias)?
+        }
+    }
+    if !layer.has_lora {
+        return base_out
+    }
+    let a = match layer.lora_a { .Some(t) => t, .None => return base_out }
+    let b = match layer.lora_b { .Some(t) => t, .None => return base_out }
+    let x_f32 = if marrow_core.dev_is_gpu(xm.device) && xm.dtype != marrow_core.DType.F32 {
+        marrow_autograd.ag_to_dtype(mut ctx, mut tape, x, marrow_core.DType.F32)?
+    } else {
+        x
+    }
+    let h = marrow_autograd.ag_linear(mut ctx, mut tape, x_f32, a, .None)?
+    let d = marrow_autograd.ag_linear(mut ctx, mut tape, h, b, .None)?
+    let sd = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, d, layer.scale)?
+    let sd_match = if marrow_core.dev_is_gpu(xm.device) && xm.dtype != marrow_core.DType.F32 {
+        marrow_autograd.ag_to_dtype(mut ctx, mut tape, sd, xm.dtype)?
+    } else {
+        sd
+    }
+    marrow_autograd.ag_add(mut ctx, mut tape, base_out, sd_match)?
+}
+
+/// Computes merged `[out_features, in_features]` F32 weight: `dequant(W) + scale * (B @ A)`.
+pub fn LoraLinear.merged_weight_f32(
+    layer: LoraLinear,
+    mut ctx: marrow_core.Context,
+) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rows = layer.out_features
+    let cols = layer.in_features
+    let w_out = if layer.is_quantized {
+        let pt = match layer.q_packed { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing q_packed" } }
+        let st = match layer.q_scales { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing q_scales" } }
+        let local = ctx.begin_scope()
+        let pm = ctx.resolve_meta(pt)?
+        let p_raw = ctx.to_raw_bytes(if marrow_core.dev_is_gpu(pm.device) { ctx.to_device_backend(pt, marrow_core.Device.Cpu)? } else { pt })?
+        let s_vec = ctx.to_f32_vec(if marrow_core.dev_is_gpu(pm.device) { ctx.to_device_backend(st, marrow_core.Device.Cpu)? } else { st })?
+        let res = if layer.is_nf4 {
+            marrow_core.dequantize_nf4_groupwise(marrow_core.QuantNf4Weight {
+                rows: rows, cols: cols, group_size: layer.group_size, packed: move p_raw, scales: move s_vec,
+            })
+        } else {
+            let zv = match layer.q_zeros {
+                .Some(zt) => ctx.to_f32_vec(if marrow_core.dev_is_gpu(pm.device) { ctx.to_device_backend(zt, marrow_core.Device.Cpu)? } else { zt })?
+                .None => {
+                    let z0 = Vec.with_capacity<f32>(s_vec.len())
+                    for _i in 0u64..s_vec.len() { z0.push(0.0f32) }
+                    z0
+                }
+            }
+            marrow_core.dequantize_int4_groupwise(marrow_core.QuantInt4Weight {
+                rows: rows, cols: cols, group_size: layer.group_size, packed: move p_raw, scales: move s_vec, zeros: move zv,
+            })
+        }
+        ctx.end_scope_backend(local)
+        res
+    } else {
+        let wt = match layer.base_weight { .Some(t) => t, .None => fail marrow_core.MarrowError.InvalidArchive { detail: "missing base_weight" } }
+        let local = ctx.begin_scope()
+        let wm = ctx.resolve_meta(wt)?
+        let v = ctx.to_f32_vec(if marrow_core.dev_is_gpu(wm.device) { ctx.to_device_backend(wt, marrow_core.Device.Cpu)? } else { wt })?
+        ctx.end_scope_backend(local)
+        v
+    }
+    if layer.has_lora {
+        if layer.lora_a is .Some(at) {
+            if layer.lora_b is .Some(bt) {
+                let local = ctx.begin_scope()
+                let am = ctx.resolve_meta(at)?
+                let av = ctx.to_f32_vec(if marrow_core.dev_is_gpu(am.device) { ctx.to_device_backend(at, marrow_core.Device.Cpu)? } else { at })?
+                let bv = ctx.to_f32_vec(if marrow_core.dev_is_gpu(am.device) { ctx.to_device_backend(bt, marrow_core.Device.Cpu)? } else { bt })?
+                ctx.end_scope_backend(local)
+                let r = layer.rank
+                for row in 0u64..rows {
+                    for col in 0u64..cols {
+                        let s: f32 = 0.0f32
+                        for ri in 0u64..r { s += bv[row * r + ri] * av[ri * cols + col] }
+                        w_out[row * cols + col] = w_out[row * cols + col] + layer.scale * s
+                    }
+                }
+            }
+        }
+    }
+    w_out
+}
+
+pub fn LoraLinear.release_device_tensors(mut layer: LoraLinear, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if layer.base_weight is .Some(t) { ctx.unpin_and_release(t)?; layer.base_weight = .None }
+    if layer.bias is .Some(t) { ctx.unpin_and_release(t)?; layer.bias = .None }
+    if layer.q_packed is .Some(t) { ctx.unpin_and_release(t)?; layer.q_packed = .None }
+    if layer.q_scales is .Some(t) { ctx.unpin_and_release(t)?; layer.q_scales = .None }
+    if layer.q_zeros is .Some(t) { ctx.unpin_and_release(t)?; layer.q_zeros = .None }
+    if layer.lora_a is .Some(t) { ctx.unpin_and_release(t)?; layer.lora_a = .None }
+    if layer.lora_b is .Some(t) { ctx.unpin_and_release(t)?; layer.lora_b = .None }
+    ctx.drain_external_frees_backend()
+}
+
+pub struct LoraTransformerBlock {
+    pub mod_id: u32
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub eps: f32
+    pub theta: f32
+    pub use_gelu: bool
+    pub unit_offset_norm: bool
+    pub norm1_w: marrow_core.Tensor
+    pub norm2_w: marrow_core.Tensor
+    pub q_norm_w: Option<marrow_core.Tensor>
+    pub k_norm_w: Option<marrow_core.Tensor>
+    pub q_proj: LoraLinear
+    pub k_proj: LoraLinear
+    pub v_proj: LoraLinear
+    pub o_proj: LoraLinear
+    pub gate_proj: LoraLinear
+    pub up_proj: LoraLinear
+    pub down_proj: LoraLinear
+}
+
+fn apply_rmsnorm_lora(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+    w: marrow_core.Tensor,
+    eps: f32,
+    unit_offset: bool,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let wm = ctx.resolve_meta(w)?
+    let w_matched = if marrow_core.dev_is_gpu(xm.device) && xm.dtype != wm.dtype {
+        marrow_autograd.ag_to_dtype(mut ctx, mut tape, w, xm.dtype)?
+    } else {
+        w
+    }
+    if unit_offset {
+        let eff_w = marrow_autograd.ag_add_scalar(mut ctx, mut tape, w_matched, 1.0f32)?
+        marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(eff_w), eps)?
+    } else {
+        marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(w_matched), eps)?
+    }
+}
+
+pub fn LoraTransformerBlock.forward(
+    blk: LoraTransformerBlock,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let batch = xm.shape[0u64]
+    let seq_q = xm.shape[1u64]
+    let q_dim = blk.heads * blk.head_dim
+
+    let h = apply_rmsnorm_lora(mut ctx, mut tape, x, blk.norm1_w, blk.eps, blk.unit_offset_norm)?
+    let q_flat = blk.q_proj.forward(mut ctx, mut tape, h)?
+    let k_flat = blk.k_proj.forward(mut ctx, mut tape, h)?
+    let v_flat = blk.v_proj.forward(mut ctx, mut tape, h)?
+    let q_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, q_flat, [batch, seq_q, blk.heads, blk.head_dim])?
+    let k_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, k_flat, [batch, seq_q, blk.kv_heads, blk.head_dim])?
+    let v_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, v_flat, [batch, seq_q, blk.kv_heads, blk.head_dim])?
+    if blk.q_norm_w is .Some(qn) {
+        q_4d = apply_rmsnorm_lora(mut ctx, mut tape, q_4d, qn, blk.eps, blk.unit_offset_norm)?
+    }
+    if blk.k_norm_w is .Some(kn) {
+        k_4d = apply_rmsnorm_lora(mut ctx, mut tape, k_4d, kn, blk.eps, blk.unit_offset_norm)?
+    }
+    let q = marrow_autograd.ag_permute(mut ctx, mut tape, q_4d, [0i64, 2i64, 1i64, 3i64])?
+    let k = marrow_autograd.ag_permute(mut ctx, mut tape, k_4d, [0i64, 2i64, 1i64, 3i64])?
+    let v = marrow_autograd.ag_permute(mut ctx, mut tape, v_4d, [0i64, 2i64, 1i64, 3i64])?
+    let rope = RotaryEmbedding.new(blk.head_dim, blk.theta)
+    q = rope.apply(mut ctx, mut tape, q, 0u64)?
+    k = rope.apply(mut ctx, mut tape, k, 0u64)?
+    let n_rep = blk.heads / blk.kv_heads
+    let k_rep = repeat_kv_heads(mut ctx, mut tape, k, batch, blk.kv_heads, n_rep, seq_q, blk.head_dim)?
+    let v_rep = repeat_kv_heads(mut ctx, mut tape, v, batch, blk.kv_heads, n_rep, seq_q, blk.head_dim)?
+    let scale = 1.0f32 / std.f32.sqrt(blk.head_dim.to_f32())
+    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, .None, true, scale)?
+    let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
+    let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq_q, q_dim])?
+    let proj_out = blk.o_proj.forward(mut ctx, mut tape, attn_cat)?
+    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x, proj_out)?
+
+    let h2 = apply_rmsnorm_lora(mut ctx, mut tape, x1, blk.norm2_w, blk.eps, blk.unit_offset_norm)?
+    let gate_lin = blk.gate_proj.forward(mut ctx, mut tape, h2)?
+    let gate = if blk.use_gelu {
+        marrow_autograd.ag_gelu(mut ctx, mut tape, gate_lin, true)?
+    } else {
+        marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)?
+    }
+    let up = blk.up_proj.forward(mut ctx, mut tape, h2)?
+    let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
+    let ffn = blk.down_proj.forward(mut ctx, mut tape, gated)?
+    marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
+}
+
+pub fn LoraTransformerBlock.release_device_tensors(mut blk: LoraTransformerBlock, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.unpin_and_release(blk.norm1_w)?
+    ctx.unpin_and_release(blk.norm2_w)?
+    if blk.q_norm_w is .Some(t) { ctx.unpin_and_release(t)?; blk.q_norm_w = .None }
+    if blk.k_norm_w is .Some(t) { ctx.unpin_and_release(t)?; blk.k_norm_w = .None }
+    blk.q_proj.release_device_tensors(mut ctx)?
+    blk.k_proj.release_device_tensors(mut ctx)?
+    blk.v_proj.release_device_tensors(mut ctx)?
+    blk.o_proj.release_device_tensors(mut ctx)?
+    blk.gate_proj.release_device_tensors(mut ctx)?
+    blk.up_proj.release_device_tensors(mut ctx)?
+    blk.down_proj.release_device_tensors(mut ctx)?
+}
+
+pub struct LoraCausalLM {
+    pub mod_id: u32
+    pub cfg: CausalLMConfig
+    pub lora_cfg: LoraConfig
+    pub unit_offset_norm: bool
+    pub tok_emb: marrow_core.Tensor
+    pub blocks: Vec<LoraTransformerBlock>
+    pub norm_w: marrow_core.Tensor
+    pub lm_head_w: Option<marrow_core.Tensor>
+}
+
+pub fn LoraCausalLM.from_causal_lm(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    mut src_ctx: marrow_core.Context,
+    base: CausalLM,
+    cfg: CausalLMConfig,
+    lora_cfg: LoraConfig,
+    target_dev: marrow_core.Device,
+) -> LoraCausalLM needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let emb_cpu = src_ctx.to_f32_vec(base.tok_emb.weight)?
+    let emb_c = ctx.from_f32_slice(emb_cpu.view_of(), [cfg.vocab, cfg.dim], true)?
+    let tok_emb = if marrow_core.dev_is_gpu(target_dev) {
+        let d = ctx.to_device_backend(emb_c, target_dev)?
+        ctx.unpin_and_release(emb_c)?
+        d
+    } else { emb_c }
+    ctx.set_requires_grad(tok_emb, false)?
+
+    let blocks = Vec.with_capacity<LoraTransformerBlock>(base.blocks.len())
+    for i in 0u64..base.blocks.len() {
+        let b = base.blocks[i]
+        let b_id = reg.add_module("layer${i}")
+        reg.register_child(mod_id, "layer${i}", b_id)
+
+        let n1_v = src_ctx.to_f32_vec(b.norm1.weight)?
+        let n1_c = ctx.from_f32_slice(n1_v.view_of(), [cfg.dim], true)?
+        let norm1_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(n1_c, target_dev)?; ctx.unpin_and_release(n1_c)?; d } else { n1_c }
+        ctx.set_requires_grad(norm1_w, false)?
+
+        let n2_v = src_ctx.to_f32_vec(b.norm2.weight)?
+        let n2_c = ctx.from_f32_slice(n2_v.view_of(), [cfg.dim], true)?
+        let norm2_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(n2_c, target_dev)?; ctx.unpin_and_release(n2_c)?; d } else { n2_c }
+        ctx.set_requires_grad(norm2_w, false)?
+
+        let qn_w: Option<marrow_core.Tensor> = match b.q_norm {
+            .Some(qn) => {
+                let v = src_ctx.to_f32_vec(qn.weight)?
+                let c = ctx.from_f32_slice(v.view_of(), [cfg.head_dim], true)?
+                let d = if marrow_core.dev_is_gpu(target_dev) { let dd = ctx.to_device_backend(c, target_dev)?; ctx.unpin_and_release(c)?; dd } else { c }
+                ctx.set_requires_grad(d, false)?
+                .Some(d)
+            }
+            .None => .None
+        }
+        let kn_w: Option<marrow_core.Tensor> = match b.k_norm {
+            .Some(kn) => {
+                let v = src_ctx.to_f32_vec(kn.weight)?
+                let c = ctx.from_f32_slice(v.view_of(), [cfg.head_dim], true)?
+                let d = if marrow_core.dev_is_gpu(target_dev) { let dd = ctx.to_device_backend(c, target_dev)?; ctx.unpin_and_release(c)?; dd } else { c }
+                ctx.set_requires_grad(d, false)?
+                .Some(d)
+            }
+            .None => .None
+        }
+
+        let qp = LoraLinear.from_linear(mut ctx, mut reg, "q_proj", mut src_ctx, b.q_proj, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        let kp = LoraLinear.from_linear(mut ctx, mut reg, "k_proj", mut src_ctx, b.k_proj, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        let vp = LoraLinear.from_linear(mut ctx, mut reg, "v_proj", mut src_ctx, b.v_proj, lora_cfg, lora_cfg.target_qkv, target_dev)?
+        let op = LoraLinear.from_linear(mut ctx, mut reg, "o_proj", mut src_ctx, b.o_proj, lora_cfg, lora_cfg.target_o, target_dev)?
+        let gp = LoraLinear.from_linear(mut ctx, mut reg, "gate_proj", mut src_ctx, b.gate_proj, lora_cfg, lora_cfg.target_ffn, target_dev)?
+        let up = LoraLinear.from_linear(mut ctx, mut reg, "up_proj", mut src_ctx, b.up_proj, lora_cfg, lora_cfg.target_ffn, target_dev)?
+        let dp = LoraLinear.from_linear(mut ctx, mut reg, "down_proj", mut src_ctx, b.down_proj, lora_cfg, lora_cfg.target_ffn, target_dev)?
+        reg.register_child(b_id, "q_proj", qp.mod_id)
+        reg.register_child(b_id, "k_proj", kp.mod_id)
+        reg.register_child(b_id, "v_proj", vp.mod_id)
+        reg.register_child(b_id, "o_proj", op.mod_id)
+        reg.register_child(b_id, "gate_proj", gp.mod_id)
+        reg.register_child(b_id, "up_proj", up.mod_id)
+        reg.register_child(b_id, "down_proj", dp.mod_id)
+        blocks.push(LoraTransformerBlock {
+            mod_id: b_id,
+            heads: cfg.heads, kv_heads: cfg.kv_heads, head_dim: cfg.head_dim,
+            eps: cfg.eps, theta: cfg.theta, use_gelu: cfg.use_gelu, unit_offset_norm: false,
+            norm1_w: norm1_w, norm2_w: norm2_w, q_norm_w: qn_w, k_norm_w: kn_w,
+            q_proj: move qp, k_proj: move kp, v_proj: move vp, o_proj: move op,
+            gate_proj: move gp, up_proj: move up, down_proj: move dp,
+        })
+    }
+
+    let nw_v = src_ctx.to_f32_vec(base.norm.weight)?
+    let nw_c = ctx.from_f32_slice(nw_v.view_of(), [cfg.dim], true)?
+    let norm_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(nw_c, target_dev)?; ctx.unpin_and_release(nw_c)?; d } else { nw_c }
+    ctx.set_requires_grad(norm_w, false)?
+
+    let lm_head_w: Option<marrow_core.Tensor> = match base.lm_head {
+        .Some(lh) => {
+            let lv = src_ctx.to_f32_vec(lh.weight)?
+            let lc = ctx.from_f32_slice(lv.view_of(), [cfg.vocab, cfg.dim], true)?
+            let ld = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(lc, target_dev)?; ctx.unpin_and_release(lc)?; d } else { lc }
+            ctx.set_requires_grad(ld, false)?
+            .Some(ld)
+        }
+        .None => .None
+    }
+
+    LoraCausalLM {
+        mod_id: mod_id, cfg: cfg, lora_cfg: lora_cfg, unit_offset_norm: false,
+        tok_emb: tok_emb, blocks: move blocks, norm_w: norm_w, lm_head_w: lm_head_w,
+    }
+}
+
+pub fn LoraCausalLM.trainable_params(lm: LoraCausalLM, reg: ModuleRegistry) -> Vec<marrow_core.Tensor> {
+    reg.parameters(lm.mod_id)
+}
+
+/// Forward + chunked CE loss + backward pass with optional real per-layer activation checkpointing.
+/// When `grad_checkpoint` is true, peak activation VRAM is O(1) transformer blocks instead of O(depth).
+pub fn LoraCausalLM.forward_backward_step(
+    lm: LoraCausalLM,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    input_ids: marrow_core.Tensor,
+    targets: marrow_core.Tensor,
+    ignore_index: i64,
+    label_smoothing: f32,
+    chunk_ce_size: u64,
+    grad_checkpoint: bool,
+    loss_scale: f32,
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let head_w = match lm.lm_head_w { .Some(hw) => hw, .None => lm.tok_emb }
+    if !grad_checkpoint {
+        let local = ctx.begin_scope()
+        tape.clear()
+        let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
+        for i in 0u64..lm.blocks.len() {
+            if lm.blocks.get_view(i) is .Some(blk) {
+                h = blk.forward(mut ctx, mut tape, h)?
+            }
+        }
+        let hn = apply_rmsnorm_lora(mut ctx, mut tape, h, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
+        let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
+        let hm = ctx.resolve_meta(raw_loss)?
+        let loss_cpu = if marrow_core.dev_is_gpu(hm.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
+        let loss_val = (ctx.to_f32_vec(loss_cpu)?)[0u64]
+        let scaled = if loss_scale != 1.0f32 {
+            marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
+        } else {
+            raw_loss
+        }
+        tape.backward(mut ctx, scaled, .None, false)?
+        tape.clear()
+        ctx.end_scope_backend(local)
+        return loss_val
+    }
+
+    // Checkpointed mode: save only pinned per-layer input boundaries `[B, S, D]`.
+    let n_layers = lm.blocks.len()
+    let h_inputs = Vec.with_capacity<marrow_core.Tensor>(n_layers)
+    let ng = tape.no_grad()
+    let h_cur_res = try {
+        let emark = ctx.begin_scope()
+        let h_emb = ctx.embedding(lm.tok_emb, input_ids)?
+        let hm_e = ctx.resolve_meta(h_emb)?
+        let h_cur = if marrow_core.dev_is_gpu(hm_e.device) { ctx.dev_clone_tensor(h_emb)? } else { ctx.clone_tensor(h_emb)? }
+        ctx.pin(h_cur)?
+        ctx.end_scope_backend(emark)
+        for i in 0u64..n_layers {
+            h_inputs.push(h_cur)
+            let lmark = ctx.begin_scope()
+            let h_next_tmp = match lm.blocks.get_view(i) {
+                .Some(blk) => blk.forward(mut ctx, mut tape, h_cur)?
+                .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: n_layers }
+            }
+            let hm_n = ctx.resolve_meta(h_next_tmp)?
+            let h_next = if marrow_core.dev_is_gpu(hm_n.device) { ctx.dev_clone_tensor(h_next_tmp)? } else { ctx.clone_tensor(h_next_tmp)? }
+            ctx.pin(h_next)?
+            ctx.end_scope_backend(lmark)
+            h_cur = h_next
+        }
+        h_cur
+    } catch {
+        err => {
+            tape.restore_grad(move ng)
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    let h_cur = h_cur_res
+    tape.restore_grad(move ng)
+
+    // Head forward + backward on final boundary `h_cur`.
+    let hmark = ctx.begin_scope()
+    tape.clear()
+    ctx.set_requires_grad(h_cur, true)?
+    let hn = apply_rmsnorm_lora(mut ctx, mut tape, h_cur, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
+    let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
+    let lm_meta = ctx.resolve_meta(raw_loss)?
+    let loss_cpu = if marrow_core.dev_is_gpu(lm_meta.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
+    let loss_val = (ctx.to_f32_vec(loss_cpu)?)[0u64]
+    let scaled = if loss_scale != 1.0f32 {
+        marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
+    } else {
+        raw_loss
+    }
+    tape.backward(mut ctx, scaled, .None, false)?
+    let dh_cur_opt = ctx.get_grad(h_cur)?
+    let dh_cur = match dh_cur_opt {
+        .Some(dg) => {
+            let dm = ctx.resolve_meta(dg)?
+            let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
+            ctx.pin(cp)?
+            cp
+        }
+        .None => fail marrow_core.MarrowError.UnsupportedOp { name: "grad_checkpoint head produced no gradient" }
+    }
+    ctx.zero_grad_backend(h_cur)?
+    ctx.unpin_and_release(h_cur)?
+    tape.clear()
+    ctx.end_scope_backend(hmark)
+
+    // Reverse pass: recompute one block at a time and accumulate grads into pinned LoRA params.
+    let i_rev = n_layers
+    while i_rev > 0u64 {
+        i_rev -= 1u64
+        let h_in = h_inputs[i_rev]
+        let bmark = ctx.begin_scope()
+        tape.clear()
+        ctx.set_requires_grad(h_in, true)?
+        let y_i = match lm.blocks.get_view(i_rev) {
+            .Some(blk) => blk.forward(mut ctx, mut tape, h_in)?
+            .None => fail marrow_core.MarrowError.OutOfBounds { index: i_rev.to_i64(), size: n_layers }
+        }
+        tape.backward(mut ctx, y_i, .Some(dh_cur), false)?
+        let dh_prev_opt = ctx.get_grad(h_in)?
+        ctx.unpin_and_release(dh_cur)?
+        let dh_next = match dh_prev_opt {
+            .Some(dg) => {
+                let dm = ctx.resolve_meta(dg)?
+                let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
+                ctx.pin(cp)?
+                cp
+            }
+            .None => {
+                let h_im = ctx.resolve_meta(h_in)?
+                if marrow_core.dev_is_gpu(h_im.device) {
+                    ctx.full_on_device(h_im.shape[0u64..h_im.rank.to_u64()], 0.0f32, h_im.dtype, h_im.device, true)?
+                } else {
+                    ctx.zeros(h_im.shape[0u64..h_im.rank.to_u64()], h_im.dtype, true)?
+                }
+            }
+        }
+        ctx.zero_grad_backend(h_in)?
+        ctx.unpin_and_release(h_in)?
+        tape.clear()
+        ctx.end_scope_backend(bmark)
+        dh_cur = dh_next
+    }
+    ctx.unpin_and_release(dh_cur)?
+    ctx.drain_external_frees_backend()
+    loss_val
+}
+
+/// Evaluates scalar mean cross-entropy loss with no autograd graph (chunked CE).
+pub fn LoraCausalLM.eval_loss(
+    lm: LoraCausalLM,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    input_ids: marrow_core.Tensor,
+    targets: marrow_core.Tensor,
+    ignore_index: i64,
+    chunk_ce_size: u64,
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let head_w = match lm.lm_head_w { .Some(hw) => hw, .None => lm.tok_emb }
+    let local = ctx.begin_scope()
+    let ng = tape.no_grad()
+    let loss_val = try {
+        let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
+        for i in 0u64..lm.blocks.len() {
+            if lm.blocks.get_view(i) is .Some(blk) {
+                h = blk.forward(mut ctx, mut tape, h)?
+            }
+        }
+        let hn = apply_rmsnorm_lora(mut ctx, mut tape, h, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
+        let loss_t = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, 0.0f32, chunk_ce_size)?
+        let hm = ctx.resolve_meta(loss_t)?
+        let lc = if marrow_core.dev_is_gpu(hm.device) { ctx.to_device_backend(loss_t, marrow_core.Device.Cpu)? } else { loss_t }
+        (ctx.to_f32_vec(lc)?)[0u64]
+    } catch {
+        err => {
+            tape.restore_grad(move ng)
+            ctx.end_scope_backend(local)
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    tape.restore_grad(move ng)
+    ctx.end_scope_backend(local)
+    loss_val
+}
+
+fn export_lora_pair(mut ctx: marrow_core.Context, mut out: Map<str, marrow_core.Tensor>, prefix: str, layer: view LoraLinear) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !layer.has_lora { return () }
+    if layer.lora_a is .Some(at) {
+        let am = ctx.resolve_meta(at)?
+        let cpu_t = if marrow_core.dev_is_gpu(am.device) { ctx.to_device_backend(at, marrow_core.Device.Cpu)? } else { ctx.clone_tensor(at)? }
+        out.insert("${prefix}.lora_A.weight", cpu_t)
+    }
+    if layer.lora_b is .Some(bt) {
+        let bm = ctx.resolve_meta(bt)?
+        let cpu_t = if marrow_core.dev_is_gpu(bm.device) { ctx.to_device_backend(bt, marrow_core.Device.Cpu)? } else { ctx.clone_tensor(bt)? }
+        out.insert("${prefix}.lora_B.weight", cpu_t)
+    }
+}
+
+/// Exports adapters using standard Hugging Face PEFT safetensors keys.
+pub fn LoraCausalLM.export_peft_tensors(lm: LoraCausalLM, mut ctx: marrow_core.Context) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..lm.blocks.len() {
+        if lm.blocks.get_view(i) is .Some(blk) {
+            let base = "base_model.model.model.layers.${i}"
+            export_lora_pair(mut ctx, mut out, "${base}.self_attn.q_proj", blk.q_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.self_attn.k_proj", blk.k_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.self_attn.v_proj", blk.v_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.self_attn.o_proj", blk.o_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.mlp.gate_proj", blk.gate_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.mlp.up_proj", blk.up_proj)?
+            export_lora_pair(mut ctx, mut out, "${base}.mlp.down_proj", blk.down_proj)?
+        }
+    }
+    out
+}
+
+fn load_lora_pair(mut ctx: marrow_core.Context, tensors: Map<str, marrow_core.Tensor>, prefix: str, layer: view LoraLinear) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !layer.has_lora { return () }
+    if layer.lora_a is .Some(at) {
+        if tensors.lookup("${prefix}.lora_A.weight") is .Some(src) {
+            let v = ctx.to_f32_vec(src)?
+            ctx.write_f32_inplace_backend(at, v.view_of())?
+        }
+    }
+    if layer.lora_b is .Some(bt) {
+        if tensors.lookup("${prefix}.lora_B.weight") is .Some(src) {
+            let v = ctx.to_f32_vec(src)?
+            ctx.write_f32_inplace_backend(bt, v.view_of())?
+        }
+    }
+}
+
+pub fn LoraCausalLM.load_peft_tensors(lm: LoraCausalLM, mut ctx: marrow_core.Context, tensors: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..lm.blocks.len() {
+        if lm.blocks.get_view(i) is .Some(blk) {
+            let base = "base_model.model.model.layers.${i}"
+            load_lora_pair(mut ctx, tensors, "${base}.self_attn.q_proj", blk.q_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.self_attn.k_proj", blk.k_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.self_attn.v_proj", blk.v_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.self_attn.o_proj", blk.o_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.mlp.gate_proj", blk.gate_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.mlp.up_proj", blk.up_proj)?
+            load_lora_pair(mut ctx, tensors, "${base}.mlp.down_proj", blk.down_proj)?
+        }
+    }
+}
+
+pub fn LoraCausalLM.encode_peft_config_json(lm: LoraCausalLM, base_model_name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"peft_type\":\"LORA\",\"task_type\":\"CAUSAL_LM\",\"base_model_name_or_path\":\"")
+    marrow_core.push_json_escaped(mut out, base_model_name)
+    out.push_str("\",\"r\":")
+    out.push_u64(lm.lora_cfg.rank)
+    out.push_str(",\"lora_alpha\":")
+    let a_s = ""
+    std.text.push_f64_shortest(mut a_s, lm.lora_cfg.alpha.to_f64())
+    out.push_str(a_s)
+    out.push_str(",\"lora_dropout\":")
+    let d_s = ""
+    std.text.push_f64_shortest(mut d_s, lm.lora_cfg.dropout.to_f64())
+    out.push_str(d_s)
+    out.push_str(",\"bias\":\"none\",\"target_modules\":[")
+    let first = true
+    if lm.lora_cfg.target_qkv {
+        out.push_str("\"q_proj\",\"k_proj\",\"v_proj\"")
+        first = false
+    }
+    if lm.lora_cfg.target_o {
+        if !first { out.push_str(",") }
+        out.push_str("\"o_proj\"")
+        first = false
+    }
+    if lm.lora_cfg.target_ffn {
+        if !first { out.push_str(",") }
+        out.push_str("\"gate_proj\",\"up_proj\",\"down_proj\"")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn LoraCausalLM.release_device_tensors(mut lm: LoraCausalLM, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.unpin_and_release(lm.tok_emb)?
+    ctx.unpin_and_release(lm.norm_w)?
+    if lm.lm_head_w is .Some(t) { ctx.unpin_and_release(t)?; lm.lm_head_w = .None }
+    for i in 0u64..lm.blocks.len() {
+        lm.blocks[i].release_device_tensors(mut ctx)?
+    }
+    ctx.drain_external_frees_backend()
+}

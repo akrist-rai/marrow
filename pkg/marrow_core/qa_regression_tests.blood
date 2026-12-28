@@ -291,3 +291,70 @@ test "qa_reg challenger1 vector_norm with NaN and +/-inf ord returns NaN" {
     assert(n_head_neg != n_head_neg)
     assert(n_head_pos != n_head_pos)
 }
+
+test "wave_e0 dtype promote, C64 safetensors, Device.Meta, pool accounting, resize_inplace" {
+    assert(DType.promote(DType.F32, DType.F8E4M3) == DType.F32)
+    assert(DType.promote(DType.F64, DType.F8E4M3) == DType.F64)
+    assert(DType.promote(DType.F16, DType.F8E4M3) == DType.F16)
+    assert(DType.promote(DType.Bf16, DType.F8E4M3) == DType.Bf16)
+    assert(DType.from_safetensors_name("C64") is .Some(DType.C64))
+    assert(!dev_is_gpu(Device.Cpu))
+    assert(!dev_is_gpu(Device.Meta))
+    assert(dev_is_gpu(Device.Cuda { index: 0u8 }))
+    assert(dev_is_gpu(Device.Metal { index: 0u8 }))
+
+    let ctx = Context.default(601u64)
+    // Popping from empty bucket must not decrement pool_cached_bytes.
+    ctx.pool_cached_bytes = 4096u64
+    let (_buf, _b) = ctx.pop_f32_buf(16u64)
+    assert(ctx.pool_cached_bytes == 4096u64)
+
+    // resize_inplace can change element count cleanly.
+    let t = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    ctx.resize_inplace(t, [2u64, 3u64]) catch { _ => { assert(false); return } }
+    let tm = ctx.resolve_meta(t) catch { _ => { assert(false); return } }
+    assert(tm.rank == 2u8 && tm.shape[0u64] == 2u64 && tm.shape[1u64] == 3u64)
+    assert(compute_numel(tm.shape, tm.rank) == 6u64)
+}
+
+test "wave_e1 write_f32_inplace_backend, dev_sum_rows/softmax_bwd effect paths, and masked_fill" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(701u64)
+        let t = ctx.zeros([4u64], DType.F32, true) catch { _ => { assert(false); return } }
+        ctx.write_f32_inplace_backend(t, [1.0f32, 2.0, 3.0, 4.0]) catch { _ => { assert(false); return } }
+        let tv = ctx.to_f32_vec(t) catch { _ => { assert(false); return } }
+        assert(tv[0u64] == 1.0f32 && tv[3u64] == 4.0f32)
+        let mask = ctx.from_bool_slice([false, true, false, true], [4u64], false) catch { _ => { assert(false); return } }
+        let mf = ctx.to_f32_vec(ctx.masked_fill(t, mask, -9.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(mf[0u64] == 1.0f32 && mf[1u64] == -9.0f32 && mf[2u64] == 3.0f32 && mf[3u64] == -9.0f32)
+    }
+}
+
+test "wave_e1 end_scope frees pinned storage when last unpinned view drops" {
+    let ctx = Context.default(702u64)
+    let mark = ctx.begin_scope()
+    let t = ctx.zeros([4u64], DType.F32, true) catch { _ => { assert(false); return } }
+    let _v = ctx.view(t, [2u64, 2u64]) catch { _ => { assert(false); return } }
+    ctx.unpin_and_release(t) catch { _ => { assert(false); return } }
+    assert(ctx.storages.len() == 1u64)
+    ctx.end_scope(mark)
+    assert(ctx.storages.len() == 0u64)
+}
+
+test "wave_e2 NF4 quantize and dequantize roundtrip error" {
+    let vals = Vec.with_capacity<f32>(128u64)
+    for i in 0u64..128u64 {
+        let x = ((i % 17u64).to_f32() - 8.0f32) / 8.0f32
+        vals.push(x)
+    }
+    let q = quantize_nf4_groupwise(vals.view_of(), 2u64, 64u64, 64u64) catch { _ => { assert(false); return } }
+    assert(q.packed.len() == 64u64 && q.scales.len() == 2u64)
+    let deq = dequantize_nf4_groupwise(q)
+    assert(deq.len() == 128u64)
+    let max_err: f32 = 0.0f32
+    for i in 0u64..128u64 {
+        let e = std.f32.abs(vals[i] - deq[i])
+        if e > max_err { max_err = e }
+    }
+    assert(max_err < 0.15f32)
+}
