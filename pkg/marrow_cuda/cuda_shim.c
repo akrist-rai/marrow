@@ -24,6 +24,7 @@ static void* shim_dlopen(const char* name) { return LoadLibraryA(name); }
 static void* shim_dlsym(void* mod, const char* name) { return GetProcAddress(mod, name); }
 #else
 #define MARROW_API
+#define WINCALL
 #include <dlfcn.h>
 #include <sys/stat.h>
 static void* shim_dlopen(const char* name) { return dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
