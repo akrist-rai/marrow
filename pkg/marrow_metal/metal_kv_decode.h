@@ -3576,9 +3576,17 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
         if (s->weights[i].bytes == 0u) return -2;
         wb += s->weights[i].bytes;
     }
+    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
+    /* Per-head norms and projection biases live outside the weight slots. */
+    for (uint64_t l = 0; l < s->depth; ++l) {
+        if (s->d_q_norm[l]) wb += s->head_dim * sizeof(float);
+        if (s->d_k_norm[l]) wb += s->head_dim * sizeof(float);
+        if (s->d_q_bias[l]) wb += qd * sizeof(float);
+        if (s->d_k_bias[l]) wb += s->kv_dim * sizeof(float);
+        if (s->d_v_bias[l]) wb += s->kv_dim * sizeof(float);
+    }
     s->weight_bytes = wb;
 
-    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     uint64_t kv_elem_bytes = (s->kv_dtype == 1) ? sizeof(uint16_t) : ((s->kv_dtype == 2) ? 1u : sizeof(float));
     uint64_t kv_layer_bytes = s->kv_heads * s->max_seq * s->head_dim * kv_elem_bytes;
     uint64_t scale_layer_bytes = (s->kv_dtype == 2) ? (s->kv_heads * s->max_seq * sizeof(float)) : 0u;

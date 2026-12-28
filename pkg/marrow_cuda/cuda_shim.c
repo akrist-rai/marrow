@@ -3,9 +3,9 @@
  * Windows uses LoadLibraryA/GetProcAddress directly (no <windows.h> needed).
  * Linux uses dlopen/dlsym.
  *
- * Concurrency / device contract: global runtime state (`g_ctx`, `g_lt`, `g_tr_stream`,
- * `g_tr_pool`, `g_tr_gemm_cache`, and `g_live_events`) targets single-process, single-thread,
- * single-GPU execution on device 0. Callers sharing across host threads must serialize externally.
+ * Device selection is process-wide. Serialize calls across host threads and
+ * select the owning device before using its handles. Pools, kernels, streams
+ * and GEMM workspaces belong to the selected primary context.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -90,9 +90,11 @@ static CUdevice g_device = 0;
 static CUcontext g_ctx = NULL;
 static int g_dev_count = 0;
 static int g_active_dev_idx = 0;
-static CUdevice g_devs[8];
-static CUcontext g_dev_ctxs[8];
-static cublasLtHandle_t g_lt = NULL;
+#define MARROW_CUDA_MAX_DEVICES 8
+static CUdevice g_devs[MARROW_CUDA_MAX_DEVICES];
+static CUcontext g_dev_ctxs[MARROW_CUDA_MAX_DEVICES];
+static cublasLtHandle_t g_dev_lt[MARROW_CUDA_MAX_DEVICES];
+#define g_lt (g_dev_lt[g_active_dev_idx])
 
 static CUresult (*p_cuInit)(unsigned int) = NULL;
 static CUresult (*p_cuGetErrorString)(CUresult, const char**) = NULL;
@@ -135,6 +137,7 @@ static CUresult (*p_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsi
                                     unsigned int, unsigned int, unsigned int,
                                     unsigned int, CUstream, void**, void**) = NULL;
 
+static size_t (*p_cublasLtGetVersion)(void) = NULL;
 static cublasStatus_t (*p_cublasLtCreate)(cublasLtHandle_t*) = NULL;
 static cublasStatus_t (*p_cublasLtMatmulDescCreate)(cublasLtMatmulDesc_t*, int32_t, int32_t) = NULL;
 static cublasStatus_t (*p_cublasLtMatmulDescDestroy)(cublasLtMatmulDesc_t) = NULL;
@@ -165,29 +168,33 @@ static void log_cu_err(const char* op, CUresult cr) {
     }
 }
 
-static uint64_t* g_live_events = NULL;
-static size_t g_live_event_count = 0;
-static size_t g_live_event_cap = 0;
+typedef struct {
+    uint64_t* events;
+    size_t event_count;
+    size_t event_cap;
+} MarrowEvents;
+static MarrowEvents g_events_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_events (g_events_devices[g_active_dev_idx])
 
 static void track_live_event(uint64_t ev) {
     if (!ev) return;
-    for (size_t i = 0; i < g_live_event_count; ++i) {
-        if (g_live_events[i] == ev) return;
+    for (size_t i = 0; i < g_events.event_count; ++i) {
+        if (g_events.events[i] == ev) return;
     }
-    if (g_live_event_count == g_live_event_cap) {
-        size_t ncap = g_live_event_cap ? g_live_event_cap * 2u : 64u;
-        uint64_t* np = (uint64_t*)realloc(g_live_events, ncap * sizeof(uint64_t));
+    if (g_events.event_count == g_events.event_cap) {
+        size_t ncap = g_events.event_cap ? g_events.event_cap * 2u : 64u;
+        uint64_t* np = (uint64_t*)realloc(g_events.events, ncap * sizeof(uint64_t));
         if (!np) return;
-        g_live_events = np;
-        g_live_event_cap = ncap;
+        g_events.events = np;
+        g_events.event_cap = ncap;
     }
-    g_live_events[g_live_event_count++] = ev;
+    g_events.events[g_events.event_count++] = ev;
 }
 
 static int32_t untrack_live_event(uint64_t ev) {
-    for (size_t i = 0; i < g_live_event_count; ++i) {
-        if (g_live_events[i] == ev) {
-            g_live_events[i] = g_live_events[--g_live_event_count];
+    for (size_t i = 0; i < g_events.event_count; ++i) {
+        if (g_events.events[i] == ev) {
+            g_events.events[i] = g_events.events[--g_events.event_count];
             return 1;
         }
     }
@@ -195,8 +202,8 @@ static int32_t untrack_live_event(uint64_t ev) {
 }
 
 static int32_t is_live_event(uint64_t ev) {
-    for (size_t i = 0; i < g_live_event_count; ++i) {
-        if (g_live_events[i] == ev) return 1;
+    for (size_t i = 0; i < g_events.event_count; ++i) {
+        if (g_events.events[i] == ev) return 1;
     }
     return 0;
 }
@@ -285,6 +292,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     p_cuModuleGetFunction = shim_dlsym(cu_mod, "cuModuleGetFunction");
     p_cuLaunchKernel = shim_dlsym(cu_mod, "cuLaunchKernel");
 
+    p_cublasLtGetVersion = shim_dlsym(lt_mod, "cublasLtGetVersion");
     p_cublasLtCreate = shim_dlsym(lt_mod, "cublasLtCreate");
     p_cublasLtMatmulDescCreate = shim_dlsym(lt_mod, "cublasLtMatmulDescCreate");
     p_cublasLtMatmulDescDestroy = shim_dlsym(lt_mod, "cublasLtMatmulDescDestroy");
@@ -304,7 +312,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     if (p_cuInit(0) != 0) return 13;
     int dev_cnt = 1;
     if (p_cuDeviceGetCount && p_cuDeviceGetCount(&dev_cnt) == 0 && dev_cnt > 0) {
-        g_dev_count = (dev_cnt > 8) ? 8 : dev_cnt;
+        g_dev_count = (dev_cnt > MARROW_CUDA_MAX_DEVICES) ? MARROW_CUDA_MAX_DEVICES : dev_cnt;
     } else {
         g_dev_count = 1;
     }
@@ -332,12 +340,16 @@ MARROW_API int32_t marrow_cuda_set_device(int32_t dev_idx) {
     int32_t rc = marrow_cuda_init();
     if (rc != 0) return rc;
     if (dev_idx < 0 || dev_idx >= g_dev_count) return -19;
-    if (dev_idx == g_active_dev_idx) return 0;
     if (!g_dev_ctxs[dev_idx]) {
         if (p_cuDeviceGet(&g_devs[dev_idx], dev_idx) != 0) return -19;
         if (p_cuDevicePrimaryCtxRetain(&g_dev_ctxs[dev_idx], g_devs[dev_idx]) != 0) return -20;
     }
     if (p_cuCtxSetCurrent(g_dev_ctxs[dev_idx]) != 0) return -21;
+    if (!g_dev_lt[dev_idx] && p_cublasLtCreate(&g_dev_lt[dev_idx]) != 0) {
+        g_dev_lt[dev_idx] = NULL;
+        if (p_cuCtxSetCurrent(g_ctx) != 0) return -21;
+        return 17;
+    }
     g_active_dev_idx = dev_idx;
     g_device = g_devs[dev_idx];
     g_ctx = g_dev_ctxs[dev_idx];
@@ -577,14 +589,18 @@ static int32_t run_cublaslt_gemm_dev(
     return st;
 }
 
-static CUdeviceptr g_gemm_da = 0;
-static CUdeviceptr g_gemm_db = 0;
-static CUdeviceptr g_gemm_dc = 0;
-static CUdeviceptr g_gemm_ws = 0;
-static size_t g_gemm_cap_a = 0;
-static size_t g_gemm_cap_b = 0;
-static size_t g_gemm_cap_c = 0;
-static size_t g_gemm_cap_ws = 0;
+typedef struct {
+    CUdeviceptr da;
+    CUdeviceptr db;
+    CUdeviceptr dc;
+    CUdeviceptr ws;
+    size_t cap_a;
+    size_t cap_b;
+    size_t cap_c;
+    size_t cap_ws;
+} MarrowGemmBuffers;
+static MarrowGemmBuffers g_gemm_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_gemm (g_gemm_devices[g_active_dev_idx])
 
 static int32_t ensure_dev_buf(CUdeviceptr* ptr, size_t* cap, size_t need) {
     if (need <= *cap && *ptr != 0) return 0;
@@ -614,15 +630,20 @@ MARROW_API int32_t marrow_cuda_gemm_f32(
     size_t b_bytes = (size_t)((trans_b ? n : k) * ldb) * sizeof(float);
     size_t c_bytes = (size_t)(m * ldc) * sizeof(float);
     size_t ws_bytes = 4u * 1024u * 1024u;
-    if (ensure_dev_buf(&g_gemm_da, &g_gemm_cap_a, a_bytes) != 0) return 20;
-    if (ensure_dev_buf(&g_gemm_db, &g_gemm_cap_b, b_bytes) != 0) return 21;
-    if (ensure_dev_buf(&g_gemm_dc, &g_gemm_cap_c, c_bytes) != 0) return 22;
-    if (ensure_dev_buf(&g_gemm_ws, &g_gemm_cap_ws, ws_bytes) != 0) return 23;
-    p_cuMemcpyHtoD_v2(g_gemm_da, a, a_bytes);
-    p_cuMemcpyHtoD_v2(g_gemm_db, b, b_bytes);
-    if (beta != 0.0f) p_cuMemcpyHtoD_v2(g_gemm_dc, c, c_bytes);
-    rc = run_cublaslt_gemm_dev(CUDA_R_32F, trans_a, trans_b, m, n, k, alpha, g_gemm_da, lda, g_gemm_db, ldb, beta, g_gemm_dc, ldc, NULL, (void*)(uintptr_t)g_gemm_ws, g_gemm_cap_ws);
-    if (rc == 0) p_cuMemcpyDtoH_v2(c, g_gemm_dc, c_bytes);
+    if (ensure_dev_buf(&g_gemm.da, &g_gemm.cap_a, a_bytes) != 0) return 20;
+    if (ensure_dev_buf(&g_gemm.db, &g_gemm.cap_b, b_bytes) != 0) return 21;
+    if (ensure_dev_buf(&g_gemm.dc, &g_gemm.cap_c, c_bytes) != 0) return 22;
+    if (ensure_dev_buf(&g_gemm.ws, &g_gemm.cap_ws, ws_bytes) != 0) return 23;
+    rc = p_cuMemcpyHtoD_v2(g_gemm.da, a, a_bytes);
+    if (rc != 0) return rc;
+    rc = p_cuMemcpyHtoD_v2(g_gemm.db, b, b_bytes);
+    if (rc != 0) return rc;
+    if (beta != 0.0f) {
+        rc = p_cuMemcpyHtoD_v2(g_gemm.dc, c, c_bytes);
+        if (rc != 0) return rc;
+    }
+    rc = run_cublaslt_gemm_dev(CUDA_R_32F, trans_a, trans_b, m, n, k, alpha, g_gemm.da, lda, g_gemm.db, ldb, beta, g_gemm.dc, ldc, NULL, (void*)(uintptr_t)g_gemm.ws, g_gemm.cap_ws);
+    if (rc == 0) rc = p_cuMemcpyDtoH_v2(c, g_gemm.dc, c_bytes);
     return rc;
 }
 
@@ -1158,16 +1179,20 @@ typedef struct {
 } MarrowModCacheEntry;
 
 #define MARROW_MOD_CACHE_MAX 16
-static MarrowModCacheEntry g_mod_cache[MARROW_MOD_CACHE_MAX];
-static int32_t g_mod_cache_len = 0;
+typedef struct {
+    MarrowModCacheEntry cache[MARROW_MOD_CACHE_MAX];
+    int32_t cache_len;
+} MarrowModules;
+static MarrowModules g_modules_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_modules (g_modules_devices[g_active_dev_idx])
 
 static int32_t marrow_load_module_cached(const char* path_buf, CUmodule* out_mod, int32_t* out_cached) {
     if (!path_buf || !out_mod) return 40;
     size_t plen = strlen(path_buf);
     if (plen > 0 && plen < 1024) {
-        for (int32_t i = 0; i < g_mod_cache_len; ++i) {
-            if (strcmp(g_mod_cache[i].path, path_buf) == 0) {
-                *out_mod = g_mod_cache[i].mod;
+        for (int32_t i = 0; i < g_modules.cache_len; ++i) {
+            if (strcmp(g_modules.cache[i].path, path_buf) == 0) {
+                *out_mod = g_modules.cache[i].mod;
                 if (out_cached) *out_cached = 1;
                 return 0;
             }
@@ -1188,10 +1213,10 @@ static int32_t marrow_load_module_cached(const char* path_buf, CUmodule* out_mod
     CUresult rc = p_cuModuleLoadData(&loaded, buf);
     free(buf);
     if (rc != 0) { log_cu_err("cuModuleLoadData", rc); return 44; }
-    if (plen > 0 && plen < 1024 && g_mod_cache_len < MARROW_MOD_CACHE_MAX) {
-        memcpy(g_mod_cache[g_mod_cache_len].path, path_buf, plen + 1u);
-        g_mod_cache[g_mod_cache_len].mod = loaded;
-        g_mod_cache_len += 1;
+    if (plen > 0 && plen < 1024 && g_modules.cache_len < MARROW_MOD_CACHE_MAX) {
+        memcpy(g_modules.cache[g_modules.cache_len].path, path_buf, plen + 1u);
+        g_modules.cache[g_modules.cache_len].mod = loaded;
+        g_modules.cache_len += 1;
         if (out_cached) *out_cached = 1;
     } else if (out_cached) {
         *out_cached = 0;
@@ -3291,120 +3316,163 @@ typedef struct TrGemmCacheEntry {
 } TrGemmCacheEntry;
 
 #define TR_POOL_INIT_CAP 4096
+static const size_t g_tr_ws_bytes = 32u * 1024u * 1024u;
 #define TR_GEMM_CACHE_MAX 256
 
-static int g_tr_ready = 0;
-static CUstream g_tr_stream = NULL;
-static CUmodule g_tr_mod = NULL;
-static CUdeviceptr g_tr_ws = 0;
-static size_t g_tr_ws_bytes = 32u * 1024u * 1024u;
-static CUdeviceptr g_tr_a16 = 0;
-static size_t g_tr_a16_bytes = 0;
-static CUdeviceptr g_tr_b16 = 0;
-static size_t g_tr_b16_bytes = 0;
-static CUdeviceptr g_tr_c16 = 0;
-static size_t g_tr_c16_bytes = 0;
-
-static TrBlock* g_tr_pool = NULL;
-static int32_t g_tr_pool_len = 0;
-static int32_t g_tr_pool_cap = 0;
-static uint64_t g_tr_live_allocs = 0;
-static uint64_t g_tr_live_bytes = 0;
-static uint64_t g_tr_peak_bytes = 0;
+typedef struct {
+    int ready;
+    CUstream stream;
+    CUmodule mod;
+    CUdeviceptr ws;
+    CUdeviceptr a16;
+    size_t a16_bytes;
+    CUdeviceptr b16;
+    size_t b16_bytes;
+    CUdeviceptr c16;
+    size_t c16_bytes;
+    TrBlock* pool;
+    int32_t pool_len;
+    int32_t pool_cap;
+    uint64_t live_allocs;
+    uint64_t live_bytes;
+    uint64_t peak_bytes;
+    TrGemmCacheEntry gemm_cache[TR_GEMM_CACHE_MAX];
+    uint64_t gemm_clock;
+    CUfunction fn_zero;
+    CUfunction fn_add;
+    CUfunction fn_add_inplace;
+    CUfunction fn_scale;
+    CUfunction fn_add_row_bias;
+    CUfunction fn_add_chan_bias;
+    CUfunction fn_sum_rows;
+    CUfunction fn_sum_nhw;
+    CUfunction fn_f32_to_f16;
+    CUfunction fn_f16_to_f32;
+    CUfunction fn_relu_fwd;
+    CUfunction fn_relu_bwd;
+    CUfunction fn_silu_fwd;
+    CUfunction fn_silu_bwd;
+    CUfunction fn_gelu_fwd;
+    CUfunction fn_gelu_bwd;
+    CUfunction fn_swiglu_fwd;
+    CUfunction fn_swiglu_bwd;
+    CUfunction fn_rmsnorm_fwd;
+    CUfunction fn_rmsnorm_bwd_dx;
+    CUfunction fn_rmsnorm_bwd_dw;
+    CUfunction fn_layernorm_fwd;
+    CUfunction fn_layernorm_bwd_dx;
+    CUfunction fn_layernorm_bwd_dwb;
+    CUfunction fn_bn2d_fwd;
+    CUfunction fn_bn2d_bwd;
+    CUfunction fn_rope_fwd;
+    CUfunction fn_rope_bwd;
+    CUfunction fn_sdpa_fwd;
+    CUfunction fn_sdpa_bwd_delta;
+    CUfunction fn_sdpa_bwd_dq;
+    CUfunction fn_sdpa_bwd_dkv;
+    CUfunction fn_qkv_split;
+    CUfunction fn_qkv_merge;
+    CUfunction fn_im2col_nhwc;
+    CUfunction fn_col2im_nhwc;
+    CUfunction fn_nhwc_to_nchw_bias;
+    CUfunction fn_nchw_to_nhwc;
+    CUfunction fn_gap_fwd;
+    CUfunction fn_gap_bwd;
+    CUfunction fn_emb_fwd;
+    CUfunction fn_emb_fwd_f16;
+    CUfunction fn_emb_fwd_q8;
+    CUfunction fn_emb_fwd_q4;
+    CUfunction fn_bf16_to_f16;
+    CUfunction fn_bf16_to_f32;
+    CUfunction fn_emb_bwd;
+    CUfunction fn_ce_fwd_bwd;
+    CUfunction fn_gnorm_sq_check;
+    CUfunction fn_gunscale_clip;
+    CUfunction fn_adamw_step;
+    CUfunction fn_adamw_step_cond;
+    CUfunction fn_im2col_from_nhwc;
+    CUfunction fn_col2im_to_nhwc;
+    CUfunction fn_bn2d_nhwc_fwd;
+    CUfunction fn_bn2d_nhwc_bwd;
+    CUfunction fn_bn_nhwc_fwd_stats;
+    CUfunction fn_bn_nhwc_fwd_fin;
+    CUfunction fn_bn_nhwc_fwd_apply;
+    CUfunction fn_bn_nhwc_bwd_stats;
+    CUfunction fn_bn_nhwc_bwd_fin;
+    CUfunction fn_bn_nhwc_bwd_apply;
+    CUdeviceptr bn_part;
+    size_t bn_part_cap;
+    CUfunction fn_gap_nhwc_fwd;
+    CUfunction fn_gap_nhwc_bwd;
+    CUfunction fn_kv_rope_append;
+    CUfunction fn_kv_rope_append_freq;
+    CUfunction fn_kv_rope_append_freq_f16;
+    CUfunction fn_kv_rope_append_freq_i8;
+    CUfunction fn_kv_gqa_sdpa;
+    CUfunction fn_kv_gqa_sdpa_f16;
+    CUfunction fn_kv_gqa_sdpa_i8;
+    CUfunction fn_kv_paged_rope_append;
+    CUfunction fn_kv_paged_gqa_sdpa;
+    CUmodule e4_mod;
+    CUfunction fn_e4_kv_paged_rope_q;
+    CUfunction fn_e4_kv_paged_rope_f16;
+    CUfunction fn_e4_kv_paged_rope_i8;
+    CUfunction fn_e4_kv_paged_sdpa_f32;
+    CUfunction fn_e4_kv_paged_sdpa_f16;
+    CUfunction fn_e4_kv_paged_sdpa_i8;
+    CUfunction fn_e4_moe_topk_router;
+    CUfunction fn_e4_fp8_gemv;
+    CUfunction fn_e4_ssm_step;
+    CUfunction fn_geglu_fwd;
+    CUfunction fn_rmsnorm_unit_offset;
+    CUfunction fn_softcap_f32;
+    CUfunction fn_moe_topk_router;
+    CUfunction fn_deq_fp8_f16;
+    CUfunction fn_gemv_fp8_f32;
+    CUfunction fn_kv_flash_attn2;
+    CUfunction fn_gemv_f32;
+    CUfunction fn_gemv_f16w;
+    CUfunction fn_argmax_f32;
+    CUfunction fn_argmax_s1;
+    CUfunction fn_argmax_s2;
+    CUfunction fn_sample_top_kp;
+    CUfunction fn_f32_to_f16_v2;
+    CUfunction fn_deq_q8_f16_v4;
+    CUfunction fn_deq_q4_f16_v8;
+    CUfunction fn_deq_q8_f16_v16;
+    CUfunction fn_deq_q4_f16_v32;
+    CUfunction fn_gemm_q8;
+    CUfunction fn_gemm_q4;
+    CUfunction fn_deq_q8;
+    CUfunction fn_deq_q4;
+    CUfunction fn_kv_inc_pos;
+    CUfunction fn_kv_step_chain;
+    CUfunction fn_kv_rope_devpos;
+    CUfunction fn_kv_rope_devpos_freq;
+    CUfunction fn_kv_rope_devpos_freq_f16;
+    CUfunction fn_kv_rope_devpos_freq_i8;
+    CUfunction fn_kv_sdpa_devpos;
+    CUfunction fn_kv_sdpa_devpos_f16;
+    CUfunction fn_kv_sdpa_devpos_i8;
+    CUfunction fn_qkv_f32;
+    CUfunction fn_qkv_f16w;
+    CUfunction fn_qkv_q8;
+    CUfunction fn_qkv_q4;
+    CUfunction fn_swiglu_f32;
+    CUfunction fn_swiglu_f16w;
+    CUfunction fn_swiglu_q8;
+    CUfunction fn_swiglu_q4;
+    uint64_t f16_hits;
+    uint64_t f32_hits;
+} MarrowTraining;
+static MarrowTraining g_train_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_train (g_train_devices[g_active_dev_idx])
 
 static void tr_record_allocation(uint64_t bytes) {
-    g_tr_live_allocs += 1u;
-    g_tr_live_bytes += bytes;
-    if (g_tr_live_bytes > g_tr_peak_bytes) g_tr_peak_bytes = g_tr_live_bytes;
+    g_train.live_allocs += 1u;
+    g_train.live_bytes += bytes;
+    if (g_train.live_bytes > g_train.peak_bytes) g_train.peak_bytes = g_train.live_bytes;
 }
-static TrGemmCacheEntry g_tr_gemm_cache[TR_GEMM_CACHE_MAX];
-static uint64_t g_tr_gemm_clock = 0;
-
-static CUfunction g_fn_zero = NULL;
-static CUfunction g_fn_add = NULL;
-static CUfunction g_fn_add_inplace = NULL;
-static CUfunction g_fn_scale = NULL;
-static CUfunction g_fn_add_row_bias = NULL;
-static CUfunction g_fn_add_chan_bias = NULL;
-static CUfunction g_fn_sum_rows = NULL;
-static CUfunction g_fn_sum_nhw = NULL;
-static CUfunction g_fn_f32_to_f16 = NULL;
-static CUfunction g_fn_f16_to_f32 = NULL;
-static CUfunction g_fn_relu_fwd = NULL;
-static CUfunction g_fn_relu_bwd = NULL;
-static CUfunction g_fn_silu_fwd = NULL;
-static CUfunction g_fn_silu_bwd = NULL;
-static CUfunction g_fn_gelu_fwd = NULL;
-static CUfunction g_fn_gelu_bwd = NULL;
-static CUfunction g_fn_swiglu_fwd = NULL;
-static CUfunction g_fn_swiglu_bwd = NULL;
-static CUfunction g_fn_rmsnorm_fwd = NULL;
-static CUfunction g_fn_rmsnorm_bwd_dx = NULL;
-static CUfunction g_fn_rmsnorm_bwd_dw = NULL;
-static CUfunction g_fn_layernorm_fwd = NULL;
-static CUfunction g_fn_layernorm_bwd_dx = NULL;
-static CUfunction g_fn_layernorm_bwd_dwb = NULL;
-static CUfunction g_fn_bn2d_fwd = NULL;
-static CUfunction g_fn_bn2d_bwd = NULL;
-static CUfunction g_fn_rope_fwd = NULL;
-static CUfunction g_fn_rope_bwd = NULL;
-static CUfunction g_fn_sdpa_fwd = NULL;
-static CUfunction g_fn_sdpa_bwd_delta = NULL;
-static CUfunction g_fn_sdpa_bwd_dq = NULL;
-static CUfunction g_fn_sdpa_bwd_dkv = NULL;
-static CUfunction g_fn_qkv_split = NULL;
-static CUfunction g_fn_qkv_merge = NULL;
-static CUfunction g_fn_im2col_nhwc = NULL;
-static CUfunction g_fn_col2im_nhwc = NULL;
-static CUfunction g_fn_nhwc_to_nchw_bias = NULL;
-static CUfunction g_fn_nchw_to_nhwc = NULL;
-static CUfunction g_fn_gap_fwd = NULL;
-static CUfunction g_fn_gap_bwd = NULL;
-static CUfunction g_fn_emb_fwd = NULL;
-static CUfunction g_fn_emb_fwd_f16 = NULL;
-static CUfunction g_fn_emb_fwd_q8 = NULL;
-static CUfunction g_fn_emb_fwd_q4 = NULL;
-static CUfunction g_fn_bf16_to_f16 = NULL;
-static CUfunction g_fn_bf16_to_f32 = NULL;
-static CUfunction g_fn_emb_bwd = NULL;
-static CUfunction g_fn_ce_fwd_bwd = NULL;
-static CUfunction g_fn_gnorm_sq_check = NULL;
-static CUfunction g_fn_gunscale_clip = NULL;
-static CUfunction g_fn_adamw_step = NULL;
-static CUfunction g_fn_adamw_step_cond = NULL;
-static CUfunction g_fn_im2col_from_nhwc = NULL;
-static CUfunction g_fn_col2im_to_nhwc = NULL;
-static CUfunction g_fn_bn2d_nhwc_fwd = NULL;
-static CUfunction g_fn_bn2d_nhwc_bwd = NULL;
-static CUfunction g_fn_bn_nhwc_fwd_stats = NULL;
-static CUfunction g_fn_bn_nhwc_fwd_fin = NULL;
-static CUfunction g_fn_bn_nhwc_fwd_apply = NULL;
-static CUfunction g_fn_bn_nhwc_bwd_stats = NULL;
-static CUfunction g_fn_bn_nhwc_bwd_fin = NULL;
-static CUfunction g_fn_bn_nhwc_bwd_apply = NULL;
-static CUdeviceptr g_tr_bn_part = 0;
-static size_t g_tr_bn_part_cap = 0;
-static CUfunction g_fn_gap_nhwc_fwd = NULL;
-static CUfunction g_fn_gap_nhwc_bwd = NULL;
-static CUfunction g_fn_kv_rope_append = NULL;
-static CUfunction g_fn_kv_rope_append_freq = NULL;
-static CUfunction g_fn_kv_rope_append_freq_f16 = NULL;
-static CUfunction g_fn_kv_rope_append_freq_i8 = NULL;
-static CUfunction g_fn_kv_gqa_sdpa = NULL;
-static CUfunction g_fn_kv_gqa_sdpa_f16 = NULL;
-static CUfunction g_fn_kv_gqa_sdpa_i8 = NULL;
-static CUfunction g_fn_kv_paged_rope_append = NULL;
-static CUfunction g_fn_kv_paged_gqa_sdpa = NULL;
-static CUmodule g_e4_mod = NULL;
-static CUfunction g_fn_e4_kv_paged_rope_q = NULL;
-static CUfunction g_fn_e4_kv_paged_rope_f16 = NULL;
-static CUfunction g_fn_e4_kv_paged_rope_i8 = NULL;
-static CUfunction g_fn_e4_kv_paged_sdpa_f32 = NULL;
-static CUfunction g_fn_e4_kv_paged_sdpa_f16 = NULL;
-static CUfunction g_fn_e4_kv_paged_sdpa_i8 = NULL;
-static CUfunction g_fn_e4_moe_topk_router = NULL;
-static CUfunction g_fn_e4_fp8_gemv = NULL;
-static CUfunction g_fn_e4_ssm_step = NULL;
 
 static int e4_try_load_cubin(const char* path) {
     if (!path || !path[0]) return -1;
@@ -3419,23 +3487,23 @@ static int e4_try_load_cubin(const char* path) {
     size_t got = fread(buf, 1, (size_t)sz, f);
     fclose(f);
     if (got != (size_t)sz) { free(buf); return -1; }
-    CUresult mr = p_cuModuleLoadData(&g_e4_mod, buf);
+    CUresult mr = p_cuModuleLoadData(&g_train.e4_mod, buf);
     free(buf);
-    if (mr != 0) { g_e4_mod = NULL; return -1; }
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_rope_q, g_e4_mod, "e4_kv_paged_rope_q_f32") != 0) g_fn_e4_kv_paged_rope_q = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_rope_f16, g_e4_mod, "e4_kv_paged_rope_append_f16") != 0) g_fn_e4_kv_paged_rope_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_rope_i8, g_e4_mod, "e4_kv_paged_rope_append_i8") != 0) g_fn_e4_kv_paged_rope_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_sdpa_f32, g_e4_mod, "e4_kv_paged_gqa_sdpa_f32") != 0) g_fn_e4_kv_paged_sdpa_f32 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_sdpa_f16, g_e4_mod, "e4_kv_paged_gqa_sdpa_f16") != 0) g_fn_e4_kv_paged_sdpa_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_kv_paged_sdpa_i8, g_e4_mod, "e4_kv_paged_gqa_sdpa_i8") != 0) g_fn_e4_kv_paged_sdpa_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_moe_topk_router, g_e4_mod, "e4_moe_topk_router_f32") != 0) g_fn_e4_moe_topk_router = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_fp8_gemv, g_e4_mod, "e4_fp8_e4m3_gemv_f32") != 0) g_fn_e4_fp8_gemv = NULL;
-    if (p_cuModuleGetFunction(&g_fn_e4_ssm_step, g_e4_mod, "e4_ssm_deltanet_step_f32") != 0) g_fn_e4_ssm_step = NULL;
+    if (mr != 0) { g_train.e4_mod = NULL; return -1; }
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_q, g_train.e4_mod, "e4_kv_paged_rope_q_f32") != 0) g_train.fn_e4_kv_paged_rope_q = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_f16, g_train.e4_mod, "e4_kv_paged_rope_append_f16") != 0) g_train.fn_e4_kv_paged_rope_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_i8, g_train.e4_mod, "e4_kv_paged_rope_append_i8") != 0) g_train.fn_e4_kv_paged_rope_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_sdpa_f32, g_train.e4_mod, "e4_kv_paged_gqa_sdpa_f32") != 0) g_train.fn_e4_kv_paged_sdpa_f32 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_sdpa_f16, g_train.e4_mod, "e4_kv_paged_gqa_sdpa_f16") != 0) g_train.fn_e4_kv_paged_sdpa_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_sdpa_i8, g_train.e4_mod, "e4_kv_paged_gqa_sdpa_i8") != 0) g_train.fn_e4_kv_paged_sdpa_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_moe_topk_router, g_train.e4_mod, "e4_moe_topk_router_f32") != 0) g_train.fn_e4_moe_topk_router = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_fp8_gemv, g_train.e4_mod, "e4_fp8_e4m3_gemv_f32") != 0) g_train.fn_e4_fp8_gemv = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_ssm_step, g_train.e4_mod, "e4_ssm_deltanet_step_f32") != 0) g_train.fn_e4_ssm_step = NULL;
     return 0;
 }
 
 static void e4_load_module(const char* train_cubin_path, uint64_t path_len) {
-    if (g_e4_mod) return;
+    if (g_train.e4_mod) return;
     const char* env_e4 = getenv("MARROW_CUDA_E4_CUBIN");
     if (env_e4 && env_e4[0] && e4_try_load_cubin(env_e4) == 0) return;
     if (train_cubin_path && path_len > 0 && path_len < 1000) {
@@ -3454,50 +3522,9 @@ static void e4_load_module(const char* train_cubin_path, uint64_t path_len) {
     if (e4_try_load_cubin("build/marrow_cuda_e4_ops.cubin") == 0) return;
     (void)e4_try_load_cubin("../build/marrow_cuda_e4_ops.cubin");
 }
-static CUfunction g_fn_geglu_fwd = NULL;
-static CUfunction g_fn_rmsnorm_unit_offset = NULL;
-static CUfunction g_fn_softcap_f32 = NULL;
-static CUfunction g_fn_moe_topk_router = NULL;
-static CUfunction g_fn_deq_fp8_f16 = NULL;
-static CUfunction g_fn_gemv_fp8_f32 = NULL;
-static CUfunction g_fn_kv_flash_attn2 = NULL;
-static CUfunction g_fn_gemv_f32 = NULL;
-static CUfunction g_fn_gemv_f16w = NULL;
-static CUfunction g_fn_argmax_f32 = NULL;
-static CUfunction g_fn_argmax_s1 = NULL;
-static CUfunction g_fn_argmax_s2 = NULL;
-static CUfunction g_fn_sample_top_kp = NULL;
-static CUfunction g_fn_f32_to_f16_v2 = NULL;
-static CUfunction g_fn_deq_q8_f16_v4 = NULL;
-static CUfunction g_fn_deq_q4_f16_v8 = NULL;
-static CUfunction g_fn_deq_q8_f16_v16 = NULL;
-static CUfunction g_fn_deq_q4_f16_v32 = NULL;
-static CUfunction g_fn_gemm_q8 = NULL;
-static CUfunction g_fn_gemm_q4 = NULL;
-static CUfunction g_fn_deq_q8 = NULL;
-static CUfunction g_fn_deq_q4 = NULL;
-static CUfunction g_fn_kv_inc_pos = NULL;
-static CUfunction g_fn_kv_step_chain = NULL;
-static CUfunction g_fn_kv_rope_devpos = NULL;
-static CUfunction g_fn_kv_rope_devpos_freq = NULL;
-static CUfunction g_fn_kv_rope_devpos_freq_f16 = NULL;
-static CUfunction g_fn_kv_rope_devpos_freq_i8 = NULL;
-static CUfunction g_fn_kv_sdpa_devpos = NULL;
-static CUfunction g_fn_kv_sdpa_devpos_f16 = NULL;
-static CUfunction g_fn_kv_sdpa_devpos_i8 = NULL;
-static CUfunction g_fn_qkv_f32 = NULL;
-static CUfunction g_fn_qkv_f16w = NULL;
-static CUfunction g_fn_qkv_q8 = NULL;
-static CUfunction g_fn_qkv_q4 = NULL;
-static CUfunction g_fn_swiglu_f32 = NULL;
-static CUfunction g_fn_swiglu_f16w = NULL;
-static CUfunction g_fn_swiglu_q8 = NULL;
-static CUfunction g_fn_swiglu_q4 = NULL;
-static uint64_t g_tr_f16_hits = 0u;
-static uint64_t g_tr_f32_hits = 0u;
 
 static int32_t tr_load_fn(CUfunction* dst, const char* name) {
-    return p_cuModuleGetFunction(dst, g_tr_mod, name);
+    return p_cuModuleGetFunction(dst, g_train.mod, name);
 }
 
 static int32_t tr_ensure_tmp(CUdeviceptr* ptr, size_t* cap, size_t need) {
@@ -3514,26 +3541,27 @@ static void tr_launch_1d(CUfunction fn, uint64_t n, void** params) {
     if (n == 0 || !fn) return;
     unsigned int threads = 256u;
     unsigned int blocks = (unsigned int)((n + 255u) / 256u);
-    p_cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, g_tr_stream, params, NULL);
+    p_cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, g_train.stream, params, NULL);
+}
+
+static int32_t tr_ensure_stream(void) {
+    if (g_train.stream) return 0;
+    int32_t rc = marrow_cuda_init();
+    if (rc != 0) return rc;
+    CUresult result = p_cuStreamCreate(&g_train.stream, CU_STREAM_NON_BLOCKING);
+    if (result != 0) {
+        log_cu_err("cuStreamCreate(train)", result);
+        return -2;
+    }
+    return 0;
 }
 
 MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_len) {
-    if (g_tr_ready) return 0;
-    int32_t rc = marrow_cuda_init();
+    if (g_train.ready) return 0;
+    int32_t rc = tr_ensure_stream();
     if (rc != 0) return rc;
-#ifdef _WIN32
-    void* cu_mod = shim_dlopen("nvcuda.dll");
-#else
-    void* cu_mod = shim_dlopen("libcuda.so.1");
-#endif
-    if (cu_mod) {
-    }
-    if (!g_tr_stream) {
-        CUresult scr = p_cuStreamCreate(&g_tr_stream, CU_STREAM_NON_BLOCKING);
-        if (scr != 0) { log_cu_err("cuStreamCreate(train)", scr); return -2; }
-    }
-    if (!g_tr_ws) {
-        CUresult wcr = p_cuMemAlloc_v2(&g_tr_ws, g_tr_ws_bytes);
+    if (!g_train.ws) {
+        CUresult wcr = p_cuMemAlloc_v2(&g_train.ws, g_tr_ws_bytes);
         if (wcr != 0) { log_cu_err("cuMemAlloc_v2(train_ws)", wcr); return -3; }
     }
     char* path_buf = (char*)malloc((size_t)path_len + 1u);
@@ -3552,198 +3580,198 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     size_t got = fread(data, 1, (size_t)sz, f);
     fclose(f);
     if (got != (size_t)sz) { free(data); return -7; }
-    CUresult mr = p_cuModuleLoadData(&g_tr_mod, data);
+    CUresult mr = p_cuModuleLoadData(&g_train.mod, data);
     free(data);
-    if (mr != 0) { log_cu_err("cuModuleLoadData(train)", mr); g_tr_mod = NULL; return -8; }
+    if (mr != 0) { log_cu_err("cuModuleLoadData(train)", mr); g_train.mod = NULL; return -8; }
 
     int32_t lr = 0;
-    lr |= tr_load_fn(&g_fn_zero, "t_zero_f32");
-    lr |= tr_load_fn(&g_fn_add, "t_add_f32");
-    lr |= tr_load_fn(&g_fn_add_inplace, "t_add_inplace_f32");
-    lr |= tr_load_fn(&g_fn_scale, "t_scale_f32");
-    lr |= tr_load_fn(&g_fn_add_row_bias, "t_add_row_bias_f32");
-    lr |= tr_load_fn(&g_fn_add_chan_bias, "t_add_chan_bias_f32");
-    lr |= tr_load_fn(&g_fn_sum_rows, "t_sum_rows_f32");
-    lr |= tr_load_fn(&g_fn_sum_nhw, "t_sum_nhw_f32");
-    lr |= tr_load_fn(&g_fn_f32_to_f16, "t_f32_to_f16");
-    lr |= tr_load_fn(&g_fn_f16_to_f32, "t_f16_to_f32");
-    lr |= tr_load_fn(&g_fn_relu_fwd, "t_relu_fwd");
-    lr |= tr_load_fn(&g_fn_relu_bwd, "t_relu_bwd");
-    lr |= tr_load_fn(&g_fn_silu_fwd, "t_silu_fwd");
-    lr |= tr_load_fn(&g_fn_silu_bwd, "t_silu_bwd");
-    lr |= tr_load_fn(&g_fn_gelu_fwd, "t_gelu_fwd");
-    lr |= tr_load_fn(&g_fn_gelu_bwd, "t_gelu_bwd");
-    lr |= tr_load_fn(&g_fn_swiglu_fwd, "t_swiglu_fwd");
-    lr |= tr_load_fn(&g_fn_swiglu_bwd, "t_swiglu_bwd");
-    lr |= tr_load_fn(&g_fn_rmsnorm_fwd, "t_rmsnorm_fwd");
-    lr |= tr_load_fn(&g_fn_rmsnorm_bwd_dx, "t_rmsnorm_bwd_dx");
-    lr |= tr_load_fn(&g_fn_rmsnorm_bwd_dw, "t_rmsnorm_bwd_dw");
-    lr |= tr_load_fn(&g_fn_layernorm_fwd, "t_layernorm_fwd");
-    lr |= tr_load_fn(&g_fn_layernorm_bwd_dx, "t_layernorm_bwd_dx");
-    lr |= tr_load_fn(&g_fn_layernorm_bwd_dwb, "t_layernorm_bwd_dwb");
-    lr |= tr_load_fn(&g_fn_bn2d_fwd, "t_batchnorm2d_fwd");
-    lr |= tr_load_fn(&g_fn_bn2d_bwd, "t_batchnorm2d_bwd");
-    lr |= tr_load_fn(&g_fn_rope_fwd, "t_rope_fwd");
-    lr |= tr_load_fn(&g_fn_rope_bwd, "t_rope_bwd");
-    lr |= tr_load_fn(&g_fn_sdpa_fwd, "t_sdpa_fwd");
-    lr |= tr_load_fn(&g_fn_sdpa_bwd_delta, "t_sdpa_bwd_delta");
-    lr |= tr_load_fn(&g_fn_sdpa_bwd_dq, "t_sdpa_bwd_dq");
-    lr |= tr_load_fn(&g_fn_sdpa_bwd_dkv, "t_sdpa_bwd_dkv");
-    lr |= tr_load_fn(&g_fn_qkv_split, "t_qkv_split_f32");
-    lr |= tr_load_fn(&g_fn_qkv_merge, "t_qkv_merge_f32");
-    lr |= tr_load_fn(&g_fn_im2col_nhwc, "t_im2col_nhwc_f32");
-    lr |= tr_load_fn(&g_fn_col2im_nhwc, "t_col2im_nhwc_f32");
-    lr |= tr_load_fn(&g_fn_nhwc_to_nchw_bias, "t_nhwc_to_nchw_bias_f32");
-    lr |= tr_load_fn(&g_fn_nchw_to_nhwc, "t_nchw_to_nhwc_f32");
-    lr |= tr_load_fn(&g_fn_gap_fwd, "t_global_avg_pool2d_fwd");
-    lr |= tr_load_fn(&g_fn_gap_bwd, "t_global_avg_pool2d_bwd");
-    lr |= tr_load_fn(&g_fn_emb_fwd, "t_embedding_fwd");
-    lr |= tr_load_fn(&g_fn_emb_fwd_f16, "t_embedding_fwd_f16");
-    lr |= tr_load_fn(&g_fn_emb_fwd_q8, "t_embedding_fwd_q8");
-    lr |= tr_load_fn(&g_fn_emb_fwd_q4, "t_embedding_fwd_q4");
-    lr |= tr_load_fn(&g_fn_bf16_to_f16, "t_bf16_to_f16");
-    lr |= tr_load_fn(&g_fn_bf16_to_f32, "t_bf16_to_f32");
-    lr |= tr_load_fn(&g_fn_emb_bwd, "t_embedding_bwd");
-    lr |= tr_load_fn(&g_fn_ce_fwd_bwd, "t_cross_entropy_fwd_bwd");
-    lr |= tr_load_fn(&g_fn_gnorm_sq_check, "t_grad_norm_sq_check_f32");
-    lr |= tr_load_fn(&g_fn_gunscale_clip, "t_grad_unscale_clip_f32");
-    lr |= tr_load_fn(&g_fn_adamw_step, "t_adamw_step_f32");
-    lr |= tr_load_fn(&g_fn_adamw_step_cond, "t_adamw_step_cond_f32");
-    lr |= tr_load_fn(&g_fn_im2col_from_nhwc, "t_im2col_from_nhwc_f32");
-    lr |= tr_load_fn(&g_fn_col2im_to_nhwc, "t_col2im_to_nhwc_f32");
-    lr |= tr_load_fn(&g_fn_bn2d_nhwc_fwd, "t_batchnorm2d_nhwc_fwd");
-    lr |= tr_load_fn(&g_fn_bn2d_nhwc_bwd, "t_batchnorm2d_nhwc_bwd");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_fwd_stats, "t_bn_nhwc_fwd_stats");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_fwd_fin, "t_bn_nhwc_fwd_finalize");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_fwd_apply, "t_bn_nhwc_fwd_apply");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_bwd_stats, "t_bn_nhwc_bwd_stats");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_bwd_fin, "t_bn_nhwc_bwd_finalize");
-    lr |= tr_load_fn(&g_fn_bn_nhwc_bwd_apply, "t_bn_nhwc_bwd_apply");
-    lr |= tr_load_fn(&g_fn_gap_nhwc_fwd, "t_gap_nhwc_fwd");
-    lr |= tr_load_fn(&g_fn_gap_nhwc_bwd, "t_gap_nhwc_bwd");
-    lr |= tr_load_fn(&g_fn_kv_rope_append, "t_kv_rope_append_f32");
-    lr |= tr_load_fn(&g_fn_kv_gqa_sdpa, "t_kv_gqa_sdpa_f32");
-    lr |= tr_load_fn(&g_fn_gemv_f32, "t_gemv_f32");
-    lr |= tr_load_fn(&g_fn_gemv_f16w, "t_gemv_f16w_f32");
-    lr |= tr_load_fn(&g_fn_argmax_f32, "t_argmax_f32");
-    lr |= tr_load_fn(&g_fn_argmax_s1, "t_argmax_f32_stage1");
-    lr |= tr_load_fn(&g_fn_argmax_s2, "t_argmax_f32_stage2");
-    lr |= tr_load_fn(&g_fn_sample_top_kp, "t_sample_top_k_top_p");
-    lr |= tr_load_fn(&g_fn_f32_to_f16_v2, "t_f32_to_f16_vec2");
-    lr |= tr_load_fn(&g_fn_deq_q8_f16_v4, "t_deq_q8_to_f16_vec4");
-    lr |= tr_load_fn(&g_fn_deq_q4_f16_v8, "t_deq_q4_to_f16_vec8");
-    lr |= tr_load_fn(&g_fn_deq_q8_f16_v16, "t_deq_q8_to_f16_v16");
-    lr |= tr_load_fn(&g_fn_deq_q4_f16_v32, "t_deq_q4_to_f16_v32");
-    lr |= tr_load_fn(&g_fn_gemm_q8, "t_gemm_q8_f32");
-    lr |= tr_load_fn(&g_fn_gemm_q4, "t_gemm_q4_f32");
-    lr |= tr_load_fn(&g_fn_deq_q8, "t_deq_q8_to_f32");
-    lr |= tr_load_fn(&g_fn_deq_q4, "t_deq_q4_to_f32");
-    lr |= tr_load_fn(&g_fn_kv_inc_pos, "t_kv_inc_pos");
-    lr |= tr_load_fn(&g_fn_kv_step_chain, "t_kv_step_chain");
-    lr |= tr_load_fn(&g_fn_kv_rope_devpos, "t_kv_rope_append_devpos_f32");
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_append_freq, g_tr_mod, "t_kv_rope_append_freq_f32") != 0) g_fn_kv_rope_append_freq = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_devpos_freq, g_tr_mod, "t_kv_rope_append_devpos_freq_f32") != 0) g_fn_kv_rope_devpos_freq = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_append_freq_f16, g_tr_mod, "t_kv_rope_append_freq_f16") != 0) g_fn_kv_rope_append_freq_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_devpos_freq_f16, g_tr_mod, "t_kv_rope_append_devpos_freq_f16") != 0) g_fn_kv_rope_devpos_freq_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_append_freq_i8, g_tr_mod, "t_kv_rope_append_freq_i8") != 0) g_fn_kv_rope_append_freq_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_rope_devpos_freq_i8, g_tr_mod, "t_kv_rope_append_devpos_freq_i8") != 0) g_fn_kv_rope_devpos_freq_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_gqa_sdpa_f16, g_tr_mod, "t_kv_gqa_sdpa_f16") != 0) g_fn_kv_gqa_sdpa_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_sdpa_devpos_f16, g_tr_mod, "t_kv_gqa_sdpa_devpos_f16") != 0) g_fn_kv_sdpa_devpos_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_gqa_sdpa_i8, g_tr_mod, "t_kv_gqa_sdpa_i8") != 0) g_fn_kv_gqa_sdpa_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_paged_rope_append, g_tr_mod, "t_kv_paged_rope_append_f32") != 0) g_fn_kv_paged_rope_append = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_paged_gqa_sdpa, g_tr_mod, "t_kv_paged_gqa_sdpa_f32") != 0) g_fn_kv_paged_gqa_sdpa = NULL;
-    if (p_cuModuleGetFunction(&g_fn_geglu_fwd, g_tr_mod, "t_geglu_fwd_f32") != 0) g_fn_geglu_fwd = NULL;
-    if (p_cuModuleGetFunction(&g_fn_rmsnorm_unit_offset, g_tr_mod, "t_rmsnorm_unit_offset_fwd") != 0) g_fn_rmsnorm_unit_offset = NULL;
-    if (p_cuModuleGetFunction(&g_fn_softcap_f32, g_tr_mod, "t_softcap_f32") != 0) g_fn_softcap_f32 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_moe_topk_router, g_tr_mod, "t_moe_topk_router_f32") != 0) g_fn_moe_topk_router = NULL;
-    if (p_cuModuleGetFunction(&g_fn_deq_fp8_f16, g_tr_mod, "t_deq_fp8_f16") != 0) g_fn_deq_fp8_f16 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_gemv_fp8_f32, g_tr_mod, "t_gemv_fp8_f32") != 0) g_fn_gemv_fp8_f32 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_sdpa_devpos_i8, g_tr_mod, "t_kv_gqa_sdpa_devpos_i8") != 0) g_fn_kv_sdpa_devpos_i8 = NULL;
-    if (p_cuModuleGetFunction(&g_fn_kv_flash_attn2, g_tr_mod, "t_kv_flash_attn2_f32") != 0) g_fn_kv_flash_attn2 = NULL;
+    lr |= tr_load_fn(&g_train.fn_zero, "t_zero_f32");
+    lr |= tr_load_fn(&g_train.fn_add, "t_add_f32");
+    lr |= tr_load_fn(&g_train.fn_add_inplace, "t_add_inplace_f32");
+    lr |= tr_load_fn(&g_train.fn_scale, "t_scale_f32");
+    lr |= tr_load_fn(&g_train.fn_add_row_bias, "t_add_row_bias_f32");
+    lr |= tr_load_fn(&g_train.fn_add_chan_bias, "t_add_chan_bias_f32");
+    lr |= tr_load_fn(&g_train.fn_sum_rows, "t_sum_rows_f32");
+    lr |= tr_load_fn(&g_train.fn_sum_nhw, "t_sum_nhw_f32");
+    lr |= tr_load_fn(&g_train.fn_f32_to_f16, "t_f32_to_f16");
+    lr |= tr_load_fn(&g_train.fn_f16_to_f32, "t_f16_to_f32");
+    lr |= tr_load_fn(&g_train.fn_relu_fwd, "t_relu_fwd");
+    lr |= tr_load_fn(&g_train.fn_relu_bwd, "t_relu_bwd");
+    lr |= tr_load_fn(&g_train.fn_silu_fwd, "t_silu_fwd");
+    lr |= tr_load_fn(&g_train.fn_silu_bwd, "t_silu_bwd");
+    lr |= tr_load_fn(&g_train.fn_gelu_fwd, "t_gelu_fwd");
+    lr |= tr_load_fn(&g_train.fn_gelu_bwd, "t_gelu_bwd");
+    lr |= tr_load_fn(&g_train.fn_swiglu_fwd, "t_swiglu_fwd");
+    lr |= tr_load_fn(&g_train.fn_swiglu_bwd, "t_swiglu_bwd");
+    lr |= tr_load_fn(&g_train.fn_rmsnorm_fwd, "t_rmsnorm_fwd");
+    lr |= tr_load_fn(&g_train.fn_rmsnorm_bwd_dx, "t_rmsnorm_bwd_dx");
+    lr |= tr_load_fn(&g_train.fn_rmsnorm_bwd_dw, "t_rmsnorm_bwd_dw");
+    lr |= tr_load_fn(&g_train.fn_layernorm_fwd, "t_layernorm_fwd");
+    lr |= tr_load_fn(&g_train.fn_layernorm_bwd_dx, "t_layernorm_bwd_dx");
+    lr |= tr_load_fn(&g_train.fn_layernorm_bwd_dwb, "t_layernorm_bwd_dwb");
+    lr |= tr_load_fn(&g_train.fn_bn2d_fwd, "t_batchnorm2d_fwd");
+    lr |= tr_load_fn(&g_train.fn_bn2d_bwd, "t_batchnorm2d_bwd");
+    lr |= tr_load_fn(&g_train.fn_rope_fwd, "t_rope_fwd");
+    lr |= tr_load_fn(&g_train.fn_rope_bwd, "t_rope_bwd");
+    lr |= tr_load_fn(&g_train.fn_sdpa_fwd, "t_sdpa_fwd");
+    lr |= tr_load_fn(&g_train.fn_sdpa_bwd_delta, "t_sdpa_bwd_delta");
+    lr |= tr_load_fn(&g_train.fn_sdpa_bwd_dq, "t_sdpa_bwd_dq");
+    lr |= tr_load_fn(&g_train.fn_sdpa_bwd_dkv, "t_sdpa_bwd_dkv");
+    lr |= tr_load_fn(&g_train.fn_qkv_split, "t_qkv_split_f32");
+    lr |= tr_load_fn(&g_train.fn_qkv_merge, "t_qkv_merge_f32");
+    lr |= tr_load_fn(&g_train.fn_im2col_nhwc, "t_im2col_nhwc_f32");
+    lr |= tr_load_fn(&g_train.fn_col2im_nhwc, "t_col2im_nhwc_f32");
+    lr |= tr_load_fn(&g_train.fn_nhwc_to_nchw_bias, "t_nhwc_to_nchw_bias_f32");
+    lr |= tr_load_fn(&g_train.fn_nchw_to_nhwc, "t_nchw_to_nhwc_f32");
+    lr |= tr_load_fn(&g_train.fn_gap_fwd, "t_global_avg_pool2d_fwd");
+    lr |= tr_load_fn(&g_train.fn_gap_bwd, "t_global_avg_pool2d_bwd");
+    lr |= tr_load_fn(&g_train.fn_emb_fwd, "t_embedding_fwd");
+    lr |= tr_load_fn(&g_train.fn_emb_fwd_f16, "t_embedding_fwd_f16");
+    lr |= tr_load_fn(&g_train.fn_emb_fwd_q8, "t_embedding_fwd_q8");
+    lr |= tr_load_fn(&g_train.fn_emb_fwd_q4, "t_embedding_fwd_q4");
+    lr |= tr_load_fn(&g_train.fn_bf16_to_f16, "t_bf16_to_f16");
+    lr |= tr_load_fn(&g_train.fn_bf16_to_f32, "t_bf16_to_f32");
+    lr |= tr_load_fn(&g_train.fn_emb_bwd, "t_embedding_bwd");
+    lr |= tr_load_fn(&g_train.fn_ce_fwd_bwd, "t_cross_entropy_fwd_bwd");
+    lr |= tr_load_fn(&g_train.fn_gnorm_sq_check, "t_grad_norm_sq_check_f32");
+    lr |= tr_load_fn(&g_train.fn_gunscale_clip, "t_grad_unscale_clip_f32");
+    lr |= tr_load_fn(&g_train.fn_adamw_step, "t_adamw_step_f32");
+    lr |= tr_load_fn(&g_train.fn_adamw_step_cond, "t_adamw_step_cond_f32");
+    lr |= tr_load_fn(&g_train.fn_im2col_from_nhwc, "t_im2col_from_nhwc_f32");
+    lr |= tr_load_fn(&g_train.fn_col2im_to_nhwc, "t_col2im_to_nhwc_f32");
+    lr |= tr_load_fn(&g_train.fn_bn2d_nhwc_fwd, "t_batchnorm2d_nhwc_fwd");
+    lr |= tr_load_fn(&g_train.fn_bn2d_nhwc_bwd, "t_batchnorm2d_nhwc_bwd");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_fwd_stats, "t_bn_nhwc_fwd_stats");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_fwd_fin, "t_bn_nhwc_fwd_finalize");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_fwd_apply, "t_bn_nhwc_fwd_apply");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_bwd_stats, "t_bn_nhwc_bwd_stats");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_bwd_fin, "t_bn_nhwc_bwd_finalize");
+    lr |= tr_load_fn(&g_train.fn_bn_nhwc_bwd_apply, "t_bn_nhwc_bwd_apply");
+    lr |= tr_load_fn(&g_train.fn_gap_nhwc_fwd, "t_gap_nhwc_fwd");
+    lr |= tr_load_fn(&g_train.fn_gap_nhwc_bwd, "t_gap_nhwc_bwd");
+    lr |= tr_load_fn(&g_train.fn_kv_rope_append, "t_kv_rope_append_f32");
+    lr |= tr_load_fn(&g_train.fn_kv_gqa_sdpa, "t_kv_gqa_sdpa_f32");
+    lr |= tr_load_fn(&g_train.fn_gemv_f32, "t_gemv_f32");
+    lr |= tr_load_fn(&g_train.fn_gemv_f16w, "t_gemv_f16w_f32");
+    lr |= tr_load_fn(&g_train.fn_argmax_f32, "t_argmax_f32");
+    lr |= tr_load_fn(&g_train.fn_argmax_s1, "t_argmax_f32_stage1");
+    lr |= tr_load_fn(&g_train.fn_argmax_s2, "t_argmax_f32_stage2");
+    lr |= tr_load_fn(&g_train.fn_sample_top_kp, "t_sample_top_k_top_p");
+    lr |= tr_load_fn(&g_train.fn_f32_to_f16_v2, "t_f32_to_f16_vec2");
+    lr |= tr_load_fn(&g_train.fn_deq_q8_f16_v4, "t_deq_q8_to_f16_vec4");
+    lr |= tr_load_fn(&g_train.fn_deq_q4_f16_v8, "t_deq_q4_to_f16_vec8");
+    lr |= tr_load_fn(&g_train.fn_deq_q8_f16_v16, "t_deq_q8_to_f16_v16");
+    lr |= tr_load_fn(&g_train.fn_deq_q4_f16_v32, "t_deq_q4_to_f16_v32");
+    lr |= tr_load_fn(&g_train.fn_gemm_q8, "t_gemm_q8_f32");
+    lr |= tr_load_fn(&g_train.fn_gemm_q4, "t_gemm_q4_f32");
+    lr |= tr_load_fn(&g_train.fn_deq_q8, "t_deq_q8_to_f32");
+    lr |= tr_load_fn(&g_train.fn_deq_q4, "t_deq_q4_to_f32");
+    lr |= tr_load_fn(&g_train.fn_kv_inc_pos, "t_kv_inc_pos");
+    lr |= tr_load_fn(&g_train.fn_kv_step_chain, "t_kv_step_chain");
+    lr |= tr_load_fn(&g_train.fn_kv_rope_devpos, "t_kv_rope_append_devpos_f32");
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_append_freq, g_train.mod, "t_kv_rope_append_freq_f32") != 0) g_train.fn_kv_rope_append_freq = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq, g_train.mod, "t_kv_rope_append_devpos_freq_f32") != 0) g_train.fn_kv_rope_devpos_freq = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_append_freq_f16, g_train.mod, "t_kv_rope_append_freq_f16") != 0) g_train.fn_kv_rope_append_freq_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq_f16, g_train.mod, "t_kv_rope_append_devpos_freq_f16") != 0) g_train.fn_kv_rope_devpos_freq_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_append_freq_i8, g_train.mod, "t_kv_rope_append_freq_i8") != 0) g_train.fn_kv_rope_append_freq_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq_i8, g_train.mod, "t_kv_rope_append_devpos_freq_i8") != 0) g_train.fn_kv_rope_devpos_freq_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_gqa_sdpa_f16, g_train.mod, "t_kv_gqa_sdpa_f16") != 0) g_train.fn_kv_gqa_sdpa_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_sdpa_devpos_f16, g_train.mod, "t_kv_gqa_sdpa_devpos_f16") != 0) g_train.fn_kv_sdpa_devpos_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_gqa_sdpa_i8, g_train.mod, "t_kv_gqa_sdpa_i8") != 0) g_train.fn_kv_gqa_sdpa_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_paged_rope_append, g_train.mod, "t_kv_paged_rope_append_f32") != 0) g_train.fn_kv_paged_rope_append = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_paged_gqa_sdpa, g_train.mod, "t_kv_paged_gqa_sdpa_f32") != 0) g_train.fn_kv_paged_gqa_sdpa = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_geglu_fwd, g_train.mod, "t_geglu_fwd_f32") != 0) g_train.fn_geglu_fwd = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_rmsnorm_unit_offset, g_train.mod, "t_rmsnorm_unit_offset_fwd") != 0) g_train.fn_rmsnorm_unit_offset = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_softcap_f32, g_train.mod, "t_softcap_f32") != 0) g_train.fn_softcap_f32 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_moe_topk_router, g_train.mod, "t_moe_topk_router_f32") != 0) g_train.fn_moe_topk_router = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_deq_fp8_f16, g_train.mod, "t_deq_fp8_f16") != 0) g_train.fn_deq_fp8_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_gemv_fp8_f32, g_train.mod, "t_gemv_fp8_f32") != 0) g_train.fn_gemv_fp8_f32 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_sdpa_devpos_i8, g_train.mod, "t_kv_gqa_sdpa_devpos_i8") != 0) g_train.fn_kv_sdpa_devpos_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_flash_attn2, g_train.mod, "t_kv_flash_attn2_f32") != 0) g_train.fn_kv_flash_attn2 = NULL;
     e4_load_module(cubin_path, path_len);
-    lr |= tr_load_fn(&g_fn_kv_sdpa_devpos, "t_kv_gqa_sdpa_devpos_f32");
-    lr |= tr_load_fn(&g_fn_qkv_f32, "t_gemv_qkv_f32");
-    lr |= tr_load_fn(&g_fn_qkv_f16w, "t_gemv_qkv_f16w_f32");
-    lr |= tr_load_fn(&g_fn_qkv_q8, "t_gemv_qkv_q8_f32");
-    lr |= tr_load_fn(&g_fn_qkv_q4, "t_gemv_qkv_q4_f32");
-    lr |= tr_load_fn(&g_fn_swiglu_f32, "t_gemv_swiglu_f32");
-    lr |= tr_load_fn(&g_fn_swiglu_f16w, "t_gemv_swiglu_f16w_f32");
-    lr |= tr_load_fn(&g_fn_swiglu_q8, "t_gemv_swiglu_q8_f32");
-    lr |= tr_load_fn(&g_fn_swiglu_q4, "t_gemv_swiglu_q4_f32");
+    lr |= tr_load_fn(&g_train.fn_kv_sdpa_devpos, "t_kv_gqa_sdpa_devpos_f32");
+    lr |= tr_load_fn(&g_train.fn_qkv_f32, "t_gemv_qkv_f32");
+    lr |= tr_load_fn(&g_train.fn_qkv_f16w, "t_gemv_qkv_f16w_f32");
+    lr |= tr_load_fn(&g_train.fn_qkv_q8, "t_gemv_qkv_q8_f32");
+    lr |= tr_load_fn(&g_train.fn_qkv_q4, "t_gemv_qkv_q4_f32");
+    lr |= tr_load_fn(&g_train.fn_swiglu_f32, "t_gemv_swiglu_f32");
+    lr |= tr_load_fn(&g_train.fn_swiglu_f16w, "t_gemv_swiglu_f16w_f32");
+    lr |= tr_load_fn(&g_train.fn_swiglu_q8, "t_gemv_swiglu_q8_f32");
+    lr |= tr_load_fn(&g_train.fn_swiglu_q4, "t_gemv_swiglu_q4_f32");
     if (lr != 0) {
         fprintf(stderr, "marrow_cuda: failed loading one or more train kernel symbols\n");
-        if (g_tr_mod) { p_cuModuleUnload(g_tr_mod); g_tr_mod = NULL; }
+        if (g_train.mod) { p_cuModuleUnload(g_train.mod); g_train.mod = NULL; }
         return -9;
     }
-    g_tr_ready = 1;
+    g_train.ready = 1;
     return 0;
 }
 
 static void tr_pool_push(uint64_t ptr, uint64_t bytes, uint64_t base_ptr, uint64_t base_bytes, int32_t in_use) {
-    if (g_tr_pool_len >= g_tr_pool_cap) {
-        int32_t new_cap = (g_tr_pool_cap == 0) ? TR_POOL_INIT_CAP : (g_tr_pool_cap * 2);
-        TrBlock* np = (TrBlock*)realloc(g_tr_pool, (size_t)new_cap * sizeof(TrBlock));
+    if (g_train.pool_len >= g_train.pool_cap) {
+        int32_t new_cap = (g_train.pool_cap == 0) ? TR_POOL_INIT_CAP : (g_train.pool_cap * 2);
+        TrBlock* np = (TrBlock*)realloc(g_train.pool, (size_t)new_cap * sizeof(TrBlock));
         if (!np) return;
-        g_tr_pool = np;
-        g_tr_pool_cap = new_cap;
+        g_train.pool = np;
+        g_train.pool_cap = new_cap;
     }
-    g_tr_pool[g_tr_pool_len].ptr = ptr;
-    g_tr_pool[g_tr_pool_len].bytes = bytes;
-    g_tr_pool[g_tr_pool_len].base_ptr = base_ptr;
-    g_tr_pool[g_tr_pool_len].base_bytes = base_bytes;
-    g_tr_pool[g_tr_pool_len].in_use = in_use;
-    g_tr_pool_len += 1;
+    g_train.pool[g_train.pool_len].ptr = ptr;
+    g_train.pool[g_train.pool_len].bytes = bytes;
+    g_train.pool[g_train.pool_len].base_ptr = base_ptr;
+    g_train.pool[g_train.pool_len].base_bytes = base_bytes;
+    g_train.pool[g_train.pool_len].in_use = in_use;
+    g_train.pool_len += 1;
 }
 
 static void tr_pool_flush_free_slabs(void) {
-    if (g_tr_pool_len <= 0) return;
-    if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
+    if (g_train.pool_len <= 0) return;
+    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
     int32_t write_idx = 0;
-    for (int32_t i = 0; i < g_tr_pool_len; ++i) {
-        uint64_t bp = g_tr_pool[i].base_ptr;
+    for (int32_t i = 0; i < g_train.pool_len; ++i) {
+        uint64_t bp = g_train.pool[i].base_ptr;
         int32_t busy = 0;
-        for (int32_t j = 0; j < g_tr_pool_len; ++j) {
-            if (g_tr_pool[j].base_ptr == bp && g_tr_pool[j].in_use) {
+        for (int32_t j = 0; j < g_train.pool_len; ++j) {
+            if (g_train.pool[j].base_ptr == bp && g_train.pool[j].in_use) {
                 busy = 1;
                 break;
             }
         }
         if (busy) {
-            g_tr_pool[write_idx++] = g_tr_pool[i];
-        } else if (g_tr_pool[i].ptr == bp) {
+            g_train.pool[write_idx++] = g_train.pool[i];
+        } else if (g_train.pool[i].ptr == bp) {
             p_cuMemFree_v2((CUdeviceptr)bp);
         }
     }
-    g_tr_pool_len = write_idx;
+    g_train.pool_len = write_idx;
 }
 
 MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
-    if (!g_tr_ready) {
+    if (!g_train.ready) {
         int32_t rc = marrow_cuda_init();
         if (rc != 0) return rc;
     }
     uint64_t need = (bytes == 0u) ? 256u : ((bytes + 255u) & ~((uint64_t)255u));
     int32_t best = -1;
     uint64_t best_sz = UINT64_MAX;
-    for (int32_t i = 0; i < g_tr_pool_len; ++i) {
-        if (!g_tr_pool[i].in_use && g_tr_pool[i].bytes >= need && g_tr_pool[i].bytes < best_sz) {
+    for (int32_t i = 0; i < g_train.pool_len; ++i) {
+        if (!g_train.pool[i].in_use && g_train.pool[i].bytes >= need && g_train.pool[i].bytes < best_sz) {
             best = i;
-            best_sz = g_tr_pool[i].bytes;
+            best_sz = g_train.pool[i].bytes;
             if (best_sz == need) break;
         }
     }
     if (best >= 0) {
-        uint64_t ptr = g_tr_pool[best].ptr;
-        uint64_t bp = g_tr_pool[best].base_ptr;
-        uint64_t bb = g_tr_pool[best].base_bytes;
+        uint64_t ptr = g_train.pool[best].ptr;
+        uint64_t bp = g_train.pool[best].base_ptr;
+        uint64_t bb = g_train.pool[best].base_bytes;
         if (best_sz >= need * 2u && (best_sz - need) >= 4096u) {
-            g_tr_pool[best].bytes = need;
-            g_tr_pool[best].in_use = 1;
+            g_train.pool[best].bytes = need;
+            g_train.pool[best].in_use = 1;
             tr_pool_push(ptr + need, best_sz - need, bp, bb, 0);
         } else {
-            g_tr_pool[best].in_use = 1;
+            g_train.pool[best].in_use = 1;
         }
-        tr_record_allocation(g_tr_pool[best].bytes);
+        tr_record_allocation(g_train.pool[best].bytes);
         *out_ptr = ptr;
         return 0;
     }
@@ -3762,33 +3790,33 @@ MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
 
 MARROW_API void marrow_cuda_train_free(uint64_t ptr) {
     if (ptr == 0) return;
-    for (int32_t i = 0; i < g_tr_pool_len; ++i) {
-        if (g_tr_pool[i].ptr == ptr) {
-            if (g_tr_pool[i].in_use) {
-                g_tr_pool[i].in_use = 0;
-                if (g_tr_live_allocs > 0) g_tr_live_allocs -= 1u;
-                g_tr_live_bytes -= g_tr_pool[i].bytes;
+    for (int32_t i = 0; i < g_train.pool_len; ++i) {
+        if (g_train.pool[i].ptr == ptr) {
+            if (g_train.pool[i].in_use) {
+                g_train.pool[i].in_use = 0;
+                if (g_train.live_allocs > 0) g_train.live_allocs -= 1u;
+                g_train.live_bytes -= g_train.pool[i].bytes;
                 // Coalesce adjacent free blocks sharing the same base slab.
                 int32_t merged = 1;
                 int32_t cur = i;
                 while (merged) {
                     merged = 0;
-                    uint64_t bp = g_tr_pool[cur].base_ptr;
-                    for (int32_t j = 0; j < g_tr_pool_len; ++j) {
-                        if (j == cur || g_tr_pool[j].in_use || g_tr_pool[j].base_ptr != bp) continue;
-                        if (g_tr_pool[cur].ptr + g_tr_pool[cur].bytes == g_tr_pool[j].ptr) {
-                            g_tr_pool[cur].bytes += g_tr_pool[j].bytes;
-                            g_tr_pool[j] = g_tr_pool[g_tr_pool_len - 1];
-                            g_tr_pool_len -= 1;
-                            if (cur == g_tr_pool_len) cur = j;
+                    uint64_t bp = g_train.pool[cur].base_ptr;
+                    for (int32_t j = 0; j < g_train.pool_len; ++j) {
+                        if (j == cur || g_train.pool[j].in_use || g_train.pool[j].base_ptr != bp) continue;
+                        if (g_train.pool[cur].ptr + g_train.pool[cur].bytes == g_train.pool[j].ptr) {
+                            g_train.pool[cur].bytes += g_train.pool[j].bytes;
+                            g_train.pool[j] = g_train.pool[g_train.pool_len - 1];
+                            g_train.pool_len -= 1;
+                            if (cur == g_train.pool_len) cur = j;
                             merged = 1;
                             break;
                         }
-                        if (g_tr_pool[j].ptr + g_tr_pool[j].bytes == g_tr_pool[cur].ptr) {
-                            g_tr_pool[j].bytes += g_tr_pool[cur].bytes;
-                            g_tr_pool[cur] = g_tr_pool[g_tr_pool_len - 1];
-                            g_tr_pool_len -= 1;
-                            cur = (j == g_tr_pool_len) ? cur : j;
+                        if (g_train.pool[j].ptr + g_train.pool[j].bytes == g_train.pool[cur].ptr) {
+                            g_train.pool[j].bytes += g_train.pool[cur].bytes;
+                            g_train.pool[cur] = g_train.pool[g_train.pool_len - 1];
+                            g_train.pool_len -= 1;
+                            cur = (j == g_train.pool_len) ? cur : j;
                             merged = 1;
                             break;
                         }
@@ -3799,21 +3827,21 @@ MARROW_API void marrow_cuda_train_free(uint64_t ptr) {
         }
     }
     CUresult fr = p_cuMemFree_v2((CUdeviceptr)ptr);
-    if (fr == 0 && g_tr_live_allocs > 0) {
-        g_tr_live_allocs -= 1u;
+    if (fr == 0 && g_train.live_allocs > 0) {
+        g_train.live_allocs -= 1u;
     } else if (fr != 0) {
         log_cu_err("cuMemFree_v2(train)", fr);
     }
 }
 
 MARROW_API uint64_t marrow_cuda_train_live_allocs(void) {
-    return g_tr_live_allocs;
+    return g_train.live_allocs;
 }
 
 MARROW_API int32_t marrow_cuda_train_h2d_f32(uint64_t dst, const float* src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    CUresult cr = g_tr_stream
-        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream)
+    CUresult cr = g_train.stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_train.stream)
         : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
     if (cr != 0) log_cu_err("h2d_f32", cr);
     return cr;
@@ -3821,8 +3849,8 @@ MARROW_API int32_t marrow_cuda_train_h2d_f32(uint64_t dst, const float* src, uin
 
 MARROW_API int32_t marrow_cuda_train_h2d_u32(uint64_t dst, const uint32_t* src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    CUresult cr = g_tr_stream
-        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream)
+    CUresult cr = g_train.stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_train.stream)
         : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
     if (cr != 0) log_cu_err("h2d_u32", cr);
     return cr;
@@ -3830,8 +3858,8 @@ MARROW_API int32_t marrow_cuda_train_h2d_u32(uint64_t dst, const uint32_t* src, 
 
 MARROW_API int32_t marrow_cuda_train_h2d_bytes(uint64_t dst, const uint8_t* src, uint64_t bytes) {
     if (bytes == 0 || !src) return 0;
-    CUresult cr = g_tr_stream
-        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)bytes, g_tr_stream)
+    CUresult cr = g_train.stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)bytes, g_train.stream)
         : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)bytes);
     if (cr != 0) log_cu_err("h2d_bytes", cr);
     return cr;
@@ -3839,7 +3867,7 @@ MARROW_API int32_t marrow_cuda_train_h2d_bytes(uint64_t dst, const uint8_t* src,
 
 MARROW_API int32_t marrow_cuda_train_d2h_f32(float* dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
-    if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
+    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
     CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
     if (cr != 0) log_cu_err("d2h_f32", cr);
     return cr;
@@ -3847,7 +3875,7 @@ MARROW_API int32_t marrow_cuda_train_d2h_f32(float* dst, uint64_t src, uint64_t 
 
 MARROW_API int32_t marrow_cuda_train_d2h_u32(uint32_t* dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
-    if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
+    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
     CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
     if (cr != 0) log_cu_err("d2h_u32", cr);
     return cr;
@@ -3855,7 +3883,7 @@ MARROW_API int32_t marrow_cuda_train_d2h_u32(uint32_t* dst, uint64_t src, uint64
 
 MARROW_API int32_t marrow_cuda_train_d2h_bytes(uint8_t* dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0 || !dst) return 0;
-    if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
+    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
     CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)bytes);
     if (cr != 0) log_cu_err("d2h_bytes", cr);
     return cr;
@@ -3863,22 +3891,22 @@ MARROW_API int32_t marrow_cuda_train_d2h_bytes(uint8_t* dst, uint64_t src, uint6
 
 MARROW_API int32_t marrow_cuda_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0 || dst == src) return 0;
-    if (p_cuMemcpyDtoDAsync_v2 && g_tr_stream) {
-        return p_cuMemcpyDtoDAsync_v2((CUdeviceptr)dst, (CUdeviceptr)src, (size_t)bytes, g_tr_stream);
-    }
-    return -1;
+    int32_t rc = tr_ensure_stream();
+    if (rc != 0) return rc;
+    if (!p_cuMemcpyDtoDAsync_v2) return -1;
+    return p_cuMemcpyDtoDAsync_v2((CUdeviceptr)dst, (CUdeviceptr)src, (size_t)bytes, g_train.stream);
 }
 
 MARROW_API int32_t marrow_cuda_train_sync(void) {
-    if (!g_tr_stream) return 0;
-    return p_cuStreamSynchronize(g_tr_stream);
+    if (!g_train.stream) return 0;
+    return p_cuStreamSynchronize(g_train.stream);
 }
 
 MARROW_API int32_t marrow_cuda_train_event_ms(uint64_t* out_ev) {
     CUevent ev = NULL;
     CUresult cr = p_cuEventCreate(&ev, CU_EVENT_DEFAULT);
     if (cr != 0) return cr;
-    cr = p_cuEventRecord(ev, g_tr_stream);
+    cr = p_cuEventRecord(ev, g_train.stream);
     if (cr != 0) {
         p_cuEventDestroy_v2(ev);
         return cr;
@@ -3913,23 +3941,31 @@ typedef struct TrGemmDiskHeader {
     char magic[4];
     uint32_t version;
     uint32_t sm_key;
+    uint32_t library_version;
+    uint32_t algo_bytes;
     uint32_t ws_mb;
     uint32_t count;
 } TrGemmDiskHeader;
 
 #define TR_DISK_CACHE_MAX 1024
-static TrGemmDiskRecord g_tr_disk_cache[TR_DISK_CACHE_MAX];
-static uint32_t g_tr_disk_cache_len = 0u;
-static int g_tr_disk_cache_loaded = 0;
-static int g_tr_disk_cache_dirty = 0;
-static uint64_t g_tr_disk_cache_hits = 0u;
-static char g_tr_disk_cache_path[1024];
+typedef struct {
+    TrGemmDiskRecord cache[TR_DISK_CACHE_MAX];
+    uint32_t cache_len;
+    int cache_loaded;
+    int cache_dirty;
+    uint64_t cache_hits;
+    uint32_t sm_key;
+    uint32_t library_version;
+    char cache_path[1024];
+} MarrowGemmDiskCache;
+static MarrowGemmDiskCache g_disk_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_disk (g_disk_devices[g_active_dev_idx])
 
 static void tr_init_disk_cache_path(void) {
     const char* env_p = getenv("MARROW_CUBLASLT_CACHE");
     if (env_p && env_p[0]) {
-        if (strcmp(env_p, "0") == 0) { g_tr_disk_cache_path[0] = '\0'; return; }
-        snprintf(g_tr_disk_cache_path, sizeof(g_tr_disk_cache_path), "%s", env_p);
+        if (strcmp(env_p, "0") == 0) { g_disk.cache_path[0] = '\0'; return; }
+        snprintf(g_disk.cache_path, sizeof(g_disk.cache_path), "%s", env_p);
         return;
     }
 #ifdef _WIN32
@@ -3938,7 +3974,7 @@ static void tr_init_disk_cache_path(void) {
         char dirbuf[1000];
         snprintf(dirbuf, sizeof(dirbuf), "%s\\marrow", lad);
         CreateDirectoryA(dirbuf, NULL);
-        snprintf(g_tr_disk_cache_path, sizeof(g_tr_disk_cache_path), "%s\\cublaslt_v1.bin", dirbuf);
+        snprintf(g_disk.cache_path, sizeof(g_disk.cache_path), "%s\\cublaslt_v2.bin", dirbuf);
         return;
     }
 #else
@@ -3949,66 +3985,85 @@ static void tr_init_disk_cache_path(void) {
         mkdir(dirbuf, 0755);
         snprintf(dirbuf, sizeof(dirbuf), "%s/.cache/marrow", home);
         mkdir(dirbuf, 0755);
-        snprintf(g_tr_disk_cache_path, sizeof(g_tr_disk_cache_path), "%s/cublaslt_v1.bin", dirbuf);
+        snprintf(g_disk.cache_path, sizeof(g_disk.cache_path), "%s/cublaslt_v2.bin", dirbuf);
         return;
     }
 #endif
-    g_tr_disk_cache_path[0] = '\0';
+    g_disk.cache_path[0] = '\0';
 }
 
 static void tr_save_disk_cache(void) {
-    if (!g_tr_disk_cache_dirty || !g_tr_disk_cache_path[0]) return;
+    if (!g_disk.cache_dirty || !g_disk.cache_path[0]) return;
     char tmp_path[1050];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_tr_disk_cache_path);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_disk.cache_path);
     FILE* f = fopen(tmp_path, "wb");
     if (!f) return;
     TrGemmDiskHeader hdr;
     memcpy(hdr.magic, "MLTC", 4);
-    hdr.version = 1u;
-    hdr.sm_key = (uint32_t)sizeof(cublasLtMatmulAlgo_t);
+    hdr.version = 2u;
+    hdr.sm_key = g_disk.sm_key;
+    hdr.library_version = g_disk.library_version;
+    hdr.algo_bytes = (uint32_t)sizeof(cublasLtMatmulAlgo_t);
     hdr.ws_mb = (uint32_t)(g_tr_ws_bytes / (1024u * 1024u));
-    hdr.count = g_tr_disk_cache_len;
+    hdr.count = g_disk.cache_len;
     fwrite(&hdr, sizeof(hdr), 1, f);
-    if (g_tr_disk_cache_len > 0u) {
-        fwrite(g_tr_disk_cache, sizeof(TrGemmDiskRecord), (size_t)g_tr_disk_cache_len, f);
+    if (g_disk.cache_len > 0u) {
+        fwrite(g_disk.cache, sizeof(TrGemmDiskRecord), (size_t)g_disk.cache_len, f);
     }
     fclose(f);
 #ifdef _WIN32
-    remove(g_tr_disk_cache_path);
+    remove(g_disk.cache_path);
 #endif
-    rename(tmp_path, g_tr_disk_cache_path);
-    g_tr_disk_cache_dirty = 0;
+    rename(tmp_path, g_disk.cache_path);
+    g_disk.cache_dirty = 0;
 }
 
 static void tr_load_disk_cache(void) {
-    if (g_tr_disk_cache_loaded) return;
-    g_tr_disk_cache_loaded = 1;
+    if (g_disk.cache_loaded) return;
+    g_disk.cache_loaded = 1;
+    int major = 0, minor = 0;
+    if (!p_cublasLtGetVersion || !p_cuDeviceGetAttribute) return;
+    if (p_cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, g_device) != 0 ||
+        p_cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, g_device) != 0) return;
+    g_disk.sm_key = (uint32_t)(major * 100 + minor);
+    g_disk.library_version = (uint32_t)p_cublasLtGetVersion();
     tr_init_disk_cache_path();
-    if (!g_tr_disk_cache_path[0]) return;
-    FILE* f = fopen(g_tr_disk_cache_path, "rb");
+    if (!g_disk.cache_path[0]) return;
+    if (g_dev_count > 1) {
+        size_t used = strlen(g_disk.cache_path);
+        size_t remaining = sizeof(g_disk.cache_path) - used;
+        int written = snprintf(g_disk.cache_path + used, remaining, ".gpu%d", g_active_dev_idx);
+        if (written < 0 || (size_t)written >= remaining) {
+            g_disk.cache_path[0] = '\0';
+            return;
+        }
+    }
+    FILE* f = fopen(g_disk.cache_path, "rb");
     if (!f) return;
     TrGemmDiskHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
         memcmp(hdr.magic, "MLTC", 4) == 0 &&
-        hdr.version == 1u &&
-        hdr.sm_key == (uint32_t)sizeof(cublasLtMatmulAlgo_t) &&
+        hdr.version == 2u &&
+        hdr.sm_key == g_disk.sm_key &&
+        hdr.library_version == g_disk.library_version &&
+        hdr.algo_bytes == (uint32_t)sizeof(cublasLtMatmulAlgo_t) &&
         hdr.ws_mb == (uint32_t)(g_tr_ws_bytes / (1024u * 1024u)) &&
         hdr.count <= TR_DISK_CACHE_MAX) {
-        size_t got = fread(g_tr_disk_cache, sizeof(TrGemmDiskRecord), (size_t)hdr.count, f);
-        if (got == (size_t)hdr.count) g_tr_disk_cache_len = hdr.count;
+        size_t got = fread(g_disk.cache, sizeof(TrGemmDiskRecord), (size_t)hdr.count, f);
+        if (got == (size_t)hdr.count) g_disk.cache_len = hdr.count;
     }
     fclose(f);
 }
 
-MARROW_API uint64_t marrow_cuda_train_get_disk_cache_hits(void) { return g_tr_disk_cache_hits; }
+MARROW_API uint64_t marrow_cuda_train_get_disk_cache_hits(void) { return g_disk.cache_hits; }
 
 static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, int32_t dt, int32_t out_dt, int32_t ct) {
-    if (!g_tr_disk_cache_loaded) tr_load_disk_cache();
-    g_tr_gemm_clock += 1u;
+    if (!g_disk.cache_loaded) tr_load_disk_cache();
+    g_train.gemm_clock += 1u;
     for (int32_t i = 0; i < TR_GEMM_CACHE_MAX; ++i) {
-        TrGemmCacheEntry* e = &g_tr_gemm_cache[i];
+        TrGemmCacheEntry* e = &g_train.gemm_cache[i];
         if (e->valid && e->ta == ta && e->tb == tb && e->m == m && e->n == n && e->k == k && e->dt == dt && e->out_dt == out_dt && e->ct == ct) {
-            e->last_used = g_tr_gemm_clock;
+            e->last_used = g_train.gemm_clock;
             return e;
         }
     }
@@ -4016,15 +4071,15 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     uint64_t oldest_tick = UINT64_MAX;
     int32_t oldest_slot = 0;
     for (int32_t i = 0; i < TR_GEMM_CACHE_MAX; ++i) {
-        if (!g_tr_gemm_cache[i].valid) { slot = i; break; }
-        if (g_tr_gemm_cache[i].last_used < oldest_tick) {
-            oldest_tick = g_tr_gemm_cache[i].last_used;
+        if (!g_train.gemm_cache[i].valid) { slot = i; break; }
+        if (g_train.gemm_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_train.gemm_cache[i].last_used;
             oldest_slot = i;
         }
     }
     if (slot < 0) {
         slot = oldest_slot;
-        TrGemmCacheEntry* ev = &g_tr_gemm_cache[slot];
+        TrGemmCacheEntry* ev = &g_train.gemm_cache[slot];
         if (ev->valid) {
             if (ev->lc) p_cublasLtMatrixLayoutDestroy(ev->lc);
             if (ev->la) p_cublasLtMatrixLayoutDestroy(ev->la);
@@ -4054,13 +4109,13 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     p_cublasLtMatrixLayoutCreate(&lc, out_dt, n, m, ldc);
     int found_disk = 0;
     cublasLtMatmulAlgo_t disk_algo;
-    for (uint32_t di = 0u; di < g_tr_disk_cache_len; ++di) {
-        TrGemmDiskRecord* dr = &g_tr_disk_cache[di];
+    for (uint32_t di = 0u; di < g_disk.cache_len; ++di) {
+        TrGemmDiskRecord* dr = &g_disk.cache[di];
         if (dr->ta == ta && dr->tb == tb && dr->dt == dt && dr->out_dt == out_dt && dr->ct == ct &&
             dr->m == m && dr->n == n && dr->k == k) {
             disk_algo = dr->algo;
             found_disk = 1;
-            g_tr_disk_cache_hits += 1u;
+            g_disk.cache_hits += 1u;
             break;
         }
     }
@@ -4082,27 +4137,27 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
             p_cublasLtMatmulDescDestroy(desc);
             return NULL;
         }
-        if (g_tr_disk_cache_len < TR_DISK_CACHE_MAX) {
-            TrGemmDiskRecord* nr = &g_tr_disk_cache[g_tr_disk_cache_len++];
+        if (g_disk.cache_len < TR_DISK_CACHE_MAX) {
+            TrGemmDiskRecord* nr = &g_disk.cache[g_disk.cache_len++];
             nr->ta = ta; nr->tb = tb; nr->dt = dt; nr->out_dt = out_dt; nr->ct = ct;
             nr->m = m; nr->n = n; nr->k = k; nr->algo = hres.algo;
-            g_tr_disk_cache_dirty = 1;
+            g_disk.cache_dirty = 1;
             tr_save_disk_cache();
         }
     }
-    TrGemmCacheEntry* e = &g_tr_gemm_cache[slot];
+    TrGemmCacheEntry* e = &g_train.gemm_cache[slot];
     e->valid = 1;
     e->ta = ta; e->tb = tb; e->dt = dt; e->out_dt = out_dt; e->ct = ct;
     e->m = m; e->n = n; e->k = k;
-    e->last_used = g_tr_gemm_clock;
+    e->last_used = g_train.gemm_clock;
     e->desc = desc; e->lb = lb; e->la = la; e->lc = lc;
     e->algo = hres.algo;
     return e;
 }
 
-MARROW_API void marrow_cuda_train_reset_prec_stats(void) { g_tr_f16_hits = 0u; g_tr_f32_hits = 0u; }
-MARROW_API uint64_t marrow_cuda_train_get_f16_hits(void) { return g_tr_f16_hits; }
-MARROW_API uint64_t marrow_cuda_train_get_f32_hits(void) { return g_tr_f32_hits; }
+MARROW_API void marrow_cuda_train_reset_prec_stats(void) { g_train.f16_hits = 0u; g_train.f32_hits = 0u; }
+MARROW_API uint64_t marrow_cuda_train_get_f16_hits(void) { return g_train.f16_hits; }
+MARROW_API uint64_t marrow_cuda_train_get_f32_hits(void) { return g_train.f32_hits; }
 
 MARROW_API int32_t marrow_cuda_train_gemm_f32(
     int32_t trans_a, int32_t trans_b,
@@ -4116,58 +4171,58 @@ MARROW_API int32_t marrow_cuda_train_gemm_f32(
     if (precision_mode == 2 && min_dim >= 64ULL && (m * n * k) >= 4000000ULL) {
         uint64_t na = m * k;
         uint64_t nb = k * n;
-        if (tr_ensure_tmp(&g_tr_a16, &g_tr_a16_bytes, (size_t)na * 2u) == 0 &&
-            tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, (size_t)nb * 2u) == 0) {
+        if (tr_ensure_tmp(&g_train.a16, &g_train.a16_bytes, (size_t)na * 2u) == 0 &&
+            tr_ensure_tmp(&g_train.b16, &g_train.b16_bytes, (size_t)nb * 2u) == 0) {
             /* Preferred: mixed FP16 inputs -> F32 output (supports beta != 0, skips f16_to_f32). */
             TrGemmCacheEntry* e16 = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
             if (e16) {
-                void* pa[3] = { &d_a, &g_tr_a16, &na };
-                void* pb[3] = { &d_b, &g_tr_b16, &nb };
-                tr_launch_1d(g_fn_f32_to_f16, na, pa);
-                tr_launch_1d(g_fn_f32_to_f16, nb, pb);
+                void* pa[3] = { &d_a, &g_train.a16, &na };
+                void* pb[3] = { &d_b, &g_train.b16, &nb };
+                tr_launch_1d(g_train.fn_f32_to_f16, na, pa);
+                tr_launch_1d(g_train.fn_f32_to_f16, nb, pb);
                 cublasStatus_t st = p_cublasLtMatmul(
                     g_lt, e16->desc, &alpha,
-                    (const void*)(uintptr_t)g_tr_b16, e16->lb,
-                    (const void*)(uintptr_t)g_tr_a16, e16->la,
+                    (const void*)(uintptr_t)g_train.b16, e16->lb,
+                    (const void*)(uintptr_t)g_train.a16, e16->la,
                     &beta,
                     (const void*)(uintptr_t)d_c, e16->lc,
                     (void*)(uintptr_t)d_c, e16->lc,
-                    &e16->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+                    &e16->algo, (void*)(uintptr_t)g_train.ws, g_tr_ws_bytes, g_train.stream
                 );
-                if (st == 0) { g_tr_f16_hits += 1u; return 0; }
+                if (st == 0) { g_train.f16_hits += 1u; return 0; }
             }
         }
         if (beta == 0.0f) {
             uint64_t nc = m * n;
-            if (tr_ensure_tmp(&g_tr_a16, &g_tr_a16_bytes, (size_t)na * 2u) == 0 &&
-                tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, (size_t)nb * 2u) == 0 &&
-                tr_ensure_tmp(&g_tr_c16, &g_tr_c16_bytes, (size_t)nc * 2u) == 0) {
+            if (tr_ensure_tmp(&g_train.a16, &g_train.a16_bytes, (size_t)na * 2u) == 0 &&
+                tr_ensure_tmp(&g_train.b16, &g_train.b16_bytes, (size_t)nb * 2u) == 0 &&
+                tr_ensure_tmp(&g_train.c16, &g_train.c16_bytes, (size_t)nc * 2u) == 0) {
                 TrGemmCacheEntry* e16 = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F);
                 if (e16) {
-                    void* pa[3] = { &d_a, &g_tr_a16, &na };
-                    void* pb[3] = { &d_b, &g_tr_b16, &nb };
-                    tr_launch_1d(g_fn_f32_to_f16, na, pa);
-                    tr_launch_1d(g_fn_f32_to_f16, nb, pb);
+                    void* pa[3] = { &d_a, &g_train.a16, &na };
+                    void* pb[3] = { &d_b, &g_train.b16, &nb };
+                    tr_launch_1d(g_train.fn_f32_to_f16, na, pa);
+                    tr_launch_1d(g_train.fn_f32_to_f16, nb, pb);
                     cublasStatus_t st = p_cublasLtMatmul(
                         g_lt, e16->desc, &alpha,
-                        (const void*)(uintptr_t)g_tr_b16, e16->lb,
-                        (const void*)(uintptr_t)g_tr_a16, e16->la,
+                        (const void*)(uintptr_t)g_train.b16, e16->lb,
+                        (const void*)(uintptr_t)g_train.a16, e16->la,
                         &beta,
-                        (const void*)(uintptr_t)g_tr_c16, e16->lc,
-                        (void*)(uintptr_t)g_tr_c16, e16->lc,
-                        &e16->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+                        (const void*)(uintptr_t)g_train.c16, e16->lc,
+                        (void*)(uintptr_t)g_train.c16, e16->lc,
+                        &e16->algo, (void*)(uintptr_t)g_train.ws, g_tr_ws_bytes, g_train.stream
                     );
                     if (st == 0) {
-                        void* pc[3] = { &g_tr_c16, &d_c, &nc };
-                        tr_launch_1d(g_fn_f16_to_f32, nc, pc);
-                        g_tr_f16_hits += 1u;
+                        void* pc[3] = { &g_train.c16, &d_c, &nc };
+                        tr_launch_1d(g_train.fn_f16_to_f32, nc, pc);
+                        g_train.f16_hits += 1u;
                         return 0;
                     }
                 }
             }
         }
     }
-    g_tr_f32_hits += 1u;
+    g_train.f32_hits += 1u;
     int32_t ct = (precision_mode >= 1) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
     TrGemmCacheEntry* e = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_32F, CUDA_R_32F, ct);
     if (!e) {
@@ -4181,208 +4236,208 @@ MARROW_API int32_t marrow_cuda_train_gemm_f32(
         &beta,
         (const void*)(uintptr_t)d_c, e->lc,
         (void*)(uintptr_t)d_c, e->lc,
-        &e->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+        &e->algo, (void*)(uintptr_t)g_train.ws, g_tr_ws_bytes, g_train.stream
     );
 }
 
 MARROW_API void marrow_cuda_train_zero(uint64_t out, uint64_t n) {
     void* p[2] = { &out, &n };
-    tr_launch_1d(g_fn_zero, n, p);
+    tr_launch_1d(g_train.fn_zero, n, p);
 }
 
 MARROW_API void marrow_cuda_train_add(uint64_t a, uint64_t b, uint64_t out, uint64_t n) {
     void* p[4] = { &a, &b, &out, &n };
-    tr_launch_1d(g_fn_add, n, p);
+    tr_launch_1d(g_train.fn_add, n, p);
 }
 
 MARROW_API void marrow_cuda_train_add_inplace(uint64_t dst, uint64_t src, uint64_t n) {
     void* p[3] = { &dst, &src, &n };
-    tr_launch_1d(g_fn_add_inplace, n, p);
+    tr_launch_1d(g_train.fn_add_inplace, n, p);
 }
 
 MARROW_API void marrow_cuda_train_scale(uint64_t inp, uint64_t out, float s, uint64_t n) {
     void* p[4] = { &inp, &out, &s, &n };
-    tr_launch_1d(g_fn_scale, n, p);
+    tr_launch_1d(g_train.fn_scale, n, p);
 }
 
 MARROW_API void marrow_cuda_train_add_row_bias(uint64_t out, uint64_t bias, uint64_t rows, uint64_t cols) {
     void* p[4] = { &out, &bias, &rows, &cols };
-    tr_launch_1d(g_fn_add_row_bias, rows * cols, p);
+    tr_launch_1d(g_train.fn_add_row_bias, rows * cols, p);
 }
 
 MARROW_API void marrow_cuda_train_add_chan_bias(uint64_t out, uint64_t bias, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &out, &bias, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_add_chan_bias, batch * ch * hw, p);
+    tr_launch_1d(g_train.fn_add_chan_bias, batch * ch * hw, p);
 }
 
 MARROW_API void marrow_cuda_train_sum_rows(uint64_t inp, uint64_t out, uint64_t rows, uint64_t cols) {
     void* p[4] = { &inp, &out, &rows, &cols };
-    tr_launch_1d(g_fn_sum_rows, cols, p);
+    tr_launch_1d(g_train.fn_sum_rows, cols, p);
 }
 
 MARROW_API void marrow_cuda_train_sum_nhw(uint64_t inp, uint64_t out, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &inp, &out, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_sum_nhw, ch, p);
+    tr_launch_1d(g_train.fn_sum_nhw, ch, p);
 }
 
 MARROW_API void marrow_cuda_train_relu_fwd(uint64_t x, uint64_t y, uint64_t n) {
     void* p[3] = { &x, &y, &n };
-    tr_launch_1d(g_fn_relu_fwd, n, p);
+    tr_launch_1d(g_train.fn_relu_fwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_relu_bwd(uint64_t dy, uint64_t x, uint64_t dx, uint64_t n) {
     void* p[4] = { &dy, &x, &dx, &n };
-    tr_launch_1d(g_fn_relu_bwd, n, p);
+    tr_launch_1d(g_train.fn_relu_bwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_silu_fwd(uint64_t x, uint64_t y, uint64_t n) {
     void* p[3] = { &x, &y, &n };
-    tr_launch_1d(g_fn_silu_fwd, n, p);
+    tr_launch_1d(g_train.fn_silu_fwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_silu_bwd(uint64_t dy, uint64_t x, uint64_t dx, uint64_t n) {
     void* p[4] = { &dy, &x, &dx, &n };
-    tr_launch_1d(g_fn_silu_bwd, n, p);
+    tr_launch_1d(g_train.fn_silu_bwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_gelu_fwd(uint64_t x, uint64_t y, uint64_t n) {
     void* p[3] = { &x, &y, &n };
-    tr_launch_1d(g_fn_gelu_fwd, n, p);
+    tr_launch_1d(g_train.fn_gelu_fwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_gelu_bwd(uint64_t dy, uint64_t x, uint64_t dx, uint64_t n) {
     void* p[4] = { &dy, &x, &dx, &n };
-    tr_launch_1d(g_fn_gelu_bwd, n, p);
+    tr_launch_1d(g_train.fn_gelu_bwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_swiglu_fwd(uint64_t gate, uint64_t up, uint64_t out, uint64_t n) {
     void* p[4] = { &gate, &up, &out, &n };
-    tr_launch_1d(g_fn_swiglu_fwd, n, p);
+    tr_launch_1d(g_train.fn_swiglu_fwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_swiglu_bwd(uint64_t dout, uint64_t gate, uint64_t up, uint64_t d_gate, uint64_t d_up, uint64_t n) {
     void* p[6] = { &dout, &gate, &up, &d_gate, &d_up, &n };
-    tr_launch_1d(g_fn_swiglu_bwd, n, p);
+    tr_launch_1d(g_train.fn_swiglu_bwd, n, p);
 }
 
 MARROW_API void marrow_cuda_train_rmsnorm_fwd(uint64_t x, uint64_t w, uint64_t y, uint64_t rstd, uint64_t rows, uint64_t cols, float eps) {
     void* p[7] = { &x, &w, &y, &rstd, &rows, &cols, &eps };
-    p_cuLaunchKernel(g_fn_rmsnorm_fwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_rmsnorm_fwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_rmsnorm_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t rstd, uint64_t dx, uint64_t dw, uint64_t rows, uint64_t cols) {
     void* p1[7] = { &dy, &x, &w, &rstd, &dx, &rows, &cols };
-    p_cuLaunchKernel(g_fn_rmsnorm_bwd_dx, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, p1, NULL);
+    p_cuLaunchKernel(g_train.fn_rmsnorm_bwd_dx, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, p1, NULL);
     void* p2[6] = { &dy, &x, &rstd, &dw, &rows, &cols };
-    tr_launch_1d(g_fn_rmsnorm_bwd_dw, cols, p2);
+    tr_launch_1d(g_train.fn_rmsnorm_bwd_dw, cols, p2);
 }
 
 MARROW_API void marrow_cuda_train_layernorm_fwd(uint64_t x, uint64_t w, uint64_t b, uint64_t y, uint64_t mean_out, uint64_t rstd_out, uint64_t rows, uint64_t cols, float eps) {
     void* p[9] = { &x, &w, &b, &y, &mean_out, &rstd_out, &rows, &cols, &eps };
-    p_cuLaunchKernel(g_fn_layernorm_fwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_layernorm_fwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_layernorm_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t mean_in, uint64_t rstd_in, uint64_t dx, uint64_t dw, uint64_t db, uint64_t rows, uint64_t cols) {
     void* p1[8] = { &dy, &x, &w, &mean_in, &rstd_in, &dx, &rows, &cols };
-    p_cuLaunchKernel(g_fn_layernorm_bwd_dx, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, p1, NULL);
+    p_cuLaunchKernel(g_train.fn_layernorm_bwd_dx, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, p1, NULL);
     void* p2[8] = { &dy, &x, &mean_in, &rstd_in, &dw, &db, &rows, &cols };
-    tr_launch_1d(g_fn_layernorm_bwd_dwb, cols, p2);
+    tr_launch_1d(g_train.fn_layernorm_bwd_dwb, cols, p2);
 }
 
 MARROW_API void marrow_cuda_train_bn2d_fwd(uint64_t x, uint64_t w, uint64_t b, uint64_t rmean, uint64_t rvar, uint64_t y, uint64_t smean, uint64_t srstd, uint64_t batch, uint64_t ch, uint64_t hw, float eps, float momentum, int32_t training) {
     void* p[14] = { &x, &w, &b, &rmean, &rvar, &y, &smean, &srstd, &batch, &ch, &hw, &eps, &momentum, &training };
-    p_cuLaunchKernel(g_fn_bn2d_fwd, (unsigned int)ch, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_bn2d_fwd, (unsigned int)ch, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_bn2d_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t smean, uint64_t srstd, uint64_t dx, uint64_t dw, uint64_t db, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[11] = { &dy, &x, &w, &smean, &srstd, &dx, &dw, &db, &batch, &ch, &hw };
-    p_cuLaunchKernel(g_fn_bn2d_bwd, (unsigned int)ch, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_bn2d_bwd, (unsigned int)ch, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_rope_fwd(uint64_t x, uint64_t y, uint64_t total_rows, uint64_t seq_len, uint64_t head_dim, float theta) {
     void* p[6] = { &x, &y, &total_rows, &seq_len, &head_dim, &theta };
-    tr_launch_1d(g_fn_rope_fwd, total_rows, p);
+    tr_launch_1d(g_train.fn_rope_fwd, total_rows, p);
 }
 
 MARROW_API void marrow_cuda_train_rope_bwd(uint64_t dy, uint64_t dx, uint64_t total_rows, uint64_t seq_len, uint64_t head_dim, float theta) {
     void* p[6] = { &dy, &dx, &total_rows, &seq_len, &head_dim, &theta };
-    tr_launch_1d(g_fn_rope_bwd, total_rows, p);
+    tr_launch_1d(g_train.fn_rope_bwd, total_rows, p);
 }
 
 MARROW_API void marrow_cuda_train_sdpa_fwd(uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
     uint64_t q_rows = batch * heads * seq_q;
     void* p[13] = { &q, &k, &v, &out, &lse, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
-    p_cuLaunchKernel(g_fn_sdpa_fwd, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_sdpa_fwd, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
     uint64_t q_rows = batch * heads * seq_q;
     uint64_t kv_rows = batch * kv_heads * seq_k;
     void* pd[5] = { &dout, &out, &delta, &q_rows, &head_dim };
-    tr_launch_1d(g_fn_sdpa_bwd_delta, q_rows, pd);
+    tr_launch_1d(g_train.fn_sdpa_bwd_delta, q_rows, pd);
     void* pq2[15] = { &dout, &q, &k, &v, &lse, &delta, &dq, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
-    p_cuLaunchKernel(g_fn_sdpa_bwd_dq, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_tr_stream, pq2, NULL);
+    p_cuLaunchKernel(g_train.fn_sdpa_bwd_dq, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_train.stream, pq2, NULL);
     void* pkv[16] = { &dout, &q, &k, &v, &lse, &delta, &dk, &dv, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
-    p_cuLaunchKernel(g_fn_sdpa_bwd_dkv, (unsigned int)kv_rows, 1, 1, 64, 1, 1, 0, g_tr_stream, pkv, NULL);
+    p_cuLaunchKernel(g_train.fn_sdpa_bwd_dkv, (unsigned int)kv_rows, 1, 1, 64, 1, 1, 0, g_train.stream, pkv, NULL);
 }
 
 MARROW_API void marrow_cuda_train_qkv_split(uint64_t inp, uint64_t out, uint64_t batch, uint64_t seq_len, uint64_t heads, uint64_t head_dim) {
     void* p[6] = { &inp, &out, &batch, &seq_len, &heads, &head_dim };
-    tr_launch_1d(g_fn_qkv_split, batch * seq_len * heads * head_dim, p);
+    tr_launch_1d(g_train.fn_qkv_split, batch * seq_len * heads * head_dim, p);
 }
 
 MARROW_API void marrow_cuda_train_qkv_merge(uint64_t inp, uint64_t out, uint64_t batch, uint64_t seq_len, uint64_t heads, uint64_t head_dim) {
     void* p[6] = { &inp, &out, &batch, &seq_len, &heads, &head_dim };
-    tr_launch_1d(g_fn_qkv_merge, batch * seq_len * heads * head_dim, p);
+    tr_launch_1d(g_train.fn_qkv_merge, batch * seq_len * heads * head_dim, p);
 }
 
 MARROW_API void marrow_cuda_train_im2col_nhwc(uint64_t inp, uint64_t col, uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in, uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
     void* p[14] = { &inp, &col, &batch, &c_in, &h_in, &w_in, &kh, &kw, &h_out, &w_out, &sh, &sw, &ph, &pw };
-    tr_launch_1d(g_fn_im2col_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
+    tr_launch_1d(g_train.fn_im2col_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
 }
 
 MARROW_API void marrow_cuda_train_col2im_nhwc(uint64_t col, uint64_t dx, uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in, uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
     uint64_t dx_n = batch * c_in * h_in * w_in;
     marrow_cuda_train_zero(dx, dx_n);
     void* p[14] = { &col, &dx, &batch, &c_in, &h_in, &w_in, &kh, &kw, &h_out, &w_out, &sh, &sw, &ph, &pw };
-    tr_launch_1d(g_fn_col2im_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
+    tr_launch_1d(g_train.fn_col2im_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
 }
 
 MARROW_API void marrow_cuda_train_nhwc_to_nchw_bias(uint64_t inp, uint64_t bias, int32_t has_bias, uint64_t out, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[7] = { &inp, &bias, &has_bias, &out, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_nhwc_to_nchw_bias, batch * ch * hw, p);
+    tr_launch_1d(g_train.fn_nhwc_to_nchw_bias, batch * ch * hw, p);
 }
 
 MARROW_API void marrow_cuda_train_nchw_to_nhwc(uint64_t inp, uint64_t out, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &inp, &out, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_nchw_to_nhwc, batch * ch * hw, p);
+    tr_launch_1d(g_train.fn_nchw_to_nhwc, batch * ch * hw, p);
 }
 
 MARROW_API void marrow_cuda_train_gap_fwd(uint64_t x, uint64_t y, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &x, &y, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_gap_fwd, batch * ch, p);
+    tr_launch_1d(g_train.fn_gap_fwd, batch * ch, p);
 }
 
 MARROW_API void marrow_cuda_train_gap_bwd(uint64_t dy, uint64_t dx, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &dy, &dx, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_gap_bwd, batch * ch * hw, p);
+    tr_launch_1d(g_train.fn_gap_bwd, batch * ch * hw, p);
 }
 
 MARROW_API void marrow_cuda_train_emb_fwd(uint64_t weight, uint64_t ids, uint64_t out, uint64_t n_ids, uint64_t dim) {
     void* p[5] = { &weight, &ids, &out, &n_ids, &dim };
-    tr_launch_1d(g_fn_emb_fwd, n_ids * dim, p);
+    tr_launch_1d(g_train.fn_emb_fwd, n_ids * dim, p);
 }
 
 MARROW_API void marrow_cuda_train_emb_bwd(uint64_t dout, uint64_t ids, uint64_t dweight, uint64_t n_ids, uint64_t dim) {
     void* p[5] = { &dout, &ids, &dweight, &n_ids, &dim };
-    tr_launch_1d(g_fn_emb_bwd, n_ids * dim, p);
+    tr_launch_1d(g_train.fn_emb_bwd, n_ids * dim, p);
 }
 
 MARROW_API void marrow_cuda_train_ce_fwd_bwd(uint64_t logits, uint64_t targets, uint64_t dlogits, uint64_t loss_out, uint64_t rows, uint64_t vocab, float loss_scale) {
     uint64_t one = 1u;
     marrow_cuda_train_zero(loss_out, one);
     void* p[7] = { &logits, &targets, &dlogits, &loss_out, &rows, &vocab, &loss_scale };
-    p_cuLaunchKernel(g_fn_ce_fwd_bwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_ce_fwd_bwd, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_grad_norm_sq_check(uint64_t g, uint64_t norm_sq, uint64_t found_inf, uint64_t n) {
@@ -4390,32 +4445,32 @@ MARROW_API void marrow_cuda_train_grad_norm_sq_check(uint64_t g, uint64_t norm_s
     unsigned int blocks = (unsigned int)((n + 255u) / 256u);
     if (blocks > 128u) blocks = 128u;
     void* p[4] = { &g, &norm_sq, &found_inf, &n };
-    p_cuLaunchKernel(g_fn_gnorm_sq_check, blocks, 1, 1, 256, 1, 1, 0, g_tr_stream, p, NULL);
+    p_cuLaunchKernel(g_train.fn_gnorm_sq_check, blocks, 1, 1, 256, 1, 1, 0, g_train.stream, p, NULL);
 }
 
 MARROW_API void marrow_cuda_train_grad_unscale_clip(uint64_t g, float scale, uint64_t n) {
     void* p[3] = { &g, &scale, &n };
-    tr_launch_1d(g_fn_gunscale_clip, n, p);
+    tr_launch_1d(g_train.fn_gunscale_clip, n, p);
 }
 
 MARROW_API void marrow_cuda_train_adamw_step(uint64_t p, uint64_t g, uint64_t m, uint64_t v, uint64_t n, float lr, float beta1, float beta2, float eps, float wd, float bc1, float bc2) {
     void* params[12] = { &p, &g, &m, &v, &n, &lr, &beta1, &beta2, &eps, &wd, &bc1, &bc2 };
-    tr_launch_1d(g_fn_adamw_step, n, params);
+    tr_launch_1d(g_train.fn_adamw_step, n, params);
 }
 
 MARROW_API void marrow_cuda_train_adamw_step_cond(uint64_t p, uint64_t g, uint64_t m, uint64_t v, uint64_t found_inf, uint64_t n, float lr, float beta1, float beta2, float eps, float wd, float bc1, float bc2) {
     void* params[13] = { &p, &g, &m, &v, &found_inf, &n, &lr, &beta1, &beta2, &eps, &wd, &bc1, &bc2 };
-    tr_launch_1d(g_fn_adamw_step_cond, n, params);
+    tr_launch_1d(g_train.fn_adamw_step_cond, n, params);
 }
 
 MARROW_API void marrow_cuda_train_im2col_from_nhwc(uint64_t inp, uint64_t col, uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in, uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
     void* p[14] = { &inp, &col, &batch, &c_in, &h_in, &w_in, &kh, &kw, &h_out, &w_out, &sh, &sw, &ph, &pw };
-    tr_launch_1d(g_fn_im2col_from_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
+    tr_launch_1d(g_train.fn_im2col_from_nhwc, batch * h_out * w_out * c_in * kh * kw, p);
 }
 
 MARROW_API void marrow_cuda_train_col2im_to_nhwc(uint64_t col, uint64_t dx, uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in, uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
     void* p[14] = { &col, &dx, &batch, &c_in, &h_in, &w_in, &kh, &kw, &h_out, &w_out, &sh, &sw, &ph, &pw };
-    tr_launch_1d(g_fn_col2im_to_nhwc, batch * h_in * w_in * c_in, p);
+    tr_launch_1d(g_train.fn_col2im_to_nhwc, batch * h_in * w_in * c_in, p);
 }
 
 MARROW_API void marrow_cuda_train_bn2d_nhwc_fwd(uint64_t x, uint64_t w, uint64_t b, uint64_t rmean, uint64_t rvar, uint64_t y, uint64_t smean, uint64_t srstd, uint64_t batch, uint64_t ch, uint64_t hw, float eps, float momentum, int32_t training) {
@@ -4425,22 +4480,22 @@ MARROW_API void marrow_cuda_train_bn2d_nhwc_fwd(uint64_t x, uint64_t w, uint64_t
     uint32_t splits = (m_total >= 1024u) ? 32u : ((m_total >= 256u) ? 8u : 1u);
     size_t part_floats = (size_t)c_tiles * (size_t)splits * 32u;
     size_t need = (part_floats * 3u + (size_t)ch * 2u) * sizeof(float);
-    if (tr_ensure_tmp(&g_tr_bn_part, &g_tr_bn_part_cap, need) != 0) return;
-    uint64_t p_mean = (uint64_t)g_tr_bn_part;
+    if (tr_ensure_tmp(&g_train.bn_part, &g_train.bn_part_cap, need) != 0) return;
+    uint64_t p_mean = (uint64_t)g_train.bn_part;
     uint64_t p_m2 = p_mean + part_floats * sizeof(float);
     uint64_t p_cnt = p_m2 + part_floats * sizeof(float);
     uint64_t d_scale = p_cnt + part_floats * sizeof(float);
     uint64_t d_shift = d_scale + (size_t)ch * sizeof(float);
     if (training != 0) {
         void* p1[7] = { &x, &p_mean, &p_m2, &p_cnt, &m_total, &ch, &splits };
-        p_cuLaunchKernel(g_fn_bn_nhwc_fwd_stats, c_tiles, splits, 1, 256, 1, 1, 0, g_tr_stream, p1, NULL);
+        p_cuLaunchKernel(g_train.fn_bn_nhwc_fwd_stats, c_tiles, splits, 1, 256, 1, 1, 0, g_train.stream, p1, NULL);
     }
     void* p2[17] = { &p_mean, &p_m2, &p_cnt, &rmean, &rvar, &smean, &srstd, &w, &b, &d_scale, &d_shift, &m_total, &ch, &splits, &eps, &momentum, &training };
-    p_cuLaunchKernel(g_fn_bn_nhwc_fwd_fin, c_tiles, 1, 1, 32, 1, 1, 0, g_tr_stream, p2, NULL);
+    p_cuLaunchKernel(g_train.fn_bn_nhwc_fwd_fin, c_tiles, 1, 1, 32, 1, 1, 0, g_train.stream, p2, NULL);
     uint64_t total = m_total * ch;
     uint32_t ch_u = (uint32_t)ch;
     void* p3[6] = { &x, &d_scale, &d_shift, &y, &total, &ch_u };
-    tr_launch_1d(g_fn_bn_nhwc_fwd_apply, total, p3);
+    tr_launch_1d(g_train.fn_bn_nhwc_fwd_apply, total, p3);
 }
 
 MARROW_API void marrow_cuda_train_bn2d_nhwc_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t smean, uint64_t srstd, uint64_t dx, uint64_t dw, uint64_t db, uint64_t batch, uint64_t ch, uint64_t hw) {
@@ -4450,30 +4505,30 @@ MARROW_API void marrow_cuda_train_bn2d_nhwc_bwd(uint64_t dy, uint64_t x, uint64_
     uint32_t splits = (m_total >= 1024u) ? 32u : ((m_total >= 256u) ? 8u : 1u);
     size_t part_floats = (size_t)c_tiles * (size_t)splits * 32u;
     size_t need = (part_floats * 2u + (size_t)ch * 2u) * sizeof(float);
-    if (tr_ensure_tmp(&g_tr_bn_part, &g_tr_bn_part_cap, need) != 0) return;
-    uint64_t p_s1 = (uint64_t)g_tr_bn_part;
+    if (tr_ensure_tmp(&g_train.bn_part, &g_train.bn_part_cap, need) != 0) return;
+    uint64_t p_s1 = (uint64_t)g_train.bn_part;
     uint64_t p_s2 = p_s1 + part_floats * sizeof(float);
     uint64_t d_sum1 = p_s2 + part_floats * sizeof(float);
     uint64_t d_sum2 = d_sum1 + (size_t)ch * sizeof(float);
     void* p1[9] = { &dy, &x, &smean, &srstd, &p_s1, &p_s2, &m_total, &ch, &splits };
-    p_cuLaunchKernel(g_fn_bn_nhwc_bwd_stats, c_tiles, splits, 1, 256, 1, 1, 0, g_tr_stream, p1, NULL);
+    p_cuLaunchKernel(g_train.fn_bn_nhwc_bwd_stats, c_tiles, splits, 1, 256, 1, 1, 0, g_train.stream, p1, NULL);
     void* p2[8] = { &p_s1, &p_s2, &dw, &db, &d_sum1, &d_sum2, &ch, &splits };
-    p_cuLaunchKernel(g_fn_bn_nhwc_bwd_fin, c_tiles, 1, 1, 32, 1, 1, 0, g_tr_stream, p2, NULL);
+    p_cuLaunchKernel(g_train.fn_bn_nhwc_bwd_fin, c_tiles, 1, 1, 32, 1, 1, 0, g_train.stream, p2, NULL);
     uint64_t total = m_total * ch;
     uint32_t ch_u = (uint32_t)ch;
     float inv_m = 1.0f / (float)m_total;
     void* p3[11] = { &dy, &x, &w, &smean, &srstd, &d_sum1, &d_sum2, &dx, &total, &ch_u, &inv_m };
-    tr_launch_1d(g_fn_bn_nhwc_bwd_apply, total, p3);
+    tr_launch_1d(g_train.fn_bn_nhwc_bwd_apply, total, p3);
 }
 
 MARROW_API void marrow_cuda_train_gap_nhwc_fwd(uint64_t x, uint64_t y, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &x, &y, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_gap_nhwc_fwd, batch * ch, p);
+    tr_launch_1d(g_train.fn_gap_nhwc_fwd, batch * ch, p);
 }
 
 MARROW_API void marrow_cuda_train_gap_nhwc_bwd(uint64_t dy, uint64_t dx, uint64_t batch, uint64_t ch, uint64_t hw) {
     void* p[5] = { &dy, &dx, &batch, &ch, &hw };
-    tr_launch_1d(g_fn_gap_nhwc_bwd, batch * ch * hw, p);
+    tr_launch_1d(g_train.fn_gap_nhwc_bwd, batch * ch * hw, p);
 }
 
 #include "cudnn_train.h"

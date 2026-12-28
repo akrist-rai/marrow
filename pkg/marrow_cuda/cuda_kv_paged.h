@@ -46,11 +46,16 @@ typedef struct {
     uint64_t d_logits;
 } CudaKvPagedPool;
 
-static CudaKvPagedPool g_kv_paged[CUDA_KV_MAX_PAGED_POOLS];
+typedef struct {
+    uint64_t arch_pool[CUDA_KV_MAX_SESSIONS];
+    CudaKvPagedPool paged[CUDA_KV_MAX_PAGED_POOLS];
+} MarrowPaged;
+static MarrowPaged g_pages_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_pages (g_pages_devices[g_active_dev_idx])
 
 static CudaKvPagedPool* kv_get_paged(uint64_t handle) {
     if (handle == 0u || handle > (uint64_t)CUDA_KV_MAX_PAGED_POOLS) return NULL;
-    CudaKvPagedPool* p = &g_kv_paged[handle - 1u];
+    CudaKvPagedPool* p = &g_pages.paged[handle - 1u];
     return p->active ? p : NULL;
 }
 
@@ -135,16 +140,16 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
 ) {
     CudaKvSession* s = kv_get_session(session_handle);
     if (!s || !s->finalized || !out_pool) return -1;
-    if (!g_fn_e4_kv_paged_sdpa_f32 && (!g_fn_kv_paged_rope_append || !g_fn_kv_paged_gqa_sdpa)) return -1;
+    if (!g_train.fn_e4_kv_paged_sdpa_f32 && (!g_train.fn_kv_paged_rope_append || !g_train.fn_kv_paged_gqa_sdpa)) return -1;
     if (max_batch == 0u || max_batch > CUDA_KV_MAX_BATCH || max_seq == 0u || max_seq > 32768u) return -2;
     uint64_t max_blocks = (max_seq + CUDA_KV_PAGE_TOKENS - 1u) / CUDA_KV_PAGE_TOKENS;
     if (total_pages == 0u) total_pages = max_batch * max_blocks;
     int32_t idx = -1;
     for (int32_t i = 0; i < CUDA_KV_MAX_PAGED_POOLS; ++i) {
-        if (!g_kv_paged[i].active) { idx = i; break; }
+        if (!g_pages.paged[i].active) { idx = i; break; }
     }
     if (idx < 0) return -3;
-    CudaKvPagedPool* p = &g_kv_paged[idx];
+    CudaKvPagedPool* p = &g_pages.paged[idx];
     memset(p, 0, sizeof(CudaKvPagedPool));
     p->active = 1;
     p->session_handle = session_handle;
@@ -158,8 +163,8 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
 
     /* Select KV dtype matching session when E4 kernels are available. */
     int32_t eff_dt = 0;
-    if (s->kv_dtype == 1 && g_fn_e4_kv_paged_rope_f16 && g_fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
-    else if (s->kv_dtype == 2 && g_fn_e4_kv_paged_rope_q && g_fn_e4_kv_paged_rope_i8 && g_fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
+    if (s->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
+    else if (s->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
     p->kv_dtype = eff_dt;
 
     p->k_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
@@ -307,27 +312,12 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
     p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_slot_pos, pos_tmp, (size_t)(batch_n * sizeof(uint32_t)), st);
     p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, tokens, (size_t)(batch_n * sizeof(uint32_t)), st);
 
-    uint64_t emb_n = batch_n * s->dim;
-    const CudaKvWeight* w_emb = &s->weights[0];
-    if (w_emb->kind == 1 && w_emb->d_f16) {
-        uint64_t ep_dim = s->dim;
-        void* ep2[5] = { (void*)&w_emb->d_f16, &p->d_tokens, &p->d_x, &batch_n, &ep_dim };
-        kv_launch_1d_s(g_fn_emb_fwd_f16, emb_n, ep2, st);
-    } else if (w_emb->kind == 2 && w_emb->d_q) {
-        void* ep[6] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, &p->d_tokens, &p->d_x, &batch_n, &s->dim };
-        kv_launch_1d_s(g_fn_emb_fwd_q8, emb_n, ep, st);
-    } else if (w_emb->kind == 3 && w_emb->d_q) {
-        void* ep[8] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, (void*)&w_emb->d_zeros, &p->d_tokens, &p->d_x, &batch_n, &s->dim, (void*)&w_emb->group_size };
-        kv_launch_1d_s(g_fn_emb_fwd_q4, emb_n, ep, st);
-    } else {
-        void* ep[5] = { (void*)&w_emb->d_f32, &p->d_tokens, &p->d_x, &batch_n, &s->dim };
-        kv_launch_1d_s(g_fn_emb_fwd, emb_n, ep, st);
-    }
+    kv_launch_emb_buffers(s, p->d_tokens, p->d_x, batch_n, st);
 
     float scale = 1.0f / sqrtf((float)s->head_dim);
     for (uint64_t l = 0u; l < s->depth; ++l) {
         uint64_t base_w = 1u + l * 9u;
-        kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
         int32_t rc = kv_linear_dispatch_s(s, &s->weights[base_w + 1u], p->d_h, p->d_q_in, batch_n, qd, s->dim, 0, 0);
@@ -337,22 +327,22 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
 
         if (s->d_q_bias[l]) {
             void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &batch_n, &qd };
-            kv_launch_1d_s(g_fn_add_row_bias, batch_n * qd, bp, st);
+            kv_launch_1d_s(g_train.fn_add_row_bias, batch_n * qd, bp, st);
         }
         if (s->d_k_bias[l]) {
             void* bp[4] = { &p->d_k_in, &s->d_k_bias[l], &batch_n, &s->kv_dim };
-            kv_launch_1d_s(g_fn_add_row_bias, batch_n * s->kv_dim, bp, st);
+            kv_launch_1d_s(g_train.fn_add_row_bias, batch_n * s->kv_dim, bp, st);
         }
         if (s->d_v_bias[l]) {
             void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &batch_n, &s->kv_dim };
-            kv_launch_1d_s(g_fn_add_row_bias, batch_n * s->kv_dim, bp, st);
+            kv_launch_1d_s(g_train.fn_add_row_bias, batch_n * s->kv_dim, bp, st);
         }
         if (s->d_q_norm[l]) {
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, batch_n * s->heads, s->head_dim, s->eps, 128, st);
         }
         if (s->d_k_norm[l]) {
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, batch_n * s->kv_heads, s->head_dim, s->eps, 128, st);
         }
 
@@ -364,62 +354,62 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
         }
         float softcap = s->attn_logit_softcap;
 
-        if (p->kv_dtype == 1 && g_fn_e4_kv_paged_rope_f16 && g_fn_e4_kv_paged_sdpa_f16) {
+        if (p->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) {
             void* rp[15] = {
                 &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l],
                 &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq,
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale
             };
-            kv_launch_1d_s(g_fn_e4_kv_paged_rope_f16, rope_n, rp, st);
+            kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
             void* ap[14] = {
                 &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
             };
-            p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f16, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
-        } else if (p->kv_dtype == 2 && g_fn_e4_kv_paged_rope_q && g_fn_e4_kv_paged_rope_i8 && g_fn_e4_kv_paged_sdpa_i8) {
+            p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
+        } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
             void* rq[8] = {
                 &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq,
                 &batch_n, &s->heads, &s->head_dim, &s->rope_mscale
             };
-            kv_launch_1d_s(g_fn_e4_kv_paged_rope_q, rope_n, rq, st);
+            kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
             void* ri[14] = {
                 &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
                 &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq,
                 &batch_n, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale
             };
-            p_cuLaunchKernel(g_fn_e4_kv_paged_rope_i8, (unsigned int)(batch_n * s->kv_heads), 1, 1, 128, 1, 1, 0, st, ri, NULL);
+            p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_i8, (unsigned int)(batch_n * s->kv_heads), 1, 1, 128, 1, 1, 0, st, ri, NULL);
             void* ap[16] = {
                 &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
                 &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
             };
-            p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_i8, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
+            p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_i8, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
         } else {
             void* rp[15] = {
                 &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l],
                 &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq,
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale
             };
-            kv_launch_1d_s(g_fn_kv_paged_rope_append, rope_n, rp, st);
-            if (g_fn_e4_kv_paged_sdpa_f32) {
+            kv_launch_1d_s(g_train.fn_kv_paged_rope_append, rope_n, rp, st);
+            if (g_train.fn_e4_kv_paged_sdpa_f32) {
                 void* ap[14] = {
                     &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
                     &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
                 };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f32, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f32, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
             } else {
                 void* ap[12] = {
                     &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
                     &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale
                 };
-                p_cuLaunchKernel(g_fn_kv_paged_gqa_sdpa, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                p_cuLaunchKernel(g_train.fn_kv_paged_gqa_sdpa, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
             }
         }
 
         rc = kv_linear_dispatch_s(s, &s->weights[base_w + 4u], p->d_attn_out, p->d_x, batch_n, s->dim, qd, 1, 0);
         if (rc != 0) return rc;
 
-        kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w + 5u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
         rc = kv_linear_dispatch_s(s, &s->weights[base_w + 6u], p->d_h, p->d_gate, batch_n, s->hidden, s->dim, 0, 0);
@@ -427,27 +417,27 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
         if (rc != 0) return rc;
         uint64_t sw_n = batch_n * s->hidden;
         void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
-        if (s->ffn_act == 1 && g_fn_geglu_fwd) {
-            kv_launch_1d_s(g_fn_geglu_fwd, sw_n, swp, st);
+        if (s->ffn_act == 1 && g_train.fn_geglu_fwd) {
+            kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
         } else {
-            kv_launch_1d_s(g_fn_swiglu_fwd, sw_n, swp, st);
+            kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
         }
         rc = kv_linear_dispatch_s(s, &s->weights[base_w + 8u], p->d_gate, p->d_x, batch_n, s->dim, s->hidden, 1, 0);
         if (rc != 0) return rc;
     }
 
-    kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+    kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                      p->d_x, s->weights[s->n_weights - 2u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
     const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
         ? &s->weights[0]
         : &s->weights[s->n_weights - 1u];
     int32_t rc = kv_linear_dispatch_s(s, w_lm, p->d_h, p->d_logits, batch_n, s->vocab, s->dim, 0, 0);
     if (rc != 0) return rc;
-    if (s->final_logit_softcap > 0.0f && g_fn_softcap_f32) {
+    if (s->final_logit_softcap > 0.0f && g_train.fn_softcap_f32) {
         uint64_t vn = batch_n * s->vocab;
         float cap = s->final_logit_softcap;
         void* scp[3] = { &p->d_logits, &vn, &cap };
-        kv_launch_1d_s(g_fn_softcap_f32, vn, scp, st);
+        kv_launch_1d_s(g_train.fn_softcap_f32, vn, scp, st);
     }
     p_cuStreamSynchronize(st);
     CUresult dr = p_cuMemcpyDtoH_v2(logits_out, (CUdeviceptr)p->d_logits, (size_t)(batch_n * s->vocab * sizeof(float)));
@@ -496,35 +486,22 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_slot_pos, &pos, sizeof(uint32_t), st);
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, &tok, sizeof(uint32_t), st);
 
-        const CudaKvWeight* w_emb = &s->weights[0];
-        if (w_emb->kind == 1 && w_emb->d_f16) {
-            void* ep2[5] = { (void*)&w_emb->d_f16, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd_f16, s->dim, ep2, st);
-        } else if (w_emb->kind == 2 && w_emb->d_q) {
-            void* ep[6] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd_q8, s->dim, ep, st);
-        } else if (w_emb->kind == 3 && w_emb->d_q) {
-            void* ep[8] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, (void*)&w_emb->d_zeros, &p->d_tokens, &p->d_x, &one, &s->dim, (void*)&w_emb->group_size };
-            kv_launch_1d_s(g_fn_emb_fwd_q4, s->dim, ep, st);
-        } else {
-            void* ep[5] = { (void*)&w_emb->d_f32, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd, s->dim, ep, st);
-        }
+        kv_launch_emb_buffers(s, p->d_tokens, p->d_x, one, st);
         float scale = 1.0f / sqrtf((float)s->head_dim);
         uint64_t qd_l = (s->q_dim > 0u) ? s->q_dim : s->dim;
         for (uint64_t l = 0u; l < s->depth; ++l) {
             uint64_t bw = 1u + l * 9u;
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_x, s->weights[bw].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 1u], p->d_h, p->d_q_in, 1u, qd_l, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 2u], p->d_h, p->d_k_in, 1u, s->kv_dim, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 3u], p->d_h, p->d_v_in, 1u, s->kv_dim, s->dim, 0, 0);
             if (rc != 0) break;
-            if (s->d_q_bias[l]) { void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &one, &qd_l }; kv_launch_1d_s(g_fn_add_row_bias, qd_l, bp, st); }
-            if (s->d_k_bias[l]) { void* bp[4] = { &p->d_k_in, &s->d_k_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_fn_add_row_bias, s->kv_dim, bp, st); }
-            if (s->d_v_bias[l]) { void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_fn_add_row_bias, s->kv_dim, bp, st); }
-            if (s->d_q_norm[l]) kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, s->heads, s->head_dim, s->eps, 128, st);
-            if (s->d_k_norm[l]) kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, s->kv_heads, s->head_dim, s->eps, 128, st);
+            if (s->d_q_bias[l]) { void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &one, &qd_l }; kv_launch_1d_s(g_train.fn_add_row_bias, qd_l, bp, st); }
+            if (s->d_k_bias[l]) { void* bp[4] = { &p->d_k_in, &s->d_k_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, s->kv_dim, bp, st); }
+            if (s->d_v_bias[l]) { void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, s->kv_dim, bp, st); }
+            if (s->d_q_norm[l]) kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, s->heads, s->head_dim, s->eps, 128, st);
+            if (s->d_k_norm[l]) kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, s->kv_heads, s->head_dim, s->eps, 128, st);
             uint64_t rope_n = s->heads * (s->head_dim >> 1);
             uint64_t eff_win = 0u;
             if (s->sliding_window > 0u) {
@@ -532,39 +509,39 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
                 if (is_local) eff_win = s->sliding_window;
             }
             float softcap = s->attn_logit_softcap;
-            if (p->kv_dtype == 1 && g_fn_e4_kv_paged_rope_f16 && g_fn_e4_kv_paged_sdpa_f16) {
+            if (p->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) {
                 void* rp[15] = { &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_e4_kv_paged_rope_f16, rope_n, rp, st);
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
                 void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
-            } else if (p->kv_dtype == 2 && g_fn_e4_kv_paged_rope_q && g_fn_e4_kv_paged_rope_i8 && g_fn_e4_kv_paged_sdpa_i8) {
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+            } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
                 void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_e4_kv_paged_rope_q, rope_n, rq, st);
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
                 void* ri[14] = { &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_rope_i8, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_i8, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
                 void* ap[16] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_i8, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_i8, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
             } else {
                 void* rp[15] = { &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_kv_paged_rope_append, rope_n, rp, st);
-                if (g_fn_e4_kv_paged_sdpa_f32) {
+                kv_launch_1d_s(g_train.fn_kv_paged_rope_append, rope_n, rp, st);
+                if (g_train.fn_e4_kv_paged_sdpa_f32) {
                     void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                    p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f32, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f32, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 } else {
                     void* ap[12] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale };
-                    p_cuLaunchKernel(g_fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                    p_cuLaunchKernel(g_train.fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 }
             }
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, 1u, s->dim, qd_l, 1, 0);
             if (rc != 0) break;
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], p->d_h, p->d_gate, 1u, s->hidden, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 7u], p->d_h, p->d_up, 1u, s->hidden, s->dim, 0, 0);
             if (rc != 0) break;
             uint64_t sw_n = s->hidden;
             void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
-            if (s->ffn_act == 1 && g_fn_geglu_fwd) kv_launch_1d_s(g_fn_geglu_fwd, sw_n, swp, st);
-            else kv_launch_1d_s(g_fn_swiglu_fwd, sw_n, swp, st);
+            if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
+            else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], p->d_gate, p->d_x, 1u, s->dim, s->hidden, 1, 0);
             if (rc != 0) break;
         }
@@ -572,7 +549,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
         p->h_slot_pos[slot0] = (uint32_t)(t + 1u);
     }
     if (rc == 0) {
-        kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[s->n_weights - 2u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
         p_cuStreamSynchronize(st);
         CUresult dr = p_cuMemcpyDtoH_v2(hidden_out, (CUdeviceptr)p->d_h, (size_t)(s->dim * sizeof(float)));
@@ -590,8 +567,6 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
     return rc;
 }
 
-static uint64_t g_kv_arch_pool[CUDA_KV_MAX_SESSIONS];
-
 static int32_t kv_session_needs_arch_path(const CudaKvSession* s) {
     if (!s) return 0;
     return (s->ffn_act != 0 || s->rmsnorm_unit_offset != 0 ||
@@ -601,12 +576,12 @@ static int32_t kv_session_needs_arch_path(const CudaKvSession* s) {
 
 static uint64_t kv_get_or_create_arch_pool(uint64_t handle, const CudaKvSession* s) {
     if (handle == 0u || handle > (uint64_t)CUDA_KV_MAX_SESSIONS || !s) return 0u;
-    uint64_t ph = g_kv_arch_pool[handle - 1u];
+    uint64_t ph = g_pages.arch_pool[handle - 1u];
     if (ph != 0u && kv_get_paged(ph) != NULL) return ph;
     uint64_t total_pages = (s->max_seq + CUDA_KV_PAGE_TOKENS - 1u) / CUDA_KV_PAGE_TOKENS + 2u;
     int32_t rc = marrow_cuda_kv_batch_create(handle, 1u, s->max_seq, total_pages, &ph);
     if (rc != 0) return 0u;
-    g_kv_arch_pool[handle - 1u] = ph;
+    g_pages.arch_pool[handle - 1u] = ph;
     return ph;
 }
 
@@ -677,18 +652,18 @@ MARROW_API int32_t marrow_cuda_kv_e4_decode_greedy_steps(
 }
 
 MARROW_API int32_t marrow_cuda_kv_e4_reset(uint64_t handle) {
-    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_kv_arch_pool[handle - 1u] != 0u) {
-        marrow_cuda_kv_batch_reset_slot(g_kv_arch_pool[handle - 1u], 0u);
+    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_pages.arch_pool[handle - 1u] != 0u) {
+        marrow_cuda_kv_batch_reset_slot(g_pages.arch_pool[handle - 1u], 0u);
     }
     return marrow_cuda_kv_reset(handle);
 }
 
 MARROW_API int32_t marrow_cuda_kv_e4_truncate(uint64_t handle, uint64_t new_pos) {
-    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_kv_arch_pool[handle - 1u] != 0u) {
-        CudaKvPagedPool* p = kv_get_paged(g_kv_arch_pool[handle - 1u]);
+    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_pages.arch_pool[handle - 1u] != 0u) {
+        CudaKvPagedPool* p = kv_get_paged(g_pages.arch_pool[handle - 1u]);
         if (p) {
             if (new_pos == 0u) {
-                marrow_cuda_kv_batch_reset_slot(g_kv_arch_pool[handle - 1u], 0u);
+                marrow_cuda_kv_batch_reset_slot(g_pages.arch_pool[handle - 1u], 0u);
             } else if (new_pos < (uint64_t)p->h_slot_pos[0]) {
                 p->h_slot_pos[0] = (uint32_t)new_pos;
             }
@@ -698,9 +673,9 @@ MARROW_API int32_t marrow_cuda_kv_e4_truncate(uint64_t handle, uint64_t new_pos)
 }
 
 MARROW_API void marrow_cuda_kv_e4_close(uint64_t handle) {
-    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_kv_arch_pool[handle - 1u] != 0u) {
-        marrow_cuda_kv_batch_close(g_kv_arch_pool[handle - 1u]);
-        g_kv_arch_pool[handle - 1u] = 0u;
+    if (handle > 0u && handle <= (uint64_t)CUDA_KV_MAX_SESSIONS && g_pages.arch_pool[handle - 1u] != 0u) {
+        marrow_cuda_kv_batch_close(g_pages.arch_pool[handle - 1u]);
+        g_pages.arch_pool[handle - 1u] = 0u;
     }
     marrow_cuda_kv_close(handle);
 }
@@ -738,34 +713,21 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_slot_pos, &pos, sizeof(uint32_t), st);
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, &tok, sizeof(uint32_t), st);
 
-        const CudaKvWeight* w_emb = &s->weights[0];
-        if (w_emb->kind == 1 && w_emb->d_f16) {
-            void* ep2[5] = { (void*)&w_emb->d_f16, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd_f16, s->dim, ep2, st);
-        } else if (w_emb->kind == 2 && w_emb->d_q) {
-            void* ep[6] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd_q8, s->dim, ep, st);
-        } else if (w_emb->kind == 3 && w_emb->d_q) {
-            void* ep[8] = { (void*)&w_emb->d_q, (void*)&w_emb->d_scales, (void*)&w_emb->d_zeros, &p->d_tokens, &p->d_x, &one, &s->dim, (void*)&w_emb->group_size };
-            kv_launch_1d_s(g_fn_emb_fwd_q4, s->dim, ep, st);
-        } else {
-            void* ep[5] = { (void*)&w_emb->d_f32, &p->d_tokens, &p->d_x, &one, &s->dim };
-            kv_launch_1d_s(g_fn_emb_fwd, s->dim, ep, st);
-        }
+        kv_launch_emb_buffers(s, p->d_tokens, p->d_x, one, st);
 
         for (uint64_t l = 0u; l < s->depth; ++l) {
             uint64_t bw = 1u + l * 9u;
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_x, s->weights[bw].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 1u], p->d_h, p->d_q_in, 1u, qd, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 2u], p->d_h, p->d_k_in, 1u, s->kv_dim, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 3u], p->d_h, p->d_v_in, 1u, s->kv_dim, s->dim, 0, 0);
             if (rc != 0) return rc;
-            if (s->d_q_bias[l]) { void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &one, &qd }; kv_launch_1d_s(g_fn_add_row_bias, qd, bp, st); }
-            if (s->d_k_bias[l]) { void* bp[4] = { &p->d_k_in, &s->d_k_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_fn_add_row_bias, s->kv_dim, bp, st); }
-            if (s->d_v_bias[l]) { void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_fn_add_row_bias, s->kv_dim, bp, st); }
-            if (s->d_q_norm[l]) kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, s->heads, s->head_dim, s->eps, 128, st);
-            if (s->d_k_norm[l]) kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, s->kv_heads, s->head_dim, s->eps, 128, st);
+            if (s->d_q_bias[l]) { void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &one, &qd }; kv_launch_1d_s(g_train.fn_add_row_bias, qd, bp, st); }
+            if (s->d_k_bias[l]) { void* bp[4] = { &p->d_k_in, &s->d_k_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, s->kv_dim, bp, st); }
+            if (s->d_v_bias[l]) { void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &one, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, s->kv_dim, bp, st); }
+            if (s->d_q_norm[l]) kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, s->heads, s->head_dim, s->eps, 128, st);
+            if (s->d_k_norm[l]) kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, s->kv_heads, s->head_dim, s->eps, 128, st);
             uint64_t rope_n = s->heads * (s->head_dim >> 1);
             uint64_t eff_win = 0u;
             if (s->sliding_window > 0u) {
@@ -773,39 +735,39 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
                 if (is_local) eff_win = s->sliding_window;
             }
             float softcap = s->attn_logit_softcap;
-            if (p->kv_dtype == 1 && g_fn_e4_kv_paged_rope_f16 && g_fn_e4_kv_paged_sdpa_f16) {
+            if (p->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) {
                 void* rp[15] = { &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_e4_kv_paged_rope_f16, rope_n, rp, st);
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
                 void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
-            } else if (p->kv_dtype == 2 && g_fn_e4_kv_paged_rope_q && g_fn_e4_kv_paged_rope_i8 && g_fn_e4_kv_paged_sdpa_i8) {
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+            } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
                 void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_e4_kv_paged_rope_q, rope_n, rq, st);
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
                 void* ri[14] = { &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_rope_i8, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_i8, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
                 void* ap[16] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_i8, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_i8, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
             } else {
                 void* rp[15] = { &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale };
-                kv_launch_1d_s(g_fn_kv_paged_rope_append, rope_n, rp, st);
-                if (g_fn_e4_kv_paged_sdpa_f32) {
+                kv_launch_1d_s(g_train.fn_kv_paged_rope_append, rope_n, rp, st);
+                if (g_train.fn_e4_kv_paged_sdpa_f32) {
                     void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
-                    p_cuLaunchKernel(g_fn_e4_kv_paged_sdpa_f32, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f32, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 } else {
                     void* ap[12] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale };
-                    p_cuLaunchKernel(g_fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+                    p_cuLaunchKernel(g_train.fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 }
             }
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, 1u, s->dim, qd, 1, 0);
             if (rc != 0) return rc;
-            kv_paged_rmsnorm(g_fn_rmsnorm_fwd, g_fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
+            kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], p->d_h, p->d_gate, 1u, s->hidden, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 7u], p->d_h, p->d_up, 1u, s->hidden, s->dim, 0, 0);
             if (rc != 0) return rc;
             uint64_t sw_n = s->hidden;
             void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
-            if (s->ffn_act == 1 && g_fn_geglu_fwd) kv_launch_1d_s(g_fn_geglu_fwd, sw_n, swp, st);
-            else kv_launch_1d_s(g_fn_swiglu_fwd, sw_n, swp, st);
+            if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
+            else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], p->d_gate, p->d_x, 1u, s->dim, s->hidden, 1, 0);
             if (rc != 0) return rc;
         }

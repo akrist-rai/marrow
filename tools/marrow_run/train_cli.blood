@@ -665,11 +665,6 @@ fn run_train_body(
             err => { emit_error(json_mode, 7u8, "training failed: ${std.text.show(err)}"); return 7u8 }
         }
     }
-    if !telemetry_path.is_empty() {
-        snapshot_write(telemetry_path, std.bytes.of_str(trainer.telemetry_jsonl())) catch {
-            err => { emit_error(json_mode, 8u8, "telemetry: ${std.text.show(err)}"); return 8u8 }
-        }
-    }
     if !save_ckpt.is_empty() {
         let o_sd = opt.export_state_dict_backend(mut m.ctx, names.view_of()) catch {
             err => { emit_error(json_mode, 8u8, "AdamW export: ${std.text.show(err)}"); return 8u8 }
@@ -685,6 +680,16 @@ fn run_train_body(
         }
         snapshot_save(save_ckpt, move bundle, arch, stream, seq_len, grad_accum, precision, trainer.amp.scaler.growth_tracker) catch {
             err => { emit_error(json_mode, 8u8, "cannot save $save_ckpt: ${std.text.show(err)}"); return 8u8 }
+        }
+    }
+    // Leave earlier telemetry untouched if publishing the checkpoint failed.
+    if !telemetry_path.is_empty() {
+        snapshot_write(telemetry_path, std.bytes.of_str(trainer.telemetry_jsonl())) catch {
+            err => {
+                let saved = if save_ckpt.is_empty() { "" } else { "Saved checkpoint at step ${trainer.step} in $save_ckpt. " }
+                emit_error(json_mode, 8u8, "${saved}Cannot write telemetry: ${std.text.show(err)}")
+                return 8u8
+            }
         }
     }
     opt.release_device_state(mut m.ctx) catch { _ => {} }

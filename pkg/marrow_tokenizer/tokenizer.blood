@@ -185,7 +185,7 @@ fn complete_prefix_len(data: [u8]) -> u64 {
     end
 }
 
-fn decode_byte_level_with(inverse: Map<u32, u8>, input: str, prefix: bool) -> str {
+priv fn byte_level_bytes(inverse: Map<u32, u8>, input: str, prefix: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(input.len())
     let pos: u64 = 0u64
     while pos < input.len() {
@@ -201,6 +201,11 @@ fn decode_byte_level_with(inverse: Map<u32, u8>, input: str, prefix: bool) -> st
         let end = complete_prefix_len(out.view_of())
         out.truncate(end)
     }
+    out
+}
+
+fn decode_byte_level_with(inverse: Map<u32, u8>, input: str, prefix: bool) -> str {
+    let out = byte_level_bytes(inverse, input, prefix)
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -1978,6 +1983,21 @@ fn wordpiece_cleanup(text: str) -> str {
     out
 }
 
+@derive(Copy, Eq)
+priv enum DecodeMode {
+    Text
+    Prefix
+    FirstToken
+    NextToken
+}
+
+/// Decode one token without replacing partial UTF-8. Only the first token
+/// can lose a leading space inserted by the tokenizer.
+pub fn Tokenizer.decode_token_bytes(tokenizer: Tokenizer, id: u32, first: bool) -> std.bytes.Bytes {
+    let mode = if first { DecodeMode.FirstToken } else { DecodeMode.NextToken }
+    decode_bytes(tokenizer, [id], false, mode)
+}
+
 pub fn Tokenizer.decode(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool) -> str {
     decode_tokens(tokenizer, ids, skip_special_tokens, false)
 }
@@ -1987,7 +2007,39 @@ pub fn Tokenizer.decode_prefix(tokenizer: Tokenizer, ids: [u32], skip_special_to
     decode_tokens(tokenizer, ids, skip_special_tokens, true)
 }
 
+/// Return the next visible text after emitted bytes and whether a stop matched.
+/// Hold a possible stop prefix until it fails or generation finishes. A complete
+/// match wins over a pending prefix, regardless of stop argument order.
+pub fn completion_delta(text: str, emitted: u64, stops: [str], finished: bool) -> (str, bool) {
+    let bytes: [u8] = text
+    if emitted >= bytes.len() { return ("", false) }
+    let visible = bytes.len()
+    if !stops.is_empty() {
+        for start in emitted..bytes.len() {
+            let remaining = bytes.len() - start
+            for si in 0u64..stops.len() {
+                let stop: [u8] = stops[si]
+                if stop.is_empty() || stop[0u64] != bytes[start] { continue }
+                let count = if remaining < stop.len() { remaining } else { stop.len() }
+                if bytes[start..start + count] != stop[0u64..count] { continue }
+                if remaining >= stop.len() { return (std.text.from_utf8_lossy(bytes[emitted..start]), true) }
+                if !finished && start < visible { visible = start }
+            }
+        }
+    }
+    (std.text.from_utf8_lossy(bytes[emitted..visible]), false)
+}
+
 fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, prefix_only: bool) -> str {
+    let mode = if prefix_only { DecodeMode.Prefix } else { DecodeMode.Text }
+    let bytes = decode_bytes(tokenizer, ids, skip_special_tokens, mode)
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+priv fn decode_bytes(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, mode: DecodeMode) -> std.bytes.Bytes {
+    let prefix_only = mode == DecodeMode.Prefix
+    let at_start = mode != DecodeMode.NextToken
+    let single = mode == DecodeMode.FirstToken || mode == DecodeMode.NextToken
     let tokens = Vec.new<str>()
     for idx in 0u64..ids.len() {
         let id = ids[idx].to_u64()
@@ -2006,7 +2058,7 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                 out.push_str(tok.clone())
             }
         }
-        return std.bytes.Bytes.into_str_lossy(move out)
+        return out
     }
 
     let text = ""
@@ -2023,7 +2075,11 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                         text = std.bytes.Bytes.into_str_lossy(move out)
                         has_joined = true
                     }
-                    text = decode_byte_level_with(tokenizer.unicode_to_byte, text, prefix_only)
+                    let raw = byte_level_bytes(tokenizer.unicode_to_byte, text, prefix_only)
+                    if d_idx + 1u64 == tokenizer.decoders.len() || (single && !std.bytes.is_valid_utf8(raw.view_of())) {
+                        return raw
+                    }
+                    text = std.bytes.Bytes.into_str_lossy(move raw)
                 }
                 DecoderStep.Metaspace { replacement, prepend_always, prepend_first } => {
                     if !has_joined {
@@ -2035,7 +2091,7 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                         has_joined = true
                     }
                     text = std.text.replace(text, replacement, " ")
-                    if (prepend_always || prepend_first) && std.text.starts_with(text, " ") {
+                    if at_start && (prepend_always || prepend_first) && std.text.starts_with(text, " ") {
                         text = str_sub(text, 1u64, text.len())
                     }
                 }
@@ -2043,10 +2099,10 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                     let out = std.bytes.Bytes.new()
                     for k in 0u64..tokens.len() {
                         if tokens.get_view(k) is .Some(t) {
-                            if k > 0u64 && std.text.starts_with(t.clone(), prefix) {
+                            if (k > 0u64 || !at_start) && std.text.starts_with(t.clone(), prefix) {
                                 out.push_str_range(t.clone(), prefix.len(), t.len() - prefix.len())
                             } else {
-                                if k > 0u64 {
+                                if k > 0u64 || !at_start {
                                     out.push_str(" ")
                                 }
                                 out.push_str(t.clone())
@@ -2074,6 +2130,9 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                         let end = complete_prefix_len(out.view_of())
                         out.truncate(end)
                     }
+                    if d_idx + 1u64 == tokenizer.decoders.len() || (single && !std.bytes.is_valid_utf8(out.view_of())) {
+                        return out
+                    }
                     text = std.bytes.Bytes.into_str_lossy(move out)
                     has_joined = true
                 }
@@ -2095,7 +2154,7 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
                         has_joined = true
                     }
                     let removed_left: u64 = 0u64
-                    while removed_left < start && std.text.starts_with(text, content) {
+                    while at_start && removed_left < start && std.text.starts_with(text, content) {
                         text = str_sub(text, content.len(), text.len())
                         removed_left += 1u64
                     }
@@ -2129,5 +2188,5 @@ fn decode_tokens(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool, pr
             }
         }
     }
-    text
+    std.text.into_bytes(move text)
 }

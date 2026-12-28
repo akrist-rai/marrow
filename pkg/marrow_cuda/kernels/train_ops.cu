@@ -4213,6 +4213,171 @@ __device__ __forceinline__ void marrow_get_scale_min_k4(int j, const uint8_t* q,
     }
 }
 
+// Keep GGUF scales per block. Decode multiplies by the original floating
+// activations, while prefill expands one matrix at a time for cuBLAS.
+__device__ __forceinline__ float packed_gguf_value(const uint8_t* raw, uint64_t i, int type) {
+    int lane = i & 31;
+    if (type == 8) { // Q8_0
+        const uint8_t* block = raw + (i >> 5) * 34;
+        return marrow_f16_ptr_to_f32(block) * (int8_t)block[2 + lane];
+    }
+    if (type == 6) { // Q5_0
+        const uint8_t* block = raw + (i >> 5) * 22;
+        int lo = (block[6 + (lane & 15)] >> ((lane >> 4) * 4)) & 15;
+        int hi = (block[2 + (lane >> 3)] >> (lane & 7)) & 1;
+        return marrow_f16_ptr_to_f32(block) * (lo + 16 * hi - 16);
+    }
+    int j = i & 255;
+    if (type == 13) { // Q5_K
+        const uint8_t* block = raw + (i >> 8) * 176;
+        int group = j >> 5;
+        int lo = (block[48 + (group >> 1) * 32 + lane] >> (4 * (group & 1))) & 15;
+        int hi = (block[16 + lane] >> group) & 1;
+        uint8_t scale, minimum;
+        marrow_get_scale_min_k4(group, block + 4, scale, minimum);
+        return marrow_f16_ptr_to_f32(block) * scale * (lo + 16 * hi)
+            - marrow_f16_ptr_to_f32(block + 2) * minimum;
+    }
+    // Q6_K
+    const uint8_t* block = raw + (i >> 8) * 210;
+    int half_index = j >> 7;
+    int group = (j >> 5) & 3;
+    int lo = (block[half_index * 64 + (group & 1) * 32 + lane] >> (4 * (group >> 1))) & 15;
+    int hi = (block[128 + half_index * 32 + lane] >> (group * 2)) & 3;
+    return marrow_f16_ptr_to_f32(block + 208) * (int8_t)block[192 + (j >> 4)] * (lo + 16 * hi - 32);
+}
+
+extern "C" __global__ void t_gguf_unpack_f16(const uint8_t* raw, __half* out, uint64_t count, int type) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) out[i] = __float2half_rn(packed_gguf_value(raw, i, type));
+}
+
+extern "C" __global__ void t_gguf_embed_f32(
+    const uint8_t* raw, const uint32_t* ids, float* out, uint64_t count, uint64_t dim, int type, int tied
+) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count * dim) return;
+    float v = packed_gguf_value(raw, ids[i / dim] * dim + i % dim, type);
+    out[i] = tied ? __half2float(__float2half_rn(v)) : v;
+}
+
+// Four lanes cover a 32-value block. GGUF block headers have only
+// two-byte alignment, so the integer loads must not assume four or eight.
+__device__ __forceinline__ float gguf_dot(
+    const float* x, const uint8_t* raw, uint64_t row, uint32_t k, int type
+) {
+    unsigned lane = threadIdx.x & 31;
+    float sum = 0.0f;
+    if (type == 6 || type == 8) {
+        unsigned stride = type == 6 ? 22 : 34;
+        const uint8_t* base = raw + row * (k >> 5) * stride;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (unsigned i = lane; i < k / 8; i += 32) {
+            const uint8_t* block = base + (i >> 2) * stride;
+            float d = marrow_f16_ptr_to_f32(block);
+            unsigned j = i & 3;
+            float part = 0.0f;
+            if (type == 6) {
+                float4 a = x4[(i >> 2) * 8 + j];
+                float4 b = x4[(i >> 2) * 8 + j + 4];
+                const uint8_t* q = block + 6 + 4 * j;
+                unsigned hi = block[2 + (j >> 1)] >> ((j & 1) * 4);
+                unsigned top = block[4 + (j >> 1)] >> ((j & 1) * 4);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    int lo = (q[t] & 15) + ((hi >> t) & 1) * 16 - 16;
+                    int up = (q[t] >> 4) + ((top >> t) & 1) * 16 - 16;
+                    part += reinterpret_cast<const float*>(&a)[t] * lo + reinterpret_cast<const float*>(&b)[t] * up;
+                }
+            } else {
+                float4 a = x4[2 * i];
+                float4 b = x4[2 * i + 1];
+                const int8_t* q = reinterpret_cast<const int8_t*>(block + 2 + j * 8);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    part += reinterpret_cast<const float*>(&a)[t] * q[t] + reinterpret_cast<const float*>(&b)[t] * q[t + 4];
+                }
+            }
+            sum = fmaf(part, d, sum);
+        }
+    } else if (type == 14) {
+        const uint8_t* base = raw + row * (k >> 8) * 210;
+        for (unsigned i = 0; i < k; i += 128) {
+            const uint8_t* block = base + (i >> 8) * 210;
+            unsigned h = (i >> 7) & 1;
+            const uint8_t* q = block + h * 64 + lane;
+            unsigned hi = block[128 + h * 32 + lane];
+            float d = marrow_f16_ptr_to_f32(block + 208);
+            float part = 0.0f;
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t) {
+                int lo = (q[(t & 1) * 32] >> ((t >> 1) * 4)) & 15;
+                int v = lo + ((hi >> (2 * t)) & 3) * 16 - 32;
+                int sc = (int8_t)block[192 + h * 8 + 2 * t + (lane >> 4)];
+                part = fmaf(x[i + 32 * t + lane], v * sc, part);
+            }
+            sum = fmaf(part, d, sum);
+        }
+    } else {
+        // Q5_K shares one high-bit byte and two half factors across
+        // eight groups at the same lane in a 256-value block.
+        const uint8_t* base = raw + row * (k >> 8) * 176;
+        for (unsigned i = 0; i < k; i += 256) {
+            const uint8_t* block = base + (i >> 8) * 176;
+            unsigned hi = block[16 + lane];
+            float d = marrow_f16_ptr_to_f32(block);
+            float m = marrow_f16_ptr_to_f32(block + 2);
+            #pragma unroll
+            for (unsigned t = 0; t < 8; ++t) {
+                uint8_t scale, minimum;
+                marrow_get_scale_min_k4(t, block + 4, scale, minimum);
+                int lo = (block[48 + 32 * (t >> 1) + lane] >> ((t & 1) * 4)) & 15;
+                int v = lo + ((hi >> t) & 1) * 16;
+                sum = fmaf(x[i + t * 32 + lane], d * scale * v - m * minimum, sum);
+            }
+        }
+    }
+    for (int step = 16; step; step >>= 1) sum += __shfl_down_sync(0xffffffff, sum, step);
+    return sum;
+}
+
+extern "C" __global__ void t_gguf_gemv_f32(
+    const float* x, const uint8_t* raw, float* out, uint64_t n, uint64_t k, int type, int add
+) {
+    uint64_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (row >= n) return;
+    float sum = gguf_dot(x + blockIdx.y * k, raw, row, k, type);
+    if (!(threadIdx.x & 31)) {
+        uint64_t i = blockIdx.y * n + row;
+        out[i] = add ? out[i] + sum : sum;
+    }
+}
+
+extern "C" __global__ void t_gguf_qkv_f32(
+    const float* x, const uint8_t* q, const uint8_t* k, const uint8_t* v, float* oq, float* ok, float* ov,
+    uint64_t qd, uint64_t dim, uint64_t kv, int tq, int tk, int tv
+) {
+    uint64_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (row >= qd + 2 * kv) return;
+    bool query = row < qd;
+    bool key = row < qd + kv;
+    const uint8_t* raw = query ? q : key ? k : v;
+    float* dst = query ? oq : key ? ok : ov;
+    row -= query ? 0 : key ? qd : qd + kv;
+    float sum = gguf_dot(x + blockIdx.y * dim, raw, row, dim, query ? tq : key ? tk : tv);
+    if (!(threadIdx.x & 31)) dst[blockIdx.y * (query ? qd : kv) + row] = sum;
+}
+
+extern "C" __global__ void t_gguf_swiglu_f32(
+    const float* x, const uint8_t* gate, const uint8_t* up, float* out, uint64_t n, uint64_t k, int tg, int tu
+) {
+    uint64_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (row >= n) return;
+    float g = gguf_dot(x + blockIdx.y * k, gate, row, k, tg);
+    float u = gguf_dot(x + blockIdx.y * k, up, row, k, tu);
+    if (!(threadIdx.x & 31)) out[blockIdx.y * n + row] = (g / (1.0f + expf(-g))) * u;
+}
+
 extern "C" __global__ void t_quantize_q8_1_f32(
     const float* __restrict__ x,
     MarrowBlockQ8_1* __restrict__ out,

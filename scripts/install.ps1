@@ -14,7 +14,7 @@ if (-not $BloodCmd) {
     $BloodCmd = Get-Command blood -ErrorAction SilentlyContinue
 }
 if (-not $BloodCmd) {
-    Write-Host "Missing 'blood' CLI (requires v0.0.24+)." -ForegroundColor Red
+    Write-Host "Missing 'blood' CLI (requires v0.0.25+)." -ForegroundColor Red
     Write-Host "Install Blood from https://github.com/anomalyco/blood/releases and add its bin folder to PATH."
     exit 1
 }
@@ -35,6 +35,8 @@ if ($env:BLOOD_CC -and (Test-Path $env:BLOOD_CC -PathType Leaf)) {
     $env:BLOOD_CC = $ClangCmd.Source
 }
 
+& $BloodCmd.Source --version
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "==> Fetching dependencies, checking, and testing core workspace..."
 & $BloodCmd.Source pkg fetch
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

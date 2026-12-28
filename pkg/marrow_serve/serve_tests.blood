@@ -137,6 +137,64 @@ test "serve_embeddings_and_batch_decode" {
     }
 }
 
+test "served_model_id_hides_paths_and_stream_request_ids_are_stable" {
+    assert(served_model_id("models\\tiny-v1\\") == "tiny-v1")
+    assert(served_model_id("models/tiny-q4.gguf") == "tiny-q4.gguf")
+    assert(quoted_model_id("te\"st") == "\"te\\\"st\"")
+    let metrics = format_metrics_prometheus("tiny\"v1", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert(str_has(metrics, "model=\"tiny\\\"v1\""))
+    let a = format_sse_chunk_for("chatcmpl-1", "tiny", "Hello")
+    let b = build_sse_finish_for("chatcmpl-1", "tiny", "stop")
+    let c = format_sse_chunk_for("chatcmpl-2", "tiny", "Hello")
+    assert(str_has(a, "\"id\":\"chatcmpl-1\"") && str_has(b, "\"id\":\"chatcmpl-1\""))
+    assert(str_has(c, "\"id\":\"chatcmpl-2\""))
+}
+
+test "radix_lookup_counts_only_confirmed_hits_and_recycles_deleted_paths" {
+    let rc = RadixPrefixCache.new(2u64)
+    rc.insert([10u32, 20u32], 0u64)
+    for i in 0u64..100u64 {
+        rc.insert([10u32, 20u32, i.to_u32()], 1u64)
+        let (sl, n) = rc.lookup_prefix([10u32, 20u32, i.to_u32(), 11u32])
+        assert(sl == .Some(1u64) && n == 3u64 && rc.hits() == 0u64)
+        rc.clear_slot(1u64)
+        assert(rc.exact_slot([10u32, 20u32]) == .Some(0u64))
+    }
+    rc.record_hit(0u64)
+    assert(rc.hits() == 1u64)
+    assert(rc.nodes.len() == 4u64 && rc.free_nodes.len() == 1u64)
+}
+
+test "radix_exact_match_replays_last_token_and_extensions_reuse_all" {
+    let rc = RadixPrefixCache.new(2u64)
+    rc.insert([2u32, 3u32, 4u32], 0u64)
+    let (same, n) = rc.match_prefix([2u32, 3u32, 4u32])
+    assert(same == .Some(0u64) && n == 2u64)
+    let (longer, m) = rc.match_prefix([2u32, 3u32, 4u32, 5u32])
+    assert(longer == .Some(0u64) && m == 3u64)
+    let (other, _) = rc.match_prefix([2u32, 3u32, 9u32])
+    assert(other.is_none())
+    assert(rc.hits() == 2u64)
+}
+
+test "radix_replaced_slots_never_reuse_stale_tokens_and_lru_is_bounded" {
+    let rc = RadixPrefixCache.new(2u64)
+    rc.insert([1u32, 2u32], 0u64)
+    rc.insert([1u32, 3u32], 0u64)
+    let (stale, _) = rc.match_prefix([1u32, 2u32, 4u32])
+    assert(stale.is_none() && rc.live_entries == 1u64)
+    rc.insert([1u32, 4u32], 1u64)
+    let _ = rc.match_prefix([1u32, 3u32, 5u32])
+    rc.insert([1u32, 6u32], 2u64)
+    assert(rc.live_entries == 2u64)
+    let (evicted, _) = rc.match_prefix([1u32, 4u32, 7u32])
+    assert(evicted.is_none())
+    let (kept, _) = rc.match_prefix([1u32, 3u32, 7u32])
+    assert(kept == .Some(0u64))
+    rc.clear_slot(0u64)
+    assert(rc.live_entries == 1u64)
+}
+
 test "serve_radix_cache_options_metrics_chunked_auth_and_tools" {
     // 1. RadixPrefixCache
     let rc = RadixPrefixCache.new(4u64)

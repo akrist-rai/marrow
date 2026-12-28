@@ -158,6 +158,12 @@ test "fit_plan estimates KV scaling and picks valid plan within budget" {
     assert(r8.kv_bytes < r16.kv_bytes)
     let rec = recommend_fit_plan(sh, 12u64 * 1024u64 * 1024u64 * 1024u64, 4096u64)
     assert(rec.fits && rec.weight_mode == 1u8 && rec.kv_dtype == 1u8 && rec.max_seq == 4096u64)
+    let short = recommend_fit_with_storage(sh, 1048576u64, 128u64, 3000000u64, 1024u64)
+    assert(!short.fits && short.max_seq == 128u64)
+    assert(short.report.weight_bytes == 3000000u64)
+    assert(short.report.total_bytes == short.report.weight_bytes + short.report.scratch_bytes + short.report.kv_bytes)
+    let small = recommend_fit_plan(sh, 1048576u64, 32u64)
+    assert(!small.fits && small.max_seq == 32u64)
 }
 
 test "mckpt zip bundle round-trips weights optim state and metadata" {
@@ -197,6 +203,62 @@ test "mckpt zip bundle round-trips weights optim state and metadata" {
     let lm = bundle.optim_state.get("fc.weight.m") catch { _ => { assert(false); return } }
     let mv = fresh_ctx.to_f32_vec(lm) catch { _ => { assert(false); return } }
     assert(std.f32.abs(mv[1u64] - 0.2f32) < 1e-6f32)
+}
+
+fn npy_fixture(desc: str, order: str, shape: str, payload: [u8]) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    header.push_str("{'descr': '${desc}', 'fortran_order': ${order}, 'shape': (${shape}), }")
+    while (11u64 + header.len()) % 64u64 != 0u64 { header.push_byte(32u8) }
+    header.push_byte(10u8)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x93u8, 78, 85, 77, 80, 89, 1, 0])
+    out.push_u16_le(header.len().to_u16())
+    out.push_bytes(header.view_of())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "npy float readers restore big endian Fortran arrays in three dimensions" {
+    let payload = std.bytes.Bytes.new()
+    for x in [1.0f32, 5.0f32, 3.0f32, 7.0f32, 2.0f32, 6.0f32, 4.0f32, 8.0f32] {
+        payload.push_u32_be(std.f32.to_bits(x))
+    }
+    let file = npy_fixture(">f4", "True", "2, 2, 2", payload.view_of())
+    let array = read_npy_f32(file.view_of()) catch { _ => { assert(false); return } }
+    let ctx = marrow_core.Context.default(7u64)
+    let tensor = read_npy_tensor(mut ctx, file.view_of(), false) catch { _ => { assert(false); return } }
+    let values = ctx.to_f32_vec(tensor) catch { _ => { assert(false); return } }
+    assert(array.shape.len() == 3u64 && array.shape[2u64] == 2u64)
+    for i in 0u64..8u64 {
+        assert(array.data[i] == (i + 1u64).to_f32())
+        assert(values[i] == array.data[i])
+    }
+}
+
+test "npy i64 and f16 preserve payload bits across layout conversions" {
+    let ctx = marrow_core.Context.default(3u64)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(0x20000000000001u64)
+    raw.push_u64_be(0xffffffffffffffffu64)
+    let integers = npy_fixture(">i8", "False", "2,", raw.view_of())
+    let ids = read_npy_tensor(mut ctx, integers.view_of(), false) catch { _ => { assert(false); return } }
+    let iv = ctx.to_i64_vec(ids) catch { _ => { assert(false); return } }
+    assert(iv[0u64] == 9007199254740993i64 && iv[1u64] == -1i64)
+
+    let halves = npy_fixture("<f2", "True", "2, 2", [0u8, 128, 0, 66, 7, 126, 0, 68])
+    let half = read_npy_tensor(mut ctx, halves.view_of(), false) catch { _ => { assert(false); return } }
+    let bytes = ctx.to_raw_bytes(half) catch { _ => { assert(false); return } }
+    let expected = [0u8, 128, 7, 126, 0, 66, 0, 68]
+    for i in 0u64..8u64 { assert(bytes[i] == expected[i]) }
+}
+
+test "npy rejects a truncated big endian float payload" {
+    let bad = npy_fixture(">f4", "True", "2, 3", [0u8, 0, 0, 0])
+    let _array = read_npy_f32(bad.view_of()) catch {
+        marrow_core.MarrowError.InvalidArchive { detail } => return
+        _ => { assert(false); return }
+    }
+    assert(false)
 }
 
 test "npy v1.0 f32 round-trip preserves shape and values" {

@@ -69,6 +69,7 @@ int32_t marrow_run_gpu_init(int32_t kind) {
     return marrow_metal_train_init();
 }
 
+int32_t marrow_run_has_packed_gguf(void) { return 0; }
 int32_t marrow_run_has_cuda(void) { return 0; }
 int32_t marrow_run_has_metal(void) { return marrow_metal_train_init() == 0 ? 1 : 0; }
 int32_t marrow_run_has_accel(void) { return 1; }

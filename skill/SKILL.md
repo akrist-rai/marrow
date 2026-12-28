@@ -1,11 +1,11 @@
 ---
 name: marrow
-description: Build, train, inspect, quantize, chat, serve, and run zero-capability ML models and LLMs with marrow (Blood v0.0.24).
+description: Build, train, inspect, quantize, chat, serve, and run zero-capability ML models and LLMs with marrow (Blood v0.0.25).
 ---
 
 # marrow
 
-AI-agent-native ML and inference runtime in Blood (`v0.0.24`): zero CPython, `0 unsafe` in `.blood` code, and `caps: []` across all 7 pure core packages.
+AI-agent-native ML and inference runtime in Blood (`v0.0.25`): zero CPython, `0 unsafe` in `.blood` code, and `caps: []` across all 7 pure core packages.
 
 ## Daily Commands
 
@@ -31,7 +31,7 @@ Read only the recipe matching your task:
 
 - **Custom models, Model Zoo, GPU training & QLoRA** (`ModelCtx`, `GraphBuilder`, `CheckpointRunner`, `ResNet`, `ConvNeXt`, `ViT`, `UNet`, `CausalLM`, `MoELM`): [recipes/custom-models-and-training.md](recipes/custom-models-and-training.md)
 - **Daily inference, Qwen3.5 hybrid/MoE, serving, MCP & AOT**: [recipes/inference-hybrid-and-serving.md](recipes/inference-hybrid-and-serving.md)
-- **Blood v0.0.24 idioms, build/cubin commands, Mac offload & debugging**: [recipes/troubleshooting-and-blood-idioms.md](recipes/troubleshooting-and-blood-idioms.md)
+- **Blood v0.0.25 idioms, build/cubin commands, Mac offload & debugging**: [recipes/troubleshooting-and-blood-idioms.md](recipes/troubleshooting-and-blood-idioms.md)
 - **Compact API signatures**: [marrow.sig](marrow.sig)
 
 ## Capability Sandbox Map

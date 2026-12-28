@@ -3,56 +3,6 @@
  * Included at the bottom of `cuda_shim.c`.
  */
 
-static int g_dev_ready = 0;
-static CUdeviceptr g_dev_scratch = 0;
-static size_t g_dev_scratch_cap = 0;
-static size_t g_dev_scratch_off = 0;
-
-static CUfunction g_dfn_fill = NULL;
-static CUfunction g_dfn_cast = NULL;
-static CUfunction g_dfn_copy_contig = NULL;
-static CUfunction g_dfn_unary_fwd = NULL;
-static CUfunction g_dfn_unary_bwd = NULL;
-static CUfunction g_dfn_bin_contig = NULL;
-static CUfunction g_dfn_bin_bcast = NULL;
-static CUfunction g_dfn_where_contig = NULL;
-static CUfunction g_dfn_where_bcast = NULL;
-static CUfunction g_dfn_softmax_axis = NULL;
-static CUfunction g_dfn_softmax_bwd = NULL;
-static CUfunction g_dfn_ce_ext = NULL;
-static CUfunction g_dfn_emb_fwd_i64 = NULL;
-static CUfunction g_dfn_emb_bwd_i64 = NULL;
-static CUfunction g_dfn_gn_fwd = NULL;
-static CUfunction g_dfn_gn_bwd = NULL;
-static CUfunction g_dfn_rope_off = NULL;
-static CUfunction g_dfn_sdpa_masked_fwd = NULL;
-static CUfunction g_dfn_conv2d_fwd = NULL;
-static CUfunction g_dfn_conv2d_bwd = NULL;
-static CUfunction g_dfn_conv_tr2d_fwd = NULL;
-static CUfunction g_dfn_conv_tr2d_bwd = NULL;
-static CUfunction g_dfn_add_chan_bias = NULL;
-static CUfunction g_dfn_sum_nhw_init = NULL;
-static CUfunction g_dfn_pool2d_fwd = NULL;
-static CUfunction g_dfn_pool2d_bwd = NULL;
-static CUfunction g_dfn_upsample_fwd = NULL;
-static CUfunction g_dfn_upsample_bwd = NULL;
-static CUfunction g_dfn_reduce_axis = NULL;
-static CUfunction g_dfn_cat_slice = NULL;
-static CUfunction g_dfn_slice_copy = NULL;
-static CUfunction g_dfn_gather = NULL;
-static CUfunction g_dfn_index_select = NULL;
-static CUfunction g_dfn_scatter_add = NULL;
-static CUfunction g_dfn_topk = NULL;
-static CUfunction g_dfn_adamw_typed = NULL;
-static CUfunction g_dfn_sgd_typed = NULL;
-static CUfunction g_dfn_norm_sq = NULL;
-static CUfunction g_dfn_scale_inv_sqrt = NULL;
-static CUfunction g_dfn_muon_update = NULL;
-static CUfunction g_dfn_linear_comb = NULL;
-static CUfunction g_dfn_dequant_4bit = NULL;
-static CUfunction g_dfn_im2col = NULL;
-static CUfunction g_dfn_col2im = NULL;
-
 typedef struct {
     int32_t valid;
     int32_t dt_code, ta, tb;
@@ -64,16 +14,68 @@ typedef struct {
 } DevLtCacheEntry;
 
 #define DEV_LT_CACHE_MAX 128
-static DevLtCacheEntry g_dev_lt_cache[DEV_LT_CACHE_MAX];
-static uint64_t g_dev_lt_clock = 0;
+typedef struct {
+    int ready;
+    CUdeviceptr scratch;
+    size_t scratch_cap;
+    size_t scratch_off;
+    CUfunction dfn_fill;
+    CUfunction dfn_cast;
+    CUfunction dfn_copy_contig;
+    CUfunction dfn_unary_fwd;
+    CUfunction dfn_unary_bwd;
+    CUfunction dfn_bin_contig;
+    CUfunction dfn_bin_bcast;
+    CUfunction dfn_where_contig;
+    CUfunction dfn_where_bcast;
+    CUfunction dfn_softmax_axis;
+    CUfunction dfn_softmax_bwd;
+    CUfunction dfn_ce_ext;
+    CUfunction dfn_emb_fwd_i64;
+    CUfunction dfn_emb_bwd_i64;
+    CUfunction dfn_gn_fwd;
+    CUfunction dfn_gn_bwd;
+    CUfunction dfn_rope_off;
+    CUfunction dfn_sdpa_masked_fwd;
+    CUfunction dfn_conv2d_fwd;
+    CUfunction dfn_conv2d_bwd;
+    CUfunction dfn_conv_tr2d_fwd;
+    CUfunction dfn_conv_tr2d_bwd;
+    CUfunction dfn_add_chan_bias;
+    CUfunction dfn_sum_nhw_init;
+    CUfunction dfn_pool2d_fwd;
+    CUfunction dfn_pool2d_bwd;
+    CUfunction dfn_upsample_fwd;
+    CUfunction dfn_upsample_bwd;
+    CUfunction dfn_reduce_axis;
+    CUfunction dfn_cat_slice;
+    CUfunction dfn_slice_copy;
+    CUfunction dfn_gather;
+    CUfunction dfn_index_select;
+    CUfunction dfn_scatter_add;
+    CUfunction dfn_topk;
+    CUfunction dfn_adamw_typed;
+    CUfunction dfn_sgd_typed;
+    CUfunction dfn_norm_sq;
+    CUfunction dfn_scale_inv_sqrt;
+    CUfunction dfn_muon_update;
+    CUfunction dfn_linear_comb;
+    CUfunction dfn_dequant_4bit;
+    CUfunction dfn_im2col;
+    CUfunction dfn_col2im;
+    DevLtCacheEntry lt_cache[DEV_LT_CACHE_MAX];
+    uint64_t lt_clock;
+} MarrowDeviceOps;
+static MarrowDeviceOps g_ops_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_ops (g_ops_devices[g_active_dev_idx])
 
 static int32_t dev_load_fn(CUfunction* out, const char* name) {
-    return p_cuModuleGetFunction(out, g_tr_mod, name);
+    return p_cuModuleGetFunction(out, g_train.mod, name);
 }
 
 static int32_t dev_ensure_init(void) {
-    if (g_dev_ready) return 0;
-    if (!g_tr_ready) {
+    if (g_ops.ready) return 0;
+    if (!g_train.ready) {
         const char* env_cubin = getenv("MARROW_CUDA_CUBIN");
         const char* candidates[3] = {
             env_cubin ? env_cubin : "",
@@ -89,55 +91,55 @@ static int32_t dev_ensure_init(void) {
         if (loaded != 0) return -10;
     }
     int32_t lr = 0;
-    lr |= dev_load_fn(&g_dfn_fill, "d_fill_any");
-    lr |= dev_load_fn(&g_dfn_cast, "d_cast_any");
-    lr |= dev_load_fn(&g_dfn_copy_contig, "d_copy_contiguous");
-    lr |= dev_load_fn(&g_dfn_unary_fwd, "d_unary_fwd");
-    lr |= dev_load_fn(&g_dfn_unary_bwd, "d_unary_bwd");
-    lr |= dev_load_fn(&g_dfn_bin_contig, "d_binary_contig");
-    lr |= dev_load_fn(&g_dfn_bin_bcast, "d_binary_bcast");
-    lr |= dev_load_fn(&g_dfn_where_contig, "d_where_contig");
-    lr |= dev_load_fn(&g_dfn_where_bcast, "d_where_bcast");
-    lr |= dev_load_fn(&g_dfn_softmax_axis, "d_softmax_axis_f32");
-    lr |= dev_load_fn(&g_dfn_softmax_bwd, "d_softmax_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_ce_ext, "d_ce_fwd_bwd_ext");
-    lr |= dev_load_fn(&g_dfn_emb_fwd_i64, "d_emb_fwd_i64");
-    lr |= dev_load_fn(&g_dfn_emb_bwd_i64, "d_emb_bwd_i64");
-    lr |= dev_load_fn(&g_dfn_gn_fwd, "d_groupnorm_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_gn_bwd, "d_groupnorm_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_rope_off, "d_rope_offset_f32");
-    lr |= dev_load_fn(&g_dfn_sdpa_masked_fwd, "d_sdpa_masked_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_conv2d_fwd, "d_conv2d_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_conv2d_bwd, "d_conv2d_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_conv_tr2d_fwd, "d_conv_tr2d_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_conv_tr2d_bwd, "d_conv_tr2d_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_add_chan_bias, "d_add_chan_bias_f32");
-    lr |= dev_load_fn(&g_dfn_sum_nhw_init, "d_sum_nhw_init_f32");
-    lr |= dev_load_fn(&g_dfn_pool2d_fwd, "d_pool2d_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_pool2d_bwd, "d_pool2d_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_upsample_fwd, "d_upsample2d_fwd_f32");
-    lr |= dev_load_fn(&g_dfn_upsample_bwd, "d_upsample2d_bwd_f32");
-    lr |= dev_load_fn(&g_dfn_reduce_axis, "d_reduce_axis_f32");
-    lr |= dev_load_fn(&g_dfn_cat_slice, "d_cat_slice_f32");
-    lr |= dev_load_fn(&g_dfn_slice_copy, "d_slice_copy_f32");
-    lr |= dev_load_fn(&g_dfn_gather, "d_gather_f32");
-    lr |= dev_load_fn(&g_dfn_index_select, "d_index_select_f32");
-    lr |= dev_load_fn(&g_dfn_scatter_add, "d_scatter_add_f32");
-    lr |= dev_load_fn(&g_dfn_topk, "d_topk_f32");
-    lr |= dev_load_fn(&g_dfn_adamw_typed, "d_adamw_typed");
-    lr |= dev_load_fn(&g_dfn_sgd_typed, "d_sgd_typed");
-    lr |= dev_load_fn(&g_dfn_norm_sq, "d_norm_sq_f32");
-    lr |= dev_load_fn(&g_dfn_scale_inv_sqrt, "d_scale_by_inv_sqrt_f32");
-    lr |= dev_load_fn(&g_dfn_muon_update, "d_muon_update_typed");
-    lr |= dev_load_fn(&g_dfn_linear_comb, "d_linear_comb_f32");
-    lr |= dev_load_fn(&g_dfn_dequant_4bit, "d_dequant_4bit_kernel");
-    lr |= dev_load_fn(&g_dfn_im2col, "d_im2col_f32");
-    lr |= dev_load_fn(&g_dfn_col2im, "d_col2im_f32");
+    lr |= dev_load_fn(&g_ops.dfn_fill, "d_fill_any");
+    lr |= dev_load_fn(&g_ops.dfn_cast, "d_cast_any");
+    lr |= dev_load_fn(&g_ops.dfn_copy_contig, "d_copy_contiguous");
+    lr |= dev_load_fn(&g_ops.dfn_unary_fwd, "d_unary_fwd");
+    lr |= dev_load_fn(&g_ops.dfn_unary_bwd, "d_unary_bwd");
+    lr |= dev_load_fn(&g_ops.dfn_bin_contig, "d_binary_contig");
+    lr |= dev_load_fn(&g_ops.dfn_bin_bcast, "d_binary_bcast");
+    lr |= dev_load_fn(&g_ops.dfn_where_contig, "d_where_contig");
+    lr |= dev_load_fn(&g_ops.dfn_where_bcast, "d_where_bcast");
+    lr |= dev_load_fn(&g_ops.dfn_softmax_axis, "d_softmax_axis_f32");
+    lr |= dev_load_fn(&g_ops.dfn_softmax_bwd, "d_softmax_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_ce_ext, "d_ce_fwd_bwd_ext");
+    lr |= dev_load_fn(&g_ops.dfn_emb_fwd_i64, "d_emb_fwd_i64");
+    lr |= dev_load_fn(&g_ops.dfn_emb_bwd_i64, "d_emb_bwd_i64");
+    lr |= dev_load_fn(&g_ops.dfn_gn_fwd, "d_groupnorm_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_gn_bwd, "d_groupnorm_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_rope_off, "d_rope_offset_f32");
+    lr |= dev_load_fn(&g_ops.dfn_sdpa_masked_fwd, "d_sdpa_masked_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_conv2d_fwd, "d_conv2d_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_conv2d_bwd, "d_conv2d_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_conv_tr2d_fwd, "d_conv_tr2d_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_conv_tr2d_bwd, "d_conv_tr2d_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_add_chan_bias, "d_add_chan_bias_f32");
+    lr |= dev_load_fn(&g_ops.dfn_sum_nhw_init, "d_sum_nhw_init_f32");
+    lr |= dev_load_fn(&g_ops.dfn_pool2d_fwd, "d_pool2d_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_pool2d_bwd, "d_pool2d_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_upsample_fwd, "d_upsample2d_fwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_upsample_bwd, "d_upsample2d_bwd_f32");
+    lr |= dev_load_fn(&g_ops.dfn_reduce_axis, "d_reduce_axis_f32");
+    lr |= dev_load_fn(&g_ops.dfn_cat_slice, "d_cat_slice_f32");
+    lr |= dev_load_fn(&g_ops.dfn_slice_copy, "d_slice_copy_f32");
+    lr |= dev_load_fn(&g_ops.dfn_gather, "d_gather_f32");
+    lr |= dev_load_fn(&g_ops.dfn_index_select, "d_index_select_f32");
+    lr |= dev_load_fn(&g_ops.dfn_scatter_add, "d_scatter_add_f32");
+    lr |= dev_load_fn(&g_ops.dfn_topk, "d_topk_f32");
+    lr |= dev_load_fn(&g_ops.dfn_adamw_typed, "d_adamw_typed");
+    lr |= dev_load_fn(&g_ops.dfn_sgd_typed, "d_sgd_typed");
+    lr |= dev_load_fn(&g_ops.dfn_norm_sq, "d_norm_sq_f32");
+    lr |= dev_load_fn(&g_ops.dfn_scale_inv_sqrt, "d_scale_by_inv_sqrt_f32");
+    lr |= dev_load_fn(&g_ops.dfn_muon_update, "d_muon_update_typed");
+    lr |= dev_load_fn(&g_ops.dfn_linear_comb, "d_linear_comb_f32");
+    lr |= dev_load_fn(&g_ops.dfn_dequant_4bit, "d_dequant_4bit_kernel");
+    lr |= dev_load_fn(&g_ops.dfn_im2col, "d_im2col_f32");
+    lr |= dev_load_fn(&g_ops.dfn_col2im, "d_col2im_f32");
     if (lr != 0) {
         fprintf(stderr, "marrow_cuda: failed loading one or more device_ops kernel symbols\n");
         return -11;
     }
-    g_dev_ready = 1;
+    g_ops.ready = 1;
     return 0;
 }
 
@@ -146,36 +148,36 @@ static size_t dev_align256(size_t n) {
 }
 
 static int32_t dev_scratch_reserve(size_t total_bytes) {
-    if (total_bytes <= g_dev_scratch_cap && g_dev_scratch != 0) return 0;
-    if (g_dev_scratch != 0) {
-        p_cuStreamSynchronize(g_tr_stream);
-        p_cuMemFree_v2(g_dev_scratch);
-        g_dev_scratch = 0;
-        g_dev_scratch_cap = 0;
+    if (total_bytes <= g_ops.scratch_cap && g_ops.scratch != 0) return 0;
+    if (g_ops.scratch != 0) {
+        p_cuStreamSynchronize(g_train.stream);
+        p_cuMemFree_v2(g_ops.scratch);
+        g_ops.scratch = 0;
+        g_ops.scratch_cap = 0;
     }
     size_t alloc_sz = total_bytes < (16u << 20) ? (16u << 20) : dev_align256(total_bytes * 2u);
-    if (p_cuMemAlloc_v2(&g_dev_scratch, alloc_sz) != 0) return -12;
-    g_dev_scratch_cap = alloc_sz;
+    if (p_cuMemAlloc_v2(&g_ops.scratch, alloc_sz) != 0) return -12;
+    g_ops.scratch_cap = alloc_sz;
     return 0;
 }
 
 static uint64_t dev_scratch_alloc(size_t bytes) {
     size_t sz = dev_align256(bytes > 0 ? bytes : 16u);
-    uint64_t out = (uint64_t)g_dev_scratch + (uint64_t)g_dev_scratch_off;
-    g_dev_scratch_off += sz;
+    uint64_t out = (uint64_t)g_ops.scratch + (uint64_t)g_ops.scratch_off;
+    g_ops.scratch_off += sz;
     return out;
 }
 
 static void dev_launch_1d(CUfunction fn, uint64_t n, void** params) {
     if (n == 0) return;
     unsigned int blocks = (unsigned int)((n + 255u) / 256u);
-    p_cuLaunchKernel(fn, blocks, 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+    p_cuLaunchKernel(fn, blocks, 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
 }
 
 static void dev_cast_launch(uint64_t src, uint64_t dst, uint64_t n, int32_t src_dt, int32_t dst_dt) {
     if (n == 0) return;
     void* params[5] = { &src, &dst, &n, &src_dt, &dst_dt };
-    dev_launch_1d(g_dfn_cast, n, params);
+    dev_launch_1d(g_ops.dfn_cast, n, params);
 }
 
 static uint64_t dev_upcast_f32(uint64_t src, uint64_t n, int32_t dt) {
@@ -209,15 +211,15 @@ static int32_t dev_cublaslt_gemm_batched(
     float alpha, uint64_t d_a, uint64_t d_b, float beta, uint64_t d_c
 ) {
     if (batch <= 0 || m <= 0 || n <= 0) return 0;
-    g_dev_lt_clock += 1u;
+    g_ops.lt_clock += 1u;
     int32_t slot = -1;
     uint64_t oldest = UINT64_MAX;
     for (int32_t i = 0; i < DEV_LT_CACHE_MAX; ++i) {
-        DevLtCacheEntry* e = &g_dev_lt_cache[i];
+        DevLtCacheEntry* e = &g_ops.lt_cache[i];
         if (e->valid && e->dt_code == dt_code && e->ta == ta && e->tb == tb &&
             e->batch == batch && e->m == m && e->n == n && e->k == k &&
             e->sa == stride_a && e->sb == stride_b && e->sc == stride_c) {
-            e->last_used = g_dev_lt_clock;
+            e->last_used = g_ops.lt_clock;
             return (int32_t)p_cublasLtMatmul(
                 g_lt, e->desc, &alpha,
                 (const void*)(uintptr_t)d_b, e->lb,
@@ -225,7 +227,7 @@ static int32_t dev_cublaslt_gemm_batched(
                 &beta,
                 (const void*)(uintptr_t)d_c, e->lc,
                 (void*)(uintptr_t)d_c, e->lc,
-                &e->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+                &e->algo, (void*)(uintptr_t)g_train.ws, g_tr_ws_bytes, g_train.stream
             );
         }
         if (!e->valid && slot < 0) { slot = i; oldest = 0; }
@@ -284,10 +286,10 @@ static int32_t dev_cublaslt_gemm_batched(
         &beta,
         (const void*)(uintptr_t)d_c, lc,
         (void*)(uintptr_t)d_c, lc,
-        &hres.algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+        &hres.algo, (void*)(uintptr_t)g_train.ws, g_tr_ws_bytes, g_train.stream
     );
     if (st == 0 && slot >= 0) {
-        DevLtCacheEntry* e = &g_dev_lt_cache[slot];
+        DevLtCacheEntry* e = &g_ops.lt_cache[slot];
         if (e->valid) {
             p_cublasLtMatrixLayoutDestroy(e->lc);
             p_cublasLtMatrixLayoutDestroy(e->la);
@@ -297,7 +299,7 @@ static int32_t dev_cublaslt_gemm_batched(
         e->valid = 1; e->dt_code = dt_code; e->ta = ta; e->tb = tb;
         e->batch = batch; e->m = m; e->n = n; e->k = k;
         e->sa = stride_a; e->sb = stride_b; e->sc = stride_c;
-        e->last_used = g_dev_lt_clock;
+        e->last_used = g_ops.lt_clock;
         e->desc = desc; e->lb = lb; e->la = la; e->lc = lc; e->algo = hres.algo;
     } else {
         p_cublasLtMatrixLayoutDestroy(lc);
@@ -317,8 +319,8 @@ static size_t dev_calc_out_conv_tr(uint64_t hi, uint64_t kh, int64_t sh, int64_t
 }
 
 MARROW_API int32_t marrow_cuda_dev_sync(void) {
-    if (!g_tr_stream) return 0;
-    return (int32_t)p_cuStreamSynchronize(g_tr_stream);
+    if (!g_train.stream) return 0;
+    return (int32_t)p_cuStreamSynchronize(g_train.stream);
 }
 
 MARROW_API int32_t marrow_cuda_dev_exec(
@@ -329,7 +331,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
 ) {
     int32_t rc = dev_ensure_init();
     if (rc != 0) return rc;
-    g_dev_scratch_off = 0;
+    g_ops.scratch_off = 0;
     (void)n_ptrs; (void)n_ints; (void)n_floats;
 
     switch (op_id) {
@@ -338,7 +340,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t n = (uint64_t)ints[0];
             float val = floats[0];
             void* params[4] = { &dst, &n, &val, &dtype_code };
-            dev_launch_1d(g_dfn_fill, n, params);
+            dev_launch_1d(g_ops.dfn_fill, n, params);
             return 0;
         }
         case 2: { /* CAST */
@@ -359,7 +361,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             for (int d = 0; d < 8; ++d) p.shape[d] = ints[3 + d];
             for (int d = 0; d < 8; ++d) p.st_a[d] = ints[11 + d];
             void* params[4] = { &src, &dst, &p, &dtype_code };
-            dev_launch_1d(g_dfn_copy_contig, p.numel, params);
+            dev_launch_1d(g_ops.dfn_copy_contig, p.numel, params);
             return 0;
         }
         case 4: { /* UNARY */
@@ -369,7 +371,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             float p0 = (n_floats > 0) ? floats[0] : 0.0f;
             float p1 = (n_floats > 1) ? floats[1] : 0.0f;
             void* params[7] = { &src, &dst, &n, &sub, &p0, &p1, &dtype_code };
-            dev_launch_1d(g_dfn_unary_fwd, n, params);
+            dev_launch_1d(g_ops.dfn_unary_fwd, n, params);
             return 0;
         }
         case 5: { /* UNARY_BWD */
@@ -379,7 +381,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             float p0 = (n_floats > 0) ? floats[0] : 0.0f;
             float p1 = (n_floats > 1) ? floats[1] : 0.0f;
             void* params[9] = { &g, &x, &y, &dx, &n, &sub, &p0, &p1, &dtype_code };
-            dev_launch_1d(g_dfn_unary_bwd, n, params);
+            dev_launch_1d(g_ops.dfn_unary_bwd, n, params);
             return 0;
         }
         case 6: { /* BINARY */
@@ -389,7 +391,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int64_t rank = ints[2];
             if (rank == 0) {
                 void* params[6] = { &a, &b, &out, &n, &sub, &dtype_code };
-                dev_launch_1d(g_dfn_bin_contig, n, params);
+                dev_launch_1d(g_ops.dfn_bin_contig, n, params);
             } else {
                 DevStridedParamsHost p;
                 memset(&p, 0, sizeof(p));
@@ -398,7 +400,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 for (int d = 0; d < 8; ++d) p.st_a[d] = ints[13 + d];
                 for (int d = 0; d < 8; ++d) p.st_b[d] = ints[21 + d];
                 void* params[6] = { &a, &b, &out, &p, &sub, &dtype_code };
-                dev_launch_1d(g_dfn_bin_bcast, n, params);
+                dev_launch_1d(g_ops.dfn_bin_bcast, n, params);
             }
             return 0;
         }
@@ -409,7 +411,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int64_t rank = ints[2];
             if (rank == 0) {
                 void* params[7] = { &cond, &a, &b, &out, &n, &cond_dt, &dtype_code };
-                dev_launch_1d(g_dfn_where_contig, n, params);
+                dev_launch_1d(g_ops.dfn_where_contig, n, params);
             } else {
                 DevStridedParamsHost p;
                 memset(&p, 0, sizeof(p));
@@ -419,7 +421,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 for (int d = 0; d < 8; ++d) p.st_a[d] = ints[19 + d];
                 for (int d = 0; d < 8; ++d) p.st_b[d] = ints[27 + d];
                 void* params[7] = { &cond, &a, &b, &out, &p, &cond_dt, &dtype_code };
-                dev_launch_1d(g_dfn_where_bcast, n, params);
+                dev_launch_1d(g_ops.dfn_where_bcast, n, params);
             }
             return 0;
         }
@@ -480,7 +482,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &cols, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, cols, fp);
+                dev_launch_1d(g_ops.dfn_fill, cols, fp);
             }
             uint64_t yf = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)(rows * cols) * 4);
             uint64_t rs = ptrs[3] ? ptrs[3] : dev_scratch_alloc((size_t)rows * 4);
@@ -500,7 +502,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &cols, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, cols, fp);
+                dev_launch_1d(g_ops.dfn_fill, cols, fp);
             }
             uint64_t rs = ptrs[3];
             if (!rs) {
@@ -528,7 +530,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &cols, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, cols, fp);
+                dev_launch_1d(g_ops.dfn_fill, cols, fp);
             }
             if (!has_b) marrow_cuda_train_zero(bf, cols);
             uint64_t yf = (dtype_code == 0) ? ptrs[3] : dev_scratch_alloc((size_t)(rows * cols) * 4);
@@ -550,7 +552,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &cols, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, cols, fp);
+                dev_launch_1d(g_ops.dfn_fill, cols, fp);
             }
             uint64_t mf = ptrs[3], rf = ptrs[4];
             if (!mf || !rf) {
@@ -585,7 +587,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &ch, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, ch, fp);
+                dev_launch_1d(g_ops.dfn_fill, ch, fp);
             }
             if (!has_b) marrow_cuda_train_zero(bf, ch);
             uint64_t rm = has_rm ? ptrs[3] : dev_scratch_alloc((size_t)ch * 4);
@@ -594,7 +596,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 marrow_cuda_train_zero(rm, ch);
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &rv, &ch, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, ch, fp);
+                dev_launch_1d(g_ops.dfn_fill, ch, fp);
             }
             uint64_t yf = (dtype_code == 0) ? ptrs[5] : dev_scratch_alloc((size_t)total * 4);
             uint64_t sm = ptrs[6] ? ptrs[6] : dev_scratch_alloc((size_t)ch * 4);
@@ -615,7 +617,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (!has_w) {
                 float one = 1.0f; int32_t f32 = 0;
                 void* fp[4] = { &wf, &ch, &one, &f32 };
-                dev_launch_1d(g_dfn_fill, ch, fp);
+                dev_launch_1d(g_ops.dfn_fill, ch, fp);
             }
             uint64_t dxf = (dtype_code == 0 && ptrs[5]) ? ptrs[5] : dev_scratch_alloc((size_t)total * 4);
             uint64_t dwf = (dtype_code == 0 && ptrs[6]) ? ptrs[6] : dev_scratch_alloc((size_t)ch * 4);
@@ -641,7 +643,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t yf = (dtype_code == 0) ? ptrs[3] : dev_scratch_alloc((size_t)total * 4);
             uint64_t mf = ptrs[4], rf = ptrs[5];
             void* params[13] = { &xf, &wf, &bf, &yf, &mf, &rf, &b, &ch, &hw, &groups, &has_w, &has_b, &eps };
-            p_cuLaunchKernel(g_dfn_gn_fwd, (unsigned int)(b * groups), 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_ops.dfn_gn_fwd, (unsigned int)(b * groups), 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             if (dtype_code != 0) dev_downcast_f32(yf, ptrs[3], total, dtype_code);
             return 0;
         }
@@ -661,7 +663,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (need_dw && dwf) marrow_cuda_train_zero(dwf, ch);
             if (need_db && dbf) marrow_cuda_train_zero(dbf, ch);
             void* params[16] = { &dyf, &xf, &wf, &mf, &rf, &dxf, &dwf, &dbf, &b, &ch, &hw, &groups, &has_w, &need_dx, &need_dw, &need_db };
-            p_cuLaunchKernel(g_dfn_gn_bwd, (unsigned int)(b * groups), 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_ops.dfn_gn_bwd, (unsigned int)(b * groups), 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             if (dtype_code != 0 && need_dx && ptrs[5]) dev_downcast_f32(dxf, ptrs[5], total, dtype_code);
             if (dtype_code != 0 && need_dw && ptrs[6]) dev_downcast_f32(dwf, ptrs[6], ch, dtype_code);
             if (dtype_code != 0 && need_db && ptrs[7]) dev_downcast_f32(dbf, ptrs[7], ch, dtype_code);
@@ -673,14 +675,14 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t log_mode = (op_id == 22) ? 1 : 0;
             uint64_t inp = ptrs[0], out = ptrs[1];
             void* params[7] = { &inp, &out, &outer, &dim_size, &inner, &log_mode, &dtype_code };
-            p_cuLaunchKernel(g_dfn_softmax_axis, (unsigned int)(outer * inner), 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_ops.dfn_softmax_axis, (unsigned int)(outer * inner), 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         case 21: { /* SOFTMAX_BWD */
             uint64_t outer = (uint64_t)ints[0], dim_size = (uint64_t)ints[1], inner = (uint64_t)ints[2];
             uint64_t dy = ptrs[0], y = ptrs[1], dx = ptrs[2];
             void* params[7] = { &dy, &y, &dx, &outer, &dim_size, &inner, &dtype_code };
-            p_cuLaunchKernel(g_dfn_softmax_bwd, (unsigned int)(outer * inner), 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_ops.dfn_softmax_bwd, (unsigned int)(outer * inner), 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         case 23: { /* CROSS_ENTROPY_FWD_BWD */
@@ -693,7 +695,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t logits = ptrs[0], tgts = ptrs[1], dlogits = ptrs[2], loss_out = ptrs[3];
             marrow_cuda_train_zero(loss_out, 1u);
             void* params[12] = { &logits, &tgts, &dlogits, &loss_out, &rows, &vocab, &ignore_idx, &need_dl, &ls, &lscale, &valid_cnt, &dtype_code };
-            p_cuLaunchKernel(g_dfn_ce_ext, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_ops.dfn_ce_ext, (unsigned int)rows, 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         case 24: { /* EMBEDDING_FWD (native typed, zero upcast scratch) */
@@ -701,7 +703,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t on = n_ids * dim;
             uint64_t w = ptrs[0], ids = ptrs[1], out = ptrs[2];
             void* params[7] = { &w, &ids, &out, &n_ids, &dim, &vocab, &dtype_code };
-            dev_launch_1d(g_dfn_emb_fwd_i64, on, params);
+            dev_launch_1d(g_ops.dfn_emb_fwd_i64, on, params);
             return 0;
         }
         case 25: { /* EMBEDDING_BWD (native dout load, F32 atomic accumulate) */
@@ -715,7 +717,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dwf = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)wn * 4);
             marrow_cuda_train_zero(dwf, wn);
             void* params[7] = { &dout, &ids, &dwf, &n_ids, &dim, &vocab, &dtype_code };
-            dev_launch_1d(g_dfn_emb_bwd_i64, on, params);
+            dev_launch_1d(g_ops.dfn_emb_bwd_i64, on, params);
             if (dtype_code != 0) dev_downcast_f32(dwf, ptrs[2], wn, dtype_code);
             return 0;
         }
@@ -727,7 +729,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t bwd = (op_id == 27) ? 1 : 0;
             uint64_t x = ptrs[0], y = ptrs[1];
             void* params[9] = { &x, &y, &tr, &sl, &hd, &off, &theta, &bwd, &dtype_code };
-            dev_launch_1d(g_dfn_rope_off, tr * (hd >> 1), params);
+            dev_launch_1d(g_ops.dfn_rope_off, tr * (hd >> 1), params);
             return 0;
         }
         case 28: { /* SDPA_FWD */
@@ -748,7 +750,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t lse = ptrs[5] ? ptrs[5] : dev_scratch_alloc((size_t)(b * h * sq) * 4);
             if (has_mask) {
                 void* params[15] = { &qf, &kf, &vf, &mf, &of, &lse, &b, &h, &kvh, &sq, &sk, &hd, &is_causal, &has_mask, &sc };
-                p_cuLaunchKernel(g_dfn_sdpa_masked_fwd, (unsigned int)(b * h * sq), 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+                p_cuLaunchKernel(g_ops.dfn_sdpa_masked_fwd, (unsigned int)(b * h * sq), 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             } else {
                 marrow_cuda_train_sdpa_fwd(qf, kf, vf, of, lse, b, h, kvh, sq, sk, hd, is_causal, sc);
             }
@@ -806,17 +808,17 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                     uint64_t x_b = xf + bi * x_stride;
                     uint64_t y_b = yf + bi * y_stride;
                     void* ip[15] = { &x_b, &col, &ci, &hi, &wi, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw };
-                    dev_launch_1d(g_dfn_im2col, col_elems, ip);
+                    dev_launch_1d(g_ops.dfn_im2col, col_elems, ip);
                     int32_t grc = dev_cublaslt_gemm_batched(0, 0, 0, 1, (int64_t)co, (int64_t)hw_o, (int64_t)k_dim, 0, 0, 0, 1.0f, wf, col, 0.0f, y_b);
                     if (grc != 0) return grc;
                 }
                 if (has_b && bf) {
                     void* bp[5] = { &yf, &bf, &b, &co, &hw_o };
-                    dev_launch_1d(g_dfn_add_chan_bias, yn, bp);
+                    dev_launch_1d(g_ops.dfn_add_chan_bias, yn, bp);
                 }
             } else {
                 void* params[21] = { &xf, &wf, &bf, &yf, &b, &ci, &hi, &wi, &co, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw, &groups, &has_b };
-                dev_launch_1d(g_dfn_conv2d_fwd, yn, params);
+                dev_launch_1d(g_ops.dfn_conv2d_fwd, yn, params);
             }
             if (dtype_code != 0) dev_downcast_f32(yf, ptrs[3], yn, dtype_code);
             return 0;
@@ -852,7 +854,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                     if (need_dw && dwf) {
                         uint64_t x_b = xf + bi * x_stride;
                         void* ip[15] = { &x_b, &col, &ci, &hi, &wi, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw };
-                        dev_launch_1d(g_dfn_im2col, col_elems, ip);
+                        dev_launch_1d(g_ops.dfn_im2col, col_elems, ip);
                         int32_t grc = dev_cublaslt_gemm_batched(0, 0, 1, 1, (int64_t)co, (int64_t)k_dim, (int64_t)hw_o, 0, 0, 0, 1.0f, dy_b, col, 1.0f, dwf);
                         if (grc != 0) return grc;
                     }
@@ -861,19 +863,19 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                         int32_t grc = dev_cublaslt_gemm_batched(0, 1, 0, 1, (int64_t)k_dim, (int64_t)hw_o, (int64_t)co, 0, 0, 0, 1.0f, wf, dy_b, 0.0f, col);
                         if (grc != 0) return grc;
                         void* cp[15] = { &col, &dx_b, &ci, &hi, &wi, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw };
-                        dev_launch_1d(g_dfn_col2im, ci * hi * wi, cp);
+                        dev_launch_1d(g_ops.dfn_col2im, ci * hi * wi, cp);
                     }
                 }
                 if (need_db && dbf) {
                     void* bp[5] = { &dyf, &dbf, &b, &co, &hw_o };
-                    dev_launch_1d(g_dfn_sum_nhw_init, co, bp);
+                    dev_launch_1d(g_ops.dfn_sum_nhw_init, co, bp);
                 }
             } else {
                 if (need_dx && dxf) marrow_cuda_train_zero(dxf, xn);
                 if (need_dw && dwf) marrow_cuda_train_zero(dwf, wn);
                 if (need_db && dbf) marrow_cuda_train_zero(dbf, co);
                 void* params25[25] = { &dyf, &xf, &wf, &dxf, &dwf, &dbf, &b, &ci, &hi, &wi, &co, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw, &groups, &need_dx, &need_dw, &need_db };
-                dev_launch_1d(g_dfn_conv2d_bwd, yn, params25);
+                dev_launch_1d(g_ops.dfn_conv2d_bwd, yn, params25);
             }
             if (dtype_code != 0 && need_dx && ptrs[3]) dev_downcast_f32(dxf, ptrs[3], xn, dtype_code);
             if (dtype_code != 0 && need_dw && ptrs[4]) dev_downcast_f32(dwf, ptrs[4], wn, dtype_code);
@@ -897,11 +899,11 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t yf = (dtype_code == 0) ? ptrs[3] : dev_scratch_alloc((size_t)yn * 4);
             marrow_cuda_train_zero(yf, yn);
             void* params[21] = { &xf, &wf, &bf, &yf, &b, &ci, &hi, &wi, &co, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw, &groups, &has_b };
-            dev_launch_1d(g_dfn_conv_tr2d_fwd, xn, params);
+            dev_launch_1d(g_ops.dfn_conv_tr2d_fwd, xn, params);
             if (has_b && bf) {
                 uint64_t hw = ho * wo;
                 void* bp[5] = { &yf, &bf, &b, &co, &hw };
-                dev_launch_1d(g_dfn_add_chan_bias, yn, bp);
+                dev_launch_1d(g_ops.dfn_add_chan_bias, yn, bp);
             }
             if (dtype_code != 0) dev_downcast_f32(yf, ptrs[3], yn, dtype_code);
             return 0;
@@ -925,11 +927,11 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dbf = (dtype_code == 0) ? ptrs[5] : (need_db ? dev_scratch_alloc((size_t)co * 4) : 0);
             if (need_dw && dwf) marrow_cuda_train_zero(dwf, wn);
             void* params[25] = { &dyf, &xf, &wf, &dxf, &dwf, &dbf, &b, &ci, &hi, &wi, &co, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw, &dh, &dw, &groups, &need_dx, &need_dw, &need_db };
-            dev_launch_1d(g_dfn_conv_tr2d_bwd, xn, params);
+            dev_launch_1d(g_ops.dfn_conv_tr2d_bwd, xn, params);
             if (need_db && dbf) {
                 uint64_t hw = ho * wo;
                 void* bp[5] = { &dyf, &dbf, &b, &co, &hw };
-                dev_launch_1d(g_dfn_sum_nhw_init, co, bp);
+                dev_launch_1d(g_ops.dfn_sum_nhw_init, co, bp);
             }
             if (dtype_code != 0 && need_dx && ptrs[3]) dev_downcast_f32(dxf, ptrs[3], xn, dtype_code);
             if (dtype_code != 0 && need_dw && ptrs[4]) dev_downcast_f32(dwf, ptrs[4], wn, dtype_code);
@@ -948,7 +950,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t yf = (dtype_code == 0) ? ptrs[1] : dev_scratch_alloc((size_t)yn * 4);
             uint64_t idxs = ptrs[2];
             void* params[16] = { &xf, &yf, &idxs, &kind, &b, &ch, &hi, &wi, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw };
-            dev_launch_1d(g_dfn_pool2d_fwd, yn, params);
+            dev_launch_1d(g_ops.dfn_pool2d_fwd, yn, params);
             if (dtype_code != 0) dev_downcast_f32(yf, ptrs[1], yn, dtype_code);
             return 0;
         }
@@ -965,7 +967,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dxf = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)xn * 4);
             marrow_cuda_train_zero(dxf, xn);
             void* params[16] = { &dyf, &idxs, &dxf, &kind, &b, &ch, &hi, &wi, &ho, &wo, &kh, &kw, &sh, &sw, &ph, &pw };
-            dev_launch_1d(g_dfn_pool2d_bwd, yn, params);
+            dev_launch_1d(g_ops.dfn_pool2d_bwd, yn, params);
             if (dtype_code != 0) dev_downcast_f32(dxf, ptrs[2], xn, dtype_code);
             return 0;
         }
@@ -980,7 +982,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t xf = dev_upcast_f32(ptrs[0], xn, dtype_code);
             uint64_t yf = (dtype_code == 0) ? ptrs[1] : dev_scratch_alloc((size_t)yn * 4);
             void* params[10] = { &xf, &yf, &kind, &b, &ch, &hi, &wi, &ho, &wo, &ac };
-            dev_launch_1d(g_dfn_upsample_fwd, yn, params);
+            dev_launch_1d(g_ops.dfn_upsample_fwd, yn, params);
             if (dtype_code != 0) dev_downcast_f32(yf, ptrs[1], yn, dtype_code);
             return 0;
         }
@@ -996,7 +998,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dxf = (dtype_code == 0) ? ptrs[1] : dev_scratch_alloc((size_t)xn * 4);
             marrow_cuda_train_zero(dxf, xn);
             void* params[10] = { &dyf, &dxf, &kind, &b, &ch, &hi, &wi, &ho, &wo, &ac };
-            dev_launch_1d(g_dfn_upsample_bwd, yn, params);
+            dev_launch_1d(g_ops.dfn_upsample_bwd, yn, params);
             if (dtype_code != 0) dev_downcast_f32(dxf, ptrs[1], xn, dtype_code);
             return 0;
         }
@@ -1007,7 +1009,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t inp = ptrs[0], out = ptrs[1], idxs = ptrs[2];
             if (out_n > 0u) {
                 void* params[8] = { &inp, &out, &idxs, &kind, &outer, &dim_size, &inner, &dtype_code };
-                p_cuLaunchKernel(g_dfn_reduce_axis, (unsigned int)out_n, 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+                p_cuLaunchKernel(g_ops.dfn_reduce_axis, (unsigned int)out_n, 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             }
             return 0;
         }
@@ -1016,7 +1018,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dst_off = (uint64_t)ints[3], inner = (uint64_t)ints[4];
             uint64_t src = ptrs[0], dst = ptrs[1];
             void* params[8] = { &src, &dst, &outer, &src_d, &dst_d, &dst_off, &inner, &dtype_code };
-            dev_launch_1d(g_dfn_cat_slice, outer * src_d * inner, params);
+            dev_launch_1d(g_ops.dfn_cat_slice, outer * src_d * inner, params);
             return 0;
         }
         case 40: { /* SLICE_COPY */
@@ -1031,7 +1033,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t df = (dtype_code == 0) ? ptrs[1] : dev_scratch_alloc((size_t)((mode == 0) ? sl_n : full_n) * 4);
             if (dtype_code != 0 && mode == 1) dev_cast_launch(ptrs[1], df, full_n, dtype_code, 0);
             void* params[9] = { &sf, &df, &mode, &outer, &full_d, &slice_d, &start, &step, &inner };
-            dev_launch_1d(g_dfn_slice_copy, sl_n, params);
+            dev_launch_1d(g_ops.dfn_slice_copy, sl_n, params);
             if (dtype_code != 0) dev_downcast_f32(df, ptrs[1], (mode == 0) ? sl_n : full_n, dtype_code);
             return 0;
         }
@@ -1044,7 +1046,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t idx = ptrs[1];
             uint64_t of = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)out_n * 4);
             void* params[7] = { &xf, &idx, &of, &outer, &inp_d, &idx_d, &inner };
-            dev_launch_1d(g_dfn_gather, out_n, params);
+            dev_launch_1d(g_ops.dfn_gather, out_n, params);
             if (dtype_code != 0) dev_downcast_f32(of, ptrs[2], out_n, dtype_code);
             return 0;
         }
@@ -1057,7 +1059,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t idx = ptrs[1];
             uint64_t of = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)out_n * 4);
             void* params[7] = { &xf, &idx, &of, &outer, &inp_d, &idx_len, &inner };
-            dev_launch_1d(g_dfn_index_select, out_n, params);
+            dev_launch_1d(g_ops.dfn_index_select, out_n, params);
             if (dtype_code != 0) dev_downcast_f32(of, ptrs[2], out_n, dtype_code);
             return 0;
         }
@@ -1072,7 +1074,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t df = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)dst_n * 4);
             marrow_cuda_train_zero(df, dst_n);
             void* params[8] = { &sf, &idx, &df, &mode, &outer, &dst_d, &idx_d, &inner };
-            dev_launch_1d(g_dfn_scatter_add, src_n, params);
+            dev_launch_1d(g_ops.dfn_scatter_add, src_n, params);
             if (dtype_code != 0) dev_downcast_f32(df, ptrs[2], dst_n, dtype_code);
             return 0;
         }
@@ -1086,7 +1088,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t ov = (dtype_code == 0) ? ptrs[1] : dev_scratch_alloc((size_t)out_n * 4);
             uint64_t oi = ptrs[2];
             void* params[8] = { &xf, &ov, &oi, &outer, &dim_size, &k, &inner, &largest };
-            dev_launch_1d(g_dfn_topk, outer * inner, params);
+            dev_launch_1d(g_ops.dfn_topk, outer * inner, params);
             if (dtype_code != 0) dev_downcast_f32(ov, ptrs[1], out_n, dtype_code);
             return 0;
         }
@@ -1096,7 +1098,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t decoupled = (int32_t)ints[1];
             float lr = floats[0], b1 = floats[1], b2 = floats[2], eps = floats[3], wd = floats[4], bc1 = floats[5], bc2 = floats[6];
             void* params[14] = { &p, &g, &m, &v, &n, &dtype_code, &decoupled, &lr, &b1, &b2, &eps, &wd, &bc1, &bc2 };
-            dev_launch_1d(g_dfn_adamw_typed, n, params);
+            dev_launch_1d(g_ops.dfn_adamw_typed, n, params);
             return 0;
         }
         case 46: { /* SGD_STEP */
@@ -1105,7 +1107,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t has_vel = (int32_t)ints[1], nesterov = (int32_t)ints[2];
             float lr = floats[0], mom = floats[1], damp = floats[2], wd = floats[3];
             void* params[11] = { &p, &g, &vel, &n, &dtype_code, &has_vel, &nesterov, &lr, &mom, &damp, &wd };
-            dev_launch_1d(g_dfn_sgd_typed, n, params);
+            dev_launch_1d(g_ops.dfn_sgd_typed, n, params);
             return 0;
         }
         case 47: { /* MUON_STEP (Newton-Schulz orthogonalization on GPU) */
@@ -1121,7 +1123,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t gf = dev_upcast_f32(g, n, dtype_code);
             float one_c = 1.0f;
             void* lcp[6] = { &mom, &gf, &mom, &n, &beta, &one_c };
-            dev_launch_1d(g_dfn_linear_comb, n, lcp);
+            dev_launch_1d(g_ops.dfn_linear_comb, n, lcp);
             uint64_t x = dev_scratch_alloc((size_t)n * 4);
             uint64_t x_new = dev_scratch_alloc((size_t)n * 4);
             uint64_t a_mat = dev_scratch_alloc((size_t)(sq_dim * sq_dim) * 4);
@@ -1129,15 +1131,15 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t norm_sq = dev_scratch_alloc(16u);
             /* Nesterov: u = g + beta * mom (matches CPU Muon.step verbatim). */
             void* np[6] = { &gf, &mom, &x, &n, &one_c, &beta };
-            dev_launch_1d(g_dfn_linear_comb, n, np);
+            dev_launch_1d(g_ops.dfn_linear_comb, n, np);
             marrow_cuda_train_zero(norm_sq, 1u);
             void* nsp[3] = { &x, &norm_sq, &n };
             unsigned int nblocks = (unsigned int)((n + 255u) / 256u);
             if (nblocks > 128u) nblocks = 128u;
-            p_cuLaunchKernel(g_dfn_norm_sq, nblocks, 1, 1, 256, 1, 1, 0, g_tr_stream, nsp, NULL);
+            p_cuLaunchKernel(g_ops.dfn_norm_sq, nblocks, 1, 1, 256, 1, 1, 0, g_train.stream, nsp, NULL);
             float eps = 1e-7f;
             void* sip[4] = { &x, &norm_sq, &n, &eps };
-            dev_launch_1d(g_dfn_scale_inv_sqrt, n, sip);
+            dev_launch_1d(g_ops.dfn_scale_inv_sqrt, n, sip);
             uint64_t sq_n = sq_dim * sq_dim;
             for (int32_t s = 0; s < ns_steps; ++s) {
                 if (tall) {
@@ -1148,7 +1150,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 dev_cublaslt_gemm_batched(0, 0, 0, 1, (int64_t)sq_dim, (int64_t)sq_dim, (int64_t)sq_dim, 0, 0, 0, 2.0315f, a_mat, a_mat, 0.0f, b_mat);
                 float cb = -4.7750f, ca = 1.0f;
                 void* bp[6] = { &a_mat, &b_mat, &b_mat, &sq_n, &cb, &ca };
-                dev_launch_1d(g_dfn_linear_comb, sq_n, bp);
+                dev_launch_1d(g_ops.dfn_linear_comb, sq_n, bp);
                 if (tall) {
                     dev_cublaslt_gemm_batched(0, 0, 0, 1, (int64_t)rows, (int64_t)cols, (int64_t)cols, 0, 0, 0, 1.0f, x, b_mat, 0.0f, x_new);
                 } else {
@@ -1156,11 +1158,11 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 }
                 float c0 = 3.4445f, c1 = 1.0f;
                 void* xp[6] = { &x, &x_new, &x, &n, &c0, &c1 };
-                dev_launch_1d(g_dfn_linear_comb, n, xp);
+                dev_launch_1d(g_ops.dfn_linear_comb, n, xp);
             }
             float ratio = (rows > cols) ? sqrtf((float)rows / (float)cols) : 1.0f;
             void* up[7] = { &p, &x, &n, &dtype_code, &lr, &wd, &ratio };
-            dev_launch_1d(g_dfn_muon_update, n, up);
+            dev_launch_1d(g_ops.dfn_muon_update, n, up);
             return 0;
         }
         case 48: { /* DEQUANT_4BIT */
@@ -1169,36 +1171,36 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t is_nf4 = (int32_t)ints[3];
             uint64_t total = rows * cols;
             void* params[9] = { &packed, &scales, &zeros, &out, &rows, &cols, &group_size, &is_nf4, &dtype_code };
-            dev_launch_1d(g_dfn_dequant_4bit, total, params);
+            dev_launch_1d(g_ops.dfn_dequant_4bit, total, params);
             return 0;
         }
         case 53: { /* MOE_TOPK_ROUTER */
-            if (!g_fn_e4_moe_topk_router || n_ptrs < 3 || n_ints < 4) return -1;
+            if (!g_train.fn_e4_moe_topk_router || n_ptrs < 3 || n_ints < 4) return -1;
             uint64_t logits = ptrs[0], topk_idx = ptrs[1], topk_w = ptrs[2];
             uint64_t rows = (uint64_t)ints[0], num_experts = (uint64_t)ints[1], top_k = (uint64_t)ints[2];
             int32_t renorm = (int32_t)ints[3];
             void* params[7] = { &logits, &topk_idx, &topk_w, &rows, &num_experts, &top_k, &renorm };
-            p_cuLaunchKernel(g_fn_e4_moe_topk_router, (unsigned int)rows, 1, 1, 32, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_train.fn_e4_moe_topk_router, (unsigned int)rows, 1, 1, 32, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         case 54: { /* FP8_GEMV (E4M3FN) */
-            if (!g_fn_e4_fp8_gemv || n_ptrs < 3 || n_ints < 3 || n_floats < 1) return -1;
+            if (!g_train.fn_e4_fp8_gemv || n_ptrs < 3 || n_ints < 3 || n_floats < 1) return -1;
             uint64_t x = ptrs[0], w_fp8 = ptrs[1], y = ptrs[2];
             uint64_t n = (uint64_t)ints[0], k = (uint64_t)ints[1];
             int32_t add_to_out = (int32_t)ints[2];
             float w_scale = floats[0];
             void* params[7] = { &x, &w_fp8, &w_scale, &y, &n, &k, &add_to_out };
             unsigned int blocks = (unsigned int)((n + 7u) / 8u);
-            p_cuLaunchKernel(g_fn_e4_fp8_gemv, blocks, 1, 1, 256, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_train.fn_e4_fp8_gemv, blocks, 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         case 55: { /* SSM_STEP (DeltaNet recurrent state update) */
-            if (!g_fn_e4_ssm_step || n_ptrs < 5 || n_ints < 4 || n_floats < 1) return -1;
+            if (!g_train.fn_e4_ssm_step || n_ptrs < 5 || n_ints < 4 || n_floats < 1) return -1;
             uint64_t state = ptrs[0], q = ptrs[1], k = ptrs[2], v = ptrs[3], out = ptrs[4];
             uint64_t batch = (uint64_t)ints[0], heads = (uint64_t)ints[1], d_k = (uint64_t)ints[2], d_v = (uint64_t)ints[3];
             float decay = floats[0];
             void* params[10] = { &state, &q, &k, &v, &decay, &out, &batch, &heads, &d_k, &d_v };
-            p_cuLaunchKernel(g_fn_e4_ssm_step, (unsigned int)(batch * heads), 1, 1, 128, 1, 1, 0, g_tr_stream, params, NULL);
+            p_cuLaunchKernel(g_train.fn_e4_ssm_step, (unsigned int)(batch * heads), 1, 1, 128, 1, 1, 0, g_train.stream, params, NULL);
             return 0;
         }
         default:

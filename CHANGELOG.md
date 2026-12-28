@@ -2,6 +2,16 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## [0.3.2] - 2026-12-28
+
+- Keep quantized GGUF weights packed on CPU and CUDA. The `fit` command now accounts for packed weights, projection biases and normalization weights.
+- Validate tensor shapes and honor all end tokens during CPU and hybrid generation. Keep CUDA workspaces and caches on the GPU that owns them.
+- Reuse prompt prefixes on CUDA and Metal servers. Keep queued requests in order, stop work after a disconnect and return token bytes with log probabilities.
+- Preserve chat history after an invalid turn, withhold stop strings during streaming and report tool errors to MCP clients.
+- Resume training when JSONL formatting changes but the tokens stay the same. Report checkpoint and telemetry failures separately.
+- Fix ONNX Gemm bias broadcasting and read NumPy v1 files in either byte order and memory layout.
+- Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Rebuild CUDA kernels with the new runner. Blood 0.0.24 users need no source rewrite.
+
 ## [0.3.1] - 2026-12-28
 
 - Prevent training and fine-tuning logs from overwriting datasets, model files or checkpoints. Explain how to recover after an interrupted checkpoint write.
