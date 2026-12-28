@@ -95,7 +95,7 @@ jobs:
           "$PYTHON" tests/new_project.py
           VER="$("$OUT" --version)"
           echo "$VER"
-          echo "$VER" | grep -q "marrow_run 0.3.2"
+          echo "$VER" | grep -q "marrow_run 0.3.3"
           "$OUT" --help >/dev/null
 
       - name: Run the Linux binary on stock Ubuntu 24.04
