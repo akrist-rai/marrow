@@ -24,6 +24,12 @@ test "WordPiece lowercase and continuing subword prefix round-trip" {
     assert(ids[0u64] == 4u32 && ids[1u64] == 1u32 && ids[2u64] == 2u32 && ids[3u64] == 3u32 && ids[4u64] == 5u32)
     let text = tokenizer.decode(ids.view_of(), false)
     assert(text == "hi unbreakable.")
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..ids.len() {
+        let piece = tokenizer.decode_token_bytes(ids[i], i == 0u64)
+        bytes.push_bytes(piece.view_of())
+    }
+    assert(std.bytes.Bytes.into_str_lossy(move bytes) == text)
 }
 
 test "Unigram Viterbi selects highest log-probability segmentation" {
@@ -185,6 +191,55 @@ test "generated prefixes hold partial UTF-8 until the last byte arrives" {
     assert(decode_byte_level_with(inverse, "aá»§", true) == "aủ")
     assert(complete_prefix_len([65u8, 240u8, 159u8, 144u8]) == 1u64)
     assert(complete_prefix_len([65u8, 240u8, 159u8, 144u8, 177u8]) == 5u64)
+}
+
+test "token bytes preserve split UTF-8, complete scalars and invalid bytes" {
+    // GPT-2 maps each raw byte to a printable vocabulary character.
+    let vocab = ["aá»", "§", "ðŁ", "ĻĤ", "Ã©", "ï¿½", "ÿ", "Ā"]
+    let tok = Tokenizer.from_gguf_vocab(vocab, [], [], "gpt2", -1i64, -1i64)
+    assert(tok.decode([0u32, 1u32, 2u32, 3u32, 4u32, 5u32], false) == "aủ🙂é�")
+    assert(tok.decode([0u32], false) == "a�")
+    let start = tok.decode_token_bytes(0u32, true)
+    assert(start.view_of() == [97u8, 225u8, 187u8])
+    let tail = tok.decode_token_bytes(1u32, false)
+    assert(tail.view_of() == [167u8])
+    let smile = tok.decode_token_bytes(2u32, false)
+    assert(smile.view_of() == [240u8, 159u8])
+    let rest = tok.decode_token_bytes(3u32, false)
+    assert(rest.view_of() == [153u8, 130u8])
+    let accent = tok.decode_token_bytes(4u32, false)
+    assert(accent.view_of() == [195u8, 169u8])
+    let literal = tok.decode_token_bytes(5u32, false)
+    assert(literal.view_of() == [239u8, 191u8, 189u8])
+    let invalid = tok.decode_token_bytes(6u32, false)
+    assert(invalid.view_of() == [255u8])
+    let zero = tok.decode_token_bytes(7u32, false)
+    assert(zero.view_of() == [0u8])
+}
+
+test "token bytes preserve byte fallback and spaces between SentencePiece words" {
+    let vocab = ["▁hi", "▁there", "<0xE1>", "<0xBB>", "<0xA7>"]
+    let tok = Tokenizer.from_gguf_vocab(vocab, [], [], "llama", -1i64, -1i64)
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..vocab.len() {
+        let piece = tok.decode_token_bytes(i.to_u32(), i == 0u64)
+        bytes.push_bytes(piece.view_of())
+    }
+    assert(std.bytes.Bytes.into_str_lossy(move bytes) == "hi thereủ")
+}
+
+test "completion holds only unresolved UTF-8 stop suffixes and flushes once" {
+    let stops = ["🍋!", "🍋?"]
+    let (a, done_a) = completion_delta("Đá 🍋", 0u64, stops, false)
+    assert(a == "Đá " && !done_a)
+    let (b, done_b) = completion_delta("Đá 🍋!x", a.len(), stops, false)
+    assert(b == "" && done_b)
+    let (c, done_c) = completion_delta("Đá 🍋", a.len(), stops, true)
+    assert(c == "🍋" && !done_c)
+    let (d, done_d) = completion_delta("Đá 🍋", a.len() + c.len(), stops, true)
+    assert(d == "" && !done_d)
+    let (e, done_e) = completion_delta("á", 1u64, [], true)
+    assert(e == "�" && !done_e)
 }
 
 test "GGUF Qwen2 separates digits and keeps a punctuation prefix with code identifiers" {

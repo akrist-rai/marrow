@@ -20,7 +20,7 @@ PC_RECEIPT = REPO_ROOT / "results" / "real-model-benchmarks-pc.json"
 
 
 def build_cg_runner() -> Path:
-    blood_exe = shutil.which("blood.exe") or r"D:\tools\blood-0.0.24\bin\blood.exe"
+    blood_exe = shutil.which("blood.exe") or r"D:\tools\blood-0.0.25\bin\blood.exe"
     if CG_WS.exists():
         shutil.rmtree(CG_WS)
     (CG_WS / "pkg").mkdir(parents=True, exist_ok=True)

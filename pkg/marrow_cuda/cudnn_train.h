@@ -19,21 +19,25 @@
 DNN_API(DNN_DECLARE)
 #undef DNN_DECLARE
 
-static void *dnn_ctx, *dnn_x, *dnn_w, *dnn_y, *dnn_conv;
-static CUdeviceptr g_dnn_w_buf = 0;
-static size_t g_dnn_w_bytes = 0;
-static CUdeviceptr g_dnn_dw_buf = 0;
-static size_t g_dnn_dw_bytes = 0;
+typedef struct {
+    int status;
+    void *ctx, *x, *w, *y, *conv;
+    CUdeviceptr w_buf;
+    size_t w_bytes;
+    CUdeviceptr dw_buf;
+    size_t dw_bytes;
+} MarrowDnn;
+static MarrowDnn g_dnn_devices[MARROW_CUDA_MAX_DEVICES];
+#define g_dnn (g_dnn_devices[g_active_dev_idx])
 
 static int tr_dnn_init(void) {
-    static int status;
-    if (status) return status == 2 ? 0 : status;
+    if (g_dnn.status) return g_dnn.status == 2 ? 0 : g_dnn.status;
     const char *library = getenv("MARROW_CUDNN");
     if (!library || !*library || strcmp(library, "0") == 0) {
-        status = 2;
+        g_dnn.status = 2;
         return 0;
     }
-    status = -1;
+    g_dnn.status = -1;
     if (strcmp(library, "1") != 0) return -1;
 #ifdef _WIN32
     void *module = shim_dlopen("cudnn64_9.dll");
@@ -46,11 +50,11 @@ static int tr_dnn_init(void) {
 #define DNN_LOAD(name, ...) if (!(dnn_##name = shim_dlsym(module, "cudnn" #name))) return -1;
     DNN_API(DNN_LOAD)
 #undef DNN_LOAD
-    if (dnn_Create(&dnn_ctx) || dnn_SetStream(dnn_ctx, g_tr_stream) ||
-        dnn_CreateTensorDescriptor(&dnn_x) || dnn_CreateTensorDescriptor(&dnn_y) ||
-        dnn_CreateFilterDescriptor(&dnn_w) || dnn_CreateConvolutionDescriptor(&dnn_conv)) return -1;
-    status = 1;
-    return status;
+    if (dnn_Create(&g_dnn.ctx) || dnn_SetStream(g_dnn.ctx, g_train.stream) ||
+        dnn_CreateTensorDescriptor(&g_dnn.x) || dnn_CreateTensorDescriptor(&g_dnn.y) ||
+        dnn_CreateFilterDescriptor(&g_dnn.w) || dnn_CreateConvolutionDescriptor(&g_dnn.conv)) return -1;
+    g_dnn.status = 1;
+    return g_dnn.status;
 }
 #undef DNN_API
 
@@ -71,20 +75,20 @@ MARROW_API int32_t marrow_cuda_train_conv3(
     enum { F32 = 0, F16 = 2, NHWC = 1, XCORR = 1, DEFAULT_MATH = 0, TENSOR_OP_MATH = 1 };
     const int half = prec == 2;
     const int dtype = half ? F16 : F32;
-    if (dnn_SetTensor4dDescriptor(dnn_x, NHWC, dtype, batch, ci, h, width) ||
-        dnn_SetTensor4dDescriptor(dnn_y, NHWC, dtype, batch, co, h, width) ||
-        dnn_SetFilter4dDescriptor(dnn_w, dtype, NHWC, co, ci, 3, 3) ||
-        dnn_SetConvolution2dDescriptor(dnn_conv, 1, 1, 1, 1, 1, 1, XCORR, F32) ||
-        dnn_SetConvolutionMathType(dnn_conv, half ? TENSOR_OP_MATH : DEFAULT_MATH)) return -3;
+    if (dnn_SetTensor4dDescriptor(g_dnn.x, NHWC, dtype, batch, ci, h, width) ||
+        dnn_SetTensor4dDescriptor(g_dnn.y, NHWC, dtype, batch, co, h, width) ||
+        dnn_SetFilter4dDescriptor(g_dnn.w, dtype, NHWC, co, ci, 3, 3) ||
+        dnn_SetConvolution2dDescriptor(g_dnn.conv, 1, 1, 1, 1, 1, 1, XCORR, F32) ||
+        dnn_SetConvolutionMathType(g_dnn.conv, half ? TENSOR_OP_MATH : DEFAULT_MATH)) return -3;
     float one = 1, zero = 0;
-    void *ws = (void *)(uintptr_t)g_tr_ws;
-    // Allocate dedicated OHWI weights and dW buffers so g_tr_ws stays 100% available for cuDNN workspace.
+    void *ws = (void *)(uintptr_t)g_train.ws;
+    // Allocate dedicated OHWI weights and dW buffers so g_train.ws stays 100% available for cuDNN workspace.
     size_t pack = ((size_t)ci * co * 9u * sizeof(float) + 255u) & ~(size_t)255u;
-    if (tr_ensure_tmp(&g_dnn_w_buf, &g_dnn_w_bytes, pack) ||
-        tr_ensure_tmp(&g_dnn_dw_buf, &g_dnn_dw_bytes, pack)) return -4;
+    if (tr_ensure_tmp(&g_dnn.w_buf, &g_dnn.w_bytes, pack) ||
+        tr_ensure_tmp(&g_dnn.dw_buf, &g_dnn.dw_bytes, pack)) return -4;
     size_t bytes = g_tr_ws_bytes;
-    uint64_t weight = g_dnn_w_buf;
-    uint64_t grad = g_dnn_dw_buf;
+    uint64_t weight = g_dnn.w_buf;
+    uint64_t grad = g_dnn.dw_buf;
     if (!dw || dx) marrow_cuda_train_nchw_to_nhwc(w, weight, co, ci, 9);
     const uint64_t nw = ci * co * 9;
     const uint64_t max_channels = ci > co ? ci : co;
@@ -94,16 +98,16 @@ MARROW_API int32_t marrow_cuda_train_conv3(
     if (half) {
         // Reuse the GEMM cast buffers on the same serialized stream. Backward
         // data runs after dW and no longer needs the forward activation.
-        if (tr_ensure_tmp(&g_tr_a16, &g_tr_a16_bytes, nx * 2) ||
-            tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, ny * 2) ||
-            tr_ensure_tmp(&g_tr_c16, &g_tr_c16_bytes, nw * 2)) return -5;
-        input = input_grad = g_tr_a16;
-        output = g_tr_b16;
-        filter = g_tr_c16;
+        if (tr_ensure_tmp(&g_train.a16, &g_train.a16_bytes, nx * 2) ||
+            tr_ensure_tmp(&g_train.b16, &g_train.b16_bytes, ny * 2) ||
+            tr_ensure_tmp(&g_train.c16, &g_train.c16_bytes, nw * 2)) return -5;
+        input = input_grad = g_train.a16;
+        output = g_train.b16;
+        filter = g_train.c16;
         filter_grad = weight;
-        tr_cast_conv(g_fn_f32_to_f16, x, input, nx);
-        if (!dw || dx) tr_cast_conv(g_fn_f32_to_f16, weight, filter, nw);
-        if (dw) tr_cast_conv(g_fn_f32_to_f16, y, output, ny);
+        tr_cast_conv(g_train.fn_f32_to_f16, x, input, nx);
+        if (!dw || dx) tr_cast_conv(g_train.fn_f32_to_f16, weight, filter, nw);
+        if (dw) tr_cast_conv(g_train.fn_f32_to_f16, y, output, ny);
     } else if (dw) {
         marrow_cuda_train_nchw_to_nhwc(dw, grad, co, ci, 9);
     }
@@ -111,25 +115,25 @@ MARROW_API int32_t marrow_cuda_train_conv3(
     // the inputs and outputs of the convolution are stored in half.
     int rc;
     if (!dw) {
-        rc = dnn_ConvolutionForward(dnn_ctx, &one, dnn_x, (void *)input, dnn_w, (void *)filter,
-            dnn_conv, 1, ws, bytes, &zero, dnn_y, (void *)output);
-        if (!rc && half) tr_cast_conv(g_fn_f16_to_f32, output, y, ny);
+        rc = dnn_ConvolutionForward(g_dnn.ctx, &one, g_dnn.x, (void *)input, g_dnn.w, (void *)filter,
+            g_dnn.conv, 1, ws, bytes, &zero, g_dnn.y, (void *)output);
+        if (!rc && half) tr_cast_conv(g_train.fn_f16_to_f32, output, y, ny);
     } else {
-        rc = dnn_ConvolutionBackwardFilter(dnn_ctx, &one, dnn_x, (void *)input, dnn_y, (void *)output,
-            dnn_conv, 1, ws, bytes, half ? &zero : &one, dnn_w, (void *)filter_grad);
+        rc = dnn_ConvolutionBackwardFilter(g_dnn.ctx, &one, g_dnn.x, (void *)input, g_dnn.y, (void *)output,
+            g_dnn.conv, 1, ws, bytes, half ? &zero : &one, g_dnn.w, (void *)filter_grad);
         if (!rc && half) {
-            tr_cast_conv(g_fn_f16_to_f32, filter_grad, grad, nw);
+            tr_cast_conv(g_train.fn_f16_to_f32, filter_grad, grad, nw);
             marrow_cuda_train_nhwc_to_nchw_bias(grad, 0, 0, weight, co, ci, 9);
             marrow_cuda_train_add_inplace(dw, weight, nw);
         } else if (!rc) {
             marrow_cuda_train_nhwc_to_nchw_bias(grad, 0, 0, dw, co, ci, 9);
         }
-        if (!rc && dx) rc = dnn_ConvolutionBackwardData(dnn_ctx, &one, dnn_w, (void *)filter,
-            dnn_y, (void *)output, dnn_conv, 1, ws, bytes, &zero, dnn_x, (void *)input_grad);
-        if (!rc && dx && half) tr_cast_conv(g_fn_f16_to_f32, input_grad, dx, nx);
+        if (!rc && dx) rc = dnn_ConvolutionBackwardData(g_dnn.ctx, &one, g_dnn.w, (void *)filter,
+            g_dnn.y, (void *)output, g_dnn.conv, 1, ws, bytes, &zero, g_dnn.x, (void *)input_grad);
+        if (!rc && dx && half) tr_cast_conv(g_train.fn_f16_to_f32, input_grad, dx, nx);
     }
     if (rc) return -100 - rc;
-    if (half) g_tr_f16_hits++;
-    else g_tr_f32_hits++;
+    if (half) g_train.f16_hits++;
+    else g_train.f32_hits++;
     return 1;
 }

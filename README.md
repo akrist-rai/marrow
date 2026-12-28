@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">An AI-agent-native ML and inference runtime in Blood (<code>v0.0.24</code>): <code>caps: []</code>, <code>0 unsafe</code>, zero-CPython native binaries.</h3>
+<h3 align="center">An AI-agent-native ML and inference runtime in Blood (<code>v0.0.25</code>): <code>caps: []</code>, <code>0 unsafe</code>, zero-CPython native binaries.</h3>
 
 <div align="center">
 
@@ -32,14 +32,16 @@ All 7 pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow
 
 ## Install
 
-Requirements: **Blood `v0.0.24`** and **Clang / LLVM** (`BLOOD_CC` on Windows).
+Download [marrow_run v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2) for Windows x64, Linux x64 or macOS arm64. Verify the executable against its `.sha256` file. Run `marrow_run --version` after renaming the download to `marrow_run` or `marrow_run.exe`.
+
+For CUDA or all five tools, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
 
 ### Clone and build
 
 macOS / Linux:
 
 ```bash
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
 cd marrow
 ./scripts/install.sh
 ```
@@ -47,7 +49,7 @@ cd marrow
 Windows (PowerShell 5.1+):
 
 ```powershell
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
 cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
@@ -56,7 +58,7 @@ The installer builds five CLIs in `build/`, including `marrow_hub`. On Windows, 
 
 On a machine with `nvidia-smi`, install the CUDA toolkit, LLVM with `llc` and `opt`, a host C++ compiler and `uv`. The installer builds five CUDA kernel files for the first GPU. Set `MARROW_GPU_ARCH` to override the target (for example `sm_86`). To skip the CUDA build, use `-CpuOnly` on Windows or set `MARROW_CPU_ONLY=1` on Linux. To build just the kernels later, run `uv run --no-project python tools/build_cuda_train.py --all` and keep the five `.cubin` files beside the executables.
 
-After installing, check the backend and available models. The examples below use local model names.
+Run the commands below from a shell with the tools on `PATH`. On Linux and macOS, run `export PATH="$PWD/build:$PATH"` from the checkout. The examples use local model names.
 
 ```powershell
 marrow_run doctor
@@ -67,7 +69,7 @@ marrow_run chat qwen3.5-35b-a3b --no-think
 
 ### Create a standalone project
 
-Use Blood 0.0.24 with [marrow v0.3.1](https://github.com/codepawl/marrow/releases/tag/v0.3.1). For a reproducible checkout, add `--branch v0.3.1` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.1` so the builder APIs match the example.
+Use Blood `0.0.25` with marrow `v0.3.2`. If you import the six core packages individually, pin each one to `--tag=v0.3.2`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -81,7 +83,7 @@ To train a CNN on handwritten digits, pass `--example digits` with a different d
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `228` passing tests.
+1. Run the test suite in the repository root. It prints `246` passing tests.
 
 ```bash
 blood test
@@ -135,7 +137,7 @@ let fit = model.fit_tokens(mut ctx, reg, ids, batch, seq_len, epochs, opt)?
 
 Each call starts a new AdamW optimizer. Check `fit.unused_pairs` for an incomplete final batch. Use [the trainer API](examples/decoder_gpu/README.md#control-individual-updates) for separate documents, custom labels or a learning rate schedule.
 
-4. Export a PyTorch model and sample input to `.pt2` and `.npy`.
+4. Export a PyTorch model and sample input to `.pt2` and `.npy`. The CLI reads NumPy v1 arrays in C or Fortran order with either byte order.
 
 ```bash
 uv run --no-project --with torch --with numpy python tools/marrow_export.py --builtin convnext --out model.pt2 --save-input input.npy
@@ -224,7 +226,7 @@ The default CPU runner occupies `1.4 MiB` on Windows and `1.25 MiB` on macOS. Th
 
 - **Core and math**: `197` Core ATen ops, `Bf16`/`Complex64`, `Philox4x32-10`, `linalg`, `fft`, `special`, and `distributions`. Core packages keep `caps: []` and `0 unsafe`.
 - **Modules**: `Sequential`, `Conv1d`/`2d`/`3d`, `BatchNorm2d`, `RNN`/`LSTM`/`GRU`, `TransformerBlock`, `KVCache`. Also includes `QuantLinearInt8`, `QuantLinearInt4`, `MoELayer`, `LoRALinear`, `EMA`, and `einops`.
-- **Training and IO**: `SGD`, `AdamW`, `Adafactor`, `Muon`, `GradScaler`, `safetensors` (including packed `I8`/`U8` quant weights), `GGUF` (including lossless `Q4_0`/`Q4_K` repack), `.mckpt`, and HuggingFace `tokenizer.json`.
+- **Training and IO**: `SGD`, `AdamW`, `Adafactor`, `Muon`, `GradScaler`, `safetensors` (including packed `I8`/`U8` quant weights), `GGUF` (including lossless `Q4_0`/`Q4_K` repack and per-block scales for `Q5_0`, `Q5_K`, `Q6_K` and `Q8_0`), `.mckpt`, and HuggingFace `tokenizer.json`.
 - **Export and GPU**: `197/197` `.pt2` ops, `marrow-aot` v2, and persistent `CudaGraphSession` and `MetalGraphSession` runners. Supports FP16 and BF16 with FlashAttention-2 TC, unified GPU `Backend` dispatch, KV-cache decode, and native training. Also loads real HuggingFace `Qwen3-0.6B` and `GGUF Q4_K_XL` checkpoints.
 - **Serving, grammar, and modern architectures**: continuous-batching `marrow_serve` with paged KV (`F32`/`FP16`/`INT8`) and `RadixPrefixCache` across CUDA and Metal, HTTP/1.1 keep-alive, `GET /metrics`, `OPTIONS` CORS, bearer tokens, normalized vectors at `/v1/embeddings`, structured `tool_calls`, and `CompiledVocabMask` (`19x` to `40x` warm speedup on a `151,936`-token vocab). Paged kernels honor `GeGLU`, unit-offset `RMSNorm`, attention/final softcap, and sliding window attention, with standalone device ops for MoE top-k routing, FP8 E4M3 GEMV, and DeltaNet SSM steps.
 - **Scaling, multimodal, and ecosystem (Wave E5)**: CPU-GPU layer offload (`OffloadPlan`, `--gpu-layers <N|auto>`, `forward_raw_hidden`), multi-GPU device enumeration/switching and DDP/TP primitives (`Collective`, `ColumnParallelLinear`, `RowParallelLinear`, `ddp_sync_grads`), `VisionLanguageModel` multimodal seam, ONNX vision/transformer device execution (`run_onnx_device`), real DLPack C ABI PyTorch zero-copy exchange (`dlpack_bridge.c`), and `marrow_aot.py` v3 (`--target cpu|cuda|metal` with static arena offset tables). Verified flagship demos cover a `0.85 MiB` zero-Python agent-authored residual CNN (`examples/demo_wow1_agent_custom_net`, `tests/demo_wow1_runner.py`) and one-command `Qwen3-0.6B` QLoRA fine-tune + `merge-lora` + 8-client `marrow_serve` (`tests/demo_wow2_qlora_serve_bench.py`, `loss: 6.5868 -> 0.48233`, `196` merged layers, `179.02 tok/s` serve on RTX 3060).
@@ -279,6 +281,6 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
 - [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
-- [Changelog](CHANGELOG.md): release notes for `v0.3.1` and earlier versions.
+- [Changelog](CHANGELOG.md): release notes for `v0.3.2` and earlier versions.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.

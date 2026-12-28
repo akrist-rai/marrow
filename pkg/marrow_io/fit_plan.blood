@@ -104,19 +104,78 @@ pub fn estimate_decoder_memory(
     }
 }
 
+/// Estimate resident weights from GGUF tensor types for the packed CUDA loader.
+/// Q4 is repacked with a scale and offset per 32 values. Other supported
+/// blocks stay in their original layout. The LM head is decoded one row
+/// of logits at a time, so it needs no dense prefill workspace.
+pub fn packed_gguf_storage(header: [u8], file_size: u64, tied: bool) -> (u64, u64) {
+    let info = gguf.inspect(header, file_size)
+    if !info.is_ok() { return (0u64, 0u64) }
+    let it = gguf.TensorIter.new(info)
+    let weights = 0u64
+    let scratch = 0u64
+    while it.next(header) is .Some(t) {
+        let .Some(name) = t.name.to_str(header) else { return (0u64, 0u64) }
+        if t.n_dims == 1u32 {
+            weights += t.dims[0u64] * 4u64
+            continue
+        }
+        if t.n_dims != 2u32 { return (0u64, 0u64) }
+        let n = t.dims[0u64] * t.dims[1u64]
+        let ty = t.elem_type
+        let q4 = ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q4_K
+        let bytes = if q4 {
+            n / 2u64 + n / 32u64 * 8u64
+        } else if ty == GGML_TYPE_Q5_0 {
+            n / 32u64 * 22u64
+        } else if ty == GGML_TYPE_Q8_0 {
+            n / 32u64 * 34u64
+        } else if ty == GGML_TYPE_Q5_K {
+            n / 256u64 * 176u64
+        } else if ty == GGML_TYPE_Q6_K {
+            n / 256u64 * 210u64
+        } else if !tied && name == "token_embd.weight" {
+            n * 4u64
+        } else {
+            n * 2u64
+        }
+        weights += bytes
+        if name != "token_embd.weight" && name != "output.weight" && bytes < n * 2u64 {
+            let workspace = n * 2u64
+            if workspace > scratch { scratch = workspace }
+        }
+    }
+    (weights, scratch)
+}
+
 /// Recommends the highest-quality `(weight_mode, kv_dtype, max_seq)` fitting within 85% of `free_vram_bytes`.
 pub fn recommend_fit_plan(shape: FitShape, free_vram_bytes: u64, target_seq: u64) -> FitRecommendation {
+    recommend_fit_with_storage(shape, free_vram_bytes, target_seq, 0u64, 0u64)
+}
+
+/// A packed GGUF already fixes the weight representation. Only reduce
+/// context size or KV precision when looking for a smaller plan.
+pub fn recommend_fit_with_storage(
+    shape: FitShape, free_vram_bytes: u64, target_seq: u64, weights: u64, workspace: u64,
+) -> FitRecommendation {
     let budget = (free_vram_bytes / 100u64) * 85u64
     let seq_candidates = [target_seq, 4096u64, 2048u64, 1024u64, 512u64, 256u64]
     let mode_pairs = [(1u8, 1u8), (2u8, 1u8), (3u8, 1u8), (3u8, 2u8)]
+    let packed = weights > 0u64
     for pi in 0u64..mode_pairs.len() {
         let pair = mode_pairs[pi]
-        let wm = pair.0
+        if packed && (pi == 1u64 || pi == 2u64) { continue }
+        let wm = if packed { 1u8 } else { pair.0 }
         let kvd = pair.1
         for si in 0u64..seq_candidates.len() {
             let sq = seq_candidates[si]
             if sq == 0u64 || sq > target_seq { continue }
             let rep = estimate_decoder_memory(shape, sq, wm, kvd, 64u64)
+            if packed {
+                rep.weight_bytes = weights
+                rep.scratch_bytes += workspace
+                rep.total_bytes = weights + rep.kv_bytes + rep.scratch_bytes
+            }
             if rep.total_bytes <= budget {
                 return FitRecommendation {
                     fits: true,
@@ -129,12 +188,19 @@ pub fn recommend_fit_plan(shape: FitShape, free_vram_bytes: u64, target_seq: u64
             }
         }
     }
-    let fallback = estimate_decoder_memory(shape, 256u64, 3u8, 2u8, 64u64)
+    let seq = if target_seq < 256u64 { target_seq } else { 256u64 }
+    let wm = if packed { 1u8 } else { 3u8 }
+    let fallback = estimate_decoder_memory(shape, seq, wm, 2u8, 64u64)
+    if packed {
+        fallback.weight_bytes = weights
+        fallback.scratch_bytes += workspace
+        fallback.total_bytes = weights + fallback.kv_bytes + fallback.scratch_bytes
+    }
     FitRecommendation {
-        fits: fallback.total_bytes <= free_vram_bytes,
-        weight_mode: 3u8,
+        fits: fallback.total_bytes <= budget,
+        weight_mode: wm,
         kv_dtype: 2u8,
-        max_seq: 256u64,
+        max_seq: seq,
         report: fallback,
         budget_bytes: budget,
     }

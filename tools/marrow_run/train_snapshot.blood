@@ -106,7 +106,9 @@ fn snapshot_save(
     let o_idx = std.bytes.of_str(bundle.optim_index_json)
     let crc = snapshot_checksum(bundle.weight_shards[0u64].1.view_of(), bundle.optim_shards[0u64].1.view_of(), w_idx.view_of(), o_idx.view_of())
     let meta = bundle.meta_json[0u64..bundle.meta_json.len() - 1u64]
-    meta.push(",\"arch\":\"$arch\",\"data_crc32\":${stream.checksum},\"demo\":${stream.demo}")
+    // Keep the raw checksum for readers that predate token-based resume.
+    let token_crc32 = std.hash.crc32(stream.tokens.view_of())
+    meta.push(",\"arch\":\"$arch\",\"data_crc32\":${stream.data_crc32},\"token_crc32\":$token_crc32,\"demo\":${stream.demo}")
     meta.push(",\"seq_len\":$seq_len,\"grad_accum\":$grad_accum,\"precision\":\"$precision\"")
     meta.push(",\"growth_tracker\":$growth_tracker,\"snapshot_crc32\":$crc}")
     let weight = bundle.weight_shards.pop() catch { _ => fail snapshot_error("missing model shard") }
@@ -170,8 +172,15 @@ fn snapshot_load(
         fail snapshot_error("expected single-shard v2 checkpoint")
     }
     let .Some(demo) = root.get("demo") else { fail snapshot_error("missing checkpoint data mode") }
-    if demo.as_bool() != .Some(stream.demo) || snapshot_field(root, "data_crc32")? != stream.checksum.to_u64() {
-        fail snapshot_error("resume requires the same --data as the checkpoint")
+    let data_crc32 = snapshot_field(root, "data_crc32")?
+    if data_crc32 > 4294967295u64 { fail snapshot_error("invalid checkpoint data_crc32") }
+    if demo.as_bool() != .Some(stream.demo) { fail snapshot_error("resume requires the same data mode") }
+    if root.get("token_crc32") is .Some(_) {
+        if snapshot_field(root, "token_crc32")? != std.hash.crc32(stream.tokens.view_of()).to_u64() {
+            fail snapshot_error("resume requires the same --data tokens in the same order")
+        }
+    } else if data_crc32 != stream.data_crc32.to_u64() {
+        fail snapshot_error("this older checkpoint needs the original --data file, including line endings")
     }
     if snapshot_field(root, "seq_len")? != seq_len || snapshot_field(root, "grad_accum")? != grad_accum {
         fail snapshot_error("resume requires matching --seq-len and --grad-accum")

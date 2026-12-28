@@ -104,7 +104,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform == "win32":
-        blood_dir = r"D:\tools\blood-0.0.24\bin"
+        blood_dir = r"D:\tools\blood-0.0.25\bin"
         llvm_dir = r"D:\tools\llvm-21.1.8\bin"
         env["PATH"] = f"{blood_dir};{llvm_dir};{env.get('PATH', '')}"
         env["BLOOD_CC"] = rf"{llvm_dir}\clang.exe"
@@ -217,7 +217,7 @@ def run_gpu_wow1(is_macos: bool) -> dict[str, object]:
         app_dir.mkdir(parents=True, exist_ok=True)
         (app_dir / "main.blood").write_text(source, encoding="utf-8")
         (app_dir / "package.blood").write_text(
-            f'Package {{\n    name: "wow1_gpu"\n    version: "0.3.1"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
+            f'Package {{\n    name: "wow1_gpu"\n    version: "0.3.2"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
             f'        Dep {{ name: "marrow_core" }}\n        Dep {{ name: "marrow_autograd" }}\n'
             f'        Dep {{ name: "marrow_nn" }}\n        Dep {{ name: "marrow_optim" }}\n'
             f'        Dep {{ name: "marrow_io" }}\n        Dep {{ name: "{gpu_pkg}", allow_ffi: true }}\n    ]\n}}\n',

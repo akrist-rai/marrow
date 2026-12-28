@@ -212,8 +212,16 @@ def check_gpu_shim_guards() -> list[str]:
 
 def check_ci_blood_urls() -> list[str]:
     errs: list[str] = []
+    lock = (REPO_ROOT / "package.lock").read_text(encoding="utf-8")
+    refs = set(re.findall(r'url: "https://github\.com/anomalyco/blood\.git"[^}]*?ref: "refs/tags/v(\d+\.\d+\.\d+)"', lock))
+    if len(refs) != 1:
+        return [f"expected one official Blood version in package.lock, found {sorted(refs)}"]
+    version = refs.pop()
     for wf in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
         txt = (REPO_ROOT / wf).read_text(encoding="utf-8")
+        pin = re.search(r'BLOOD_VERSION:\s*["\']?([\d.]+)', txt)
+        if not pin or pin[1] != version:
+            errs.append(f"{wf} must use Blood {version} from package.lock")
         if "blood-v${BLOOD_VERSION}-" in txt or "blood-v$env:BLOOD_VERSION-" in txt:
             errs.append(f"{wf} uses obsolete blood-v<ver>- asset prefix")
         if "blood-${BLOOD_VERSION}-" not in txt or "blood-$env:BLOOD_VERSION-" not in txt:
@@ -222,6 +230,12 @@ def check_ci_blood_urls() -> list[str]:
             errs.append(f"{wf} must run tests/regression_guard.py")
         if "blood pkg fetch" not in txt:
             errs.append(f"{wf} must run blood pkg fetch before blood check on fresh machines")
+    for path in git_tracked_files():
+        if path.suffix != ".py" or path.relative_to(REPO_ROOT).parts[0] not in ("tools", "tests"):
+            continue
+        for found in set(re.findall(r"blood-(\d+\.\d+\.\d+)\b", path.read_text(encoding="utf-8"))):
+            if found != version:
+                errs.append(f"{path.name} selects Blood {found}, expected {version}")
     return errs
 
 
@@ -317,6 +331,11 @@ def check_recipe_signatures() -> list[str]:
     for name, path in [
         ("ModelCtx.trainable_params", "pkg/marrow_nn/graph_builder.blood"),
         ("write_safetensors", "pkg/marrow_io/safetensors.blood"),
+        ("read_gguf_all_tensors_f32", "pkg/marrow_io/gguf_adapter.blood"),
+        ("read_npy_f32", "pkg/marrow_io/npy.blood"),
+        ("write_npy_f32", "pkg/marrow_io/npy.blood"),
+        ("read_npy_tensor", "pkg/marrow_io/npy.blood"),
+        ("write_npy_tensor", "pkg/marrow_io/npy.blood"),
     ]:
         source = (REPO_ROOT / path).read_text(encoding="utf-8")
         signature = next((line for line in source.splitlines() if line.startswith(f"pub fn {name}(")), "")

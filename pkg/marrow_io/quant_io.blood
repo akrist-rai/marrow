@@ -271,3 +271,34 @@ pub fn read_gguf_quant_i8(bytes: [u8], tensor_name: str) -> marrow_core.QuantInt
     let f32s = ctx.to_f32_vec(t)?
     marrow_core.quantize_int8_per_channel(f32s.view_of(), rows, cols)?
 }
+
+/// Expand Q5_K into signed-byte storage with the original affine transform per group.
+pub fn gguf_q5_k_blocks(raw: [u8], rows: u64, cols: u64) -> (Vec<u8>, Vec<f32>, Vec<f32>) fails { marrow_core.MarrowError } {
+    let blocks = rows * (cols / 256u64)
+    if rows == 0u64 || cols == 0u64 || cols % 256u64 != 0u64 || raw.len() != blocks * 176u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid Q5_K block size" }
+    }
+    let data = Vec.with_capacity<u8>(rows * cols)
+    let scales = Vec.with_capacity<f32>(blocks * 8u64)
+    let offsets = Vec.with_capacity<f32>(blocks * 8u64)
+    for b in 0u64..blocks {
+        let start = b * 176u64
+        let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, start)))
+        let m = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, start + 2u64)))
+        for g in 0u64..8u64 {
+            let (sc, mn) = get_scale_min_k4(g, raw, start + 4u64)
+            scales.push(d * sc.to_f32())
+            offsets.push(-m * mn.to_f32())
+            // Each bit plane supplies the fifth bit for eight adjacent weights per word.
+            let low = start + 48u64 + (g / 2u64) * 32u64
+            let shift = (g % 2u64) * 4u64
+            for word in 0u64..4u64 {
+                let lane = word * 8u64
+                let lo = std.bytes.load_u64_le(raw, low + lane) >> shift
+                let hi = std.bytes.load_u64_le(raw, start + 16u64 + lane) >> g
+                data.push_u64_le((lo & 0x0f0f0f0f0f0f0f0fu64) | ((hi & 0x0101010101010101u64) << 4u64))
+            }
+        }
+    }
+    (move data, move scales, move offsets)
+}

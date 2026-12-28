@@ -20,11 +20,9 @@ pub extern service CudaDevSys {
 
 fn cuda_route_device(device: marrow_core.Device) -> Result<(), marrow_core.MarrowError> needs { CudaDevSys } {
     if device is marrow_core.Device.Cuda { index } {
-        if index != 0u8 {
-            let rc = CudaDevSys.set_device(index.to_i32())
-            if rc != 0i32 {
-                return .Err(marrow_core.MarrowError.Io { detail: "CudaDevice invalid device index ${index}: ${rc}" })
-            }
+        let rc = CudaDevSys.set_device(index.to_i32())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "CudaDevice invalid device index ${index}: ${rc}" })
         }
     }
     .Ok(())
@@ -74,8 +72,9 @@ pub layer CudaDevice: marrow_core.Backend needs { CudaSys, CudaTrainSys, CudaDev
         .Ok(out_ptr)
     }
     fn dev_free(device: marrow_core.Device, ptr_raw: u64, _byte_len: u64) {
-        let _r = cuda_route_device(device)
-        CudaTrainSys.free(ptr_raw)
+        if cuda_route_device(device) is .Ok(_) {
+            CudaTrainSys.free(ptr_raw)
+        }
     }
     fn dev_transfer(device: marrow_core.Device, kind: u8, dst_ptr: u64, src_ptr: u64, host_in: [u8], mut host_out: [u8], byte_len: u64) -> Result<(), marrow_core.MarrowError> {
         let _r = cuda_route_device(device)?

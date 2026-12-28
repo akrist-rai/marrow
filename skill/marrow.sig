@@ -1,4 +1,4 @@
-// Compact API signature sheet for AI coding agents (marrow 0.3.1, Blood v0.0.24)
+// Compact API signature sheet for AI coding agents (marrow 0.3.2, Blood v0.0.25)
 
 // Hardware Backend Selection
 //   CPU SIMD:  provide { marrow_core.Backend.CpuSimd } { ... }
@@ -129,7 +129,12 @@ fn parse_hf_config_json(json_bytes: [u8]) -> HfConfig fails { MarrowError }
 fn recommend_fit_plan(shape: FitShape, free_vram_bytes: u64, target_seq: u64) -> FitRecommendation
 fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { MarrowError }
 fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTensor> needs { Backend } fails { MarrowError }
-fn read_gguf_all_tensors_f32(mut ctx, bytes: [u8], pinned: bool) -> Map<str, Tensor>
+fn read_gguf_all_tensors_f32(mut ctx, bytes: [u8], pinned: bool) -> Map<str, Tensor> fails { MarrowError }
+struct NpyArrayF32 { data: Vec<f32>, shape: Vec<u64> }
+fn read_npy_f32(bytes: [u8]) -> NpyArrayF32 fails { MarrowError }
+fn write_npy_f32(data: [f32], shape: [u64]) -> Vec<u8> fails { MarrowError }
+fn read_npy_tensor(mut ctx, bytes: [u8], pinned: bool) -> Tensor fails { MarrowError }
+fn write_npy_tensor(ctx, t: Tensor) -> Vec<u8> fails { MarrowError }
 fn write_safetensors(ctx, tensors: Map<str, Tensor>) -> Vec<u8> fails { MarrowError }
 
 // marrow_grammar (caps: [], 0 unsafe)

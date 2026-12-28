@@ -24,7 +24,7 @@ def find_blood_bin() -> str:
     env_bin = os.environ.get("BLOOD_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    default_win = Path(r"D:\tools\blood-0.0.24\bin\blood.exe")
+    default_win = Path(r"D:\tools\blood-0.0.25\bin\blood.exe")
     if sys.platform == "win32" and default_win.exists():
         return str(default_win)
     found = shutil.which("blood.exe") if sys.platform == "win32" else shutil.which("blood")
@@ -36,7 +36,7 @@ def find_blood_bin() -> str:
 def blood_env() -> dict[str, str]:
     env = dict(os.environ)
     if sys.platform == "win32":
-        env["PATH"] = r"D:\tools\blood-0.0.24\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
+        env["PATH"] = r"D:\tools\blood-0.0.25\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
     return env
 
@@ -258,7 +258,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA AOT alpha probe.\n'
         'Package {\n'
         '    name: "aot_alpha"\n'
-        '    version: "0.3.1"\n'
+        '    version: "0.3.2"\n'
         '    entry: "aot_alpha.main"\n'
         '    caps: [.Fs, .Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -339,7 +339,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA AOT scalar-LHS probe.\n'
         'Package {\n'
         '    name: "aot_scalar"\n'
-        '    version: "0.3.1"\n'
+        '    version: "0.3.2"\n'
         '    entry: "aot_scalar.main"\n'
         '    caps: [.Fs, .Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -464,7 +464,7 @@ def test_marrow_export_and_aot(blood_bin: str) -> None:
         '/// QA Llama-85M AOT resolve-depth check.\n'
         'Package {\n'
         '    name: "aot_llama"\n'
-        '    version: "0.3.1"\n'
+        '    version: "0.3.2"\n'
         '    entry: "aot_llama.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [Dep { name: "marrow_core" }, Dep { name: "marrow_io" }]\n'
@@ -501,8 +501,8 @@ def test_install_ps1_blood_cc() -> None:
     # Strip LLVM bin from PATH so clang.exe cannot be found via Get-Command, while setting BLOOD_CC.
     orig_parts = os.environ.get("PATH", "").split(";")
     clean_parts = [entry for entry in orig_parts if "llvm" not in entry.lower() and not (Path(entry) / "clang.exe").exists()]
-    if not any("blood-0.0.24" in entry.lower() for entry in clean_parts):
-        clean_parts.insert(0, r"D:\tools\blood-0.0.24\bin")
+    if not any("blood-0.0.25" in entry.lower() for entry in clean_parts):
+        clean_parts.insert(0, r"D:\tools\blood-0.0.25\bin")
     env = dict(os.environ)
     env["PATH"] = ";".join(clean_parts)
     env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
@@ -581,7 +581,7 @@ def test_perfetto_json_parse(blood_bin: str) -> None:
         '/// QA Perfetto JSON probe.\n'
         'Package {\n'
         '    name: "prof_probe"\n'
-        '    version: "0.3.1"\n'
+        '    version: "0.3.2"\n'
         '    entry: "prof_probe.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [Dep { name: "marrow_prof" }]\n'
@@ -649,7 +649,7 @@ def test_cuda_regression_suite(blood_bin: str) -> None:
         '/// Live RTX 3060 probe for marrow_cg_add_gemm d_b16==0 & d_bias16==0.\n'
         'Package {\n'
         '    name: "cg_probe"\n'
-        '    version: "0.3.1"\n'
+        '    version: "0.3.2"\n'
         '    entry: "cg_probe.main"\n'
         '    caps: [.Stdio]\n'
         '    deps: [\n'

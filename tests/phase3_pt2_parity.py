@@ -25,7 +25,7 @@ from marrow_export import export_module_to_pt2
 WORK_DIR = REPO_ROOT / "build" / "phase3_models"
 MARROW_RUN_EXE = REPO_ROOT / "build" / "marrow_run.exe"
 RECEIPT_PATH = REPO_ROOT / "results" / "phase3-pt2-parity.json"
-BLOOD_EXE = Path("D:/tools/blood-0.0.24/bin/blood.exe")
+BLOOD_EXE = Path("D:/tools/blood-0.0.25/bin/blood.exe")
 
 
 def write_npy_tensor(path: Path, tensor: torch.Tensor) -> None:

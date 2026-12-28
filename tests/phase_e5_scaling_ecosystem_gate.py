@@ -171,7 +171,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform == "win32":
-        env["PATH"] = r"D:\tools\blood-0.0.24\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
+        env["PATH"] = r"D:\tools\blood-0.0.25\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
     return env
 
@@ -302,7 +302,7 @@ def run_gpu_e5_probe(is_macos: bool) -> str:
         probe_dir.mkdir(parents=True, exist_ok=True)
         (probe_dir / "main.blood").write_text(source, encoding="utf-8")
         (probe_dir / "package.blood").write_text(
-            f'Package {{\n    name: "e5_gpu_probe"\n    version: "0.3.1"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
+            f'Package {{\n    name: "e5_gpu_probe"\n    version: "0.3.2"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
             f'        Dep {{ name: "marrow_core" }}\n        Dep {{ name: "marrow_autograd" }}\n'
             f'        Dep {{ name: "marrow_nn" }}\n        Dep {{ name: "marrow_optim" }}\n'
             f'        Dep {{ name: "marrow_io" }}\n        Dep {{ name: "{gpu_pkg}", allow_ffi: true }}\n    ]\n}}\n',

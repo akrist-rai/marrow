@@ -1,13 +1,25 @@
 /// Scratch training uses UTF-8 bytes and explicit record boundaries. No pretrained tokenizer is required.
 namespace marrow_run
 
+// Valid UTF-8 never contains FB..FF. Those bytes encode the five non-text
+// tokens in checkpoint order, so the token stream needs one byte per position.
+const RECORD_END: u8 = 0xFBu8
+const USER_TAG: u8 = 0xFCu8
+const ASSISTANT_TAG: u8 = 0xFDu8
+const SYSTEM_TAG: u8 = 0xFEu8
+const TOOL_TAG: u8 = 0xFFu8
+
+fn train_token_id(code: u8) -> i64 {
+    if code < RECORD_END { code.to_i64() } else { 256i64 + (code - RECORD_END).to_i64() }
+}
+
 struct TrainingStream {
-    tokens: Vec<i64>
-    checksum: u32
+    tokens: Vec<u8>
+    data_crc32: u32
     demo: bool
 }
 
-fn add_training_text(mut tokens: Vec<i64>, node: std.json.DocNode, key: str, line: u64) fails { marrow_core.MarrowError } {
+fn add_training_text(mut tokens: std.bytes.Bytes, node: std.json.DocNode, key: str, line: u64) fails { marrow_core.MarrowError } {
     let .Some(field) = node.get(key) else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "line $line missing $key" }
     }
@@ -17,12 +29,10 @@ fn add_training_text(mut tokens: Vec<i64>, node: std.json.DocNode, key: str, lin
     if text.is_empty() {
         fail marrow_core.MarrowError.InvalidArchive { detail: "line $line has empty $key" }
     }
-    for i in 0u64..text.len() {
-        tokens.push(text.byte(i).to_i64())
-    }
+    tokens.push_str(text)
 }
 
-fn add_training_record(mut tokens: Vec<i64>, row: std.json.DocNode, line: u64) fails { marrow_core.MarrowError } {
+fn add_training_record(mut tokens: std.bytes.Bytes, row: std.json.DocNode, line: u64) fails { marrow_core.MarrowError } {
     if row.get("messages") is .Some(messages) {
         let start = tokens.len()
         let it = messages.elems()
@@ -34,10 +44,10 @@ fn add_training_record(mut tokens: Vec<i64>, row: std.json.DocNode, line: u64) f
                 .Some(name) => name,
                 .None => "",
             }
-            if tag == "user" { tokens.push(257i64) }
-            else if tag == "assistant" { tokens.push(258i64) }
-            else if tag == "system" { tokens.push(259i64) }
-            else if tag == "tool" { tokens.push(260i64) }
+            if tag == "user" { tokens.push_byte(USER_TAG) }
+            else if tag == "assistant" { tokens.push_byte(ASSISTANT_TAG) }
+            else if tag == "system" { tokens.push_byte(SYSTEM_TAG) }
+            else if tag == "tool" { tokens.push_byte(TOOL_TAG) }
             else { fail marrow_core.MarrowError.InvalidArchive { detail: "line $line has unsupported role" } }
             add_training_text(mut tokens, message, "content", line)?
         }
@@ -45,23 +55,23 @@ fn add_training_record(mut tokens: Vec<i64>, row: std.json.DocNode, line: u64) f
             fail marrow_core.MarrowError.InvalidArchive { detail: "line $line expects nonempty messages" }
         }
     } else if row.get("prompt") is .Some(_) {
-        tokens.push(257i64)
+        tokens.push_byte(USER_TAG)
         add_training_text(mut tokens, row, "prompt", line)?
-        tokens.push(258i64)
+        tokens.push_byte(ASSISTANT_TAG)
         add_training_text(mut tokens, row, "completion", line)?
     } else {
         add_training_text(mut tokens, row, "text", line)?
     }
-    tokens.push(256i64)
+    tokens.push_byte(RECORD_END)
 }
 
 fn training_stream(path: str, seq_len: u64, demo_vocab: u64) -> TrainingStream needs { std.sys.Fs } fails { marrow_core.MarrowError } {
-    let tokens = Vec.new<i64>()
     if path.is_empty() {
+        let tokens = Vec.with_capacity<u8>(seq_len)
         for i in 0u64..seq_len {
-            tokens.push((i % demo_vocab).to_i64())
+            tokens.push((i % demo_vocab).to_u8())
         }
-        return TrainingStream { tokens, checksum: 0u32, demo: true }
+        return TrainingStream { tokens, data_crc32: 0u32, demo: true }
     }
     if path == "-" {
         fail marrow_core.MarrowError.Io { detail: "--data expects a path to a UTF-8 JSONL file. Save the input to a file first." }
@@ -69,23 +79,27 @@ fn training_stream(path: str, seq_len: u64, demo_vocab: u64) -> TrainingStream n
     let raw = std.sys.Fs.read_text(path) catch {
         _ => fail marrow_core.MarrowError.Io { detail: "cannot read UTF-8 JSONL $path" }
     }
-    let lines = raw.lines()
-    for i in 0u64..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() { continue }
-        let bytes = std.bytes.of_str(line)
-        let has_bom = i == 0u64 && bytes.len() >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8
+    let src: [u8] = raw
+    let tokens = std.bytes.Bytes.with_capacity(src.len())
+    let at = 0u64
+    let line = 0u64
+    while at < src.len() {
+        let begin = at
+        let end = std.bytes.next_line(src, mut at)
+        line += 1u64
+        let bytes = std.bytes.trim_ascii(src[begin..end])
+        let has_bom = line == 1u64 && bytes.len() >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8
         let start = if has_bom { 3u64 } else { 0u64 }
         if bytes.len() == start { continue }
-        let doc = std.json.Doc.parse_bytes(bytes.view_of()[start..bytes.len()]) catch {
-            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "JSONL line ${i + 1u64} is invalid" }
+        let doc = std.json.Doc.parse_bytes(bytes[start..bytes.len()]) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "JSONL line $line is invalid" }
         }
-        add_training_record(mut tokens, doc.root(), i + 1u64)?
+        add_training_record(mut tokens, doc.root(), line)?
     }
-    if tokens.is_empty() {
+    if tokens.len() == 0u64 {
         fail marrow_core.MarrowError.InvalidArchive { detail: "no text or chat records in $path" }
     }
-    TrainingStream { tokens, checksum: std.hash.crc32(std.bytes.of_str(raw)), demo: false }
+    TrainingStream { tokens: std.bytes.Bytes.into_vec(move tokens), data_crc32: std.hash.crc32(src), demo: false }
 }
 
 fn train_batch(
@@ -94,11 +108,14 @@ fn train_batch(
 ) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let inputs = Vec.with_capacity<i64>(seq_len)
     let labels = Vec.with_capacity<i64>(seq_len)
+    let pos = offset
+    let id = train_token_id(stream.tokens[pos])
     for i in 0u64..seq_len {
-        let pos = (offset + i) % stream.tokens.len()
-        inputs.push(stream.tokens[pos])
-        let label = if stream.demo { ((i + 1u64) % vocab).to_i64() } else { stream.tokens[(pos + 1u64) % stream.tokens.len()] }
-        labels.push(label)
+        inputs.push(id)
+        pos += 1u64
+        if pos == stream.tokens.len() { pos = 0u64 }
+        id = train_token_id(stream.tokens[pos])
+        labels.push(if stream.demo { ((i + 1u64) % vocab).to_i64() } else { id })
     }
     let x = ctx.from_i64_slice(inputs.view_of(), [1u64, seq_len], false)?
     let y = ctx.from_i64_slice(labels.view_of(), [1u64, seq_len], false)?

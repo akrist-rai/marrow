@@ -45,7 +45,7 @@ def find_blood_bin() -> str:
         return env_bin
     for candidate in (
         Path.home() / ".local" / "bin" / "blood",
-        Path.home() / "tools" / "blood-0.0.24" / "blood",
+        Path.home() / "tools" / "blood-0.0.25" / "blood",
     ):
         if candidate.exists():
             return str(candidate)
@@ -322,7 +322,7 @@ def build_kv_runner(workspace: Path) -> Path:
     (app / "package.blood").write_text(
         """Package {
     name: "b3_kv_gate"
-    version: "0.3.1"
+    version: "0.3.2"
     entry: "b3_kv_gate.main"
     caps: [.Stdio, .Env]
     deps: [

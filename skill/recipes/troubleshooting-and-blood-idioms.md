@@ -1,6 +1,6 @@
-# Troubleshooting and Blood v0.0.24 Idioms
+# Troubleshooting and Blood v0.0.25 Idioms
 
-## 1. Blood v0.0.24 Language Rules
+## 1. Blood v0.0.25 Language Rules
 
 - Pass `mut ctx` explicitly. `let mut` is not Blood syntax.
 - Do not escape quotes inside `${...}` interpolation. Write inner string literals unescaped: `"${helper("arg")}"`.
@@ -18,11 +18,11 @@
 Put Blood and LLVM on `PATH` and set `BLOOD_CC`:
 
 ```powershell
-$env:PATH = "D:\tools\blood-0.0.24\bin;D:\tools\llvm-21.1.8\bin;$env:PATH"
+$env:PATH = "D:\tools\blood-0.0.25\bin;D:\tools\llvm-21.1.8\bin;$env:PATH"
 $env:BLOOD_CC = "D:\tools\llvm-21.1.8\bin\clang.exe"
 ```
 
-Build and install all 4 release CLIs plus CUDA cubins to `~/.local/bin`:
+Build and install all five CLIs and CUDA cubins to `~/.local/bin`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
@@ -33,8 +33,7 @@ Keep `marrow_cuda_*.cubin` beside `marrow_run.exe` (or set `MARROW_CUDA_CUBIN` /
 ## 3. Rebuilding CUDA Cubins (`sm_86`)
 
 ```sh
-uv run --no-project python tools/build_cuda_train.py --arch sm_86
-uv run --no-project python tools/build_cuda_hybrid.py --arch sm_86
+uv run --no-project python tools/build_cuda_train.py --all --arch sm_86
 ```
 
 Do not include `<windows.h>` inside headers included by `tools/marrow_run/stream_shim.c` because `pkg/marrow_cuda/cuda_shim.c` uses lightweight manual Win32 externs. Use `SRWLOCK` / `CONDITION_VARIABLE` or `FindFirstFileA` externs wrapped in `extern "C"` for C++ compatibility.

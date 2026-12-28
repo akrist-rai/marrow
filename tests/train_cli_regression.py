@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import json
 import math
-import struct
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +45,55 @@ def initial_gradient(path: Path, norm: float) -> list[float]:
     return [value * norm / size for value in vector]
 
 
+def check_resume_data(train, work: Path) -> None:
+    rows = [{"text": "Đá ☕🌴\U0010ffff"}, {"prompt": "X", "completion": "Y"}, {"text": "z"}]
+    original = "\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode()
+    escaped = "\n".join(json.dumps(row, sort_keys=True, separators=(",", ":")) for row in rows).encode()
+    messages = {"messages": [{"role": "user", "content": "X"}, {"role": "assistant", "content": "Y"}]}
+    chat = "\n".join(json.dumps(row) for row in (rows[0], messages, rows[2])).encode()
+    (work / "original.jsonl").write_bytes(original)
+    train("--data", "original.jsonl", "--save-ckpt", "partial", steps=2)
+    train("--data", "original.jsonl", "--save-ckpt", "reference", steps=3)
+    reference = checkpoint(work / "reference")
+    for same in (original.replace(b"\r\n", b"\n"), b"\xef\xbb\xbf\n" + escaped + b"\n\n", chat):
+        (work / "alternate.jsonl").write_bytes(same)
+        resumed = train("--data", "alternate.jsonl", "--resume", "partial", "--save-ckpt", "alternate", steps=1)
+        assert resumed["step"] == 3
+        actual = checkpoint(work / "alternate")
+        for name in reference:
+            if name != "meta.json":
+                assert actual[name] == reference[name]
+    (work / "invalid.jsonl").write_bytes(b'{"text":"\xfb"}')
+    assert train("--data", "invalid.jsonl", success=False)["code"] == 5
+    for change in (
+        [*rows[:-1], {"text": "Z"}],
+        [rows[0], {"messages": [{"role": "system", "content": "X"}, {"role": "assistant", "content": "Y"}]}, rows[2]],
+        [rows[0], rows[2], rows[1]],
+        [{"text": "Đá"}, {"text": " ☕🌴\U0010ffff"}, *rows[1:]],
+    ):
+        text = "\n".join(json.dumps(row) for row in change)
+        (work / "changed.jsonl").write_text(text, encoding="utf-8")
+        err = train("--data", "changed.jsonl", "--resume", "partial", success=False)
+        assert err["code"] == 6 and "--data" in err["message"]
+    meta_file = work / "partial" / "meta.json"
+    meta = read_json(meta_file)
+    fingerprint = meta["token_crc32"]
+    meta["token_crc32"] = fingerprint ^ 1
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    assert train("--data", "original.jsonl", "--resume", "partial", success=False)["code"] == 6
+    meta["token_crc32"] = None
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    assert train("--data", "original.jsonl", "--resume", "partial", success=False)["code"] == 6
+    del meta["token_crc32"]  # Previous releases stored only the raw JSONL checksum.
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    train("--data", "changed.jsonl", "--resume", "partial", success=False)
+    err = train("--data", "alternate.jsonl", "--resume", "partial", success=False)
+    assert err["code"] == 6 and "original --data" in err["message"]
+    train("--data", "original.jsonl", "--resume", "partial", "--save-ckpt", "upgraded", steps=1)
+    assert checkpoint(work / "upgraded") == reference
+    assert train("--data", "alternate.jsonl", "--resume", "upgraded", steps=1)["step"] == 4
+
+
 def run_suite(exe: Path, work: Path) -> None:
     def cli(*args: str, success: bool = True) -> dict:
         result = subprocess.run(
@@ -79,6 +128,7 @@ def run_suite(exe: Path, work: Path) -> None:
     train("--data", "bom.jsonl", "--save-ckpt", "with-bom")
     assert (work / "red" / shard).read_bytes() == (work / "with-bom" / shard).read_bytes()
     train("--data", "-", success=False)
+    check_resume_data(train, work)
     saved = checkpoint(work / "red")
     aliases = ["red.jsonl", "./red.jsonl", str(work / "red.jsonl"), "blue/../red.jsonl"]
     if os.name == "nt":
@@ -154,11 +204,21 @@ def run_suite(exe: Path, work: Path) -> None:
     states = tensors(work / "full" / "optim-1-of-1.safetensors")
     assert set(states) == set(index) and "__step__" in states
     assert set(index.values()) == {"optim-1-of-1.safetensors"}
+    (work / "blocked").write_bytes(b"regular file")
+    err = train("--save-ckpt", "blocked", "--telemetry", "uncommitted.log", success=False)
+    assert err["code"] == 8 and "cannot save" in err["message"]
+    assert not (work / "uncommitted.log").exists()
+    err = train("--data", "red.jsonl", "--save-ckpt", "committed", "--telemetry", "blocked/log", success=False)
+    assert err["code"] == 8 and "Saved checkpoint at step 4" in err["message"]
+    assert checkpoint(work / "committed") == checkpoint(work / "red")
+    assert train("--data", "red.jsonl", "--resume", "committed", steps=1)["step"] == 5
     if os.name == "nt":
         prior = checkpoint(work / "red")
+        prior_log = (work / "tail.jsonl").read_bytes()
         for held in (shard, "optim-1-of-1.safetensors", "weights.index.json", "meta.json"):
             with (work / "red" / held).open("rb"):
-                train("--data", "red.jsonl", "--save-ckpt", "red", steps=12, success=False)
+                train("--data", "red.jsonl", "--save-ckpt", "red", "--telemetry", "tail.jsonl", steps=12, success=False)
+            assert (work / "tail.jsonl").read_bytes() == prior_log
             assert checkpoint(work / "red") == prior
             assert not (work / "red" / ".marrow-saving").exists()
     train("--data", "red.jsonl", "--save-ckpt", "red", steps=12)

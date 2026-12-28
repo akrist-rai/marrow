@@ -682,6 +682,146 @@ pub fn quant_gemm_f32_mt(
     }
 }
 
+/// Fuse expansion and the dot product for a single token. Preserve the prefill FMA order.
+@overflow(wrap)
+fn signed_gemv_rows(
+    data: [u8], scales: [f32], zeros: [f32], x: [f32],
+    first: u64, groups: u64, group_size: u64, mut rows: [f32],
+) {
+    for i in 0u64..rows.len() {
+        let acc = std.simd.f32x8.splat(0.0f32)
+        let base = (first + i) * groups
+        let col = 0u64
+        for g in base..(base + groups) {
+            let scale = std.simd.f32x8.splat(scales[g])
+            let bias = std.simd.f32x8.splat(if zeros.is_empty() { 0.0f32 } else { zeros[g] })
+            let j = g * group_size
+            let end = j + group_size
+            while j < end {
+                let q = std.simd.i8x16.to_array(std.simd.i8x16.load(data, j))
+                let lo = std.simd.f32x8.from_array([
+                    q[0].to_f32(), q[1].to_f32(), q[2].to_f32(), q[3].to_f32(),
+                    q[4].to_f32(), q[5].to_f32(), q[6].to_f32(), q[7].to_f32(),
+                ])
+                let hi = std.simd.f32x8.from_array([
+                    q[8].to_f32(), q[9].to_f32(), q[10].to_f32(), q[11].to_f32(),
+                    q[12].to_f32(), q[13].to_f32(), q[14].to_f32(), q[15].to_f32(),
+                ])
+                let a = std.simd.f32x8.fma(lo, scale, bias)
+                let b = std.simd.f32x8.fma(hi, scale, bias)
+                acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, col), a, acc)
+                acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, col + 8u64), b, acc)
+                j += 16u64
+                col += 16u64
+            }
+        }
+        rows[i] = std.simd.f32x8.reduce_add(acc)
+    }
+}
+
+/// Decode signed bytes or adjacent unsigned nibbles with optional offsets.
+/// Each worker expands a single weight row and reuses it across tokens.
+@overflow(wrap)
+pub fn quant_gemm_blocks_f32_mt(
+    signed: bool, data: [u8], scales: [f32], zeros: [f32], x: [f32],
+    m: u64, n: u64, k: u64, group_size: u64, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 || k == 0u64 || group_size == 0u64 { return () }
+    assert(group_size % 8u64 == 0u64 && k % group_size == 0u64)
+    let groups = k / group_size
+    assert(scales.len() >= n * groups && ((signed && zeros.is_empty()) || zeros.len() >= n * groups))
+    if signed && m == 1u64 && group_size % 16u64 == 0u64 {
+        let tile = 32u64
+        std.tasks.par_for_chunks_mut(mut out[0u64..n], tile, |ci: u64, mut rows: [f32]| {
+            signed_gemv_rows(data, scales, zeros, x, ci * tile, groups, group_size, mut rows)
+        })
+        return ()
+    }
+    let chunk = 64u64
+    let tasks = Vec.new<u64>()
+    for ci in 0u64..((n + chunk - 1u64) / chunk) { tasks.push(ci * chunk) }
+    let tiles = std.tasks.par_map(tasks.view_of(), |first: u64| {
+        let rows = if n - first < chunk { n - first } else { chunk }
+        let result = Vec.with_capacity<f32>(rows * m)
+        let dense = Vec.with_capacity<f32>(k)
+        for _i in 0u64..k { dense.push(0.0f32) }
+        for row in first..(first + rows) {
+            for g in 0u64..groups {
+                let group = row * groups + g
+                let start = g * group_size
+                let offset = group * group_size
+                let scale = scales[group]
+                if signed {
+                    let factor = std.simd.f32x8.splat(scale)
+                    let offset_f = std.simd.f32x8.splat(if zeros.is_empty() { 0.0f32 } else { zeros[group] })
+                    let col = 0u64
+                    while col < group_size {
+                        let j = offset + col
+                        let q = std.simd.f32x8.from_array([
+                            data[j].to_i8().to_f32(), data[j + 1u64].to_i8().to_f32(),
+                            data[j + 2u64].to_i8().to_f32(), data[j + 3u64].to_i8().to_f32(),
+                            data[j + 4u64].to_i8().to_f32(), data[j + 5u64].to_i8().to_f32(),
+                            data[j + 6u64].to_i8().to_f32(), data[j + 7u64].to_i8().to_f32(),
+                        ])
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(q, factor, offset_f), mut dense, start + col)
+                        col += 8u64
+                    }
+                } else {
+                    let zero = zeros[group]
+                    for pair in 0u64..(group_size / 2u64) {
+                        let q = data[offset / 2u64 + pair]
+                        let j = start + pair * 2u64
+                        dense[j] = scale * (q & 15u8).to_f32() + zero
+                        dense[j + 1u64] = scale * (q >> 4u8).to_f32() + zero
+                    }
+                }
+            }
+            // Four independent dot products share the expanded weights and keep the FMA order.
+            let token = 0u64
+            while token + 4u64 <= m {
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
+                let col = 0u64
+                while col < k {
+                    let b = std.simd.f32x8.load_slice(dense.view_of(), col)
+                    let pos = token * k + col
+                    acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos), b, acc0)
+                    acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + k), b, acc1)
+                    acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + 2u64 * k), b, acc2)
+                    acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + 3u64 * k), b, acc3)
+                    col += 8u64
+                }
+                result.push(std.simd.f32x8.reduce_add(acc0))
+                result.push(std.simd.f32x8.reduce_add(acc1))
+                result.push(std.simd.f32x8.reduce_add(acc2))
+                result.push(std.simd.f32x8.reduce_add(acc3))
+                token += 4u64
+            }
+            for mi in token..m {
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let col = 0u64
+                while col < k {
+                    let a = std.simd.f32x8.load_slice(x, mi * k + col)
+                    let b = std.simd.f32x8.load_slice(dense.view_of(), col)
+                    acc = std.simd.f32x8.fma(a, b, acc)
+                    col += 8u64
+                }
+                result.push(std.simd.f32x8.reduce_add(acc))
+            }
+        }
+        result
+    })
+    for ci in 0u64..tiles.len() {
+        if tiles.get_view(ci) is .Some(tile) {
+            for j in 0u64..(tile.len() / m) {
+                for mi in 0u64..m { out[mi * n + ci * chunk + j] = tile[j * m + mi] }
+            }
+        }
+    }
+}
+
 /// Row-parallel SIMD INT8 per-channel GEMM (`w_q`: `[n, k]` i8 bytes, `scales`: `[n]`, `x`: `[m, k]`, `out`: `[m, n]`).
 @overflow(wrap)
 pub fn quant_gemm_i8_per_channel_f32_mt(
@@ -965,4 +1105,79 @@ test "wave_e3 CpuMt M=1 parallel GEMM and quantized I8/I4 parity" {
         quant_gemm_q4_groupwise_f32_mt(q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), x.view_of(), 1u64, n, k, 64u64, mut out_q4.view_of_mut())
     }
     for row in 0u64..n { assert(std.f32.abs(out_q4[row] - out_ref[row]) < 0.5f32) }
+}
+
+test "signed block GEMV and prefill match scalar products across partial tiles" {
+    let n = 67u64
+    let k = 64u64
+    let m = 5u64
+    let x = Vec.with_capacity<f32>(m * k)
+    let q = Vec.with_capacity<u8>(n * k)
+    for j in 0u64..(m * k) { x.push((j % 17u64).to_f32() - 8.0f32) }
+    for j in 0u64..(n * k) { q.push(((j * 29u64 + 3u64) % 256u64).to_u8()) }
+    for width in [16u64, 32u64] {
+        let scales = Vec.new<f32>()
+        let zeros = Vec.new<f32>()
+        for g in 0u64..(n * k / width) {
+            scales.push((g % 7u64).to_f32() - 3.0f32)
+            if width == 32u64 { zeros.push((g % 5u64).to_f32() - 2.0f32) }
+        }
+        let prompt = Vec.filled<f32>(m * n, 0.0f32)
+        let single = Vec.filled<f32>(n + 1u64, 123.0f32)
+        provide { std.tasks.PoolTasks } {
+            quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), m, n, k, width, mut prompt.view_of_mut())
+            quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), 1u64, n, k, width, mut single.view_of_mut())
+        }
+        for token in 0u64..m {
+            for row in 0u64..n {
+                let expected = 0.0f32
+                for col in 0u64..k {
+                    let j = row * k + col
+                    let bias = if zeros.is_empty() { 0.0f32 } else { zeros[j / width] }
+                    expected += x[token * k + col] * (q[j].to_i8().to_f32() * scales[j / width] + bias)
+                }
+                assert(prompt[token * n + row] == expected)
+                if token == 0u64 { assert(single[row] == expected) }
+            }
+        }
+        assert(single[n] == 123.0f32)
+    }
+}
+
+test "block GEMM uses each signed scale and unsigned offset for all prompt rows" {
+    let n = 65u64
+    let k = 32u64
+    let x = Vec.with_capacity<f32>(2u64 * k)
+    let q = Vec.with_capacity<u8>(n * k)
+    let scales = Vec.with_capacity<f32>(2u64 * n)
+    let zeros = Vec.with_capacity<f32>(2u64 * n)
+    let result = Vec.with_capacity<f32>(2u64 * n)
+    for _i in 0u64..k { x.push(1.0f32) }
+    for i in 0u64..k { x.push(if i < 16u64 { 2.0f32 } else { -1.0f32 }) }
+    for _i in 0u64..(n * k) { q.push(254u8) }
+    for row in 0u64..n {
+        scales.push(1.0f32)
+        scales.push(row.to_f32())
+        zeros.push(-1.0f32)
+        zeros.push(2.0f32)
+        result.push(0.0f32)
+        result.push(0.0f32)
+    }
+    let no_zeros = Vec.new<f32>()
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), no_zeros.view_of(), x.view_of(), 2u64, n, k, 16u64, mut result.view_of_mut())
+    }
+    for row in 0u64..n {
+        assert(result[row] == -32.0f32 * (1.0f32 + row.to_f32()))
+        assert(result[n + row] == -32.0f32 * (2.0f32 - row.to_f32()))
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_blocks_f32_mt(false, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), 2u64, n, k, 16u64, mut result.view_of_mut())
+    }
+    for row in 0u64..n {
+        let first = 16.0f32 * (14.5f32 - 1.0f32)
+        let second = 16.0f32 * (14.5f32 * row.to_f32() + 2.0f32)
+        assert(result[row] == first + second)
+        assert(result[n + row] == 2.0f32 * first - second)
+    }
 }

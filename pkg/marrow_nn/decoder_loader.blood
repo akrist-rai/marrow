@@ -275,6 +275,18 @@ pub fn load_hf_generator(
     (g, meta)
 }
 
+// Optional fast path. -2 means the device or kernel bundle needs the
+// portable decoder. Report actual upload errors instead of masking them.
+pub service GgufBlockUpload default GgufBlockUpload.Portable {
+    fn try_upload(session: u64, index: u64, elem_type: i32, raw: [u8], rows: u64, cols: u64) -> i32;
+}
+
+pub layer GgufBlockUpload.Portable: GgufBlockUpload {
+    fn try_upload(session: u64, index: u64, elem_type: i32, raw: [u8], rows: u64, cols: u64) -> i32 {
+        -2i32
+    }
+}
+
 fn upload_gguf_tensor_slot(
     g: DecoderGenerator,
     bytes: [u8],
@@ -283,7 +295,7 @@ fn upload_gguf_tensor_slot(
     slot: u64,
     name: str,
     allow_quant: bool,
-) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+) needs { DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
     let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing tensor ${name}" }
     }
@@ -306,8 +318,16 @@ fn upload_gguf_tensor_slot(
             g.set_weight_i4(slot, q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), q4.rows, q4.cols, q4.group_size)?
             return ()
         }
-        // Q8_0, Q5_K and Q6_K store scales within a row. A single INT8
-        // scale per row would round these already quantized weights a second time.
+        // Preserve the original scales. A single scale per row would round
+        // already quantized weights a second time.
+        if ti.elem_type == marrow_io.GGML_TYPE_Q8_0 || ti.elem_type == marrow_io.GGML_TYPE_Q5_0 ||
+           ti.elem_type == marrow_io.GGML_TYPE_Q5_K || ti.elem_type == marrow_io.GGML_TYPE_Q6_K {
+            let rc = GgufBlockUpload.try_upload(g.session, slot, ti.elem_type.to_i32(), raw, ti.dims[1u64], ti.dims[0u64])
+            if rc == 0i32 { return () }
+            if rc != -2i32 {
+                fail marrow_core.MarrowError.Io { detail: "GGUF block upload failed at slot ${slot} with code ${rc}" }
+            }
+        }
     }
     let numel: u64 = 1u64
     for di in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[di] }
@@ -348,7 +368,7 @@ pub fn load_gguf_generator_bytes(
     mode: DecodeMode,
     quantize_emb: bool,
     kv_dtype: KvDType,
-) -> (DecoderGenerator, LoadedModelMeta) needs { DecoderInferBackend } fails { marrow_core.MarrowError } {
+) -> (DecoderGenerator, LoadedModelMeta) needs { DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
     let meta = marrow_io.read_gguf_metadata(bytes)?
     let info = gguf.inspect(bytes, bytes.len())
     let shape = DecoderShape {

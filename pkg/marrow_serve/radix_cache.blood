@@ -9,13 +9,14 @@ struct RadixEdge {
 struct RadixNode {
     edges: Vec<RadixEdge>
     kv_slot: i64
-    depth: u64
+    parent: u64
     last_tick: u64
-    pinned: u64
 }
 
 pub struct RadixPrefixCache {
     nodes: Vec<RadixNode>
+    terminals: Vec<u64>
+    free_nodes: Vec<u64>
     tick: u64
     pub hits_count: u64
     pub max_entries: u64
@@ -27,12 +28,13 @@ pub fn RadixPrefixCache.new(max_entries: u64) -> RadixPrefixCache {
     nodes.push(RadixNode {
         edges: Vec.new<RadixEdge>(),
         kv_slot: -1i64,
-        depth: 0u64,
+        parent: 0u64,
         last_tick: 0u64,
-        pinned: 0u64,
     })
     RadixPrefixCache {
         nodes: move nodes,
+        terminals: Vec.new<u64>(),
+        free_nodes: Vec.new<u64>(),
         tick: 0u64,
         hits_count: 0u64,
         max_entries: if max_entries == 0u64 { 64u64 } else { max_entries },
@@ -51,86 +53,132 @@ fn find_child(node: view RadixNode, tok: u32) -> Option<u64> {
     .None
 }
 
-/// Find the deepest cached prefix matching `tokens` (at most `tokens.len() - 1` so at least 1 suffix token runs).
-/// Returns `(Option<kv_slot>, matched_len)`.
-pub fn RadixPrefixCache.match_prefix(mut rc: RadixPrefixCache, tokens: [u32]) -> (Option<u64>, u64) {
-    rc.tick += 1u64
+fn slot_node(rc: view RadixPrefixCache, slot: u64) -> Option<u64> {
+    for i in 0u64..rc.terminals.len() {
+        let node = rc.terminals[i]
+        if rc.nodes[node].kv_slot == slot.to_i64() { return .Some(node) }
+    }
+    .None
+}
+
+pub fn RadixPrefixCache.contains_slot(rc: view RadixPrefixCache, slot: u64) -> bool {
+    slot_node(rc, slot).is_some()
+}
+
+/// Look up a complete cached prompt without counting a speculative hit.
+/// Exact matches must replay the last token to produce fresh logits.
+pub fn RadixPrefixCache.lookup_prefix(rc: view RadixPrefixCache, tokens: [u32]) -> (Option<u64>, u64) {
     if tokens.len() <= 1u64 { return (.None, 0u64) }
-    let limit = tokens.len() - 1u64
-    let cur: u64 = 0u64
-    let best_node: i64 = -1i64
-    let best_slot: i64 = -1i64
-    let best_len: u64 = 0u64
-    for i in 0u64..limit {
+    let cur = 0u64
+    let best_slot: Option<u64> = .None
+    let best_len = 0u64
+    for i in 0u64..tokens.len() {
         let .Some(nxt) = find_child(rc.nodes[cur], tokens[i]) else { break }
         cur = nxt
         if rc.nodes[cur].kv_slot >= 0i64 {
-            best_node = cur.to_i64()
-            best_slot = rc.nodes[cur].kv_slot
-            best_len = i + 1u64
+            best_slot = .Some(rc.nodes[cur].kv_slot.to_u64())
+            best_len = if i + 1u64 == tokens.len() { i } else { i + 1u64 }
         }
     }
-    if best_node >= 0i64 && best_slot >= 0i64 {
-        rc.nodes[best_node.to_u64()].last_tick = rc.tick
-        rc.hits_count += 1u64
-        return (.Some(best_slot.to_u64()), best_len)
-    }
-    (.None, 0u64)
+    (best_slot, best_len)
 }
 
-/// Record `tokens` as backed by `kv_slot` in the radix tree.
+pub fn RadixPrefixCache.record_hit(mut rc: RadixPrefixCache, slot: u64) {
+    if slot_node(rc, slot) is .Some(node) {
+        rc.tick += 1u64
+        rc.nodes[node].last_tick = rc.tick
+        rc.hits_count += 1u64
+    }
+}
+
+pub fn RadixPrefixCache.match_prefix(mut rc: RadixPrefixCache, tokens: [u32]) -> (Option<u64>, u64) {
+    let (slot, n) = rc.lookup_prefix(tokens)
+    if slot is .Some(sl) { rc.record_hit(sl) }
+    (slot, n)
+}
+
+pub fn RadixPrefixCache.exact_slot(rc: view RadixPrefixCache, tokens: [u32]) -> Option<u64> {
+    let cur = 0u64
+    for i in 0u64..tokens.len() {
+        let .Some(nxt) = find_child(rc.nodes[cur], tokens[i]) else { return .None }
+        cur = nxt
+    }
+    if rc.nodes[cur].kv_slot < 0i64 { return .None }
+    .Some(rc.nodes[cur].kv_slot.to_u64())
+}
+
+/// Each idle slot backs at most one prompt. Reuse pruned nodes on insertion.
 pub fn RadixPrefixCache.insert(mut rc: RadixPrefixCache, tokens: [u32], kv_slot: u64) {
+    rc.clear_slot(kv_slot)
+    if tokens.is_empty() { return () }
+    if rc.exact_slot(tokens) is .Some(other) { rc.clear_slot(other) }
+    if rc.live_entries >= rc.max_entries { let _ = rc.evict_lru() }
     rc.tick += 1u64
-    let cur: u64 = 0u64
+    let cur = 0u64
     for i in 0u64..tokens.len() {
         let tok = tokens[i]
         if find_child(rc.nodes[cur], tok) is .Some(nxt) {
             cur = nxt
         } else {
-            let nid = rc.nodes.len()
-            rc.nodes.push(RadixNode {
-                edges: Vec.new<RadixEdge>(),
-                kv_slot: -1i64,
-                depth: i + 1u64,
-                last_tick: rc.tick,
-                pinned: 0u64,
-            })
+            let nid = rc.free_nodes.pop() catch { _ => rc.nodes.len() }
+            if nid == rc.nodes.len() {
+                rc.nodes.push(RadixNode {
+                    edges: Vec.new<RadixEdge>(),
+                    kv_slot: -1i64,
+                    parent: cur,
+                    last_tick: 0u64,
+                })
+            } else {
+                rc.nodes[nid].parent = cur
+            }
             rc.nodes[cur].edges.push(RadixEdge { token: tok, child: nid })
             cur = nid
         }
     }
-    if rc.nodes[cur].kv_slot < 0i64 {
-        rc.live_entries += 1u64
-    }
+    rc.terminals.push(cur)
+    rc.live_entries += 1u64
     rc.nodes[cur].kv_slot = kv_slot.to_i64()
     rc.nodes[cur].last_tick = rc.tick
 }
 
-/// Evict the least-recently-used unpinned KV slot entry, returning its slot id if any.
-pub fn RadixPrefixCache.evict_lru(mut rc: RadixPrefixCache) -> Option<u64> {
-    let best_idx: i64 = -1i64
-    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-    for i in 1u64..rc.nodes.len() {
-        let n = rc.nodes[i]
-        if n.kv_slot >= 0i64 && n.pinned == 0u64 && n.last_tick < oldest {
-            oldest = n.last_tick
-            best_idx = i.to_i64()
+pub fn RadixPrefixCache.lru_slot(rc: view RadixPrefixCache) -> Option<u64> {
+    let oldest = 0xFFFF_FFFF_FFFF_FFFFu64
+    let slot: Option<u64> = .None
+    for i in 0u64..rc.terminals.len() {
+        let n = rc.terminals[i]
+        if rc.nodes[n].last_tick < oldest {
+            oldest = rc.nodes[n].last_tick
+            slot = .Some(rc.nodes[n].kv_slot.to_u64())
         }
     }
-    if best_idx < 0i64 { return .None }
-    let bi = best_idx.to_u64()
-    let evicted = rc.nodes[bi].kv_slot.to_u64()
-    rc.nodes[bi].kv_slot = -1i64
-    if rc.live_entries > 0u64 { rc.live_entries -= 1u64 }
-    .Some(evicted)
+    slot
+}
+
+pub fn RadixPrefixCache.evict_lru(mut rc: RadixPrefixCache) -> Option<u64> {
+    let slot = rc.lru_slot()
+    if slot is .Some(sl) { rc.clear_slot(sl) }
+    slot
 }
 
 pub fn RadixPrefixCache.clear_slot(mut rc: RadixPrefixCache, kv_slot: u64) {
-    let target = kv_slot.to_i64()
-    for i in 1u64..rc.nodes.len() {
-        if rc.nodes[i].kv_slot == target {
-            rc.nodes[i].kv_slot = -1i64
-            if rc.live_entries > 0u64 { rc.live_entries -= 1u64 }
+    let .Some(cur) = slot_node(rc, kv_slot) else { return () }
+    for i in 0u64..rc.terminals.len() {
+        if rc.terminals[i] == cur {
+            let _ = rc.terminals.swap_remove(i) catch { _ => 0u64 }
+            break
         }
+    }
+    rc.nodes[cur].kv_slot = -1i64
+    rc.live_entries -= 1u64
+    while cur != 0u64 && rc.nodes[cur].kv_slot < 0i64 && rc.nodes[cur].edges.is_empty() {
+        let parent = rc.nodes[cur].parent
+        for i in 0u64..rc.nodes[parent].edges.len() {
+            if rc.nodes[parent].edges[i].child == cur {
+                try { let _ = rc.nodes[parent].edges.swap_remove(i)? } catch { _ => {} }
+                break
+            }
+        }
+        rc.free_nodes.push(cur)
+        cur = parent
     }
 }

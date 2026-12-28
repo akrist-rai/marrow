@@ -19,7 +19,7 @@ extern uint32_t __stdcall GetModuleFileNameA(void* hModule, char* lpFilename, ui
 #include "../../pkg/marrow_cuda/cuda_shim.c"
 #include "model_scan.h"
 
-uint64_t marrow_run_training_peak_bytes(void) { return g_tr_peak_bytes; }
+uint64_t marrow_run_training_peak_bytes(void) { return g_train.peak_bytes; }
 
 int32_t marrow_fs_mkdir_all(const uint8_t* path_ptr, uint64_t path_len) {
     char buf[2048];
@@ -128,7 +128,7 @@ MARROW_API int32_t marrow_run_gpu_init(int32_t kind) {
     /* kind: 1 = cuda, 2 = metal */
     if (kind != 1) return -1;
     if (marrow_cuda_init() != 0) return -2;
-    if (g_tr_ready) return 0;
+    if (g_train.ready) return 0;
     const char* env_cubin = getenv("MARROW_CUDA_CUBIN");
     if (run_try_cubin(env_cubin) == 0) return 0;
     char exe[1024];
@@ -166,6 +166,12 @@ MARROW_API int32_t marrow_run_gpu_init(int32_t kind) {
     if (run_try_cubin("build/marrow_cuda_train_ops.cubin") == 0) return 0;
     if (run_try_cubin("../build/marrow_cuda_train_ops.cubin") == 0) return 0;
     return -3;
+}
+
+MARROW_API int32_t marrow_run_has_packed_gguf(void) {
+    if (marrow_run_gpu_init(1) != 0) return 0;
+    kv_ensure_ggml_fns();
+    return g_decode.fn_gguf_gemv && g_decode.fn_gguf_unpack && g_decode.fn_gguf_embed;
 }
 
 MARROW_API int32_t marrow_run_has_cuda(void) { return marrow_run_gpu_init(1) == 0 ? 1 : 0; }
@@ -206,14 +212,14 @@ MARROW_API int32_t marrow_run_dev_sync(void) {
 }
 
 MARROW_API int32_t marrow_run_graph_begin(void) {
-    if (!g_tr_stream) return -1;
-    return (int32_t)p_cuStreamBeginCapture_v2(g_tr_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (!g_train.stream) return -1;
+    return (int32_t)p_cuStreamBeginCapture_v2(g_train.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
 }
 
 MARROW_API int32_t marrow_run_graph_end(uint64_t* out_exec) {
-    if (!g_tr_stream) return -1;
+    if (!g_train.stream) return -1;
     CUgraph graph = NULL;
-    CUresult cr = p_cuStreamEndCapture(g_tr_stream, &graph);
+    CUresult cr = p_cuStreamEndCapture(g_train.stream, &graph);
     if (cr != 0) return (int32_t)cr;
     CUgraphExec exec = NULL;
     cr = p_cuGraphInstantiateWithFlags(&exec, graph, 0);
@@ -224,10 +230,10 @@ MARROW_API int32_t marrow_run_graph_end(uint64_t* out_exec) {
 }
 
 MARROW_API int32_t marrow_run_graph_launch(uint64_t exec) {
-    if (!exec || !g_tr_stream) return -1;
-    CUresult cr = p_cuGraphLaunch((CUgraphExec)(uintptr_t)exec, g_tr_stream);
+    if (!exec || !g_train.stream) return -1;
+    CUresult cr = p_cuGraphLaunch((CUgraphExec)(uintptr_t)exec, g_train.stream);
     if (cr != 0) return (int32_t)cr;
-    return (int32_t)p_cuStreamSynchronize(g_tr_stream);
+    return (int32_t)p_cuStreamSynchronize(g_train.stream);
 }
 
 MARROW_API void marrow_run_graph_destroy(uint64_t exec) {
@@ -332,7 +338,7 @@ MARROW_API int32_t marrow_run_kv_set_weight_ggml(
     uint64_t handle, uint64_t index, int32_t ggml_type,
     const uint8_t* raw_bytes, uint64_t byte_len, uint64_t rows, uint64_t cols
 ) {
-    return marrow_cuda_kv_set_weight_ggml(handle, index, ggml_type, raw_bytes, byte_len, rows, cols);
+    return kv_store_ggml(handle, index, ggml_type, raw_bytes, byte_len, rows, cols, 1);
 }
 
 MARROW_API int32_t marrow_run_kv_set_layer_aux(uint64_t handle, uint64_t layer, int32_t aux_kind, const float* data, uint64_t numel) {

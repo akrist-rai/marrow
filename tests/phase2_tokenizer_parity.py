@@ -1,4 +1,11 @@
-"""Differential parity test comparing marrow_tokenizer against HuggingFace tokenizers."""
+# /// script
+# dependencies = ["tokenizers==0.23.3"]
+# ///
+"""Compare marrow_tokenizer with the Hugging Face version used for the parity receipt.
+
+Run with `uv run --no-project tests/phase2_tokenizer_parity.py`.
+Set MARROW_QWEN3_TOK to a Qwen3 tokenizer.json to include real model cases.
+"""
 
 import ctypes
 import json

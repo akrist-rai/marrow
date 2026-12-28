@@ -1,6 +1,6 @@
 # Train a handwritten digit classifier
 
-Use Blood 0.0.24, Clang and uv. From the Marrow checkout, create a standalone project.
+Use Blood 0.0.25, Clang and uv. From the Marrow checkout, create a standalone project.
 
 ```sh
 uv run --no-project python scripts/new_project.py ../my-digits --example digits

@@ -6,18 +6,35 @@ This guide covers installation, minimal Blood setup, running the five examples, 
 
 Install these tools before building `marrow`:
 
-- **Blood `v0.0.24`** compiler on `PATH`.
+- [Blood `v0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
 - Optional: **CUDA toolkit** for `marrow_cuda` on Windows or Linux.
 - Optional: **Xcode Command Line Tools** for `marrow_metal` on Apple Silicon macOS.
 - Optional: **uv** and Python with `torch` and `numpy` to export `.pt2` models.
+
+## Upgrade from Blood 0.0.24
+
+1. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.25/docs/windows-bootstrap.md) for `0.0.25` and open a new terminal. On macOS or Linux, install the pinned release or run `blood update`.
+2. Check that `blood --version` reports `0.0.25`.
+3. Rerun the setup script below to fetch the locked dependencies and rebuild the executables and CUDA kernels.
+
+No source rewrite is needed.
+
+## Run a prebuilt executable
+
+1. Download your platform's executable and its matching `.sha256` file from [v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2).
+2. Verify the SHA-256 digest before running the executable.
+3. On macOS or Linux, mark the file executable with `chmod +x`.
+4. Run the executable with `--version`. It prints `marrow_run 0.3.2`.
+
+The release includes the standalone runner. Build from source for CUDA kernels, the HTTP server, the model hub, MCP or benchmarking.
 
 ## Build from source
 
 1. Clone the repository.
 
 ```bash
-git clone https://github.com/codepawl/marrow.git
+git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
@@ -49,7 +66,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood 0.0.24 with [marrow v0.3.1](https://github.com/codepawl/marrow/releases/tag/v0.3.1). For a reproducible checkout, add `--branch v0.3.1` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.1` so the builder APIs match the example.
+Use Blood `0.0.25` with marrow `v0.3.2`. If you import the six core packages individually, pin each one to `--tag=v0.3.2`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -103,7 +120,7 @@ The script prints `PASS` for `quickstart`, `cnn_resnet`, `rnn_sequence`, `transf
 
 ## `marrow_run` CLI reference
 
-Choose a separate JSONL file for `--telemetry`. Version 0.3.1 checks for conflicts with training data and checkpoint files before writing. To resume, use the original data file. Changing line endings changes the checkpoint's data fingerprint.
+Choose a separate JSONL file for `--telemetry`. The CLI checks for conflicts with training data and checkpoint files before writing. New checkpoints compare the training token sequence on resume, so changing JSONL line endings or escaping is safe when the tokens match. To upgrade an older checkpoint, resume once with the original file and save again.
 
 Use `marrow_run <command> --help` to see the options for an individual command. For a complete training and checkpoint example, see [Train from scratch and resume](../skill/recipes/custom-models-and-training.md#5-train-from-scratch-and-resume).
 
@@ -122,9 +139,13 @@ marrow_run chat SmolLM2-135M-Instruct --device cpu
 
 Each pull downloads one file. The hub stores files under `MARROW_CACHE_DIR/hub`, then `HF_HOME/hub` if the first variable is unset. The default is `~/.cache/marrow_hf/hub`. Set `MARROW_MODEL_DIR` to scan a separate collection. The runner and server accept a path, an exact name or a unique partial match.
 
+For GGUF, `fit --vram-mb N` simulates the current CUDA kernels offline. Omit the override to check the installed kernels and free VRAM. With `weight_layout=packed_gguf`, the weights retain their block scales even when the compute mode is FP16. Rebuild the CUDA kernels after upgrading to enable this layout. The weight and KV counts exclude temporary allocations.
+
 `fits` estimates the memory budget. Check `generation` separately for the architecture route. An unknown architecture needs a loader check. A recognized architecture still requires valid compatible weights. For a BERT encoder, export the graph as `.pt2`.
 
-Automatic formatting reads common template markers from the tokenizer and preserves already formatted prompts. Use `--chat-format raw` for a plain continuation or a custom template. Qwen3 accepts `--no-think` in chat mode and single-turn generation. In chat, use `/reset` to clear history and `/quit` to exit.
+For a Hugging Face directory, add `--gpu-layers 8` to `generate` to put the first eight layers on the GPU. Use `--gpu-layers auto` to estimate a split from available memory. A zero count selects the CPU even if you also pass `--device cuda`. For GGUF or interactive chat, choose a single device with `--device cpu`, `--device cuda` or `--device metal`. The `--speculative ngram` option requires greedy generation on the GPU with no sampling penalties.
+
+Automatic formatting reads common template markers from the tokenizer and preserves already formatted prompts. Use `--chat-format raw` for a plain continuation or a custom template. Qwen3 accepts `--no-think` in chat mode and single-turn generation. Use `generate --prompt TEXT` for a single request. In chat, use `/reset` to clear history and `/quit` to exit. With `chat --json`, each successful turn writes one JSON line. Errors go to stderr. A rejected turn leaves the previous history intact and sets the final exit code to 2.
 
 ### Save and reload quantized weights
 
