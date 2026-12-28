@@ -2,10 +2,13 @@
 import argparse
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tempfile
+
+if __package__:
+    from .cuda_build import build_cubin
+else:
+    from cuda_build import build_cubin
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,36 +16,8 @@ SOURCE = ROOT / "pkg" / "marrow_cuda" / "kernels" / "train_ops.cu"
 OUTPUT = ROOT / "build" / "marrow_cuda_train_ops.cubin"
 
 
-def host_compiler():
-    if os.name != "nt":
-        return []
-    ccbin = os.environ.get("NVCC_CCBIN", "").strip()
-    if ccbin:
-        return ["-ccbin", ccbin]
-    if shutil.which("cl"):
-        return []
-    program_files = os.environ.get("ProgramFiles(x86)", "")
-    if program_files:
-        vswhere = Path(program_files) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-        if vswhere.is_file():
-            candidates = subprocess.check_output([
-                str(vswhere), "-latest", "-products", "*", "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-find", r"VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe",
-            ], text=True).splitlines()
-            if candidates:
-                return ["-ccbin", str(Path(sorted(candidates)[-1]).parent)]
-    raise FileNotFoundError("Run from a Visual Studio x64 developer shell or set NVCC_CCBIN")
-
-
 def build(output, arch, source=SOURCE):
-    output.parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix="cuda-train-") as temp:
-        target = Path(temp) / output.name
-        subprocess.run(["nvcc", "--cubin", "-O3", f"-arch={arch}", *host_compiler(),
-                        str(source), "-o", str(target)], check=True, cwd=temp)
-        target.replace(output)
-    print(f"Built {output.name} ({arch})")
+    build_cubin(source, output, arch)
 
 
 def build_all(arch):

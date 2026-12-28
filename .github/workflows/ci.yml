@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     env:
       BLOOD_VERSION: "0.0.25"
     steps:
@@ -97,6 +97,16 @@ jobs:
           echo "$VER"
           echo "$VER" | grep -q "marrow_run 0.3.2"
           "$OUT" --help >/dev/null
+
+      - name: Run the Linux binary on stock Ubuntu 24.04
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash tests/linux_binary_compat.sh build/marrow_run
+
+      - name: Compile CUDA with spaces in Windows temporary paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python tests/windows_cuda_build.py --download-nvcc
 
       - name: Upload CI logs
         if: always()

@@ -1,11 +1,12 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -15,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux-x86_64
             ext: ""
           - os: macos-latest
@@ -94,9 +95,14 @@ jobs:
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
           "$PYTHON" tests/train_cli_regression.py "$OUT"
           "$PYTHON" tests/new_project.py
-          VER="$("$OUT" --version)"
+          VER="$("$OUT" --version | tr -d '\r')"
           echo "$VER"
-          echo "$VER" | grep -q "marrow_run ${GITHUB_REF_NAME#v}"
+          VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' pkg/marrow_core/package.blood)"
+          test -n "$VERSION"
+          test "$VER" = "marrow_run $VERSION"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "v$VERSION"
+          fi
           pushd dist >/dev/null
           OUT="$(basename "$OUT")"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -106,6 +112,16 @@ jobs:
           fi
           popd >/dev/null
 
+      - name: Run the Linux binary on stock Ubuntu 24.04
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash tests/linux_binary_compat.sh dist/marrow_run-${{ matrix.target }}
+
+      - name: Compile CUDA with spaces in Windows temporary paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python tests/windows_cuda_build.py --download-nvcc
+
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -114,7 +130,10 @@ jobs:
           retention-days: 1
 
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

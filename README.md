@@ -34,14 +34,18 @@ All 7 pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow
 
 Download [marrow_run v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2) for Windows x64, Linux x64 or macOS arm64. Verify the executable against its `.sha256` file. Run `marrow_run --version` after renaming the download to `marrow_run` or `marrow_run.exe`.
 
+On Ubuntu 24.04, use [the v0.3.2 Linux compatibility build](https://github.com/codepawl/marrow/releases/download/v0.3.2/marrow_run-linux-x86_64-compat). The original Linux binary requires glibc 2.42.
+
 For CUDA or all five tools, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
 
 ### Clone and build
 
+The commands below use `main`, which handles Windows CUDA builds with spaces in temporary paths.
+
 macOS / Linux:
 
 ```bash
-git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
+git clone https://github.com/codepawl/marrow.git
 cd marrow
 ./scripts/install.sh
 ```
@@ -49,7 +53,7 @@ cd marrow
 Windows (PowerShell 5.1+):
 
 ```powershell
-git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
+git clone https://github.com/codepawl/marrow.git
 cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```

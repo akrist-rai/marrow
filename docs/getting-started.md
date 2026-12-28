@@ -22,6 +22,8 @@ No source rewrite is needed.
 
 ## Run a prebuilt executable
 
+For v0.3.2 on Ubuntu 24.04, select `marrow_run-linux-x86_64-compat`. The original Linux binary needs glibc 2.42 or later. Check your system with `getconf GNU_LIBC_VERSION`.
+
 1. Download your platform's executable and its matching `.sha256` file from [v0.3.2](https://github.com/codepawl/marrow/releases/tag/v0.3.2).
 2. Verify the SHA-256 digest before running the executable.
 3. On macOS or Linux, mark the file executable with `chmod +x`.
@@ -31,10 +33,10 @@ The release includes the standalone runner. Build from source for CUDA kernels, 
 
 ## Build from source
 
-1. Clone the repository.
+1. Clone the default branch for the Windows CUDA path fix.
 
 ```bash
-git clone --branch v0.3.2 https://github.com/codepawl/marrow.git
+git clone https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
@@ -51,6 +53,8 @@ Windows (PowerShell 5.1+):
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
+
+On Windows, each `nvcc` process uses its own working directory for temporary files. Your shell keeps its original `TEMP` and `TMP` values.
 
 The installer builds five CLIs in `build/`, including `marrow_hub`. On Windows, `-Global` copies them to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
 
