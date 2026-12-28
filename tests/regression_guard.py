@@ -210,7 +210,7 @@ def check_gpu_shim_guards() -> list[str]:
     return errs
 
 
-def check_ci_blood_urls() -> list[str]:
+def check_ci_workflows() -> list[str]:
     errs: list[str] = []
     lock = (REPO_ROOT / "package.lock").read_text(encoding="utf-8")
     refs = set(re.findall(r'url: "https://github\.com/anomalyco/blood\.git"[^}]*?ref: "refs/tags/v(\d+\.\d+\.\d+)"', lock))
@@ -226,6 +226,10 @@ def check_ci_blood_urls() -> list[str]:
             errs.append(f"{wf} uses obsolete blood-v<ver>- asset prefix")
         if "blood-${BLOOD_VERSION}-" not in txt or "blood-$env:BLOOD_VERSION-" not in txt:
             errs.append(f"{wf} missing valid blood-<ver>- release asset prefix")
+        if not re.search(r"\bubuntu-24\.04\b", txt) or "tests/linux_binary_compat.sh" not in txt:
+            errs.append(f"{wf} must build for Ubuntu 24.04 and test the Linux binary")
+        if "tests/windows_cuda_build.py --download-nvcc" not in txt:
+            errs.append(f"{wf} must compile CUDA kernels with spaces in the Windows temp path")
         if "regression_guard.py" not in txt:
             errs.append(f"{wf} must run tests/regression_guard.py")
         if "blood pkg fetch" not in txt:
@@ -354,7 +358,7 @@ def main() -> int:
         ("paths_and_dashes", check_paths_and_dashes),
         ("cuda_smem_barriers", check_cuda_smem_barriers),
         ("gpu_shim_guards", check_gpu_shim_guards),
-        ("ci_blood_urls", check_ci_blood_urls),
+        ("ci_workflows", check_ci_workflows),
         ("docs_and_benchmark_consistency", check_docs_and_benchmark_consistency),
     ]
     failed = 0

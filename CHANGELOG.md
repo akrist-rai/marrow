@@ -2,6 +2,11 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## Unreleased
+
+- Build the Linux x86-64 runner on Ubuntu 24.04. Check its glibc requirements and run a training step in a clean Ubuntu 24.04 container before publishing.
+- Fix Windows CUDA builds when temporary paths contain spaces. CI and release builds now compile the kernels with those paths using NVIDIA's compiler.
+
 ## [0.3.2] - 2026-12-28
 
 - Keep quantized GGUF weights packed on CPU and CUDA. The `fit` command now accounts for packed weights, projection biases and normalization weights.
