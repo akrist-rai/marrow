@@ -67,7 +67,7 @@ marrow_run chat qwen3.5-35b-a3b --no-think
 
 ### Create a standalone project
 
-Use Blood 0.0.24 with [marrow v0.3.0](https://github.com/codepawl/marrow/releases/tag/v0.3.0). For a reproducible checkout, add `--branch v0.3.0` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.0` so the builder APIs match the example.
+Use Blood 0.0.24 with [marrow v0.3.1](https://github.com/codepawl/marrow/releases/tag/v0.3.1). For a reproducible checkout, add `--branch v0.3.1` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.1` so the builder APIs match the example.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -81,7 +81,7 @@ To train a CNN on handwritten digits, pass `--example digits` with a different d
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `216` passing tests.
+1. Run the test suite in the repository root. It prints `228` passing tests.
 
 ```bash
 blood test
@@ -279,6 +279,6 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
 - [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
-- [Changelog](CHANGELOG.md): release notes for `v0.3.0` and earlier versions.
+- [Changelog](CHANGELOG.md): release notes for `v0.3.1` and earlier versions.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.

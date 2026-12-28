@@ -5,6 +5,9 @@ namespace marrow_core
 pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let am = ctx.resolve_meta(a)?
     let bm = ctx.resolve_meta(b)?
+    if am.rank == 0u8 || bm.rank == 0u8 {
+        fail MarrowError.ShapeMismatch { detail: "matmul expects vectors or matrices, optionally batched" }
+    }
     if dev_is_gpu(am.device) || dev_is_gpu(bm.device) {
         if am.rank == 2u8 && bm.rank == 2u8 {
             return ctx.dev_gemm(a, b, false, false, 1.0f32)?
@@ -94,7 +97,8 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
         }
         a_pad[i] = da
         b_pad[i] = db
-        out_sh[i] = if da > db { da } else { db }
+        // A singleton axis can broadcast to an empty batch.
+        out_sh[i] = if da == 1u64 { db } else { da }
     }
     out_sh[batch_rk.to_u64()] = m_dim
     out_sh[batch_rk.to_u64() + 1u64] = n_dim

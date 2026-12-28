@@ -734,6 +734,18 @@ pub struct GgufTokenizerData {
     pub eos_token_id: i64
 }
 
+/// A GGUF may declare GPT-2 BPE with a different pre-tokenizer.
+pub fn GgufTokenizerData.tokenizer_kind(data: GgufTokenizerData, bytes: [u8]) -> str {
+    if data.model_type == "gpt2" {
+        if gguf.find_kv(bytes, "tokenizer.ggml.pre") is .Some(entry) {
+            if entry.to_str(bytes) is .Some(name) {
+                if name == "qwen2" { return "qwen2" }
+            }
+        }
+    }
+    data.model_type.clone()
+}
+
 /// Extracts full embedded tokenizer metadata (`model`, `tokens`, `merges`, `scores`, `bos`/`eos`) from GGUF.
 pub fn read_gguf_tokenizer_full(bytes: [u8]) -> GgufTokenizerData fails { marrow_core.MarrowError } {
     let model_type = if gguf.find_kv(bytes, "tokenizer.ggml.model") is .Some(me) {

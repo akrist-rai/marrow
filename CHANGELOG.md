@@ -2,6 +2,13 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## [0.3.1] - 2026-12-28
+
+- Prevent training and fine-tuning logs from overwriting datasets, model files or checkpoints. Explain how to recover after an interrupted checkpoint write.
+- Fix batched ONNX MatMul with shared weights, including empty batches. Check fixed and shared input dimensions in ONNX and enforce direct symbol bounds and equality in PyTorch exports.
+- Stream complete UTF-8 characters, hide matched stop strings and emit the finish reason before the final server event.
+- Read the Qwen2 pre-tokenizer from GGUF metadata so code and numbers split like the original tokenizer.
+
 ## [0.3.0] - 2026-12-28
 
 - Restore Llama Q/K row order in GGUF and preserve per-block scales in mixed Q4, Q5, Q6 and Q8 models. Some models need more device memory because the decoder expands blocks whose scales cannot fit a per-row INT8 layout.

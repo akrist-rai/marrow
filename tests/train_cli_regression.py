@@ -74,6 +74,65 @@ def run_suite(exe: Path, work: Path) -> None:
         train("--data", f"{case}.jsonl", "--save-ckpt", case)
     shard = "model-1-of-1.safetensors"
     assert (work / "red" / shard).read_bytes() != (work / "blue" / shard).read_bytes()
+    before = (work / "red.jsonl").read_bytes()
+    (work / "bom.jsonl").write_bytes(b"\xef\xbb\xbf" + before)
+    train("--data", "bom.jsonl", "--save-ckpt", "with-bom")
+    assert (work / "red" / shard).read_bytes() == (work / "with-bom" / shard).read_bytes()
+    train("--data", "-", success=False)
+    saved = checkpoint(work / "red")
+    aliases = ["red.jsonl", "./red.jsonl", str(work / "red.jsonl"), "blue/../red.jsonl"]
+    if os.name == "nt":
+        aliases.append("RED.JSONL")
+    for name, make_link in (("hard.jsonl", os.link), ("soft.jsonl", os.symlink)):
+        try:
+            make_link(work / "red.jsonl", work / name)
+        except OSError:
+            continue  # Some filesystems or accounts do not support links.
+        aliases.append(name)
+    for alias in aliases:
+        err = train("--data", "red.jsonl", "--telemetry", alias, success=False)
+        assert err["code"] == 2 and "--telemetry" in err["message"]
+        assert (work / "red.jsonl").read_bytes() == before
+    for name in saved:
+        for flag in ("--resume", "--save-ckpt"):
+            err = train("--data", "red.jsonl", flag, "red", "--telemetry", f"./red/{name}", success=False)
+            assert err["code"] == 2 and "--telemetry" in err["message"]
+            assert checkpoint(work / "red") == saved
+    train("--save-ckpt", "unused", "--telemetry", "./unused", success=False)
+    assert not (work / "unused").exists()
+    (work / "empty").mkdir()
+    train("--save-ckpt", "empty", "--telemetry", str(work / "empty" / "meta.json"), success=False)
+    assert not list((work / "empty").iterdir())
+    (work / "source").mkdir()
+    (work / "source" / "meta.json").write_bytes(before)
+    err = train("--data", "source/./meta.json", "--save-ckpt", "source", success=False)
+    assert err["code"] == 2 and "--data" in err["message"]
+    assert checkpoint(work / "source") == {"meta.json": before}
+    (work / "base").mkdir()
+    (work / "base" / "model-1-of-2.safetensors").write_bytes(b"protected weights")
+    for name in ("./red.jsonl", "empty/adapter_model.safetensors", "empty/adapter_config.json",
+                 "base/./model-1-of-2.safetensors"):
+        err = cli("finetune", "base", "--device", "cpu", "--data", "red.jsonl",
+                  "--out", "empty", "--telemetry", name, success=False)
+        assert err["code"] == 2 and "--telemetry" in err["message"]
+    assert (work / "red.jsonl").read_bytes() == before
+    assert (work / "base" / "model-1-of-2.safetensors").read_bytes() == b"protected weights"
+    assert not list((work / "empty").iterdir())
+    original = checkpoint(work / "blue")
+    stage = work / "blue" / ".marrow-saving"
+    stage.mkdir()
+    (stage / "old-meta.json").write_bytes(b"recovery data")
+    for flag, code in (("--resume", 6), ("--save-ckpt", 8)):
+        err = train("--data", "blue.jsonl", flag, "blue", "--telemetry", "blocked.log", success=False)
+        assert err["code"] == code and "copy" in err["suggested_fix"].lower()
+        assert not (work / "blocked.log").exists()
+        assert checkpoint(work / "blue") == original
+        assert (stage / "old-meta.json").read_bytes() == b"recovery data"
+    (work / "recovered").mkdir()
+    for name, content in original.items():
+        (work / "recovered" / name).write_bytes(content)
+    resumed = train("--data", "blue.jsonl", "--resume", "recovered", steps=1)
+    assert resumed["step"] == 5
     (work / "empty.jsonl").write_text("{}\n", encoding="utf-8")
     for bad in (
         ("--data", "missing.jsonl"), ("--data", "empty.jsonl"), ("--lr", "invalid"),

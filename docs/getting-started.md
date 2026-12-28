@@ -49,7 +49,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood 0.0.24 with [marrow v0.3.0](https://github.com/codepawl/marrow/releases/tag/v0.3.0). For a reproducible checkout, add `--branch v0.3.0` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.0` so the builder APIs match the example.
+Use Blood 0.0.24 with [marrow v0.3.1](https://github.com/codepawl/marrow/releases/tag/v0.3.1). For a reproducible checkout, add `--branch v0.3.1` to the clone command above. If you import individual packages, pin all six to `--tag=v0.3.1` so the builder APIs match the example.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -102,6 +102,8 @@ The script prints `PASS` for `quickstart`, `cnn_resnet`, `rnn_sequence`, `transf
 | `.pt2` inference | `examples/pt2_inference` | Zero-CPython `.pt2` execution and Perfetto trace export |
 
 ## `marrow_run` CLI reference
+
+Choose a separate JSONL file for `--telemetry`. Version 0.3.1 checks for conflicts with training data and checkpoint files before writing. To resume, use the original data file. Changing line endings changes the checkpoint's data fingerprint.
 
 Use `marrow_run <command> --help` to see the options for an individual command. For a complete training and checkpoint example, see [Train from scratch and resume](../skill/recipes/custom-models-and-training.md#5-train-from-scratch-and-resume).
 

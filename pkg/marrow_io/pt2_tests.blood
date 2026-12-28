@@ -32,6 +32,26 @@ test "pt2 preserves integer gather values and broadcast boolean indices" {
     }
 }
 
+test "pt2 enforces shared symbols and exported bounds without freezing the example hint" {
+    let graph = std.bytes.of_str("{\"graph_module\":{\"signature\":{\"input_specs\":[{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}},{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"y\"}}}}],\"output_specs\":[{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}}]},\"graph\":{\"nodes\":[],\"tensor_values\":{\"x\":{\"sizes\":[{\"as_expr\":{\"expr_str\":\"Symbol('s3', positive=True, integer=True)\",\"hint\":{\"as_int\":4}}}]},\"y\":{\"sizes\":[{\"as_expr\":{\"expr_str\":\"Symbol('s3', positive=True, integer=True)\",\"hint\":{\"as_int\":4}}}]}}}},\"range_constraints\":{\"s3\":{\"min_val\":3,\"max_val\":5}}}")
+    let weights = Map.new<str, marrow_core.Tensor>()
+    let prog = build_pt2_from_model_bytes("guard", graph.view_of(), move weights) catch { _ => { assert(false); return } }
+    assert(prog.axis_guards.len() == 2u64)
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(0u64)
+        let x = ctx.from_f32_slice([0.0f32, 1.0f32, 2.0f32], [3u64], true) catch { _ => { assert(false); return } }
+        for n in 2u64..7u64 {
+            let values = Vec.new<f32>()
+            for i in 0u64..n { values.push(i.to_f32()) }
+            let y = ctx.from_f32_slice(values.view_of(), [n], true) catch { _ => { assert(false); return } }
+            let same = prog.run(mut ctx, [y, y]) catch { _ => Vec.new<marrow_core.Tensor>() }
+            assert((same.len() == 1u64) == (n >= 3u64 && n <= 5u64))
+            let pair = prog.run(mut ctx, [x, y]) catch { _ => Vec.new<marrow_core.Tensor>() }
+            assert((pair.len() == 1u64) == (n == 3u64))
+        }
+    }
+}
+
 test "pt2 reads exported little endian float16 samples" {
     let ctx = marrow_core.Context.default(0u64)
     let t = ctx.from_raw_bytes([0u8, 60u8, 0u8, 192u8], [2u64], marrow_core.DType.F16, false) catch { _ => { assert(false); return } }

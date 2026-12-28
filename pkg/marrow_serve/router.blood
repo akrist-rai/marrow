@@ -115,7 +115,40 @@ pub fn check_bearer_auth(auth_header: str, api_key: str) -> bool {
     auth_header == expected
 }
 
-fn format_chat_completion_json(model: str, res: view CompletionResult) -> str {
+/// Keep only suffixes that could still start a stop string. A completed
+/// match wins over a pending prefix, regardless of the order of the stops.
+pub fn completion_delta(text: str, emitted: u64, stops: [str], finished: bool) -> (str, bool) {
+    let bytes = std.bytes.of_str(text)
+    if emitted >= bytes.len() { return ("", false) }
+    let visible = bytes.len()
+    if !stops.is_empty() {
+        for start in emitted..bytes.len() {
+            let remaining = bytes.len() - start
+            for si in 0u64..stops.len() {
+                let stop = std.bytes.of_str(stops[si])
+                if stop.is_empty() || stop[0u64] != bytes[start] { continue }
+                let count = if remaining < stop.len() { remaining } else { stop.len() }
+                let matched = true
+                for j in 1u64..count {
+                    if bytes[start + j] != stop[j] { matched = false; break }
+                }
+                if !matched { continue }
+                if remaining >= stop.len() { return (slice_to_str(bytes, emitted, start), true) }
+                if !finished && start < visible { visible = start }
+            }
+        }
+    }
+    (slice_to_str(bytes, emitted, visible), false)
+}
+
+fn completion_output(req: view ChatCompletionReq, res: view CompletionResult) -> (str, str) {
+    let (text, stopped) = completion_delta(res.text, 0u64, req.stop.view_of(), true)
+    let reason = if !stopped && res.completion_tokens >= req.max_tokens { "length" } else { "stop" }
+    (text, reason)
+}
+
+fn format_chat_completion_json(model: str, req: view ChatCompletionReq, res: view CompletionResult) -> str {
+    let (text, reason) = completion_output(req, res)
     let out = std.bytes.Bytes.new()
     let ttft_s = ""; std.text.push_f64(mut ttft_s, res.ttft_ms, 2u8)
     let tps_s = ""; std.text.push_f64(mut tps_s, res.decode_tok_s, 2u8)
@@ -123,19 +156,38 @@ fn format_chat_completion_json(model: str, res: view CompletionResult) -> str {
     out.push_str("{\"id\":\"chatcmpl-marrow\",\"object\":\"chat.completion\",\"model\":")
     push_json_string(mut out, model)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-    push_json_string(mut out, res.text)
-    out.push_str("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${total},\"cached_tokens\":${res.cached_tokens}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    push_json_string(mut out, text)
+    out.push_str("},\"finish_reason\":")
+    push_json_string(mut out, reason)
+    out.push_str("}],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${total},\"cached_tokens\":${res.cached_tokens}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn sse_choice(model: str, delta: str, finish: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":\"chatcmpl-marrow\",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+    if finish.is_empty() {
+        out.push_str("\"content\":")
+        push_json_string(mut out, delta)
+        out.push_str("},\"finish_reason\":null")
+    } else {
+        out.push_str("},\"finish_reason\":")
+        push_json_string(mut out, finish)
+    }
+    out.push_str("}]}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn format_sse_chunk_json(model: str, delta: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"id\":\"chatcmpl-marrow\",\"object\":\"chat.completion.chunk\",\"model\":")
-    push_json_string(mut out, model)
-    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-    push_json_string(mut out, delta)
-    out.push_str("},\"finish_reason\":null}]}")
-    std.bytes.Bytes.into_str_lossy(move out)
+    sse_choice(model, delta, "")
+}
+
+pub fn build_sse_finish(model: str, reason: str) -> str {
+    let event = build_sse_event(sse_choice(model, "", reason))
+    let done = build_sse_done()
+    "${event}${done}"
 }
 
 fn format_error_json(msg: str) -> str {
@@ -209,7 +261,7 @@ pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
             .Ok(r) => r
             .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
         }
-        return build_http_response_ka(200u32, "OK", "application/json", format_chat_completion_json(mid, res), ka)
+        return build_http_response_ka(200u32, "OK", "application/json", format_chat_completion_json(mid, creq, res), ka)
     }
     if req.method == "POST" && req.path == "/v1/embeddings" {
         let ereq = parse_embeddings_req(req.body.clone()) catch {
@@ -254,11 +306,14 @@ fn handle_client(move conn: std.os.Fd) needs { std.sys.Net, ServeEngine } {
                     let mid = ServeEngine.model_id()
                     send_all(conn, build_sse_headers())
                     if ServeEngine.complete(creq, noop_delta) is .Ok(res) {
-                        if !res.text.is_empty() {
-                            send_all(conn, build_sse_event(format_sse_chunk_json(mid, res.text)))
+                        let (text, reason) = completion_output(creq, res)
+                        if !text.is_empty() {
+                            send_all(conn, build_sse_event(format_sse_chunk_json(mid, text)))
                         }
+                        send_all(conn, build_sse_finish(mid, reason))
+                    } else {
+                        send_all(conn, build_sse_done())
                     }
-                    send_all(conn, build_sse_done())
                     std.sys.Net.shutdown_write(conn) catch { _ => {} }
                     std.sys.Net.close_quiet(move conn)
                     return ()

@@ -1715,6 +1715,14 @@ pub fn Tokenizer.from_gguf_vocab_with_types(
         pre_tokenizers.push(PreTokenizerStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
         decoders.push(DecoderStep.ByteFallback)
         decoders.push(DecoderStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+    } else if model_type == "qwen2" {
+        // Qwen splits digits individually and attaches punctuation to words.
+        pre_tokenizers.push(PreTokenizerStep.SplitRegex {
+            pattern: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            behavior: "Isolated", invert: false,
+        })
+        pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: false })
+        decoders.push(DecoderStep.ByteLevel)
     } else {
         pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: true })
         decoders.push(DecoderStep.ByteLevel)

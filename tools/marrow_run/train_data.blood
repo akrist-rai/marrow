@@ -63,6 +63,9 @@ fn training_stream(path: str, seq_len: u64, demo_vocab: u64) -> TrainingStream n
         }
         return TrainingStream { tokens, checksum: 0u32, demo: true }
     }
+    if path == "-" {
+        fail marrow_core.MarrowError.Io { detail: "--data expects a path to a UTF-8 JSONL file. Save the input to a file first." }
+    }
     let raw = std.sys.Fs.read_text(path) catch {
         _ => fail marrow_core.MarrowError.Io { detail: "cannot read UTF-8 JSONL $path" }
     }
@@ -70,7 +73,11 @@ fn training_stream(path: str, seq_len: u64, demo_vocab: u64) -> TrainingStream n
     for i in 0u64..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() { continue }
-        let doc = std.json.Doc.parse_bytes(std.bytes.of_str(line)) catch {
+        let bytes = std.bytes.of_str(line)
+        let has_bom = i == 0u64 && bytes.len() >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8
+        let start = if has_bom { 3u64 } else { 0u64 }
+        if bytes.len() == start { continue }
+        let doc = std.json.Doc.parse_bytes(bytes.view_of()[start..bytes.len()]) catch {
             _ => fail marrow_core.MarrowError.InvalidArchive { detail: "JSONL line ${i + 1u64} is invalid" }
         }
         add_training_record(mut tokens, doc.root(), i + 1u64)?

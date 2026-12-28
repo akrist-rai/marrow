@@ -95,7 +95,7 @@ jobs:
           "$PYTHON" tests/new_project.py
           VER="$("$OUT" --version)"
           echo "$VER"
-          echo "$VER" | grep -q "marrow_run 0.3.0"
+          echo "$VER" | grep -q "marrow_run 0.3.1"
           "$OUT" --help >/dev/null
 
       - name: Upload CI logs

@@ -899,7 +899,7 @@ fn load_gguf_tokenizer(bytes: [u8]) -> marrow_tokenizer.Tokenizer fails { marrow
     }
     marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
         gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
-        gt.model_type, gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+        gt.tokenizer_kind(bytes), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
     )
 }
 
