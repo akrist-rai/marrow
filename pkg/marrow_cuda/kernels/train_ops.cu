@@ -3137,6 +3137,33 @@ __global__ void t_kv_norm_cast_f16(
     __shared__ float inv;
     unsigned t = threadIdx.x;
     uint64_t base = (uint64_t)blockIdx.x * cols;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if (cols == 1024u) {
+        float v[4], scale[4];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = t + 256u * i;
+            v[i] = x[base + j];
+            scale[i] = w[j];
+        }
+        float squares = 0.f;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) squares += v[i] * v[i];
+        partial[t] = squares;
+        __syncthreads();
+        unsigned lane = t & 31u;
+        float even = (partial[lane] + partial[lane + 128u]) + (partial[lane + 64u] + partial[lane + 192u]);
+        float odd = (partial[lane + 32u] + partial[lane + 160u]) + (partial[lane + 96u] + partial[lane + 224u]);
+        float total = even + odd;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) total += __shfl_down_sync(0xffffffffu, total, d);
+        float rms = rsqrtf(__shfl_sync(0xffffffffu, total, 0) * (1.f / 1024.f) + eps);
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i)
+            y[base + t + 256u * i] = __float2half_rn(v[i] * rms * scale[i]);
+        return;
+    }
+#endif
     // Cache short rows in registers across the reduction. Keep both
     // the 256-thread sum order and the generic path for wider rows.
     float values[4];
@@ -3247,6 +3274,112 @@ __global__ void t_kv_packed_swiglu_f16(
     uint64_t row = (uint64_t)blockIdx.y * width;
     uint64_t src = row * 2u + col;
     out[row + col] = kv_swiglu_half4(pair[src], pair[src + width]);
+}
+
+/* Vectorized 128-bit FP16 packed Gate+Up SwiGLU -> FP16 output (width8 = hidden / 8). */
+__global__ void t_kv_packed_swiglu_h16(
+    const uint4* __restrict__ pair, uint4* __restrict__ out, uint32_t width8
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width8) return;
+    uint64_t row = (uint64_t)blockIdx.y * width8;
+    uint4 gq = pair[row * 2u + col];
+    uint4 uq = pair[row * 2u + width8 + col];
+    const __half2* g2 = reinterpret_cast<const __half2*>(&gq);
+    const __half2* u2 = reinterpret_cast<const __half2*>(&uq);
+    uint4 res;
+    __half2* o2 = reinterpret_cast<__half2*>(&res);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 gv = __half22float2(g2[i]);
+        float2 uv = __half22float2(u2[i]);
+        float ox = (gv.x / (1.f + expf(-gv.x))) * uv.x;
+        float oy = (gv.y / (1.f + expf(-gv.y))) * uv.y;
+        o2[i] = __floats2half2_rn(ox, oy);
+    }
+    out[row + col] = res;
+}
+
+/* Fused head RMSNorm + RoPE from packed FP16 QKV using precomputed angle table.
+ * dim == 128 uses coalesced __half2 loads/stores (2 x 128B transactions per warp). */
+__global__ void t_kv_packed_angles_h16(
+    const __half* __restrict__ qkv, __half* __restrict__ rot,
+    __half* __restrict__ kc, __half* __restrict__ vc,
+    uint64_t seq, uint64_t heads, uint64_t kv_heads, uint64_t dim,
+    uint64_t offset, uint64_t capacity, const float* __restrict__ freq, float mscale,
+    const float* __restrict__ qw, const float* __restrict__ kw, float eps
+) {
+    (void)mscale;
+    uint32_t lane = threadIdx.x & 31u;
+    uint64_t token = blockIdx.x * 4ull + (threadIdx.x >> 5);
+    if (token >= seq) return;
+    bool is_key = blockIdx.y >= heads;
+    uint64_t h = is_key ? blockIdx.y - heads : blockIdx.y;
+    uint64_t pos = offset + token;
+    uint64_t stride_heads = heads + 2u * kv_heads;
+    uint64_t dst = is_key ? (h * capacity + pos) * dim : (h * seq + token) * dim;
+    if (dim == 128u) {
+        const __half2* in2 = reinterpret_cast<const __half2*>(
+            qkv + (token * stride_heads + (is_key ? heads + h : h)) * 128u);
+        const float2* wt2 = reinterpret_cast<const float2*>(is_key ? kw : qw);
+        const float2* fr2 = reinterpret_cast<const float2*>(freq + token * 128u);
+        __half2 h_lo = in2[lane];
+        __half2 h_hi = in2[lane + 32u];
+        float2 a = __half22float2(h_lo);
+        float2 b = __half22float2(h_hi);
+        float sum = (a.x * a.x + b.x * b.x) + (a.y * a.y + b.y * b.y);
+        #pragma unroll
+        for (int i = 16; i; i >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, i);
+        float inv = rsqrtf(__shfl_sync(0xffffffffu, sum, 0) * (1.f / 128.f) + eps);
+        float2 w0 = wt2[lane];
+        float2 w1 = wt2[lane + 32u];
+        float2 cs = fr2[lane];
+        float2 sn = fr2[lane + 32u];
+        float ax = a.x * inv * w0.x, ay = a.y * inv * w0.y;
+        float bx = b.x * inv * w1.x, by = b.y * inv * w1.y;
+        __half2 out_lo = __floats2half2_rn(ax * cs.x - bx * sn.x, ay * cs.y - by * sn.y);
+        __half2 out_hi = __floats2half2_rn(bx * cs.x + ax * sn.x, by * cs.y + ay * sn.y);
+        if (is_key) {
+            const __half2* v2 = reinterpret_cast<const __half2*>(
+                qkv + (token * stride_heads + heads + kv_heads + h) * 128u);
+            __half2* kc2 = reinterpret_cast<__half2*>(kc + dst);
+            __half2* vc2 = reinterpret_cast<__half2*>(vc + dst);
+            kc2[lane] = out_lo;
+            kc2[lane + 32u] = out_hi;
+            vc2[lane] = v2[lane];
+            vc2[lane + 32u] = v2[lane + 32u];
+        } else {
+            __half2* rot2 = reinterpret_cast<__half2*>(rot + dst);
+            rot2[lane] = out_lo;
+            rot2[lane + 32u] = out_hi;
+        }
+        return;
+    }
+    const __half* base_in = qkv + (token * stride_heads + (is_key ? heads + h : h)) * dim + lane;
+    const __half* base_v = qkv + (token * stride_heads + heads + kv_heads + h) * dim + lane;
+    const float* weight = (is_key ? kw : qw) + lane;
+    float x0 = __half2float(base_in[0]);
+    float x1 = __half2float(base_in[32]);
+    float sum = __fmul_rn(x0, x0) + __fmul_rn(x1, x1);
+    #pragma unroll
+    for (int i = 16; i; i >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, i);
+    float inv = rsqrtf(__shfl_sync(0xffffffffu, sum, 0) / (float)dim + eps);
+    float a = x0 * inv * weight[0];
+    float b = x1 * inv * weight[32];
+    uint64_t index = token * dim + lane;
+    float cs = freq[index];
+    float sn = freq[index + dim / 2u];
+    float lo = a * cs - b * sn;
+    float hi = b * cs + a * sn;
+    if (is_key) {
+        kc[dst + lane] = __float2half_rn(lo);
+        kc[dst + lane + 32] = __float2half_rn(hi);
+        vc[dst + lane] = base_v[0];
+        vc[dst + lane + 32] = base_v[32];
+    } else {
+        rot[dst + lane] = __float2half_rn(lo);
+        rot[dst + lane + 32] = __float2half_rn(hi);
+    }
 }
 
 __global__ void t_kv_rope_append_freq_f16(
@@ -3591,80 +3724,128 @@ __global__ void t_kv_gqa_sdpa_f16(
     for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[out_base + d] *= inv;
 }
 
-/* One CTA per 128-wide query head. Work on 16 interleaved strips of the
- * active prefix and combine their online softmax statistics in FP32. */
-__global__ void t_kv_decode128_f16(
+// Preserve the 16-strip online softmax for each head. On Turing each
+// query pair requests the same KV columns in both halves of a warp.
+extern "C++" {
+template <int Pack>
+__device__ __forceinline__ void kv_decode128_group(
     const float* q, const __half* k, const __half* v, float* out,
-    uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+    uint64_t heads, uint64_t kv_heads,
     const uint64_t* d_pos, uint64_t max_seq, float scale
 ) {
     constexpr int Strips = 16;
-    __shared__ float partial[Strips][128];
-    __shared__ float mx[Strips];
-    __shared__ float den[Strips];
-    __shared__ float factors[Strips];
+    __shared__ float partial[Pack][Strips][128];
+    __shared__ float mx[Pack][Strips];
+    __shared__ float den[Pack][Strips];
+    __shared__ float factors[Pack][Strips];
     unsigned lane = threadIdx.x & 31u;
     unsigned warp = threadIdx.x >> 5;
-    uint64_t base = (blockIdx.x / (heads / kv_heads)) * max_seq;
+    unsigned head = blockIdx.x * Pack;
+    uint64_t group = Pack == 2 ? blockIdx.x : head / (heads / kv_heads);
+    uint64_t base = group * max_seq;
     uint64_t len = *d_pos + 1u;
-    const float4 x = reinterpret_cast<const float4*>(q)[blockIdx.x * 32u + lane];
-    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    // Each query owns a full warp or a half warp. For pairs, form the
+    // original XOR-16 sum locally before the remaining shuffle steps.
+    constexpr unsigned Width = 32 / Pack;
+    unsigned query = lane / Width;
+    unsigned col = lane % Width;
+    float4 x[Pack], acc[Pack] = {};
     float m = -INFINITY;
     float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < Pack; ++i) {
+        unsigned index = (head + query) * 32u + col + i * Width;
+        x[i] = reinterpret_cast<const float4*>(q)[index];
+    }
     #pragma unroll 4
     for (uint64_t row = blockIdx.y * Strips + warp; row < len; row += gridDim.y * Strips) {
-        uint64_t at = (base + row) * 64u + lane * 2u;
-        const __half2* keys = reinterpret_cast<const __half2*>(k) + at;
-        const __half2* values = reinterpret_cast<const __half2*>(v) + at;
-        float2 ka = __half22float2(keys[0]);
-        float2 kb = __half22float2(keys[1]);
-        float2 va = __half22float2(values[0]);
-        float2 vb = __half22float2(values[1]);
-        float dot = x.x * ka.x + x.y * ka.y + x.z * kb.x + x.w * kb.y;
+        uint64_t at = (base + row) * 32u + col;
+        float dots[Pack];
         #pragma unroll
-        for (int step = 16; step; step >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, step);
+        for (int i = 0; i < Pack; ++i) {
+            uint2 key = reinterpret_cast<const uint2*>(k)[at + i * Width];
+            float2 ka = __half22float2(*reinterpret_cast<const __half2*>(&key.x));
+            float2 kb = __half22float2(*reinterpret_cast<const __half2*>(&key.y));
+            dots[i] = x[i].x * ka.x + x[i].y * ka.y + x[i].z * kb.x + x[i].w * kb.y;
+        }
+        float dot = dots[0];
+        if (Pack == 2) dot += dots[Pack - 1];
+        #pragma unroll
+        for (int step = Width / 2; step; step >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, step);
         float score = dot * scale;
         float next = fmaxf(score, m);
         float corr = __expf(m - next);
         float p = __expf(score - next);
         sum = sum * corr + p;
-        acc.x = acc.x * corr + p * va.x;
-        acc.y = acc.y * corr + p * va.y;
-        acc.z = acc.z * corr + p * vb.x;
-        acc.w = acc.w * corr + p * vb.y;
+        #pragma unroll
+        for (int i = 0; i < Pack; ++i) {
+            // Round the weighted value before the fused add, as in the single-head kernel.
+            uint2 val = reinterpret_cast<const uint2*>(v)[at + i * Width];
+            float2 va = __half22float2(*reinterpret_cast<const __half2*>(&val.x));
+            float2 vb = __half22float2(*reinterpret_cast<const __half2*>(&val.y));
+            acc[i].x = __fmaf_rn(acc[i].x, corr, __fmul_rn(p, va.x));
+            acc[i].y = __fmaf_rn(acc[i].y, corr, __fmul_rn(p, va.y));
+            acc[i].z = __fmaf_rn(acc[i].z, corr, __fmul_rn(p, vb.x));
+            acc[i].w = __fmaf_rn(acc[i].w, corr, __fmul_rn(p, vb.y));
+        }
         m = next;
     }
-    // Each block processes a disjoint set of rows. An empty split has zero mass.
-    uint64_t start = ((uint64_t)blockIdx.x * gridDim.y + blockIdx.y) * 132u;
-    if (lane == 0) {
-        mx[warp] = m;
-        den[warp] = sum;
+    if (col == 0) {
+        mx[query][warp] = m;
+        den[query][warp] = sum;
     }
-    partial[warp][lane] = acc.x;
-    partial[warp][lane + 32] = acc.y;
-    partial[warp][lane + 64] = acc.z;
-    partial[warp][lane + 96] = acc.w;
+    #pragma unroll
+    for (int i = 0; i < Pack; ++i) {
+        unsigned offset = col + i * Width;
+        partial[query][warp][offset] = acc[i].x;
+        partial[query][warp][offset + 32] = acc[i].y;
+        partial[query][warp][offset + 64] = acc[i].z;
+        partial[query][warp][offset + 96] = acc[i].w;
+    }
     __syncthreads();
-    if (warp == 0) {
-        float top = lane < Strips ? mx[lane] : -INFINITY;
+    if (warp < Pack) {
+        float top = lane < Strips ? mx[warp][lane] : -INFINITY;
         for (int i = 8; i; i >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, i));
-        float gain = lane < Strips && top != -INFINITY ? __expf(mx[lane] - top) : 0.f;
-        float total = lane < Strips ? gain * den[lane] : 0.f;
+        float gain = lane < Strips && top != -INFINITY ? __expf(mx[warp][lane] - top) : 0.f;
+        float total = lane < Strips ? gain * den[warp][lane] : 0.f;
         for (int i = 8; i; i >>= 1) total += __shfl_xor_sync(0xffffffffu, total, i);
-        if (lane < Strips) factors[lane] = total > 0.f ? gain / total : 0.f;
+        if (lane < Strips) factors[warp][lane] = total > 0.f ? gain / total : 0.f;
         if (gridDim.y > 1 && lane == 0) {
+            uint64_t start = ((uint64_t)(head + warp) * gridDim.y + blockIdx.y) * 132u;
             out[start + 128u] = top;
             out[start + 129u] = total;
         }
     }
     __syncthreads();
-    if (threadIdx.x < 128u) {
+    if (threadIdx.x < 128u * Pack) {
+        unsigned h = threadIdx.x / 128u;
+        unsigned col = threadIdx.x % 128u;
         float z = 0.f;
         #pragma unroll
-        for (int i = 0; i < Strips; ++i) z += partial[i][threadIdx.x] * factors[i];
-        uint64_t at = gridDim.y == 1 ? (uint64_t)blockIdx.x * 128u : start;
-        out[at + lane * 4u + warp] = z;
+        for (int i = 0; i < Strips; ++i) z += partial[h][i][col] * factors[h][i];
+        uint64_t start = ((uint64_t)(head + h) * gridDim.y + blockIdx.y) * 132u;
+        uint64_t at = gridDim.y == 1 ? (uint64_t)(head + h) * 128u : start;
+        out[at + lane * 4u + (warp % 4u)] = z;
     }
+}
+} // extern "C++"
+
+__global__ void t_kv_decode128_f16(
+    const float* q, const __half* k, const __half* v, float* out,
+    uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+    const uint64_t* d_pos, uint64_t max_seq, float scale
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Keep the existing one-block-per-query launch ABI. Only the first
+    // kv_heads blocks own pairs in the eight-split path.
+    if (heads == 2u * kv_heads && gridDim.y == 8u) {
+        if (blockIdx.x < kv_heads) {
+            kv_decode128_group<2>(q, k, v, out, heads, kv_heads, d_pos, max_seq, scale);
+        }
+        return;
+    }
+#endif
+    kv_decode128_group<1>(q, k, v, out, heads, kv_heads, d_pos, max_seq, scale);
 }
 
 /* Merge the eight per-head online softmax results on the session stream.
@@ -4596,6 +4777,34 @@ __device__ __forceinline__ void kv_fa2_body(
 
     float inv0 = (s0 > 0.f) ? (1.f / s0) : 0.f;
     float inv1 = (s1 > 0.f) ? (1.f / s1) : 0.f;
+#if __CUDA_ARCH__ == 750
+    if constexpr (sizeof(Cache) == 2 && sizeof(Query) == 2 && sizeof(Out) == 2 &&
+                  BC == 32 && D == 128) {
+        if (!(reinterpret_cast<uintptr_t>(out) & 15u)) {
+            uint16_t* tile = (wid < 2 ? k_smem : v_smem);
+            unsigned offset = ((wid % 2u) * 16u + r) * SMS + a;
+            #pragma unroll
+            for (int j = 0; j < D / 8; ++j) {
+                uint16_t* dst = tile + offset + j * 8;
+                *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(o_acc[j].x * inv0, o_acc[j].y * inv0);
+                *reinterpret_cast<__half2*>(dst + 8 * SMS) = __floats2half2_rn(o_acc[j].z * inv1, o_acc[j].w * inv1);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                unsigned row = q_tile * BR + i * 8u + tid / 16u;
+                if (row < seq_q) {
+                    unsigned col = (tid % 16u) * 8u;
+                    unsigned local = (i % 4) * 8u + tid / 16u;
+                    const uint16_t* src = (i < 4 ? k_smem : v_smem) + local * SMS + col;
+                    uint64_t dest = ((uint64_t)row * heads + h) * D + col;
+                    *reinterpret_cast<uint4*>(out + dest) = *reinterpret_cast<const uint4*>(src);
+                }
+            }
+            return;
+        }
+    }
+#endif
     if (vq0) {
         uint64_t ob = ((uint64_t)sq0 * heads + h) * D;
         #pragma unroll

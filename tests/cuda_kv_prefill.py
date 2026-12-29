@@ -274,6 +274,21 @@ def run_decode_case(call, kernel, rng, live, heads, kv_heads, merge=None):
             execute(call, merge, [params[3], dest], heads, 1)
             call("cuMemcpyDtoH_v2", c.c_void_p(guarded.ctypes.data), scratch, c.c_size_t(guarded.nbytes))
             np.testing.assert_array_equal(guarded[[0, -1]], -110.5)
+            # Run the single-head path with identical K/V rows. Check the actual
+            # FP32 split results, including the maxima and denominators, before
+            # the merge can hide a different fused multiply-add rounding order.
+            if heads == 2 * kv_heads:
+                repeated = [np.repeat(cache, 2, axis=0) for cache in (keys, values)]
+                reference = np.full_like(guarded, -110.5)
+                storage = upload(call, stack, reference)
+                alternate = params.copy()
+                alternate[1:3] = [upload(call, stack, x) for x in repeated]
+                alternate[3] = c.c_uint64(storage.value + reference.strides[0])
+                alternate[5] = c.c_uint64(heads)
+                execute(call, kernel, alternate, heads, 8, threads=512)
+                call("cuMemcpyDtoH_v2", c.c_void_p(reference.ctypes.data), storage, c.c_size_t(reference.nbytes))
+                np.testing.assert_array_equal(guarded.view(np.uint32), reference.view(np.uint32),
+                                              err_msg=f"{live=} {heads=} {kv_heads=}")
         call("cuMemcpyDtoH_v2", c.c_void_p(output.ctypes.data), allocation, c.c_size_t(output.nbytes))
         case = f"{live=} {heads=} {kv_heads=} {capacity=}"
         for host, device in zip(inputs, pointers):
@@ -507,6 +522,12 @@ def check(cubin):
         call("cuModuleGetFunction", c.byref(merge), module, b"t_kv_merge128_f16")
         errors = [run_decode_case(call, kernel, rng, live, *groups[i % len(groups)], merge=merge)
                   for i, live in enumerate(DECODE_LENGTHS + (4095, 4096, 4111, 8192))]
+        # Each split shares K/V across two queries on SM75. Cover empty splits,
+        # the 128-row stride, odd KV group counts and long contexts.
+        paired_rng = np.random.default_rng(1875)
+        for heads, kv_heads in ((10, 5), (32, 16)):
+            for live in (1, 17, 127, 128, 129, 1023, 1024, 4095, 4096, 4111):
+                errors.append(run_decode_case(call, kernel, paired_rng, live, heads, kv_heads, merge=merge))
         print(f"PASS t_kv_merge128_f16 cases={len(errors)} max_error={max(errors):.9g}")
 
         query_half = c.c_void_p()
@@ -566,6 +587,68 @@ def check(cubin):
             q_errors, k_errors = zip(*errors)
             print(f"PASS t_kv_norm_devpos_f16 {dim=} cases={len(errors)} "
                   f"max_q_error={max(q_errors):.9g} max_k_error={max(k_errors):.9g}")
+
+        call("cuModuleGetFunction", c.byref(kernel), module, b"t_kv_packed_swiglu_h16")
+        h16_pairs = ((16, 16), (32, 1024), (241, 3072), (512, 3072), (1024, 3072), (4096, 256))
+        h16_errs = []
+        for rows, hid in h16_pairs:
+            with ExitStack() as stack:
+                inp = rng.standard_normal((rows, 2 * hid), dtype=np.float32).astype(np.float16)
+                g, u = inp[:, :hid].astype(np.float32), inp[:, hid:].astype(np.float32)
+                exp = ((g / (1.0 + np.exp(-g))) * u).astype(np.float16)
+                out = np.empty_like(exp)
+                di, do = upload(call, stack, inp), upload(call, stack, out)
+                execute(call, kernel, [di, do, c.c_uint32(hid // 8)], (hid // 8 + 255) // 256, rows, 256)
+                call("cuMemcpyDtoH_v2", c.c_void_p(out.ctypes.data), do, c.c_size_t(out.nbytes))
+                err = float(np.max(np.abs(out.astype(np.float32) - exp.astype(np.float32))))
+                assert err <= 4e-3, f"swiglu_h16 {rows=} {hid=} {err=}"
+                h16_errs.append(err)
+        print(f"PASS t_kv_packed_swiglu_h16 cases={len(h16_errs)} max_error={max(h16_errs):.9g}")
+
+        call("cuModuleGetFunction", c.byref(kernel), module, b"t_kv_packed_angles_h16")
+        pa_errs = []
+        for dim in (64, 128):
+            for seq, off, nh, nkh in ((16, 0, 4, 2), (512, 0, 16, 8), (129, 7, 12, 3)):
+                with ExitStack() as stack:
+                    cap = seq + off + 8
+                    sh = nh + 2 * nkh
+                    qkv = rng.standard_normal((seq, sh, dim), dtype=np.float32).astype(np.float16)
+                    qw = rng.standard_normal((dim,), dtype=np.float32)
+                    kw = rng.standard_normal((dim,), dtype=np.float32)
+                    inv_f = (10000.0 ** (-np.arange(0, dim, 2, dtype=np.float32) / dim))
+                    pos = (np.arange(seq, dtype=np.float32) + off)[:, None]
+                    ang = pos * inv_f[None, :]
+                    tbl = np.concatenate([np.cos(ang), np.sin(ang)], axis=1).astype(np.float32)
+                    rot = np.empty((nh, seq, dim), dtype=np.float16)
+                    kc = np.empty((nkh, cap, dim), dtype=np.float16)
+                    vc = np.empty((nkh, cap, dim), dtype=np.float16)
+                    dqkv, drot, dkc, dvc, dtbl, dqw, dkw = (
+                        upload(call, stack, a) for a in (qkv, rot, kc, vc, tbl, qw, kw)
+                    )
+                    execute(call, kernel, [
+                        dqkv, drot, dkc, dvc,
+                        c.c_uint64(seq), c.c_uint64(nh), c.c_uint64(nkh), c.c_uint64(dim),
+                        c.c_uint64(off), c.c_uint64(cap), dtbl, c.c_float(1.0), dqw, dkw, c.c_float(1e-6),
+                    ], (seq + 3) // 4, nh + nkh, 128)
+                    call("cuMemcpyDtoH_v2", c.c_void_p(rot.ctypes.data), drot, c.c_size_t(rot.nbytes))
+                    call("cuMemcpyDtoH_v2", c.c_void_p(kc.ctypes.data), dkc, c.c_size_t(kc.nbytes))
+                    call("cuMemcpyDtoH_v2", c.c_void_p(vc.ctypes.data), dvc, c.c_size_t(vc.nbytes))
+                    q32 = qkv[:, :nh, :].astype(np.float32)
+                    qn = q32 / np.sqrt(np.mean(q32 * q32, axis=-1, keepdims=True) + 1e-6) * qw
+                    cs, sn = tbl[:, None, :dim // 2], tbl[:, None, dim // 2:]
+                    q_ref = np.concatenate([qn[..., :dim // 2] * cs - qn[..., dim // 2:] * sn,
+                                            qn[..., dim // 2:] * cs + qn[..., :dim // 2] * sn], axis=-1).transpose(1, 0, 2).astype(np.float16)
+                    k32 = qkv[:, nh:nh + nkh, :].astype(np.float32)
+                    kn = k32 / np.sqrt(np.mean(k32 * k32, axis=-1, keepdims=True) + 1e-6) * kw
+                    k_ref = np.concatenate([kn[..., :dim // 2] * cs - kn[..., dim // 2:] * sn,
+                                            kn[..., dim // 2:] * cs + kn[..., :dim // 2] * sn], axis=-1).transpose(1, 0, 2).astype(np.float16)
+                    v_ref = qkv[:, nh + nkh:, :].transpose(1, 0, 2)
+                    qe = float(np.max(np.abs(rot.astype(np.float32) - q_ref.astype(np.float32))))
+                    ke = float(np.max(np.abs(kc[:, off:off + seq, :].astype(np.float32) - k_ref.astype(np.float32))))
+                    np.testing.assert_array_equal(vc[:, off:off + seq, :], v_ref)
+                    assert qe <= 4e-3 and ke <= 4e-3, f"angles_h16 {dim=} {seq=} {qe=} {ke=}"
+                    pa_errs.append(max(qe, ke))
+        print(f"PASS t_kv_packed_angles_h16 cases={len(pa_errs)} max_error={max(pa_errs):.9g}")
 
 
 if __name__ == "__main__":

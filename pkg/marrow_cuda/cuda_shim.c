@@ -3444,6 +3444,8 @@ typedef struct {
     CUfunction fn_kv_gate_mma;
     CUfunction fn_kv_qkv_mma;
     CUfunction fn_kv_packed_swiglu;
+    CUfunction fn_kv_packed_swiglu_h16;
+    CUfunction fn_kv_packed_angles_h16;
     CUfunction fn_gemv_f32;
     CUfunction fn_gemv_f16w;
     CUfunction fn_argmax_f32;
@@ -3718,6 +3720,8 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     if (p_cuModuleGetFunction(&g_train.fn_kv_gate_mma, g_train.mod, "t_kv_gate_mma_f16") != 0) g_train.fn_kv_gate_mma = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_qkv_mma, g_train.mod, "t_kv_qkv_mma_f16") != 0) g_train.fn_kv_qkv_mma = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_packed_swiglu, g_train.mod, "t_kv_packed_swiglu_f16") != 0) g_train.fn_kv_packed_swiglu = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_packed_swiglu_h16, g_train.mod, "t_kv_packed_swiglu_h16") != 0) g_train.fn_kv_packed_swiglu_h16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_packed_angles_h16, g_train.mod, "t_kv_packed_angles_h16") != 0) g_train.fn_kv_packed_angles_h16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_norm_rope_f16, g_train.mod, "t_kv_norm_rope_f16") != 0) g_train.fn_kv_norm_rope_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_norm_devpos_f16, g_train.mod, "t_kv_norm_devpos_f16") != 0) g_train.fn_kv_norm_devpos_f16 = NULL;
     e4_load_module(cubin_path, path_len);

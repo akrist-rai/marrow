@@ -1811,6 +1811,30 @@ static int kv_norm_project(CudaKvSession* s, uint64_t residual, const CudaKvWeig
                           s->d_ws, s->ws_bytes, s->stream);
 }
 
+static int kv_norm_project_f16(CudaKvSession* s, uint64_t residual, const CudaKvWeight* norm,
+                               CUdeviceptr in_h16, CUdeviceptr out_h16,
+                               uint64_t seq, uint64_t columns, int have_in_h16) {
+    if (!g_train.fn_kv_norm_cast || !s->stream || !s->d_ws ||
+        (s->single_prompt && seq <= 128u && s->dim <= 768u)) return 0;
+    TrGemmCacheEntry* e = tr_get_gemm_entry(0, 1, seq, columns, s->dim,
+                                           CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F);
+    if (!e) return 0;
+    if (!have_in_h16 && !kv_norm_to_half(s, residual, norm->d_f32, in_h16, seq)) return 0;
+    return kv_matmul_fp16(e, norm[1].d_f16, in_h16, out_h16, 0.f,
+                          s->d_ws, s->ws_bytes, s->stream);
+}
+
+static int kv_can_packed_ffn_h16(CudaKvSession* s, CudaKvWeight* gate, uint64_t seq) {
+    return s->paired_scratch && gate[0].pack_view && gate[1].pack_view &&
+        gate[2].kind == 1 && s->ffn_act == 0 && s->d_ws && s->stream &&
+        g_train.fn_kv_packed_swiglu_h16 && g_train.fn_kv_norm_cast &&
+        seq >= 16u && seq <= 65535u && (s->hidden % 8u == 0u) &&
+        !(s->single_prompt && seq <= 128u && s->dim <= 768u) &&
+        seq * s->hidden <= 2u * s->max_seq * s->q_dim &&
+        seq * s->dim <= 2u * s->max_seq * s->dim &&
+        s->hidden <= UINT32_MAX / 2u;
+}
+
 // At two to four full 128-row tiles the same weight panel can serve
 // adjacent blocks. Longer prompts keep the packed cuBLASLt route.
 static int kv_turing_gate(CudaKvSession* s, CUdeviceptr residual, CudaKvWeight* gate, uint64_t seq) {
@@ -1831,6 +1855,20 @@ static int kv_turing_gate(CudaKvSession* s, CUdeviceptr residual, CudaKvWeight* 
  * half in the dead RoPE buffer, as the separate cast would for the down GEMM.
  * A missing algorithm leaves the residual untouched for the ordinary path. */
 static int kv_packed_ffn(CudaKvSession* s, uint64_t residual, CudaKvWeight* gate, uint64_t seq) {
+    if (kv_can_packed_ffn_h16(s, gate, seq) &&
+        kv_norm_project_f16(s, residual, gate - 1, s->d_h, s->d_gate, seq, 2u * s->hidden, 0)) {
+        unsigned width8 = (unsigned)(s->hidden / 8u);
+        void* sargs[] = { &s->d_gate, &s->d_q_rot, &width8 };
+        if (p_cuLaunchKernel(g_train.fn_kv_packed_swiglu_h16, (width8 + 255u) / 256u,
+                             (unsigned)seq, 1, 256, 1, 1, 0, s->stream, sargs, NULL) == 0) {
+            TrGemmCacheEntry* down = tr_get_gemm_entry(0, 1, seq, s->dim, s->hidden,
+                                                      CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
+            if (down && kv_matmul_fp16(down, gate[2].d_f16, s->d_q_rot, residual, 1.f,
+                                       s->d_ws, s->ws_bytes, s->stream)) {
+                return 1;
+            }
+        }
+    }
     if (!s->paired_scratch || !gate[0].pack_view || !gate[1].pack_view ||
         gate[2].kind != 1 || s->ffn_act != 0 || !s->d_ws || !s->stream ||
         seq < 16u || seq > 65535u || seq * s->hidden > 2u * s->max_seq * s->q_dim ||
@@ -1919,8 +1957,11 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
         int packed_qkv = fuse_norm && s->paired_scratch && !s->has_qkv_bias &&
             g_train.fn_kv_packed_norm_rope && qd + 2u * s->kv_dim <= 2u * s->hidden &&
             s->weights[b + 1u].pack_view && s->weights[b + 2u].pack_view && s->weights[b + 3u].pack_view;
-        int projected = packed_qkv && kv_turing_qkv(s, l, b, seq_q, table);
-        if (packed_qkv && !projected)
+        int projected_h16 = packed_qkv && can_pack_q && table && g_train.fn_kv_packed_angles_h16 &&
+            kv_norm_project_f16(s, s->d_x, &s->weights[b], s->d_h, s->d_gate, seq_q,
+                                qd + 2u * s->kv_dim, 0);
+        int projected = !projected_h16 && packed_qkv && kv_turing_qkv(s, l, b, seq_q, table);
+        if (packed_qkv && !projected_h16 && !projected)
             packed_qkv = kv_norm_project(s, s->d_x, &s->weights[b], seq_q, qd + 2u * s->kv_dim);
         int32_t rc = 0;
         if (!packed_qkv) {
@@ -1993,7 +2034,9 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
                 if (packed_qkv) {
                     norm = half_q ? g_train.fn_kv_norm_q16 : g_train.fn_kv_packed_norm_rope;
                     rp[2] = &s->d_gate;
-                    if (table && half_q) norm = g_train.fn_kv_packed_angles;
+                    if (table && half_q) {
+                        norm = projected_h16 ? g_train.fn_kv_packed_angles_h16 : g_train.fn_kv_packed_angles;
+                    }
                 }
                 CUresult rc_norm = p_cuLaunchKernel(norm,
                     (unsigned int)((seq_q + 3u) / 4u), (unsigned int)(s->heads + s->kv_heads),

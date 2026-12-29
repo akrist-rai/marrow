@@ -232,3 +232,32 @@ Read `weight_bytes` as the logical size of the weights. A projection group that 
 Inspect the attention implementation behind each compiled graph. When native grouped-query attention materializes a full score matrix, compare it with SDPA using explicit KV head expansion for prefill. During single-token decode, group queries by KV head and restrict attention to each case's input plus output budget. Report both configurations. Avoid sizing the decode work for every prompt to the longest context.
 
 Compare against a prior build on extra prompts with different content at the same length and on either side of a tile boundary. Include short inputs with the long cache capacity. Some splits can contain no live rows, so the merge must give those splits zero weight.
+
+#### Measure the GPU clock between requests
+
+Put two single-line strings in a JSON array, long prompt first. Use the same prompts for both builds. On a machine with one NVIDIA GPU, put `marrow_cuda_train_ops.cubin` beside the runner and run the [transition benchmark](../tools/bench_cuda_transition.py).
+
+```sh
+uv run --no-project python tools/bench_cuda_transition.py \
+  --runner build/marrow_run --model path/to/model \
+  --prompts prompts.json --output transition.json \
+  --context 4112 --tokens 16 --warmups 3 --passes 24
+```
+
+Check the reported prompt lengths. For the T4 comparison they must be 4096 and 512. The tool resets the conversation between prompts and keeps the weights and KV allocation on the GPU. It checks that each prompt reproduces its output token hash on every pass. Compare hashes across builds as well. A result file contains the raw requests, including warm-ups, and medians for measured passes only.
+
+`sm_mhz` samples the SM clock just before sending a request. `probe_ms` measures the time spent reading NVML. `gap_ms` covers the interval from receiving the previous response to sending the next prompt, including the probe. A snapshot cannot describe the entire prefill. Use `--reasons` in a separate run to record the [NVML clock event flags](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlClocksEventReasons.html). Reading power can let the clock recover between requests, so the tool reads power and temperature only before and after the loop. Include any intentional delay in the cost of the transition.
+
+#### Measure decode energy on T4
+
+Measure energy in a separate process so that sampling cannot change the gap between prompts in the latency benchmark. Use the same weights, KV capacity, prompt and CUDA module. Check the generated token IDs and launch counts before comparing energy.
+
+For the [4K decode measurements](../results/t4-energy.json), the diagnostic runner captured the GPU work at position 4103 and repeated it without advancing the position. The complete graph includes argmax and excludes host token staging. The GEMV graph replays 28 sets of QKV, gate/up, output and down projections plus the vocabulary projection. The attention graph replays 28 attention calls and their merges. Each graph runs independently. Its cache behavior and clock can differ from those of the complete step, so the group measurements do not add up to the full measurement.
+
+Read the [NVML total energy counter](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html) in a separate thread. For each counter change, use CUDA events to count finished replays. Discard the first 130 ms and the last 25 ms, then divide the difference between the first and last remaining readings in millijoules by the number of completed replays between them. This measures board energy per replay. A single decode step can be shorter than the interval between updates.
+
+Run both builds in both orders with four repeats per build per order. Report median changes for each order as well as the eight pairs together. Check the result against uninterrupted requests. A reduction in watts can coincide with a longer step and more energy per token.
+
+#### Locked-clock T4 prefill profiling
+
+When comparing two engines under a tight board power limit such as the 70 W Tesla T4, uninterrupted default-clock transitions reflect both kernel efficiency and power-cap recovery during the preceding decode phase. Run a companion locked-clock suite (`nvidia-smi -lgc 900,900`, restored with `nvidia-smi -rgc`) alongside the default-clock run so kernel improvements remain visible without clock asymmetry. Capture per-kernel timings inside CUDA Graph replay with CUPTI in a separate diagnostic pass from the latency comparison. Always report both default-clock uninterrupted numbers and locked-clock numbers together.

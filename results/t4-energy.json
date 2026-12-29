@@ -1,0 +1,2319 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "weights_sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+  "gguf_sha256": "0d1eb7c582a7f845ab556edfb2004024e78c3793cd817ee7e527958f6472f72a",
+  "inputs_sha256": "651203ca55c9146a6238568d40da823e3cbeabebdfe317f4e227e522b5752823",
+  "batch": 1,
+  "context": 4112,
+  "generated_tokens": 16,
+  "decode_steps": 15,
+  "warmup_passes": 3,
+  "measured_solo_passes": 8,
+  "weights_and_kv": "FP16 on GPU",
+  "base": "Turing paired KV from t4-clock.json",
+  "base_source_sha256": "ee17b03787b394aebee8053162a833af4498013162183b5aca3694a8c0571dc5",
+  "candidate": "Turing half-warp grouped attention with 64-bit KV reads",
+  "gpu": "Tesla T4, 7.5, 15360 MiB",
+  "toolchain": "Blood 0.0.25",
+  "runner_sha256": "90eeb3b9db2145effb29a40e162ee82ec10bfb066b7c0d0a8afb2c46059ab61b",
+  "base_cuda_module_sha256": "1f0597d63ad2db0c3ee495b457175c46bbfe9d1ec55a534e8cde47cc3853ee2e",
+  "cuda_module_sha256": "d7e6af11f1539c541d4650eb96d0c608255ba1cbdee6a2a6df68838e4d158cb7",
+  "cuda_source_sha256": "73c1ec3afe908529ee10248cdb65adee16f8325e8d9fed601d856a939b6bb4ee",
+  "metrics": [
+    "prefill_ms",
+    "decode_tokens_per_second",
+    "total_ms"
+  ],
+  "aggregation": "Median per metric. Total is prefill plus 15 decode steps. Paired changes are medians of 100 * (candidate / reference - 1). Negative latency and positive throughput favor Marrow.",
+  "criterion": "Beat both compiled variants at 512 immediately after 4096 on T4, lower paired median, win >=20/24 pairs per variant and retain or improve paired decode. Retain exact tokens and compare all four lengths in solo, alternating and back-to-back runs.",
+  "scope": "Single Colab session. Clock readings precede requests. NVML power samples come from separate diagnostic runs. No clock changes or inserted delays in timed comparisons.",
+  "rotating_solo": {
+    "512": {
+      "Marrow": [
+        25.04,
+        165.82,
+        115.2484
+      ],
+      "torch.compile 2.14.1 GQA": [
+        20.5246,
+        125.821,
+        139.7475
+      ],
+      "torch.compile 2.14.1 expanded SDPA": [
+        20.9972,
+        123.1723,
+        142.9653
+      ],
+      "llama.cpp b13665": [
+        44.047,
+        99.8935,
+        194.6445
+      ],
+      "vLLM 0.36.0": [
+        77.2552,
+        115.6493,
+        206.9716
+      ],
+      "Marrow after llama.cpp": [
+        25.76,
+        165.42,
+        116.3709
+      ],
+      "Marrow after vLLM": [
+        25.755,
+        166.005,
+        115.9171
+      ],
+      "Marrow reverse": [
+        27.7,
+        163.035,
+        119.8025
+      ],
+      "GQA reverse": [
+        21.5009,
+        116.8675,
+        150.0153
+      ],
+      "SDPA reverse": [
+        22.1704,
+        114.5835,
+        153.56
+      ]
+    },
+    "1024": {
+      "Marrow": [
+        53.425,
+        158.125,
+        148.3118
+      ],
+      "torch.compile 2.14.1 GQA": [
+        47.9269,
+        108.5483,
+        186.2825
+      ],
+      "torch.compile 2.14.1 expanded SDPA": [
+        51.1728,
+        106.363,
+        192.1038
+      ],
+      "llama.cpp b13665": [
+        87.2305,
+        95.4394,
+        243.724
+      ],
+      "vLLM 0.36.0": [
+        241.1631,
+        97.6971,
+        395.1646
+      ],
+      "Marrow after llama.cpp": [
+        54.34,
+        157.52,
+        149.4032
+      ],
+      "Marrow after vLLM": [
+        52.97,
+        158.1,
+        148.1116
+      ],
+      "Marrow reverse": [
+        58.935,
+        155.07,
+        155.1496
+      ],
+      "GQA reverse": [
+        56.5891,
+        101.3091,
+        203.5865
+      ],
+      "SDPA reverse": [
+        58.2437,
+        100.8235,
+        207.0185
+      ]
+    },
+    "2048": {
+      "Marrow": [
+        130.695,
+        147.165,
+        232.5334
+      ],
+      "torch.compile 2.14.1 GQA": [
+        125.0795,
+        90.5841,
+        290.2848
+      ],
+      "torch.compile 2.14.1 expanded SDPA": [
+        131.3365,
+        89.6847,
+        298.1394
+      ],
+      "llama.cpp b13665": [
+        202.8755,
+        91.4459,
+        366.661
+      ],
+      "vLLM 0.36.0": [
+        800.5307,
+        77.2851,
+        993.1469
+      ],
+      "Marrow after llama.cpp": [
+        132.665,
+        146.41,
+        234.9843
+      ],
+      "Marrow after vLLM": [
+        131.13,
+        146.705,
+        233.2786
+      ],
+      "Marrow reverse": [
+        142.185,
+        143.715,
+        246.5293
+      ],
+      "GQA reverse": [
+        143.4389,
+        84.5579,
+        320.4241
+      ],
+      "SDPA reverse": [
+        147.3867,
+        84.7507,
+        325.1869
+      ]
+    },
+    "4096": {
+      "Marrow": [
+        315.99,
+        129.71,
+        431.6415
+      ],
+      "torch.compile 2.14.1 GQA": [
+        323.8502,
+        68.0744,
+        543.6198
+      ],
+      "torch.compile 2.14.1 expanded SDPA": [
+        340.4731,
+        67.4994,
+        562.8966
+      ],
+      "llama.cpp b13665": [
+        505.1325,
+        83.8563,
+        683.962
+      ],
+      "vLLM 0.36.0": [
+        2920.7882,
+        53.8666,
+        3198.4835
+      ],
+      "Marrow after llama.cpp": [
+        321.22,
+        129.52,
+        437.0099
+      ],
+      "Marrow after vLLM": [
+        318.065,
+        129.825,
+        433.6052
+      ],
+      "Marrow reverse": [
+        345.455,
+        127.23,
+        464.128
+      ],
+      "GQA reverse": [
+        363.202,
+        64.0591,
+        596.3917
+      ],
+      "SDPA reverse": [
+        369.1492,
+        64.2576,
+        602.4409
+      ]
+    }
+  },
+  "rotating_pairs": {
+    "512": {
+      "GQA": {
+        "change_pct": [
+          0.1709,
+          41.4935,
+          -24.4818
+        ],
+        "wins": [
+          5,
+          10,
+          10
+        ],
+        "pairs": 10
+      },
+      "SDPA": {
+        "change_pct": [
+          3.9027,
+          43.5472,
+          -25.2022
+        ],
+        "wins": [
+          4,
+          10,
+          10
+        ],
+        "pairs": 10
+      }
+    },
+    "1024": {
+      "GQA": {
+        "change_pct": [
+          -4.9516,
+          54.2051,
+          -26.9476
+        ],
+        "wins": [
+          8,
+          10,
+          10
+        ],
+        "pairs": 10
+      },
+      "SDPA": {
+        "change_pct": [
+          -8.0633,
+          54.0079,
+          -27.4709
+        ],
+        "wins": [
+          10,
+          10,
+          10
+        ],
+        "pairs": 10
+      }
+    },
+    "2048": {
+      "GQA": {
+        "change_pct": [
+          -5.0025,
+          72.2205,
+          -25.506
+        ],
+        "wins": [
+          10,
+          10,
+          10
+        ],
+        "pairs": 10
+      },
+      "SDPA": {
+        "change_pct": [
+          -6.9029,
+          71.6192,
+          -25.9218
+        ],
+        "wins": [
+          10,
+          10,
+          10
+        ],
+        "pairs": 10
+      }
+    },
+    "4096": {
+      "GQA": {
+        "change_pct": [
+          -9.1935,
+          100.4185,
+          -25.3177
+        ],
+        "wins": [
+          10,
+          10,
+          10
+        ],
+        "pairs": 10
+      },
+      "SDPA": {
+        "change_pct": [
+          -9.9427,
+          98.7361,
+          -25.0346
+        ],
+        "wins": [
+          10,
+          10,
+          10
+        ],
+        "pairs": 10
+      }
+    }
+  },
+  "fixed_pairs": {
+    "512": {
+      "GQA": {
+        "change_pct": [
+          -4.9967,
+          43.0601,
+          -26.113
+        ],
+        "wins": [
+          20,
+          20,
+          20
+        ],
+        "pairs": 20
+      },
+      "SDPA": {
+        "change_pct": [
+          -7.5763,
+          44.426,
+          -26.8496
+        ],
+        "wins": [
+          20,
+          20,
+          20
+        ],
+        "pairs": 20
+      }
+    },
+    "1024": {
+      "GQA": {
+        "change_pct": [
+          -4.1354,
+          55.9052,
+          -26.8164
+        ],
+        "wins": [
+          20,
+          20,
+          20
+        ],
+        "pairs": 20
+      },
+      "SDPA": {
+        "change_pct": [
+          -7.2044,
+          54.5544,
+          -27.3851
+        ],
+        "wins": [
+          20,
+          20,
+          20
+        ],
+        "pairs": 20
+      }
+    }
+  },
+  "diverse_512": {
+    "gqa": {
+      "prefill": [
+        24.405,
+        25.696531499761477
+      ],
+      "median_pct": -3.978296952270422,
+      "wins": 28,
+      "all_tokens": 32
+    },
+    "sdpa": {
+      "prefill": [
+        24.564999999999998,
+        26.5423604996613
+      ],
+      "median_pct": -7.961263513890738,
+      "wins": 32,
+      "all_tokens": 32
+    }
+  },
+  "balanced_predecessor_512": {
+    "gqa": {
+      "qwen-512-0": {
+        "median_ms": [
+          24.97,
+          26.913577500181418
+        ],
+        "median_pct": -6.933382678130229,
+        "wins": 8,
+        "n": 8
+      },
+      "qwen-1024-0": {
+        "median_ms": [
+          25.445,
+          27.15406399966014
+        ],
+        "median_pct": -6.699506494148977,
+        "wins": 7,
+        "n": 8
+      },
+      "qwen-2048-0": {
+        "median_ms": [
+          25.335,
+          28.01285200030179
+        ],
+        "median_pct": -7.770972066121557,
+        "wins": 6,
+        "n": 8
+      },
+      "qwen-4096-0": {
+        "median_ms": [
+          25.55,
+          27.551854999728675
+        ],
+        "median_pct": -6.122709655035752,
+        "wins": 5,
+        "n": 8
+      },
+      "all": {
+        "median_ms": [
+          25.23,
+          27.28232749950621
+        ],
+        "median_pct": -6.933382678130229,
+        "wins": 26,
+        "n": 32
+      }
+    },
+    "sdpa": {
+      "qwen-512-0": {
+        "median_ms": [
+          24.115000000000002,
+          26.913635500022792
+        ],
+        "median_pct": -10.36091547517955,
+        "wins": 8,
+        "n": 8
+      },
+      "qwen-1024-0": {
+        "median_ms": [
+          24.060000000000002,
+          27.716317500107834
+        ],
+        "median_pct": -9.889928069789207,
+        "wins": 8,
+        "n": 8
+      },
+      "qwen-2048-0": {
+        "median_ms": [
+          24.525,
+          28.26424200020483
+        ],
+        "median_pct": -10.23042979820939,
+        "wins": 6,
+        "n": 8
+      },
+      "qwen-4096-0": {
+        "median_ms": [
+          24.43,
+          28.086687500035623
+        ],
+        "median_pct": -8.801306931162035,
+        "wins": 6,
+        "n": 8
+      },
+      "all": {
+        "median_ms": [
+          24.175,
+          27.796478500022204
+        ],
+        "median_pct": -10.36091547517955,
+        "wins": 28,
+        "n": 32
+      }
+    }
+  },
+  "rotating_solo_note": "Engine timers differ. Marrow reports internal times, PyTorch times synchronized graph replay, llama.cpp reports server timings and vLLM includes engine scheduling. Hardware state drifts across separate runs. Use the paired data to judge close results.",
+  "uninterrupted": {
+    "gqa": {
+      "512": {
+        "pairs": 24,
+        "change_pct": [
+          21.5093,
+          41.8658,
+          -22.1587
+        ],
+        "wins": [
+          0,
+          24,
+          24
+        ],
+        "marrow": [
+          26.58,
+          164.74,
+          117.6036
+        ],
+        "reference": [
+          21.8642,
+          116.2291,
+          150.957
+        ],
+        "clock_mhz": [
+          922.5,
+          1290.0
+        ]
+      },
+      "1024": {
+        "pairs": 24,
+        "change_pct": [
+          -0.5462,
+          55.1075,
+          -26.1189
+        ],
+        "wins": [
+          12,
+          24,
+          24
+        ],
+        "marrow": [
+          54.98,
+          155.87,
+          150.7724
+        ],
+        "reference": [
+          55.5129,
+          100.4856,
+          204.7965
+        ],
+        "clock_mhz": [
+          997.5,
+          1102.5
+        ]
+      },
+      "2048": {
+        "pairs": 24,
+        "change_pct": [
+          -4.2056,
+          72.7437,
+          -25.1146
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          138.695,
+          145.03,
+          242.2936
+        ],
+        "reference": [
+          145.1758,
+          83.938,
+          323.2993
+        ],
+        "clock_mhz": [
+          990.0,
+          1080.0
+        ]
+      },
+      "4096": {
+        "pairs": 24,
+        "change_pct": [
+          -8.6677,
+          102.1944,
+          -25.0433
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          334.995,
+          128.26,
+          451.9723
+        ],
+        "reference": [
+          368.1683,
+          63.376,
+          604.4872
+        ],
+        "clock_mhz": [
+          952.5,
+          1185.0
+        ]
+      }
+    },
+    "sdpa": {
+      "512": {
+        "pairs": 24,
+        "change_pct": [
+          18.5945,
+          42.4536,
+          -22.8821
+        ],
+        "wins": [
+          0,
+          24,
+          24
+        ],
+        "marrow": [
+          26.525,
+          164.75,
+          117.2408
+        ],
+        "reference": [
+          22.3459,
+          116.24,
+          151.6371
+        ],
+        "clock_mhz": [
+          922.5,
+          1350.0
+        ]
+      },
+      "1024": {
+        "pairs": 24,
+        "change_pct": [
+          -4.2373,
+          54.9159,
+          -26.3575
+        ],
+        "wins": [
+          14,
+          24,
+          24
+        ],
+        "marrow": [
+          54.705,
+          155.14,
+          150.6412
+        ],
+        "reference": [
+          57.2943,
+          100.6352,
+          205.6914
+        ],
+        "clock_mhz": [
+          1005.0,
+          1132.5
+        ]
+      },
+      "2048": {
+        "pairs": 24,
+        "change_pct": [
+          -6.2314,
+          72.0948,
+          -25.5822
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          138.68,
+          144.925,
+          242.0517
+        ],
+        "reference": [
+          148.0954,
+          83.959,
+          326.5975
+        ],
+        "clock_mhz": [
+          975.0,
+          1110.0
+        ]
+      },
+      "4096": {
+        "pairs": 24,
+        "change_pct": [
+          -9.2657,
+          99.2254,
+          -24.9331
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          334.17,
+          128.06,
+          451.3256
+        ],
+        "reference": [
+          370.0605,
+          64.2972,
+          603.0077
+        ],
+        "clock_mhz": [
+          945.0,
+          1230.0
+        ]
+      }
+    }
+  },
+  "uninterrupted_note": "24 pairs per length after three warm-up passes. Both engines serve a block ending in 4096 then 512. Each goes first 12 times. clock_mhz is [Marrow, reference]. The primary torch.compile result excludes clearing KV from the timer. The control skips clearing KV.",
+  "uninterrupted_without_clearing_kv": {
+    "gqa": {
+      "512": {
+        "pairs": 24,
+        "change_pct": [
+          21.3963,
+          41.8524,
+          -22.4206
+        ],
+        "wins": [
+          0,
+          24,
+          24
+        ],
+        "marrow": [
+          26.605,
+          165.235,
+          117.5348
+        ],
+        "reference": [
+          21.9785,
+          116.1919,
+          151.3704
+        ],
+        "clock_mhz": [
+          915.0,
+          1290.0
+        ]
+      },
+      "1024": {
+        "pairs": 24,
+        "change_pct": [
+          -2.045,
+          54.4878,
+          -26.3054
+        ],
+        "wins": [
+          15,
+          24,
+          24
+        ],
+        "marrow": [
+          55.02,
+          155.75,
+          151.0009
+        ],
+        "reference": [
+          55.5978,
+          100.2969,
+          205.0229
+        ],
+        "clock_mhz": [
+          997.5,
+          1102.5
+        ]
+      },
+      "2048": {
+        "pairs": 24,
+        "change_pct": [
+          -5.1672,
+          72.4498,
+          -25.3426
+        ],
+        "wins": [
+          23,
+          24,
+          24
+        ],
+        "marrow": [
+          138.575,
+          144.785,
+          241.9141
+        ],
+        "reference": [
+          144.7253,
+          84.0914,
+          321.8325
+        ],
+        "clock_mhz": [
+          990.0,
+          1087.5
+        ]
+      },
+      "4096": {
+        "pairs": 24,
+        "change_pct": [
+          -8.4869,
+          101.5326,
+          -24.8873
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          337.205,
+          127.96,
+          454.5485
+        ],
+        "reference": [
+          367.6592,
+          63.2415,
+          604.7012
+        ],
+        "clock_mhz": [
+          960.0,
+          1170.0
+        ]
+      }
+    },
+    "sdpa": {
+      "512": {
+        "pairs": 24,
+        "change_pct": [
+          16.6639,
+          42.891,
+          -23.4174
+        ],
+        "wins": [
+          0,
+          24,
+          24
+        ],
+        "marrow": [
+          26.03,
+          164.315,
+          116.8152
+        ],
+        "reference": [
+          22.1312,
+          115.1318,
+          152.6968
+        ],
+        "clock_mhz": [
+          922.5,
+          1350.0
+        ]
+      },
+      "1024": {
+        "pairs": 24,
+        "change_pct": [
+          -5.5837,
+          53.7862,
+          -26.9638
+        ],
+        "wins": [
+          15,
+          24,
+          24
+        ],
+        "marrow": [
+          54.165,
+          155.69,
+          150.9417
+        ],
+        "reference": [
+          57.1995,
+          100.6447,
+          206.311
+        ],
+        "clock_mhz": [
+          1005.0,
+          1132.5
+        ]
+      },
+      "2048": {
+        "pairs": 24,
+        "change_pct": [
+          -6.0878,
+          71.7288,
+          -25.2737
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          138.805,
+          144.115,
+          242.3268
+        ],
+        "reference": [
+          146.9363,
+          84.3767,
+          324.1877
+        ],
+        "clock_mhz": [
+          982.5,
+          1117.5
+        ]
+      },
+      "4096": {
+        "pairs": 24,
+        "change_pct": [
+          -9.4092,
+          99.4569,
+          -25.0987
+        ],
+        "wins": [
+          24,
+          24,
+          24
+        ],
+        "marrow": [
+          335.625,
+          127.98,
+          452.6757
+        ],
+        "reference": [
+          370.9577,
+          64.218,
+          604.8972
+        ],
+        "clock_mhz": [
+          960.0,
+          1207.5
+        ]
+      }
+    }
+  },
+  "uninterrupted_separate_runs": {
+    "llama": {
+      "512": [
+        45.407,
+        95.0601,
+        203.0165,
+        1065.0
+      ],
+      "1024": [
+        90.903,
+        90.7304,
+        256.341,
+        1087.5
+      ],
+      "2048": [
+        216.986,
+        86.6754,
+        391.737,
+        1080.0
+      ],
+      "4096": [
+        542.988,
+        80.0519,
+        730.1275,
+        1080.0
+      ]
+    },
+    "vllm": {
+      "512": [
+        76.6902,
+        116.6773,
+        205.4162,
+        1335.0
+      ],
+      "1024": [
+        233.7101,
+        98.8029,
+        385.2754,
+        1192.5
+      ],
+      "2048": [
+        787.2678,
+        77.9524,
+        979.939,
+        1177.5
+      ],
+      "4096": [
+        2868.1594,
+        54.4052,
+        3143.4363,
+        1252.5
+      ]
+    }
+  },
+  "uninterrupted_separate_runs_note": "24 passes per engine with the same sequence. Last value is SM MHz before the prompt. No simultaneous pairing with Marrow.",
+  "interleaved_transition_512": {
+    "final_gqa": {
+      "pairs": 24,
+      "change_pct": [
+        -7.2868,
+        42.3746,
+        -25.8274
+      ],
+      "wins": [
+        17,
+        24,
+        24
+      ],
+      "marrow": [
+        23.99,
+        164.92,
+        114.9409
+      ],
+      "reference": [
+        26.127,
+        115.555,
+        155.2487
+      ],
+      "clock_mhz": [
+        1035.0,
+        997.5
+      ]
+    },
+    "final_sdpa": {
+      "pairs": 24,
+      "change_pct": [
+        -9.4896,
+        42.6743,
+        -26.5747
+      ],
+      "wins": [
+        18,
+        24,
+        24
+      ],
+      "marrow": [
+        23.93,
+        164.675,
+        115.1743
+      ],
+      "reference": [
+        27.1691,
+        115.229,
+        155.9982
+      ],
+      "clock_mhz": [
+        1072.5,
+        990.0
+      ]
+    },
+    "reuse_gqa": {
+      "pairs": 24,
+      "change_pct": [
+        -7.7431,
+        41.4208,
+        -25.6403
+      ],
+      "wins": [
+        14,
+        24,
+        24
+      ],
+      "marrow": [
+        24.685,
+        164.965,
+        115.7277
+      ],
+      "reference": [
+        26.5631,
+        116.8216,
+        154.6556
+      ],
+      "clock_mhz": [
+        1042.5,
+        997.5
+      ]
+    },
+    "reuse_sdpa": {
+      "pairs": 24,
+      "change_pct": [
+        -11.0127,
+        42.8132,
+        -26.057
+      ],
+      "wins": [
+        18,
+        24,
+        24
+      ],
+      "marrow": [
+        23.96,
+        164.715,
+        114.7476
+      ],
+      "reference": [
+        27.2703,
+        115.9141,
+        156.1148
+      ],
+      "clock_mhz": [
+        1080.0,
+        997.5
+      ]
+    }
+  },
+  "interleaved_note": "Each engine runs once per length. Each of four combinations of engine order at 4096 and 512 occurs six times. The reuse runs omit clearing KV.",
+  "versus_paired_kv": {
+    "512": {
+      "pairs": 48,
+      "change_pct": [
+        -0.5359,
+        -0.0152,
+        -0.4018
+      ],
+      "wins": [
+        28,
+        23,
+        33
+      ],
+      "marrow": [
+        26.585,
+        164.46
+      ],
+      "reference": [
+        26.88,
+        164.355
+      ],
+      "clock_mhz": [
+        915.0,
+        900.0
+      ],
+      "same_build_control_pct": [
+        -0.4924,
+        -0.2937,
+        0.0284
+      ]
+    },
+    "1024": {
+      "pairs": 48,
+      "change_pct": [
+        -0.3695,
+        0.5749,
+        -0.5034
+      ],
+      "wins": [
+        25,
+        43,
+        31
+      ],
+      "marrow": [
+        55.16,
+        155.77
+      ],
+      "reference": [
+        55.17,
+        155.015
+      ],
+      "clock_mhz": [
+        975.0,
+        967.5
+      ],
+      "same_build_control_pct": [
+        0.4612,
+        0.0191,
+        0.168
+      ]
+    },
+    "2048": {
+      "pairs": 48,
+      "change_pct": [
+        0.0883,
+        0.9439,
+        -0.2642
+      ],
+      "wins": [
+        24,
+        48,
+        29
+      ],
+      "marrow": [
+        139.33,
+        144.81
+      ],
+      "reference": [
+        139.09,
+        143.49
+      ],
+      "clock_mhz": [
+        975.0,
+        975.0
+      ],
+      "same_build_control_pct": [
+        0.1947,
+        -0.0788,
+        0.1757
+      ]
+    },
+    "4096": {
+      "pairs": 48,
+      "change_pct": [
+        -0.1332,
+        1.195,
+        -0.4646
+      ],
+      "wins": [
+        26,
+        48,
+        33
+      ],
+      "marrow": [
+        339.895,
+        128.065
+      ],
+      "reference": [
+        339.67,
+        126.62
+      ],
+      "clock_mhz": [
+        952.5,
+        945.0
+      ],
+      "same_build_control_pct": [
+        0.3705,
+        -0.0273,
+        0.2746
+      ]
+    }
+  },
+  "versus_paired_kv_note": "Per build medians give prefill and decode. Paired changes and wins also include total. 24 pairs per load order after two warm-up passes, with a separate 24-pair same-build control.",
+  "screen_512_after_4096": {
+    "anchor": {
+      "pairs": 8,
+      "prefill_change_pct": 2.2041,
+      "prefill_wins": 2,
+      "decode_4096_change_pct": -0.0309
+    },
+    "fixed": {
+      "pairs": 8,
+      "prefill_change_pct": 0.1615,
+      "prefill_wins": 4,
+      "decode_4096_change_pct": -0.8284
+    },
+    "stream": {
+      "pairs": 8,
+      "prefill_change_pct": -2.1974,
+      "prefill_wins": 6,
+      "decode_4096_change_pct": -0.2907
+    },
+    "shared": {
+      "pairs": 8,
+      "prefill_change_pct": -2.1649,
+      "prefill_wins": 6,
+      "decode_4096_change_pct": -0.8009
+    },
+    "narrow": {
+      "pairs": 8,
+      "prefill_change_pct": 1.0302,
+      "prefill_wins": 3,
+      "decode_4096_change_pct": -1.6466
+    },
+    "ldg": {
+      "pairs": 8,
+      "prefill_change_pct": -0.6967,
+      "prefill_wins": 5,
+      "decode_4096_change_pct": 0.2078
+    },
+    "attwarp": {
+      "pairs": 8,
+      "prefill_change_pct": 0.147,
+      "prefill_wins": 4,
+      "decode_4096_change_pct": 0.9007
+    },
+    "attwarp4": {
+      "pairs": 8,
+      "prefill_change_pct": -1.4566,
+      "prefill_wins": 5,
+      "decode_4096_change_pct": 0.6356
+    },
+    "multi": {
+      "pairs": 8,
+      "prefill_change_pct": -0.3834,
+      "prefill_wins": 4,
+      "decode_4096_change_pct": -0.3622
+    },
+    "attorder": {
+      "pairs": 8,
+      "prefill_change_pct": -0.3994,
+      "prefill_wins": 4,
+      "decode_4096_change_pct": -0.0665
+    },
+    "attratio": {
+      "pairs": 8,
+      "prefill_change_pct": 1.5039,
+      "prefill_wins": 3,
+      "decode_4096_change_pct": -0.1881
+    },
+    "attidx": {
+      "pairs": 8,
+      "prefill_change_pct": 1.4439,
+      "prefill_wins": 3,
+      "decode_4096_change_pct": -0.3286
+    },
+    "qpair": {
+      "pairs": 8,
+      "prefill_change_pct": -1.351,
+      "prefill_wins": 6,
+      "decode_4096_change_pct": -0.5171
+    },
+    "attvec": {
+      "pairs": 8,
+      "prefill_change_pct": -1.936,
+      "prefill_wins": 7,
+      "decode_4096_change_pct": 0.8584
+    },
+    "cg": {
+      "pairs": 8,
+      "prefill_change_pct": 2.808,
+      "prefill_wins": 3,
+      "decode_4096_change_pct": 0.1556
+    },
+    "atteight": {
+      "pairs": 8,
+      "prefill_change_pct": 1.0521,
+      "prefill_wins": 2,
+      "decode_4096_change_pct": 0.1146
+    },
+    "attcompact": {
+      "pairs": 8,
+      "prefill_change_pct": -6.7494,
+      "prefill_wins": 7,
+      "decode_4096_change_pct": 0.6767
+    },
+    "early": {
+      "pairs": 8,
+      "prefill_change_pct": 1.0367,
+      "prefill_wins": 4,
+      "decode_4096_change_pct": 0.0236
+    },
+    "joint": {
+      "pairs": 8,
+      "prefill_change_pct": -1.652,
+      "prefill_wins": 5,
+      "decode_4096_change_pct": 0.8182
+    },
+    "combo": {
+      "pairs": 8,
+      "prefill_change_pct": 1.7266,
+      "prefill_wins": 3,
+      "decode_4096_change_pct": 0.9435
+    },
+    "v035": {
+      "pairs": 8,
+      "prefill_change_pct": 1.5993,
+      "prefill_wins": 2,
+      "decode_4096_change_pct": -5.2329
+    }
+  },
+  "screen_note": "Eight paired runs per screen unless stated otherwise. The anchor repeats identical code. Isolated energy measurements here are exploratory and occur outside the pairs. Only compare the finalists in energy_abba.",
+  "shortlist_mj": {
+    "before": [
+      [
+        510.51498,
+        162.03015,
+        323.80627
+      ],
+      [
+        511.87477,
+        164.62058,
+        325.5027
+      ]
+    ],
+    "attcompact": [
+      [
+        504.6659,
+        154.54813,
+        327.3262
+      ],
+      [
+        501.35374,
+        151.53078,
+        325.61296
+      ]
+    ],
+    "combo": [
+      [
+        506.17063,
+        153.96392,
+        324.39259
+      ],
+      [
+        506.34943,
+        152.95849,
+        327.26414
+      ]
+    ],
+    "attvec": [
+      [
+        504.9487,
+        158.54973,
+        325.70261
+      ],
+      [
+        504.0158,
+        161.80279,
+        326.6396
+      ]
+    ],
+    "joint": [
+      [
+        504.91439,
+        156.46958,
+        320.65476
+      ],
+      [
+        504.38642,
+        158.03217,
+        324.76522
+      ]
+    ]
+  },
+  "shortlist_note": "Median mJ for the entire decode step, attention and GEMV in two sweeps with opposite order. Two repeats per sweep.",
+  "energy_reference_abba": {
+    "decode": {
+      "before": [
+        8.02133,
+        534.05702,
+        66.594,
+        900.0,
+        77.0
+      ],
+      "after": [
+        7.59621,
+        510.94751,
+        66.9491,
+        945.0,
+        77.0
+      ],
+      "change_pct": [
+        -5.22155,
+        -4.7168,
+        0.4283,
+        5.88985,
+        -0.64935
+      ],
+      "wins": 8,
+      "orders_pct": [
+        [
+          -5.2631,
+          -4.9823,
+          0.4283,
+          5.88985,
+          -1.2987
+        ],
+        [
+          -4.99555,
+          -4.38635,
+          0.35285,
+          5.88985,
+          0.64935
+        ]
+      ]
+    },
+    "gemv": {
+      "before": [
+        4.86337,
+        325.07778,
+        66.83323,
+        915.0,
+        77.0
+      ],
+      "after": [
+        4.86843,
+        324.47553,
+        66.70425,
+        915.0,
+        77.0
+      ],
+      "change_pct": [
+        0.12195,
+        -0.33755,
+        -0.48145,
+        -0.79365,
+        0.0
+      ],
+      "wins": 5,
+      "orders_pct": [
+        [
+          -0.0273,
+          -0.30635,
+          -0.32755,
+          -0.79365,
+          -1.2658
+        ],
+        [
+          0.2575,
+          -0.33755,
+          -0.59355,
+          0.0137,
+          0.64935
+        ]
+      ]
+    },
+    "attention": {
+      "before": [
+        3.06431,
+        209.49788,
+        68.30347,
+        630.0,
+        77.0
+      ],
+      "after": [
+        2.39679,
+        163.81541,
+        68.23286,
+        667.5,
+        77.0
+      ],
+      "change_pct": [
+        -20.69315,
+        -20.9843,
+        -0.1668,
+        4.70655,
+        0.0
+      ],
+      "wins": 8,
+      "orders_pct": [
+        [
+          -21.82885,
+          -22.0349,
+          0.02305,
+          7.20365,
+          -1.2658
+        ],
+        [
+          -20.4884,
+          -20.69815,
+          -0.2635,
+          3.57145,
+          0.64935
+        ]
+      ]
+    }
+  },
+  "energy_reference_note": "Reference comparison only, v0.3.5 to paired KV. Direction is opposite to v035 in the exploratory screen. Uses the same protocol as energy_abba.",
+  "v035_module_sha256": "b7221bc0d4ae767e7e335d496d1a062afae2c98d2aa17388cb49a1a9fd92cb23",
+  "energy_abba": {
+    "decode": {
+      "before": [
+        7.59339,
+        509.69893,
+        66.92712,
+        952.5,
+        77.0
+      ],
+      "after": [
+        7.55984,
+        507.56208,
+        67.12197,
+        975.0,
+        77.5
+      ],
+      "change_pct": [
+        -0.55845,
+        -0.4015,
+        0.44595,
+        1.5749,
+        0.0
+      ],
+      "wins": 5,
+      "orders_pct": [
+        [
+          -0.8185,
+          0.0626,
+          0.575,
+          3.2576,
+          -1.17615
+        ],
+        [
+          -0.55845,
+          -1.1287,
+          -0.5733,
+          1.5749,
+          0.0
+        ]
+      ]
+    },
+    "gemv": {
+      "before": [
+        4.85899,
+        326.5957,
+        67.07637,
+        915.0,
+        77.0
+      ],
+      "after": [
+        4.86011,
+        324.74978,
+        66.75691,
+        907.5,
+        77.0
+      ],
+      "change_pct": [
+        -0.04055,
+        -0.2731,
+        -0.1768,
+        0.0,
+        -0.64935
+      ],
+      "wins": 6,
+      "orders_pct": [
+        [
+          -0.12605,
+          0.0732,
+          0.19935,
+          1.72415,
+          -1.23455
+        ],
+        [
+          -0.015,
+          -0.82485,
+          -0.78455,
+          0.0,
+          -0.64935
+        ]
+      ]
+    },
+    "attention": {
+      "before": [
+        2.42093,
+        164.88226,
+        68.07471,
+        660.0,
+        77.0
+      ],
+      "after": [
+        2.23149,
+        151.76756,
+        67.97281,
+        735.0,
+        77.0
+      ],
+      "change_pct": [
+        -8.2048,
+        -8.50815,
+        -0.24925,
+        11.79485,
+        -0.625
+      ],
+      "wins": 8,
+      "orders_pct": [
+        [
+          -9.54985,
+          -9.46065,
+          0.0967,
+          17.0847,
+          -1.2829
+        ],
+        [
+          -7.8536,
+          -8.2155,
+          -0.4783,
+          11.2121,
+          0.64935
+        ]
+      ]
+    },
+    "qkv": {
+      "before": [
+        0.93922,
+        63.83105,
+        67.9315,
+        885.0,
+        77.0
+      ],
+      "after": [
+        0.93634,
+        63.5335,
+        67.76624,
+        885.0,
+        77.0
+      ],
+      "change_pct": [
+        -0.28035,
+        -0.35025,
+        -0.15115,
+        0.0,
+        -0.625
+      ],
+      "wins": 5,
+      "orders_pct": [
+        [
+          -0.42175,
+          -0.04125,
+          0.6903,
+          2.73425,
+          -1.9237
+        ],
+        [
+          -0.174,
+          -0.69275,
+          -0.55235,
+          0.0,
+          0.0
+        ]
+      ]
+    },
+    "gate_up": {
+      "before": [
+        1.3982,
+        95.06378,
+        67.96248,
+        885.0,
+        77.0
+      ],
+      "after": [
+        1.39834,
+        94.61909,
+        67.64455,
+        885.0,
+        77.0
+      ],
+      "change_pct": [
+        0.0071,
+        -0.646,
+        -0.70845,
+        0.0,
+        0.0
+      ],
+      "wins": 5,
+      "orders_pct": [
+        [
+          -0.10435,
+          -0.32875,
+          -0.3083,
+          2.58775,
+          -1.2987
+        ],
+        [
+          0.05125,
+          -0.844,
+          -0.85095,
+          0.0,
+          0.0
+        ]
+      ]
+    },
+    "output": {
+      "before": [
+        0.51871,
+        34.85994,
+        67.19956,
+        1125.0,
+        77.0
+      ],
+      "after": [
+        0.52009,
+        35.05064,
+        67.49959,
+        1140.0,
+        77.0
+      ],
+      "change_pct": [
+        0.1702,
+        0.6823,
+        0.58905,
+        1.3333,
+        0.0
+      ],
+      "wins": 3,
+      "orders_pct": [
+        [
+          0.07115,
+          0.36065,
+          0.33175,
+          2.018,
+          -1.89875
+        ],
+        [
+          0.2177,
+          0.6823,
+          0.58905,
+          0.66665,
+          0.0
+        ]
+      ]
+    },
+    "down": {
+      "before": [
+        0.74137,
+        49.76205,
+        67.10719,
+        1057.5,
+        77.0
+      ],
+      "after": [
+        0.74565,
+        50.0933,
+        67.21709,
+        1080.0,
+        77.0
+      ],
+      "change_pct": [
+        0.51605,
+        0.7606,
+        0.2795,
+        0.70425,
+        0.0
+      ],
+      "wins": 1,
+      "orders_pct": [
+        [
+          0.27435,
+          1.0932,
+          0.45895,
+          2.89855,
+          -1.89875
+        ],
+        [
+          0.51605,
+          0.4617,
+          -0.156,
+          0.70425,
+          0.0
+        ]
+      ]
+    },
+    "vocabulary": {
+      "before": [
+        1.16358,
+        79.08953,
+        67.89242,
+        532.5,
+        77.0
+      ],
+      "after": [
+        1.16336,
+        79.12264,
+        68.05844,
+        547.5,
+        77.0
+      ],
+      "change_pct": [
+        0.00165,
+        -0.01495,
+        0.06925,
+        0.03755,
+        0.0
+      ],
+      "wins": 4,
+      "orders_pct": [
+        [
+          -0.088,
+          -0.41135,
+          -0.33125,
+          13.8095,
+          -1.89875
+        ],
+        [
+          0.00165,
+          0.3877,
+          0.37285,
+          0.03755,
+          0.0
+        ]
+      ]
+    }
+  },
+  "energy_fields": [
+    "ms_per_step",
+    "mJ_per_step",
+    "mean_W",
+    "starting_sm_mhz",
+    "starting_temperature_C"
+  ],
+  "energy_note": "Separate replay of captured GPU work at position 4103. Whole decode includes argmax and excludes position increment and host token staging. Isolated groups cannot be added. NVML board energy over complete inner counter intervals divided by completed CUDA event steps. Eight samples per build in two opposite orders, four pairs per order. Wins count lower energy. Negative change favors lower energy and latency.",
+  "energy_screen": {
+    "base": {
+      "decode": [
+        7.57791,
+        508.22704,
+        67.08062
+      ],
+      "gemv": [
+        4.84639,
+        328.20519,
+        67.72286
+      ],
+      "qkv": [
+        0.93692,
+        63.44961,
+        67.7226
+      ],
+      "gate_up": [
+        1.39631,
+        94.30116,
+        67.53517
+      ],
+      "output": [
+        0.51588,
+        34.66773,
+        67.20296
+      ],
+      "down": [
+        0.7384,
+        49.95762,
+        67.65768
+      ],
+      "vocabulary": [
+        1.16257,
+        79.64236,
+        68.50549
+      ],
+      "attention": [
+        2.34719,
+        160.64416,
+        68.44106
+      ]
+    },
+    "anchor": {
+      "decode": [
+        7.61255,
+        508.42651,
+        66.78862
+      ],
+      "gemv": [
+        4.87258,
+        323.48029,
+        66.38785
+      ]
+    },
+    "fixed": {
+      "decode": [
+        7.72022,
+        510.62944,
+        66.14227
+      ],
+      "gemv": [
+        4.94334,
+        327.55954,
+        66.26286
+      ]
+    },
+    "stream": {
+      "decode": [
+        7.69319,
+        508.76492,
+        66.13165
+      ],
+      "gemv": [
+        4.82727,
+        325.39647,
+        67.40795
+      ]
+    },
+    "shared": {
+      "decode": [
+        7.66663,
+        510.68198,
+        66.61089
+      ],
+      "gemv": [
+        4.92507,
+        328.2933,
+        66.65756
+      ]
+    },
+    "narrow": {
+      "decode": [
+        7.70665,
+        518.11722,
+        67.23004
+      ],
+      "gemv": [
+        4.99508,
+        337.65625,
+        67.59772
+      ]
+    },
+    "ldg": {
+      "decode": [
+        7.64378,
+        509.44043,
+        66.64768
+      ],
+      "gemv": [
+        4.87565,
+        324.02306,
+        66.45742
+      ]
+    },
+    "attwarp": {
+      "decode": [
+        7.68196,
+        510.7472,
+        66.48653
+      ],
+      "attention": [
+        2.49865,
+        168.98404,
+        67.63005
+      ]
+    },
+    "attwarp4": {
+      "decode": [
+        7.63645,
+        510.33897,
+        66.82881
+      ],
+      "attention": [
+        2.36589,
+        160.85116,
+        67.98847
+      ]
+    },
+    "multi": {
+      "decode": [
+        7.69898,
+        513.65514,
+        66.71886
+      ],
+      "gemv": [
+        4.91224,
+        330.90602,
+        67.36351
+      ]
+    },
+    "attorder": {
+      "decode": [
+        7.67442,
+        508.94423,
+        66.3166
+      ],
+      "attention": [
+        2.50315,
+        169.52922,
+        67.731
+      ]
+    },
+    "attratio": {
+      "decode": [
+        7.70423,
+        511.24619,
+        66.35922
+      ],
+      "attention": [
+        2.63415,
+        178.24409,
+        67.66657
+      ]
+    },
+    "attidx": {
+      "decode": [
+        7.68427,
+        511.59421,
+        66.57781
+      ],
+      "attention": [
+        2.56375,
+        173.64809,
+        67.73205
+      ]
+    },
+    "qpair": {
+      "decode": [
+        7.69698,
+        507.44001,
+        65.92714
+      ],
+      "gemv": [
+        4.9067,
+        327.72439,
+        66.79121
+      ]
+    },
+    "attvec": {
+      "decode": [
+        7.64867,
+        507.10345,
+        66.30171
+      ],
+      "attention": [
+        2.50169,
+        168.93025,
+        67.53291
+      ]
+    },
+    "cg": {
+      "decode": [
+        7.6531,
+        508.99982,
+        66.50893
+      ],
+      "gemv": [
+        4.86528,
+        326.95501,
+        67.20161
+      ]
+    },
+    "atteight": {
+      "decode": [
+        7.66581,
+        509.91236,
+        66.51785
+      ],
+      "attention": [
+        2.55494,
+        172.19874,
+        67.39828
+      ]
+    },
+    "attcompact": {
+      "decode": [
+        7.5377,
+        504.4802,
+        66.92826
+      ],
+      "attention": [
+        2.18728,
+        149.03754,
+        68.13781
+      ]
+    },
+    "early": {
+      "decode": [
+        7.65607,
+        509.41253,
+        66.53699
+      ],
+      "gemv": [
+        4.87358,
+        325.58365,
+        66.80588
+      ]
+    },
+    "joint": {
+      "decode": [
+        7.64361,
+        508.05895,
+        66.46866
+      ],
+      "gemv": [
+        4.88268,
+        327.54311,
+        67.0828
+      ],
+      "attention": [
+        2.5225,
+        170.38938,
+        67.5507
+      ]
+    },
+    "combo": {
+      "decode": [
+        7.61075,
+        507.93676,
+        66.74064
+      ],
+      "gemv": [
+        4.87481,
+        326.87732,
+        67.05425
+      ],
+      "attention": [
+        2.29231,
+        155.42908,
+        67.8046
+      ]
+    },
+    "v035": {
+      "decode": [
+        8.06905,
+        541.40297,
+        67.09633
+      ],
+      "gemv": [
+        4.88043,
+        327.28677,
+        67.06128
+      ],
+      "attention": [
+        3.29101,
+        221.90974,
+        67.42909
+      ]
+    }
+  },
+  "energy_screen_note": "Values use the first three energy_fields. Base covers every group. Anchor and screens use two repeats and the indicated groups. These are separate runs and can drift.",
+  "rejected": [],
+  "meter_runner_sha256": "7dd87caece4ba4dadf9338ec00a536b288f452e426d3b474ae7de998ea2692c0",
+  "telemetry": {
+    "power_limit_w": 70,
+    "before": {
+      "samples": 1989,
+      "power_cap": 1863,
+      "thermal": 0,
+      "other": 0,
+      "cadence_ms": 20.7401,
+      "temp_range": [
+        71,
+        83
+      ]
+    },
+    "after": {
+      "samples": 2022,
+      "power_cap": 1906,
+      "thermal": 0,
+      "other": 0,
+      "cadence_ms": 20.6802,
+      "temp_range": [
+        72,
+        82
+      ]
+    },
+    "probe": {
+      "marrow->torch": {
+        "ms": 27.818,
+        "clock_start": 907.5,
+        "gap": 3.891,
+        "steps_ms": 120.501,
+        "n": 8
+      },
+      "torch->marrow": {
+        "ms": 19.945,
+        "clock_start": 1290.0,
+        "gap": 1.839,
+        "steps_ms": 238.769,
+        "n": 8
+      },
+      "torch->torch": {
+        "ms": 21.272,
+        "clock_start": 1282.5,
+        "gap": 2.623,
+        "steps_ms": 238.948,
+        "n": 8
+      },
+      "marrow->marrow": {
+        "ms": 26.43,
+        "clock_start": 907.5,
+        "gap": 4.938,
+        "steps_ms": 119.252,
+        "n": 8
+      }
+    },
+    "probe_final": {
+      "marrow->torch": {
+        "ms": 28.052,
+        "clock_start": 900.0,
+        "gap": 2.968,
+        "steps_ms": 118.05,
+        "n": 8
+      },
+      "torch->marrow": {
+        "ms": 20.655,
+        "clock_start": 1275.0,
+        "gap": 3.205,
+        "steps_ms": 239.02,
+        "n": 8
+      },
+      "torch->torch": {
+        "ms": 22.092,
+        "clock_start": 1275.0,
+        "gap": 2.747,
+        "steps_ms": 239.259,
+        "n": 8
+      },
+      "marrow->marrow": {
+        "ms": 25.4,
+        "clock_start": 900.0,
+        "gap": 4.592,
+        "steps_ms": 117.943,
+        "n": 8
+      }
+    },
+    "note": "Independent crossover diagnostic. The label gives the engine serving 4096 then the one serving 512. Clock is SM MHz before 512. Times are ms. Cap and thermal counts are NVML flag samples, including warm-ups. The sample interval limits phase attribution."
+  },
+  "decision": "Keep the half-warp attention implementation. Decode improved in all 48 pairs at 2048 and 4096. The change at 512 was within the same-build spread.",
+  "verification": {
+    "kernel_cases": 272,
+    "bitwise_decode_projections": 54,
+    "bitwise_decode_attention": 80,
+    "held_out_prompts": 52,
+    "additional_512_prompts": 8,
+    "sm86": "Compiled and compared exported symbols only"
+  }
+}
