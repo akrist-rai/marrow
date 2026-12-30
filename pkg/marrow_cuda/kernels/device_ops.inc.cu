@@ -1181,12 +1181,12 @@ __global__ void d_topk_f32(const float* inp, float* out_v, int64_t* out_i, uint6
 }
 
 __global__ void d_adamw_typed(
-    void* p, const void* g, float* m, float* v, uint64_t n, int32_t dt,
-    int32_t decoupled, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2
+    void* p, const void* g, float* m, float* v, float* master, uint64_t n, int32_t dt,
+    int32_t decoupled, int32_t has_master, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2
 ) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float pv = dev_load_f(p, i, dt);
+    float pv = (has_master != 0 && master != nullptr) ? master[i] : dev_load_f(p, i, dt);
     float gv = dev_load_f(g, i, dt);
     if (decoupled != 0 && wd != 0.0f) {
         pv *= (1.0f - lr * wd);
@@ -1200,6 +1200,7 @@ __global__ void d_adamw_typed(
     float mh = mi / bc1;
     float vh = vi / bc2;
     pv -= lr * mh / (sqrtf(vh) + eps);
+    if (has_master != 0 && master != nullptr) master[i] = pv;
     dev_store_f(p, i, pv, dt);
 }
 

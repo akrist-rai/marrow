@@ -534,9 +534,11 @@ __global__ void t_sdpa_bwd_dq(
     uint64_t gid = (uint64_t)blockIdx.x;
     uint64_t total = batch * heads * seq_q;
     if (gid >= total || kv_heads == 0 || head_dim == 0) return;
-    __shared__ float sm_qk[64];
-    __shared__ float sm_dv[64];
+    __shared__ float sm_qk[2];
+    __shared__ float sm_dv[2];
     uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
     uint64_t sq = gid % seq_q;
     uint64_t bh = gid / seq_q;
     uint64_t h = bh % heads;
@@ -579,18 +581,19 @@ __global__ void t_sdpa_bwd_dq(
                 dot_dv += dout[q_base + d] * v[k_row + d];
             }
         }
-        sm_qk[tid] = dot_qk;
-        sm_dv[tid] = dot_dv;
-        __syncthreads();
-        for (uint32_t s = 32u; s > 0u; s >>= 1) {
-            if (tid < s) {
-                sm_qk[tid] += sm_qk[tid + s];
-                sm_dv[tid] += sm_dv[tid + s];
-            }
-            __syncthreads();
+        for (int off = 16; off > 0; off >>= 1) {
+            dot_qk += __shfl_down_sync(0xffffffffu, dot_qk, off);
+            dot_dv += __shfl_down_sync(0xffffffffu, dot_dv, off);
         }
-        float p = expf(sm_qk[0] * scale - row_lse);
-        float ds = p * (sm_dv[0] - row_d) * scale;
+        if (lane == 0u) {
+            sm_qk[warp] = dot_qk;
+            sm_dv[warp] = dot_dv;
+        }
+        __syncthreads();
+        float sum_qk = sm_qk[0] + sm_qk[1];
+        float sum_dv = sm_dv[0] + sm_dv[1];
+        float p = expf(sum_qk * scale - row_lse);
+        float ds = p * (sum_dv - row_d) * scale;
         if (fast_d128) {
             if (tid < head_dim) dq0 += ds * k[k_row + tid];
             if (tid + 64u < head_dim) dq1 += ds * k[k_row + tid + 64u];
@@ -615,9 +618,11 @@ __global__ void t_sdpa_bwd_dkv(
     uint64_t gid = (uint64_t)blockIdx.x;
     uint64_t total = batch * kv_heads * seq_k;
     if (gid >= total || kv_heads == 0 || head_dim == 0) return;
-    __shared__ float sm_qk[64];
-    __shared__ float sm_dv[64];
+    __shared__ float sm_qk[2];
+    __shared__ float sm_dv[2];
     uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
     uint64_t sk = gid % seq_k;
     uint64_t bkv = gid / seq_k;
     uint64_t kv_h = bkv % kv_heads;
@@ -663,18 +668,19 @@ __global__ void t_sdpa_bwd_dkv(
                     dot_dv += dout[q_row + d] * v[kv_row + d];
                 }
             }
-            sm_qk[tid] = dot_qk;
-            sm_dv[tid] = dot_dv;
-            __syncthreads();
-            for (uint32_t s = 32u; s > 0u; s >>= 1) {
-                if (tid < s) {
-                    sm_qk[tid] += sm_qk[tid + s];
-                    sm_dv[tid] += sm_dv[tid + s];
-                }
-                __syncthreads();
+            for (int off = 16; off > 0; off >>= 1) {
+                dot_qk += __shfl_down_sync(0xffffffffu, dot_qk, off);
+                dot_dv += __shfl_down_sync(0xffffffffu, dot_dv, off);
             }
-            float p = expf(sm_qk[0] * scale - lse[q_gid]);
-            float ds = p * (sm_dv[0] - delta[q_gid]) * scale;
+            if (lane == 0u) {
+                sm_qk[warp] = dot_qk;
+                sm_dv[warp] = dot_dv;
+            }
+            __syncthreads();
+            float sum_qk = sm_qk[0] + sm_qk[1];
+            float sum_dv = sm_dv[0] + sm_dv[1];
+            float p = expf(sum_qk * scale - lse[q_gid]);
+            float ds = p * (sum_dv - delta[q_gid]) * scale;
             if (fast_d128) {
                 if (tid < head_dim) {
                     dv0 += p * dout[q_row + tid];

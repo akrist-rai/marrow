@@ -308,24 +308,15 @@ pub layer GgufBlockUpload.Portable: GgufBlockUpload {
     }
 }
 
-fn upload_gguf_tensor_slot(
+fn upload_gguf_raw_slot(
     g: DecoderGenerator,
-    bytes: [u8],
-    info: gguf.Info,
     meta: view marrow_io.GgufModelMeta,
+    ti: gguf.TensorInfo,
+    source: [u8],
     slot: u64,
     name: str,
     allow_quant: bool,
 ) needs { DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
-    let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing tensor ${name}" }
-    }
-    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF span error for ${name}" }
-    }
-    let .Some(source) = sp.slice(bytes) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF slice error for ${name}" }
-    }
     let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, source)?
     let raw = if storage.is_empty() { source } else { storage.view_of() }
     if allow_quant && ti.n_dims == 2u32 {
@@ -356,6 +347,62 @@ fn upload_gguf_tensor_slot(
     g.set_weight_f32(slot, fv.view_of())?
 }
 
+fn upload_gguf_tensor_slot(
+    g: DecoderGenerator,
+    bytes: [u8],
+    info: gguf.Info,
+    meta: view marrow_io.GgufModelMeta,
+    slot: u64,
+    name: str,
+    allow_quant: bool,
+) needs { DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
+    let .Some(ti) = gguf.find_tensor(bytes, info, name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing tensor ${name}" }
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF span error for ${name}" }
+    }
+    let .Some(source) = sp.slice(bytes) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF slice error for ${name}" }
+    }
+    upload_gguf_raw_slot(g, meta, ti, source, slot, name, allow_quant)?
+}
+
+fn read_gguf_span_streaming(
+    path: str,
+    hdr: [u8],
+    info: gguf.Info,
+    name: str,
+) -> (gguf.TensorInfo, Vec<u8>) needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
+    let .Some(ti) = gguf.find_tensor(hdr, info, name.clone()) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF missing tensor ${name}" }
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF span error for ${name}" }
+    }
+    let n = sp.len
+    let buf = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n { buf.push(0u8) }
+    if n > 0u64 && !marrow_io.ByteSource.pread_bytes(path, sp.offset, mut buf.view_of_mut()) {
+        fail marrow_core.MarrowError.Io { detail: "failed streaming GGUF tensor ${name}" }
+    }
+    (ti, move buf)
+}
+
+fn upload_gguf_tensor_slot_streaming(
+    g: DecoderGenerator,
+    path: str,
+    hdr: [u8],
+    info: gguf.Info,
+    meta: view marrow_io.GgufModelMeta,
+    slot: u64,
+    name: str,
+    allow_quant: bool,
+) needs { marrow_io.ByteSource, DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
+    let (ti, buf) = read_gguf_span_streaming(path, hdr, info, name.clone())?
+    upload_gguf_raw_slot(g, meta, ti, buf.view_of(), slot, name, allow_quant)?
+}
+
 fn upload_gguf_aux_slot(
     g: DecoderGenerator,
     bytes: [u8],
@@ -380,6 +427,124 @@ fn upload_gguf_aux_slot(
     for di in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[di] }
     let fv = marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, numel)?
     g.set_layer_aux(layer, aux_kind, fv.view_of())?
+}
+
+fn upload_gguf_aux_slot_streaming(
+    g: DecoderGenerator,
+    path: str,
+    hdr: [u8],
+    info: gguf.Info,
+    meta: view marrow_io.GgufModelMeta,
+    layer: u64,
+    aux_kind: u32,
+    name: str,
+) needs { marrow_io.ByteSource, DecoderInferBackend } fails { marrow_core.MarrowError } {
+    let (ti, buf) = read_gguf_span_streaming(path, hdr, info, name.clone())?
+    let storage = marrow_io.gguf_decoder_rope_bytes(meta, name, ti, buf.view_of())?
+    let raw = if storage.is_empty() { buf.view_of() } else { storage.view_of() }
+    let numel: u64 = 1u64
+    for di in 0u64..ti.n_dims.to_u64() { numel = numel * ti.dims[di] }
+    let fv = marrow_io.decode_gguf_raw_to_f32(raw, ti.elem_type, numel)?
+    g.set_layer_aux(layer, aux_kind, fv.view_of())?
+}
+
+fn gguf_decoder_shape(meta: view marrow_io.GgufModelMeta, max_seq: u64) -> DecoderShape {
+    DecoderShape {
+        depth: meta.depth,
+        batch: 1u64,
+        seq_len: max_seq,
+        dim: meta.dim,
+        hidden: meta.hidden,
+        heads: meta.heads,
+        kv_heads: meta.kv_heads,
+        head_dim: meta.head_dim,
+        vocab: meta.vocab,
+        eps: meta.rms_eps,
+        theta: meta.rope_theta,
+        has_qk_norm: meta.has_qk_norm,
+        has_qkv_bias: meta.has_qkv_bias,
+        tied_lm_head: meta.tied_lm_head,
+        rope_scale_type: 0u8,
+        rope_factor: 1.0f32,
+        rope_low_freq_factor: 1.0f32,
+        rope_high_freq_factor: 4.0f32,
+        rope_orig_ctx: 0u64,
+        ffn_act: meta.ffn_act,
+        rmsnorm_unit_offset: meta.rmsnorm_unit_offset,
+        attn_logit_softcap: meta.attn_logit_softcap,
+        final_logit_softcap: meta.final_logit_softcap,
+        sliding_window: meta.sliding_window,
+        swa_pattern: meta.swa_pattern,
+        num_experts: meta.num_experts,
+        num_experts_per_tok: meta.num_experts_per_tok,
+        moe_intermediate: 0u64,
+        hybrid_state_dim: 0u64,
+    }
+}
+
+/// Loads a GGUF v2/v3 causal decoder by streaming each tensor span from `ByteSource` (zero full-file RAM load).
+pub fn load_gguf_generator_streaming(
+    path: str,
+    max_seq: u64,
+    mode: DecodeMode,
+    quantize_emb: bool,
+    kv_dtype: KvDType,
+) -> (DecoderGenerator, LoadedModelMeta) needs { marrow_io.ByteSource, DecoderInferBackend, GgufBlockUpload } fails { marrow_core.MarrowError } {
+    let (hdr, fsize) = marrow_io.read_gguf_header_streaming(path.clone())?
+    let meta = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize)?
+    if !dense_decoder_type(meta.arch.clone()) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported GGUF decoder architecture" }
+    }
+    let info = gguf.inspect(hdr.view_of(), fsize)
+    let shape = gguf_decoder_shape(meta, max_seq)
+    let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, 32u64)?
+    g.set_kv_dtype(kv_dtype)?
+    try {
+        upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, 0u64, "token_embd.weight", quantize_emb)?
+        for layer_idx in 0u64..meta.depth {
+            let base = 1u64 + 9u64 * layer_idx
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base, "blk.${layer_idx}.attn_norm.weight", false)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 1u64, "blk.${layer_idx}.attn_q.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 2u64, "blk.${layer_idx}.attn_k.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 3u64, "blk.${layer_idx}.attn_v.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 4u64, "blk.${layer_idx}.attn_output.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 5u64, "blk.${layer_idx}.ffn_norm.weight", false)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 6u64, "blk.${layer_idx}.ffn_gate.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 7u64, "blk.${layer_idx}.ffn_up.weight", true)?
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, base + 8u64, "blk.${layer_idx}.ffn_down.weight", true)?
+            if meta.has_qk_norm {
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 0u32, "blk.${layer_idx}.attn_q_norm.weight")?
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 1u32, "blk.${layer_idx}.attn_k_norm.weight")?
+            }
+            if meta.has_qkv_bias {
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 2u32, "blk.${layer_idx}.attn_q.bias")?
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 3u32, "blk.${layer_idx}.attn_k.bias")?
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 4u32, "blk.${layer_idx}.attn_v.bias")?
+            }
+        }
+        let last_norm = 1u64 + 9u64 * meta.depth
+        upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, last_norm, "output_norm.weight", false)?
+        if !meta.tied_lm_head {
+            upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, last_norm + 1u64, "output.weight", true)?
+        }
+        g.finalize()?
+    } catch {
+        err => {
+            g.close() catch { _ => {} }
+            fail err
+        }
+    }
+    let eos_ids = Vec.new<i64>()
+    if meta.eos_token_id >= 0i64 { eos_ids.push(meta.eos_token_id) }
+    let out_meta = LoadedModelMeta {
+        shape: shape,
+        model_type: meta.arch,
+        bos_token_id: meta.bos_token_id,
+        eos_token_ids: eos_ids,
+        weight_bytes: g.weight_bytes(),
+        kv_bytes: g.kv_bytes(),
+    }
+    (g, out_meta)
 }
 
 /// Loads a GGUF v2/v3 causal decoder (including mixed Q4_K/Q4_0/Q8_0/Q5_K/Q6_K/IQ4_XS) onto `DecoderInferBackend`.

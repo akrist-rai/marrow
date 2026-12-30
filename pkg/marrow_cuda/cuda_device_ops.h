@@ -1171,10 +1171,12 @@ MARROW_API int32_t marrow_cuda_dev_exec(
         }
         case 45: { /* ADAMW_STEP */
             uint64_t p = ptrs[0], g = ptrs[1], m = ptrs[2], v = ptrs[3];
+            int32_t has_master = (n_ptrs >= 5 && ptrs[4] != 0 && n_ints >= 3 && ints[2] != 0) ? 1 : 0;
+            uint64_t master = has_master ? ptrs[4] : 0u;
             uint64_t n = (uint64_t)ints[0];
             int32_t decoupled = (int32_t)ints[1];
             float lr = floats[0], b1 = floats[1], b2 = floats[2], eps = floats[3], wd = floats[4], bc1 = floats[5], bc2 = floats[6];
-            void* params[14] = { &p, &g, &m, &v, &n, &dtype_code, &decoupled, &lr, &b1, &b2, &eps, &wd, &bc1, &bc2 };
+            void* params[16] = { &p, &g, &m, &v, &master, &n, &dtype_code, &decoupled, &has_master, &lr, &b1, &b2, &eps, &wd, &bc1, &bc2 };
             dev_launch_1d(g_ops.dfn_adamw_typed, n, params);
             return 0;
         }

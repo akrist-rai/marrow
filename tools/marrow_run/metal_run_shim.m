@@ -70,7 +70,7 @@ int32_t marrow_run_gpu_init(int32_t kind) {
     return marrow_metal_train_init();
 }
 
-int32_t marrow_run_has_packed_gguf(void) { return 0; }
+int32_t marrow_run_has_packed_gguf(void) { return 1; }
 int32_t marrow_run_has_cuda(void) { return 0; }
 int32_t marrow_run_has_metal(void) { return marrow_metal_train_init() == 0 ? 1 : 0; }
 int32_t marrow_run_has_accel(void) { return 1; }
@@ -227,8 +227,7 @@ int32_t marrow_run_kv_set_weight_ggml(
     uint64_t handle, uint64_t index, int32_t ggml_type,
     const uint8_t* raw_bytes, uint64_t byte_len, uint64_t rows, uint64_t cols
 ) {
-    (void)handle; (void)index; (void)ggml_type; (void)raw_bytes; (void)byte_len; (void)rows; (void)cols;
-    return -2;
+    return marrow_metal_kv_set_weight_ggml(handle, index, ggml_type, raw_bytes, byte_len, rows, cols);
 }
 
 int32_t marrow_run_kv_set_layer_aux(uint64_t handle, uint64_t layer, int32_t aux_kind, const float* data, uint64_t numel) {

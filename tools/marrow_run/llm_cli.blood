@@ -958,11 +958,13 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
             resolved_tok = cand
         }
     }
-    let gguf_preload: Option<Vec<u8>> = if is_gguf {
-        let gb = std.sys.Fs.read(model_path.clone()) catch {
-            err => { emit_error(json_mode, 5u8, "failed reading GGUF: ${std.text.show(err)}"); return 5u8 }
+    let gguf_hdr_opt: Option<Vec<u8>> = if is_gguf && resolved_tok.is_empty() {
+        let (hdr, _fsize) = provide { DiskByteSource } {
+            marrow_io.read_gguf_header_streaming(model_path.clone()) catch {
+                err => { emit_error(json_mode, 5u8, "failed reading GGUF header: ${std.text.show(err)}"); return 5u8 }
+            }
         }
-        .Some(move gb)
+        .Some(move hdr)
     } else {
         .None
     }
@@ -973,7 +975,7 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
             err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
         }
-    } else if gguf_preload is .Some(gb) {
+    } else if gguf_hdr_opt is .Some(gb) {
         load_gguf_tokenizer(gb.view_of()) catch {
             err => { emit_error_with_fix(json_mode, 6u8, "failed reading GGUF tokenizer: ${std.text.show(err)}", "pass --tokenizer <path/to/tokenizer.json>"); return 6u8 }
         }
@@ -996,8 +998,8 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     let load_res = provide { DiskByteSource, RunKvInferBackend, RunPackedUpload } {
-        if gguf_preload is .Some(gb) {
-            marrow_nn.load_gguf_generator_bytes(gb.view_of(), max_seq, marrow_nn.DecodeMode.Fp16, true, kv_dt) catch {
+        if is_gguf {
+            marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, marrow_nn.DecodeMode.Fp16, true, kv_dt) catch {
                 err => { emit_error(json_mode, 6u8, "failed loading GGUF: ${std.text.show(err)}"); return 6u8 }
             }
         } else {
@@ -1495,11 +1497,13 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             resolved_tok = cand
         }
     }
-    let gguf_preload: Option<Vec<u8>> = if is_gguf {
-        let gb = std.sys.Fs.read(model_path.clone()) catch {
-            err => { emit_error(json_mode, 5u8, "failed reading GGUF: ${std.text.show(err)}"); return 5u8 }
+    let gguf_hdr_opt: Option<Vec<u8>> = if is_gguf {
+        let (hdr, _fsize) = provide { DiskByteSource } {
+            marrow_io.read_gguf_header_streaming(model_path.clone()) catch {
+                err => { emit_error(json_mode, 5u8, "failed reading GGUF header: ${std.text.show(err)}"); return 5u8 }
+            }
         }
-        .Some(move gb)
+        .Some(move hdr)
     } else {
         .None
     }
@@ -1510,7 +1514,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of()) catch {
             err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
         }
-    } else if gguf_preload is .Some(gb) {
+    } else if gguf_hdr_opt is .Some(gb) {
         load_gguf_tokenizer(gb.view_of()) catch {
             err => { emit_error_with_fix(json_mode, 6u8, "failed reading GGUF tokenizer: ${std.text.show(err)}", "pass --tokenizer <path/to/tokenizer.json>"); return 6u8 }
         }
@@ -1521,8 +1525,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
 
     let t_load0 = std.perf.now_ns()
     let load_res = provide { DiskByteSource, RunKvInferBackend, RunPackedUpload } {
-        if gguf_preload is .Some(gbytes) {
-            marrow_nn.load_gguf_generator_bytes(gbytes.view_of(), max_seq, dmode, true, kv_dt) catch {
+        if is_gguf {
+            marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, dmode, true, kv_dt) catch {
                 err => { emit_error(json_mode, 6u8, "failed loading GGUF: ${std.text.show(err)}"); return 6u8 }
             }
         } else {
@@ -1572,7 +1576,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         }
     }
 
-    let hint = if gguf_preload is .Some(gb) { gguf_template(gb.view_of()) } else { hf_template(model_path.clone()) }
+    let hint = if gguf_hdr_opt is .Some(gb) { gguf_template(gb.view_of()) } else { hf_template(model_path.clone()) }
     let chat_mode = subcmd == "chat"
     if !chat_mode && spec_mode.is_empty() && active_dev_name == "cuda" {
         RunGpuSys.kv_single_prompt(g.session)

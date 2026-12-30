@@ -270,6 +270,7 @@ pub struct AdamW {
     pub v_states: Vec<Vec<f32>>
     pub dev_m: Vec<Option<marrow_core.Tensor>>
     pub dev_v: Vec<Option<marrow_core.Tensor>>
+    pub dev_master: Vec<Option<marrow_core.Tensor>>
     pub step_count: u64
     pub param_steps: Vec<u64>
     pub lr: f32
@@ -294,6 +295,7 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
     let v_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
@@ -312,6 +314,7 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
         v_vec.push(move v)
         dm_vec.push(.None)
         dv_vec.push(.None)
+        dms_vec.push(.None)
     }
     AdamW {
         params: p_vec,
@@ -322,6 +325,7 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
         v_states: v_vec,
         dev_m: dm_vec,
         dev_v: dv_vec,
+        dev_master: dms_vec,
         step_count: 0u64,
         param_steps: initial_steps(params.len()),
         lr: lr,
@@ -339,6 +343,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
     let v_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
     let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     for i in 0u64..p_vec.len() {
         let meta = ctx.resolve_meta(p_vec[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
@@ -353,6 +358,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
         v_vec.push(move v)
         dm_vec.push(.None)
         dv_vec.push(.None)
+        dms_vec.push(.None)
     }
     let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
@@ -368,6 +374,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
         v_states: v_vec,
         dev_m: dm_vec,
         dev_v: dv_vec,
+        dev_master: dms_vec,
         step_count: 0u64,
         param_steps: initial_steps(count),
         lr: base_lr,
@@ -458,8 +465,23 @@ pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_c
                         vp
                     }
                 }
+                let master_ptr: u64 = 0u64
+                let has_master: i64 = 0i64
+                if meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16 {
+                    has_master = 1i64
+                    master_ptr = match opt.dev_master[i] {
+                        .Some(mt) => (ctx.dev_tensor_ptr(mt)?).0
+                        .None => {
+                            let mt = ctx.dev_cast_dtype(p, marrow_core.DType.F32)?
+                            ctx.pin(mt)?
+                            let mp = (ctx.dev_tensor_ptr(mt)?).0
+                            opt.dev_master[i] = .Some(mt)
+                            mp
+                        }
+                    }
+                }
                 let dec_i = if opt.decoupled { 1i64 } else { 0i64 }
-                match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_ADAMW_STEP, meta.dtype, [p_ptr, g_ptr, m_ptr, v_ptr], [numel.to_i64(), dec_i], [p_lr, opt.beta1, opt.beta2, opt.eps, p_wd, bc1, bc2]) {
+                match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_ADAMW_STEP, meta.dtype, [p_ptr, g_ptr, m_ptr, v_ptr, master_ptr], [numel.to_i64(), dec_i, has_master], [p_lr, opt.beta1, opt.beta2, opt.eps, p_wd, bc1, bc2]) {
                     .Ok(_) => {}
                     .Err(err) => fail err
                 }
@@ -495,6 +517,12 @@ pub fn AdamW.release_device_state(mut opt: AdamW, mut ctx: marrow_core.Context) 
         if opt.dev_v[i] is .Some(vt) {
             ctx.unpin_and_release(vt)?
             opt.dev_v[i] = .None
+        }
+    }
+    for i in 0u64..opt.dev_master.len() {
+        if opt.dev_master[i] is .Some(mt) {
+            ctx.unpin_and_release(mt)?
+            opt.dev_master[i] = .None
         }
     }
     ctx.drain_external_frees_backend()

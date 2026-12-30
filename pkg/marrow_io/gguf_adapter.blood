@@ -798,3 +798,25 @@ pub fn read_gguf_tokenizer_full(bytes: [u8]) -> GgufTokenizerData fails { marrow
         eos_token_id: eos_id,
     }
 }
+
+/// Reads only the GGUF metadata header prefix via `ByteSource` (1 MiB doubling up to 64 MiB).
+pub fn read_gguf_header_streaming(path: str) -> (Vec<u8>, u64) needs { ByteSource } fails { marrow_core.MarrowError } {
+    let fsize = ByteSource.file_size(path.clone())
+    if fsize < 24u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF file too small" }
+    }
+    let cap = 1048576u64
+    while cap <= 67108864u64 {
+        let n = if fsize < cap { fsize } else { cap }
+        let hdr = Vec.with_capacity<u8>(n)
+        for _i in 0u64..n { hdr.push(0u8) }
+        if !ByteSource.pread_bytes(path.clone(), 0u64, mut hdr.view_of_mut()) {
+            fail marrow_core.MarrowError.Io { detail: "cannot read GGUF header" }
+        }
+        if gguf.inspect(hdr.view_of(), fsize).is_ok() || n == fsize {
+            return (move hdr, fsize)
+        }
+        cap *= 2u64
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid GGUF or header exceeds 64 MiB" }
+}

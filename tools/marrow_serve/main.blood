@@ -609,22 +609,28 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let base_dir = if is_gguf { parent_dir(model_path.clone()) } else { model_path.clone() }
     let resolved_tok = if tok_path.is_empty() { "${base_dir}/tokenizer.json" } else { tok_path.clone() }
 
-    // Read GGUF once if needed (shared for model load + embedded tokenizer fallback).
-    let gguf_bytes_opt: Option<Vec<u8>> = if is_gguf {
-        let gb = std.sys.Fs.read(model_path.clone()) catch {
-            err => { std.sys.Stdio.write_err_bytes("marrow_serve: gguf read failed: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
-        }
-        .Some(move gb)
-    } else {
-        .None
-    }
-
-    // Load tokenizer.json, falling back to embedded GGUF tokenizer when missing.
+    // Load tokenizer.json, falling back to embedded GGUF header tokenizer when missing (zero full-file RAM load).
     let tok_bytes_opt: Option<Vec<u8>> = try {
         let tb = std.sys.Fs.read(resolved_tok.clone())?
         .Some(move tb)
     } catch {
         _ => .None
+    }
+    let gguf_hdr_opt: Option<Vec<u8>> = if is_gguf && tok_bytes_opt.is_none() {
+        let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { DiskByteSource } {
+            try {
+                let (hdr, _fsize) = marrow_io.read_gguf_header_streaming(model_path.clone())?
+                .Ok(move hdr)
+            } catch {
+                err => .Err(err)
+            }
+        }
+        match hdr_res {
+            .Ok(hdr) => .Some(move hdr)
+            .Err(err) => { std.sys.Stdio.write_err_bytes("marrow_serve: gguf header read failed: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
+        }
+    } else {
+        .None
     }
     let embedded_template = ""
     let tok_res: Result<marrow_tokenizer.Tokenizer, str> = if tok_bytes_opt is .Some(tb) {
@@ -634,7 +640,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         } catch {
             err => .Err("tokenizer parse failed: ${std.text.show(err)}")
         }
-    } else if gguf_bytes_opt is .Some(gb) {
+    } else if gguf_hdr_opt is .Some(gb) {
         try {
             let gt = marrow_io.read_gguf_tokenizer_full(gb.view_of())?
             if !gt.tokens.is_empty() {
@@ -678,8 +684,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     }
 
     let load_res = provide { DiskByteSource, ServeKvBackend, ServePackedUpload } {
-        if gguf_bytes_opt is .Some(gb) {
-            marrow_nn.load_gguf_generator_bytes(gb.view_of(), max_seq, dmode, true, kv_dt) catch {
+        if is_gguf {
+            marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, dmode, true, kv_dt) catch {
                 err => { std.sys.Stdio.write_err_bytes("marrow_serve: gguf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
             }
         } else {

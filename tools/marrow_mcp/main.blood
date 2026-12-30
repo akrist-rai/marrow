@@ -326,8 +326,7 @@ fn tool_marrow_generate(
         }
         let load_res = provide { McpByteSource, McpKvBackend, McpPackedUpload } {
             if ends_with_ci(model_path.clone(), ".gguf") {
-                let gb = std.sys.Fs.read(model_path.clone()) catch { _ => return .Err("failed reading GGUF") }
-                marrow_nn.load_gguf_generator_bytes(gb.view_of(), target_seq, marrow_nn.DecodeMode.Fp16, has_cuda, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading GGUF") }
+                marrow_nn.load_gguf_generator_streaming(model_path.clone(), target_seq, marrow_nn.DecodeMode.Fp16, true, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading GGUF") }
             } else {
                 let cb = std.sys.Fs.read("${model_path}/config.json") catch { _ => return .Err("failed reading config.json") }
                 let idx_buf = Vec.new<u8>()

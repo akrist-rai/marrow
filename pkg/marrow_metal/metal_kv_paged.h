@@ -935,6 +935,16 @@ static void mp_encode_linear(
     uint64_t d_x, uint64_t d_y, uint64_t dummy,
     uint64_t m, uint64_t n, uint64_t k, int32_t add_to_out
 ) {
+    if (w->kind == 4 && w->d_q != 0u && g_mt_kv_gguf_gemv) {
+        struct { uint64_t n, k; int32_t ggml_type, add_to_out; } gp = { n, k, w->ggml_type, add_to_out };
+        [e setComputePipelineState:g_mt_kv_gguf_gemv];
+        [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+        [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
+        [e setBytes:&gp length:sizeof(gp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 3u) / 4u), (NSUInteger)m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     id<MTLBuffer> bw = (w->kind == 1) ? mt_buf(w->d_f16) : (w->kind >= 2) ? mt_buf(w->d_q) : mt_buf(w->d_f32);
     id<MTLBuffer> bs = (w->kind >= 2 && w->d_scales) ? mt_buf(w->d_scales) : mt_buf(dummy);
     id<MTLBuffer> bz = (w->kind == 3 && w->d_zeros) ? mt_buf(w->d_zeros) : mt_buf(dummy);
@@ -955,15 +965,25 @@ static int32_t mp_encode_batch_body(
 ) {
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     const MetalKvWeight *we = &s->weights[0];
-    id<MTLBuffer> bwe = (we->kind == 1) ? mt_buf(we->d_f16) : (we->kind >= 2) ? mt_buf(we->d_q) : mt_buf(we->d_f32);
-    id<MTLBuffer> bse = (we->kind >= 2 && we->d_scales) ? mt_buf(we->d_scales) : mt_buf(p->d_dummy);
-    id<MTLBuffer> bze = (we->kind == 3 && we->d_zeros) ? mt_buf(we->d_zeros) : mt_buf(p->d_dummy);
-    struct { uint64_t n_ids, dim, gs; uint32_t kind, pad; } ep = { batch_n, s->dim, we->group_size ? we->group_size : 1u, (uint32_t)we->kind, 0u };
-    [e setComputePipelineState:g_mp_emb];
-    [e setBuffer:bwe offset:0 atIndex:0]; [e setBuffer:bse offset:0 atIndex:1]; [e setBuffer:bze offset:0 atIndex:2];
-    [e setBuffer:mt_buf(p->d_tokens) offset:0 atIndex:3]; [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:4];
-    [e setBytes:&ep length:sizeof(ep) atIndex:5];
-    [e dispatchThreads:MTLSizeMake((NSUInteger)(batch_n * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (we->kind == 4 && we->d_q != 0u && g_mt_kv_gguf_emb) {
+        struct { uint64_t n_ids, dim; int32_t ggml_type, _pad; } egp = { batch_n, s->dim, we->ggml_type, 0 };
+        [e setComputePipelineState:g_mt_kv_gguf_emb];
+        [e setBuffer:mt_buf(we->d_q) offset:0 atIndex:0];
+        [e setBuffer:mt_buf(p->d_tokens) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:2];
+        [e setBytes:&egp length:sizeof(egp) atIndex:3];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)(batch_n * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        id<MTLBuffer> bwe = (we->kind == 1) ? mt_buf(we->d_f16) : (we->kind >= 2) ? mt_buf(we->d_q) : mt_buf(we->d_f32);
+        id<MTLBuffer> bse = (we->kind >= 2 && we->d_scales) ? mt_buf(we->d_scales) : mt_buf(p->d_dummy);
+        id<MTLBuffer> bze = (we->kind == 3 && we->d_zeros) ? mt_buf(we->d_zeros) : mt_buf(p->d_dummy);
+        struct { uint64_t n_ids, dim, gs; uint32_t kind, pad; } ep = { batch_n, s->dim, we->group_size ? we->group_size : 1u, (uint32_t)we->kind, 0u };
+        [e setComputePipelineState:g_mp_emb];
+        [e setBuffer:bwe offset:0 atIndex:0]; [e setBuffer:bse offset:0 atIndex:1]; [e setBuffer:bze offset:0 atIndex:2];
+        [e setBuffer:mt_buf(p->d_tokens) offset:0 atIndex:3]; [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:4];
+        [e setBytes:&ep length:sizeof(ep) atIndex:5];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)(batch_n * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
     float scale = 1.0f / sqrtf((float)s->head_dim);
     for (uint64_t l = 0u; l < s->depth; ++l) {
@@ -1427,15 +1447,25 @@ static void mp_encode_chunk_body(
 ) {
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     const MetalKvWeight *we = &s->weights[0];
-    id<MTLBuffer> bwe = (we->kind == 1) ? mt_buf(we->d_f16) : (we->kind >= 2) ? mt_buf(we->d_q) : mt_buf(we->d_f32);
-    id<MTLBuffer> bse = (we->kind >= 2 && we->d_scales) ? mt_buf(we->d_scales) : mt_buf(p->d_dummy);
-    id<MTLBuffer> bze = (we->kind == 3 && we->d_zeros) ? mt_buf(we->d_zeros) : mt_buf(p->d_dummy);
-    struct { uint64_t n_ids, dim, gs; uint32_t kind, pad; } ep = { c, s->dim, we->group_size ? we->group_size : 1u, (uint32_t)we->kind, 0u };
-    [e setComputePipelineState:g_mp_emb];
-    [e setBuffer:bwe offset:0 atIndex:0]; [e setBuffer:bse offset:0 atIndex:1]; [e setBuffer:bze offset:0 atIndex:2];
-    [e setBuffer:mt_buf(p->c_tokens) offset:0 atIndex:3]; [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:4];
-    [e setBytes:&ep length:sizeof(ep) atIndex:5];
-    [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (we->kind == 4 && we->d_q != 0u && g_mt_kv_gguf_emb) {
+        struct { uint64_t n_ids, dim; int32_t ggml_type, _pad; } egp = { c, s->dim, we->ggml_type, 0 };
+        [e setComputePipelineState:g_mt_kv_gguf_emb];
+        [e setBuffer:mt_buf(we->d_q) offset:0 atIndex:0];
+        [e setBuffer:mt_buf(p->c_tokens) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:2];
+        [e setBytes:&egp length:sizeof(egp) atIndex:3];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        id<MTLBuffer> bwe = (we->kind == 1) ? mt_buf(we->d_f16) : (we->kind >= 2) ? mt_buf(we->d_q) : mt_buf(we->d_f32);
+        id<MTLBuffer> bse = (we->kind >= 2 && we->d_scales) ? mt_buf(we->d_scales) : mt_buf(p->d_dummy);
+        id<MTLBuffer> bze = (we->kind == 3 && we->d_zeros) ? mt_buf(we->d_zeros) : mt_buf(p->d_dummy);
+        struct { uint64_t n_ids, dim, gs; uint32_t kind, pad; } ep = { c, s->dim, we->group_size ? we->group_size : 1u, (uint32_t)we->kind, 0u };
+        [e setComputePipelineState:g_mp_emb];
+        [e setBuffer:bwe offset:0 atIndex:0]; [e setBuffer:bse offset:0 atIndex:1]; [e setBuffer:bze offset:0 atIndex:2];
+        [e setBuffer:mt_buf(p->c_tokens) offset:0 atIndex:3]; [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:4];
+        [e setBytes:&ep length:sizeof(ep) atIndex:5];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
     float scale = 1.0f / sqrtf((float)s->head_dim);
     struct { uint64_t sq, p0, h, kvh, hd; float ms; uint32_t dt; } rqp = {
