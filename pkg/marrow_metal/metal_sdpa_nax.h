@@ -51,13 +51,12 @@ struct MarrowNaxFrag {
     static inline void load(thread vec<T, 8>& dst, device const T* src, int ld) {
         const short2 sc = coord();
         src += sc.y * ld + sc.x;
+        const vec<T, 4> v0 = *reinterpret_cast<device const vec<T, 4>*>(src);
+        const vec<T, 4> v1 = *reinterpret_cast<device const vec<T, 4>*>(src + 8 * ld);
         #pragma clang loop unroll(full)
-        for (short i = 0; i < 2; ++i) {
-            const int ro = i * 8 * ld;
-            #pragma clang loop unroll(full)
-            for (short j = 0; j < 4; ++j) {
-                dst[i * 4 + j] = src[ro + j];
-            }
+        for (short j = 0; j < 4; ++j) {
+            dst[j] = v0[j];
+            dst[4 + j] = v1[j];
         }
     }
 
@@ -66,21 +65,12 @@ struct MarrowNaxFrag {
         const short2 sc = coord();
         src += sc.y * ld + sc.x;
         const int lim = n_rows - sc.y;
+        const vec<T, 4> v0 = (0 < lim) ? *reinterpret_cast<device const vec<T, 4>*>(src) : vec<T, 4>(T(0));
+        const vec<T, 4> v1 = (8 < lim) ? *reinterpret_cast<device const vec<T, 4>*>(src + 8 * ld) : vec<T, 4>(T(0));
         #pragma clang loop unroll(full)
-        for (short i = 0; i < 2; ++i) {
-            const int r = i * 8;
-            if (r < lim) {
-                const int ro = r * ld;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) {
-                    dst[i * 4 + j] = src[ro + j];
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) {
-                    dst[i * 4 + j] = T(0);
-                }
-            }
+        for (short j = 0; j < 4; ++j) {
+            dst[j] = v0[j];
+            dst[4 + j] = v1[j];
         }
     }
 
@@ -88,14 +78,14 @@ struct MarrowNaxFrag {
     static inline void store(const thread vec<float, 8>& src, device T* dst, int ld) {
         const short2 sc = coord();
         dst += sc.y * ld + sc.x;
+        vec<T, 4> v0, v1;
         #pragma clang loop unroll(full)
-        for (short i = 0; i < 2; ++i) {
-            const int ro = i * 8 * ld;
-            #pragma clang loop unroll(full)
-            for (short j = 0; j < 4; ++j) {
-                dst[ro + j] = static_cast<T>(src[i * 4 + j]);
-            }
+        for (short j = 0; j < 4; ++j) {
+            v0[j] = static_cast<T>(src[j]);
+            v1[j] = static_cast<T>(src[4 + j]);
         }
+        *reinterpret_cast<device vec<T, 4>*>(dst) = v0;
+        *reinterpret_cast<device vec<T, 4>*>(dst + 8 * ld) = v1;
     }
 
     template <typename T>
@@ -103,16 +93,17 @@ struct MarrowNaxFrag {
         const short2 sc = coord();
         dst += sc.y * ld + sc.x;
         const int lim = n_rows - sc.y;
-        #pragma clang loop unroll(full)
-        for (short i = 0; i < 2; ++i) {
-            const int r = i * 8;
-            if (r < lim) {
-                const int ro = r * ld;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) {
-                    dst[ro + j] = static_cast<T>(src[i * 4 + j]);
-                }
-            }
+        if (0 < lim) {
+            vec<T, 4> v0;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) v0[j] = static_cast<T>(src[j]);
+            *reinterpret_cast<device vec<T, 4>*>(dst) = v0;
+        }
+        if (8 < lim) {
+            vec<T, 4> v1;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) v1[j] = static_cast<T>(src[4 + j]);
+            *reinterpret_cast<device vec<T, 4>*>(dst + 8 * ld) = v1;
         }
     }
 
@@ -171,7 +162,7 @@ struct MarrowNaxFrag {
     }
 };
 
-template <typename T, int HD, int BQ = 64, int BK = 32>
+template <typename T, int HD, int BQ = 64, int BK = 32, bool HOIST_Q = false>
 inline void md_nax_sdpa_fwd_impl(
     device const T* Q,
     device const T* K,
@@ -186,7 +177,7 @@ inline void md_nax_sdpa_fwd_impl(
     constexpr float LN2 = 0.6931471805599453f;
     constexpr float NEG_INF = -3.4028235e38f;
     constexpr int TD = HD / 16;
-    constexpr int TK = BK / 16; // 2
+    constexpr int TK = BK / 16;
 
     const ulong bh = ulong(bid.y);
     if (bh >= p.batch * p.heads) return;
@@ -220,6 +211,18 @@ inline void md_nax_sdpa_fwd_impl(
     const int kb_lim = p.causal ? min(nk, (q_max + BK - 1) / BK) : nk;
     const int kb_causal_start = p.causal ? (q_min / BK) : nk;
 
+    vec<T, 8> q_reg[HOIST_Q ? TD : 1];
+    if constexpr (HOIST_Q) {
+        #pragma clang loop unroll(full)
+        for (int id = 0; id < TD; ++id) {
+            if (partial_q) {
+                MarrowNaxFrag::load_rows(q_reg[id], q_ptr + id * 16, HD, lim_rows_q);
+            } else {
+                MarrowNaxFrag::load(q_reg[id], q_ptr + id * 16, HD);
+            }
+        }
+    }
+
     vec<float, 8> o_acc[TD];
     #pragma clang loop unroll(full)
     for (int id = 0; id < TD; ++id) o_acc[id] = vec<float, 8>(0.0f);
@@ -237,12 +240,16 @@ inline void md_nax_sdpa_fwd_impl(
 
         #pragma clang loop unroll_count(4)
         for (int id = 0; id < TD; ++id) {
-            vec<T, 8> qf, k0, k1;
-            if (partial_q) {
-                MarrowNaxFrag::load_rows(qf, q_ptr + id * 16, HD, lim_rows_q);
-            } else {
-                MarrowNaxFrag::load(qf, q_ptr + id * 16, HD);
+            vec<T, 8> qf_loc;
+            if constexpr (!HOIST_Q) {
+                if (partial_q) {
+                    MarrowNaxFrag::load_rows(qf_loc, q_ptr + id * 16, HD, lim_rows_q);
+                } else {
+                    MarrowNaxFrag::load(qf_loc, q_ptr + id * 16, HD);
+                }
             }
+            const thread vec<T, 8>& qf = HOIST_Q ? q_reg[id] : qf_loc;
+            vec<T, 8> k0, k1;
             if (partial_k) {
                 MarrowNaxFrag::load_rows(k0, k_ptr + id * 16, HD, lim_rows_k);
                 MarrowNaxFrag::load_rows(k1, k_ptr + 16 * HD + id * 16, HD, lim_rows_k - 16);
@@ -254,7 +261,7 @@ inline void md_nax_sdpa_fwd_impl(
         }
 
         s0 *= scale2;
-        s1 *= scale2;
+        if constexpr (BK > 16) s1 *= scale2;
 
         if (partial_k) {
             #pragma clang loop unroll(full)
@@ -263,7 +270,9 @@ inline void md_nax_sdpa_fwd_impl(
                 for (short jj = 0; jj < 4; ++jj) {
                     const short loc = ii * 4 + jj;
                     if (int(sc.x) + jj >= lim_rows_k) s0[loc] = NEG_INF;
-                    if (16 + int(sc.x) + jj >= lim_rows_k) s1[loc] = NEG_INF;
+                    if constexpr (BK > 16) {
+                        if (16 + int(sc.x) + jj >= lim_rows_k) s1[loc] = NEG_INF;
+                    }
                 }
             }
         }
@@ -275,16 +284,18 @@ inline void md_nax_sdpa_fwd_impl(
                 for (short jj = 0; jj < 4; ++jj) {
                     const short loc = ii * 4 + jj;
                     const int c0 = k_base + sc.x + jj;
-                    const int c1 = k_base + 16 + sc.x + jj;
                     if (c0 > r) s0[loc] = NEG_INF;
-                    if (c1 > r) s1[loc] = NEG_INF;
+                    if constexpr (BK > 16) {
+                        const int c1 = k_base + 16 + sc.x + jj;
+                        if (c1 > r) s1[loc] = NEG_INF;
+                    }
                 }
             }
         }
 
         float new_max[2] = { max_score[0], max_score[1] };
         MarrowNaxFrag::row_max_acc(s0, new_max);
-        MarrowNaxFrag::row_max_acc(s1, new_max);
+        if constexpr (BK > 16) MarrowNaxFrag::row_max_acc(s1, new_max);
 
         float factor[2];
         #pragma clang loop unroll(full)
@@ -305,12 +316,14 @@ inline void md_nax_sdpa_fwd_impl(
             for (short jj = 0; jj < 4; ++jj) {
                 const short loc = ii * 4 + jj;
                 s0[loc] = (nm > -3.0e38f && s0[loc] > -3.0e38f) ? fast::exp2(s0[loc] - nm) : 0.0f;
-                s1[loc] = (nm > -3.0e38f && s1[loc] > -3.0e38f) ? fast::exp2(s1[loc] - nm) : 0.0f;
+                if constexpr (BK > 16) {
+                    s1[loc] = (nm > -3.0e38f && s1[loc] > -3.0e38f) ? fast::exp2(s1[loc] - nm) : 0.0f;
+                }
             }
         }
 
         MarrowNaxFrag::row_sum_acc(s0, sum_score);
-        MarrowNaxFrag::row_sum_acc(s1, sum_score);
+        if constexpr (BK > 16) MarrowNaxFrag::row_sum_acc(s1, sum_score);
 
         #pragma clang loop unroll(full)
         for (int id = 0; id < TD; ++id) {
@@ -324,31 +337,51 @@ inline void md_nax_sdpa_fwd_impl(
             }
         }
 
-        vec<T, 8> p0, p1;
-        #pragma clang loop unroll(full)
-        for (short i = 0; i < 8; ++i) {
-            p0[i] = static_cast<T>(s0[i]);
-            p1[i] = static_cast<T>(s1[i]);
-        }
-
         simdgroup_barrier(mem_flags::mem_none);
 
-        #pragma clang loop unroll(full)
-        for (int id = 0; id < TD; id += 2) {
+        if constexpr (is_same_v<T, float>) {
             #pragma clang loop unroll(full)
-            for (int ik = 0; ik < TK; ++ik) {
-                vec<T, 8> v0, v1;
-                device const T* vp = v_ptr + ik * 16 * HD + id * 16;
-                if (partial_k) {
-                    const int vlim = lim_rows_k - ik * 16;
-                    MarrowNaxFrag::load_rows(v0, vp, HD, vlim);
-                    MarrowNaxFrag::load_rows(v1, vp + 16, HD, vlim);
-                } else {
-                    MarrowNaxFrag::load(v0, vp, HD);
-                    MarrowNaxFrag::load(v1, vp + 16, HD);
+            for (int id = 0; id < TD; id += 2) {
+                #pragma clang loop unroll(full)
+                for (int ik = 0; ik < TK; ++ik) {
+                    vec<float, 8> v0, v1;
+                    device const float* vp = v_ptr + ik * 16 * HD + id * 16;
+                    if (partial_k) {
+                        const int vlim = lim_rows_k - ik * 16;
+                        MarrowNaxFrag::load_rows(v0, vp, HD, vlim);
+                        MarrowNaxFrag::load_rows(v1, vp + 16, HD, vlim);
+                    } else {
+                        MarrowNaxFrag::load(v0, vp, HD);
+                        MarrowNaxFrag::load(v1, vp + 16, HD);
+                    }
+                    const thread vec<float, 8>& pf = (ik == 0) ? s0 : s1;
+                    MarrowNaxFrag::mma_16x32x16<float, float, false, false>(o_acc[id], o_acc[id + 1], pf, v0, v1);
                 }
-                const thread vec<T, 8>& pf = (ik == 0) ? p0 : p1;
-                MarrowNaxFrag::mma_16x32x16<T, T, false, false>(o_acc[id], o_acc[id + 1], pf, v0, v1);
+            }
+        } else {
+            vec<T, 8> p0, p1;
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 8; ++i) {
+                p0[i] = static_cast<T>(s0[i]);
+                if constexpr (BK > 16) p1[i] = static_cast<T>(s1[i]);
+            }
+            #pragma clang loop unroll(full)
+            for (int id = 0; id < TD; id += 2) {
+                #pragma clang loop unroll(full)
+                for (int ik = 0; ik < TK; ++ik) {
+                    vec<T, 8> v0, v1;
+                    device const T* vp = v_ptr + ik * 16 * HD + id * 16;
+                    if (partial_k) {
+                        const int vlim = lim_rows_k - ik * 16;
+                        MarrowNaxFrag::load_rows(v0, vp, HD, vlim);
+                        MarrowNaxFrag::load_rows(v1, vp + 16, HD, vlim);
+                    } else {
+                        MarrowNaxFrag::load(v0, vp, HD);
+                        MarrowNaxFrag::load(v1, vp + 16, HD);
+                    }
+                    const thread vec<T, 8>& pf = (ik == 0) ? p0 : p1;
+                    MarrowNaxFrag::mma_16x32x16<T, T, false, false>(o_acc[id], o_acc[id + 1], pf, v0, v1);
+                }
             }
         }
 
@@ -397,8 +430,8 @@ inline void md_nax_sdpa_fwd_impl(
     }
 }
 
-#define DEFINE_NAX_SDPA_FWD(NAME, T, HD) \
-[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+#define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q) \
+[[kernel, max_total_threads_per_threadgroup((BQ / 16) * 32)]] void NAME( \
     device const T* Q [[buffer(0)]], \
     device const T* K [[buffer(1)]], \
     device const T* V [[buffer(2)]], \
@@ -408,17 +441,17 @@ inline void md_nax_sdpa_fwd_impl(
     uint2 bid [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]] \
 ) { \
-    md_nax_sdpa_fwd_impl<T, HD, 64, 32>(Q, K, V, O, lse, p, bid, sg); \
+    md_nax_sdpa_fwd_impl<T, HD, BQ, BK, HOIST_Q>(Q, K, V, O, lse, p, bid, sg); \
 }
 
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128, 64, 32, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128, 64, 32, true)
 )MSL";
 
 static void mdev_ensure_nax_sdpa(void) {

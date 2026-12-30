@@ -22,8 +22,10 @@ static id<MTLComputePipelineState> g_mpso_add_row_bias_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sum_rows_slot = nil;
 static id<MTLComputePipelineState> g_mpso_rmsnorm_fwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_rmsnorm_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_rmsnorm_bwd_dw_slot = nil;
 static id<MTLComputePipelineState> g_mpso_layernorm_fwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_layernorm_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_layernorm_bwd_dwdb_slot = nil;
 static id<MTLComputePipelineState> g_mpso_bn2d_fwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_bn2d_bwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_gn_fwd_slot = nil;
@@ -57,6 +59,7 @@ static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f16_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f16_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f16_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_vjp_ds_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_vjp_ds4_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_vjp_tile_slot = nil;
 static id<MTLComputePipelineState> g_mpso_conv2d_fwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_conv2d_bwd_slot = nil;
@@ -117,6 +120,17 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (dt == 0) ((device float*)p)[i] = v;\n"
 "    else if (dt == 1) ((device half*)p)[i] = half(v);\n"
 "    else ((device ushort*)p)[i] = d_f32_to_bf16(v);\n"
+"}\n"
+"static inline float4 d_load_f4(device const void* p, ulong i4, int dt) {\n"
+"    if (dt == 0) return ((device const float4*)p)[i4];\n"
+"    if (dt == 1) return float4(((device const half4*)p)[i4]);\n"
+"    ushort4 u = ((device const ushort4*)p)[i4];\n"
+"    return float4(d_bf16_to_f32(u.x), d_bf16_to_f32(u.y), d_bf16_to_f32(u.z), d_bf16_to_f32(u.w));\n"
+"}\n"
+"static inline void d_store_f4(device void* p, ulong i4, float4 v, int dt) {\n"
+"    if (dt == 0) ((device float4*)p)[i4] = v;\n"
+"    else if (dt == 1) ((device half4*)p)[i4] = half4(v);\n"
+"    else ((device ushort4*)p)[i4] = ushort4(d_f32_to_bf16(v.x), d_f32_to_bf16(v.y), d_f32_to_bf16(v.z), d_f32_to_bf16(v.w));\n"
 "}\n"
 "static inline float d_load_any(device const void* p, ulong i, int dt) {\n"
 "    if (dt == 0) return ((device const float*)p)[i];\n"
@@ -288,7 +302,20 @@ static NSString *const kMarrowDevOpsMsl = @
 "    d_store_f(out, ulong(c), s, p.has_w);\n"
 "}\n"
 "kernel void md_rmsnorm_fwd(device const void* x [[buffer(0)]], device const void* w [[buffer(1)]], device void* y [[buffer(2)]], device float* rs [[buffer(3)]], constant RowColP& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-"    if (ulong(r) >= p.rows) return; ulong b = ulong(r) * p.cols; threadgroup float sm[4]; float sq = 0.0f;\n"
+"    if (ulong(r) >= p.rows) return; threadgroup float sm[4];\n"
+"    if ((p.cols & 3ul) == 0ul && p.cols <= 2048ul) {\n"
+"        ulong c4n = p.cols >> 2; ulong b4 = ulong(r) * c4n; int dt = p.need_dx;\n"
+"        float4 xv[4]; float sq = 0.0f; uint cnt = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) { float4 v = d_load_f4(x, b4 + c4, dt); xv[cnt++] = v; sq += dot(v, v); }\n"
+"        sq = simd_sum(sq); if (lane == 0u) sm[sg] = sq; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = rsqrt(tv / float(p.cols) + p.eps); }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup); float inv = sm[0];\n"
+"        if (p.need_dw && tid == 0u) rs[r] = inv;\n"
+"        uint j = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) { float4 v = xv[j++] * inv; if (p.has_w) v *= d_load_f4(w, c4, dt); d_store_f4(y, b4 + c4, v, dt); }\n"
+"        return;\n"
+"    }\n"
+"    ulong b = ulong(r) * p.cols; float sq = 0.0f;\n"
 "    for (ulong c = tid; c < p.cols; c += 128u) { float v = d_load_f(x, b+c, p.need_dx); sq += v*v; }\n"
 "    sq = simd_sum(sq); if (lane == 0u) sm[sg] = sq; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = rsqrt(tv / float(p.cols) + p.eps); }\n"
@@ -297,13 +324,29 @@ static NSString *const kMarrowDevOpsMsl = @
 "    for (ulong c = tid; c < p.cols; c += 128u) { float v = d_load_f(x, b+c, p.need_dx)*inv; if (p.has_w) v *= d_load_f(w, c, p.need_dx); d_store_f(y, b+c, v, p.need_dx); }\n"
 "}\n"
 "kernel void md_rmsnorm_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* rs [[buffer(3)]], device void* dx [[buffer(4)]], device atomic_float* dw [[buffer(5)]], constant RowColP& p [[buffer(6)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-"    if (ulong(r) >= p.rows) return; ulong b = ulong(r) * p.cols; float inv = rs[r]; threadgroup float sm[4]; float dot = 0.0f;\n"
+"    if (ulong(r) >= p.rows) return; float inv = rs[r]; threadgroup float sm[4];\n"
+"    if (!p.need_dw && (p.cols & 3ul) == 0ul && p.cols <= 2048ul) {\n"
+"        if (!p.need_dx) return;\n"
+"        ulong c4n = p.cols >> 2; ulong b4 = ulong(r) * c4n; int dt = p.has_b;\n"
+"        float4 gv[4], xv[4], wv[4]; float dotv = 0.0f; uint cnt = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) {\n"
+"            float4 g = d_load_f4(dy, b4 + c4, dt); float4 x_ = d_load_f4(x, b4 + c4, dt); float4 wc = p.has_w ? d_load_f4(w, c4, dt) : float4(1.0f);\n"
+"            gv[cnt] = g; xv[cnt] = x_; wv[cnt] = wc; cnt++; dotv += dot(g * wc, x_);\n"
+"        }\n"
+"        dotv = simd_sum(dotv); if (lane == 0u) sm[sg] = dotv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = tv; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float coeff = inv * inv * inv * sm[0] / float(p.cols); uint j = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) { d_store_f4(dx, b4 + c4, gv[j] * wv[j] * inv - xv[j] * coeff, dt); j++; }\n"
+"        return;\n"
+"    }\n"
+"    ulong b = ulong(r) * p.cols; float dotv = 0.0f;\n"
 "    for (ulong c = tid; c < p.cols; c += 128u) {\n"
 "        float g = d_load_f(dy, b+c, p.has_b); float xv = d_load_f(x, b+c, p.has_b); float wc = p.has_w ? d_load_f(w, c, p.has_b) : 1.0f;\n"
-"        dot += g * wc * xv;\n"
+"        dotv += g * wc * xv;\n"
 "        if (p.need_dw) atomic_add_f(&dw[c], g * xv * inv);\n"
 "    }\n"
-"    dot = simd_sum(dot); if (lane == 0u) sm[sg] = dot; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    dotv = simd_sum(dotv); if (lane == 0u) sm[sg] = dotv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = tv; }\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (p.need_dx) {\n"
@@ -314,8 +357,64 @@ static NSString *const kMarrowDevOpsMsl = @
 "        }\n"
 "    }\n"
 "}\n"
+"kernel void md_rmsnorm_bwd_dw(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const float* rs [[buffer(2)]], device void* dw [[buffer(3)]], constant RowColP& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+"    int dt = p.has_b;\n"
+"    if ((p.cols & 3ul) == 0ul) {\n"
+"        uint lx = tid & 7u; uint ly = tid >> 3; ulong c4n = p.cols >> 2; ulong c4 = ulong(tg) * 8ul + ulong(lx);\n"
+"        float4 acc = float4(0.0f);\n"
+"        if (c4 < c4n) {\n"
+"            for (ulong r = ulong(ly); r < p.rows; r += 16ul) {\n"
+"                ulong idx4 = r * c4n + c4;\n"
+"                acc = fma(d_load_f4(dy, idx4, dt) * d_load_f4(x, idx4, dt), float4(rs[r]), acc);\n"
+"            }\n"
+"        }\n"
+"        threadgroup float4 sm4[16][8]; sm4[ly][lx] = acc;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (ly == 0u && c4 < c4n) {\n"
+"            float4 s = float4(0.0f);\n"
+"            for (uint i = 0u; i < 16u; ++i) s += sm4[i][lx];\n"
+"            d_store_f4(dw, c4, s, dt);\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    uint lx = tid & 31u; uint ly = tid >> 5; ulong c = ulong(tg) * 32ul + ulong(lx);\n"
+"    float acc = 0.0f;\n"
+"    if (c < p.cols) {\n"
+"        for (ulong r = ulong(ly); r < p.rows; r += 4ul) {\n"
+"            ulong idx = r * p.cols + c;\n"
+"            acc = fma(d_load_f(dy, idx, dt) * d_load_f(x, idx, dt), rs[r], acc);\n"
+"        }\n"
+"    }\n"
+"    threadgroup float sm[4][32]; sm[ly][lx] = acc;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (ly == 0u && c < p.cols) {\n"
+"        float s = (sm[0][lx] + sm[1][lx]) + (sm[2][lx] + sm[3][lx]);\n"
+"        d_store_f(dw, c, s, dt);\n"
+"    }\n"
+"}\n"
 "kernel void md_layernorm_fwd(device const void* x [[buffer(0)]], device const void* w [[buffer(1)]], device const void* bi [[buffer(2)]], device void* y [[buffer(3)]], device float* mo [[buffer(4)]], device float* ro [[buffer(5)]], constant RowColP& p [[buffer(6)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-"    if (ulong(r) >= p.rows) return; ulong b = ulong(r) * p.cols; threadgroup float sm[4]; float s = 0.0f;\n"
+"    if (ulong(r) >= p.rows) return; threadgroup float sm[4];\n"
+"    if ((p.cols & 3ul) == 0ul && p.cols <= 2048ul) {\n"
+"        ulong c4n = p.cols >> 2; ulong b4 = ulong(r) * c4n; int dt = p.need_dx;\n"
+"        float4 xv[4]; float s = 0.0f; uint cnt = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) { float4 v = d_load_f4(x, b4 + c4, dt); xv[cnt++] = v; s += (v.x + v.y) + (v.z + v.w); }\n"
+"        s = simd_sum(s); if (lane == 0u) sm[sg] = s; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = tv / float(p.cols); }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup); float m = sm[0]; float vs = 0.0f;\n"
+"        for (uint j = 0u; j < cnt; ++j) { float4 d = xv[j] - m; xv[j] = d; vs += dot(d, d); }\n"
+"        vs = simd_sum(vs); if (lane == 0u) sm[sg] = vs; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = rsqrt(tv / float(p.cols) + p.eps); }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup); float inv = sm[0];\n"
+"        if (p.need_dw && tid == 0u) { mo[r] = m; ro[r] = inv; }\n"
+"        uint j = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) {\n"
+"            float4 nv = xv[j++] * inv;\n"
+"            if (p.has_w) nv *= d_load_f4(w, c4, dt); if (p.has_b) nv += d_load_f4(bi, c4, dt);\n"
+"            d_store_f4(y, b4 + c4, nv, dt);\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    ulong b = ulong(r) * p.cols; float s = 0.0f;\n"
 "    for (ulong c = tid; c < p.cols; c += 128u) s += d_load_f(x, b+c, p.need_dx);\n"
 "    s = simd_sum(s); if (lane == 0u) sm[sg] = s; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) sm[0] = tv / float(p.cols); }\n"
@@ -332,8 +431,25 @@ static NSString *const kMarrowDevOpsMsl = @
 "    }\n"
 "}\n"
 "kernel void md_layernorm_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* mi [[buffer(3)]], device const float* ri [[buffer(4)]], device void* dx [[buffer(5)]], device atomic_float* dw [[buffer(6)]], device atomic_float* db [[buffer(7)]], constant RowColP& p [[buffer(8)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-"    if (ulong(r) >= p.rows) return; ulong b = ulong(r) * p.cols; float m = mi[r]; float inv = ri[r]; threadgroup float sm1[4]; threadgroup float sm2[4];\n"
-"    float s1 = 0.0f, s2 = 0.0f;\n"
+"    if (ulong(r) >= p.rows) return; float m = mi[r]; float inv = ri[r]; threadgroup float sm1[4]; threadgroup float sm2[4];\n"
+"    if (!p.need_dw && !p.need_db && (p.cols & 3ul) == 0ul && p.cols <= 2048ul) {\n"
+"        if (!p.need_dx) return;\n"
+"        ulong c4n = p.cols >> 2; ulong b4 = ulong(r) * c4n; int dt = p.has_b;\n"
+"        float4 gwv[4], xhv[4]; float s1 = 0.0f, s2 = 0.0f; uint cnt = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) {\n"
+"            float4 g = d_load_f4(dy, b4 + c4, dt); float4 xh = (d_load_f4(x, b4 + c4, dt) - m) * inv;\n"
+"            float4 gw = p.has_w ? (g * d_load_f4(w, c4, dt)) : g;\n"
+"            gwv[cnt] = gw; xhv[cnt] = xh; cnt++;\n"
+"            s1 += (gw.x + gw.y) + (gw.z + gw.w); s2 += dot(gw, xh);\n"
+"        }\n"
+"        s1 = simd_sum(s1); s2 = simd_sum(s2); if (lane == 0u) { sm1[sg] = s1; sm2[sg] = s2; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (sg == 0u) { float t1 = (lane < 4u) ? sm1[lane] : 0.0f; float t2 = (lane < 4u) ? sm2[lane] : 0.0f; t1 = simd_sum(t1); t2 = simd_sum(t2); if (lane == 0u) { sm1[0] = t1; sm2[0] = t2; } }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float inv_n = 1.0f / float(p.cols); float m1 = sm1[0] * inv_n; float m2 = sm2[0] * inv_n; uint j = 0u;\n"
+"        for (ulong c4 = tid; c4 < c4n; c4 += 128ul) { d_store_f4(dx, b4 + c4, (gwv[j] - m1 - xhv[j] * m2) * inv, dt); j++; }\n"
+"        return;\n"
+"    }\n"
+"    ulong b = ulong(r) * p.cols; float s1 = 0.0f, s2 = 0.0f;\n"
 "    for (ulong c = tid; c < p.cols; c += 128u) {\n"
 "        float g = d_load_f(dy, b+c, p.has_b); float xh = (d_load_f(x, b+c, p.has_b)-m)*inv; float wc = p.has_w ? d_load_f(w, c, p.has_b) : 1.0f;\n"
 "        s1 += g*wc; s2 += g*wc*xh;\n"
@@ -348,6 +464,44 @@ static NSString *const kMarrowDevOpsMsl = @
 "            float g = d_load_f(dy, b+c, p.has_b); float xh = (d_load_f(x, b+c, p.has_b)-m)*inv; float wc = p.has_w ? d_load_f(w, c, p.has_b) : 1.0f;\n"
 "            d_store_f(dx, b+c, (g*wc - gs1*inv_n - xh*gs2*inv_n)*inv, p.has_b);\n"
 "        }\n"
+"    }\n"
+"}\n"
+"kernel void md_layernorm_bwd_dwdb(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const float* mi [[buffer(2)]], device const float* ri [[buffer(3)]], device void* dw [[buffer(4)]], device void* db [[buffer(5)]], constant RowColP& p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+"    int dt = p.has_b;\n"
+"    if ((p.cols & 3ul) == 0ul) {\n"
+"        uint lx = tid & 7u; uint ly = tid >> 3; ulong c4n = p.cols >> 2; ulong c4 = ulong(tg) * 8ul + ulong(lx);\n"
+"        float4 sw = float4(0.0f), sb = float4(0.0f);\n"
+"        if (c4 < c4n) {\n"
+"            for (ulong r = ulong(ly); r < p.rows; r += 16ul) {\n"
+"                ulong idx4 = r * c4n + c4; float4 g = d_load_f4(dy, idx4, dt);\n"
+"                if (p.need_dw) { float4 xh = (d_load_f4(x, idx4, dt) - mi[r]) * ri[r]; sw = fma(g, xh, sw); }\n"
+"                if (p.need_db) sb += g;\n"
+"            }\n"
+"        }\n"
+"        threadgroup float4 smw4[16][8]; threadgroup float4 smb4[16][8];\n"
+"        smw4[ly][lx] = sw; smb4[ly][lx] = sb;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (ly == 0u && c4 < c4n) {\n"
+"            if (p.need_dw) { float4 tw = float4(0.0f); for (uint i = 0u; i < 16u; ++i) tw += smw4[i][lx]; d_store_f4(dw, c4, tw, dt); }\n"
+"            if (p.need_db) { float4 tb = float4(0.0f); for (uint i = 0u; i < 16u; ++i) tb += smb4[i][lx]; d_store_f4(db, c4, tb, dt); }\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    uint lx = tid & 31u; uint ly = tid >> 5; ulong c = ulong(tg) * 32ul + ulong(lx);\n"
+"    float sw = 0.0f, sb = 0.0f;\n"
+"    if (c < p.cols) {\n"
+"        for (ulong r = ulong(ly); r < p.rows; r += 4ul) {\n"
+"            ulong idx = r * p.cols + c; float g = d_load_f(dy, idx, dt);\n"
+"            if (p.need_dw) { float xh = (d_load_f(x, idx, dt) - mi[r]) * ri[r]; sw = fma(g, xh, sw); }\n"
+"            if (p.need_db) sb += g;\n"
+"        }\n"
+"    }\n"
+"    threadgroup float smw[4][32]; threadgroup float smb[4][32];\n"
+"    smw[ly][lx] = sw; smb[ly][lx] = sb;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (ly == 0u && c < p.cols) {\n"
+"        if (p.need_dw) { float tw = (smw[0][lx]+smw[1][lx])+(smw[2][lx]+smw[3][lx]); d_store_f(dw, c, tw, dt); }\n"
+"        if (p.need_db) { float tb = (smb[0][lx]+smb[1][lx])+(smb[2][lx]+smb[3][lx]); d_store_f(db, c, tb, dt); }\n"
 "    }\n"
 "}\n"
 "struct Norm4P { ulong batch, ch, hw, groups; int has_w, has_b, has_rm, training, dt, need_dx, need_dw, need_db; float eps, mom; };\n"
@@ -370,17 +524,29 @@ static NSString *const kMarrowDevOpsMsl = @
 "    float wc = p.has_w ? d_load_f(w, c, p.dt) : 1.0f; float bc = p.has_b ? d_load_f(bi, c, p.dt) : 0.0f;\n"
 "    for (ulong i = tid; i < p.batch * p.hw; i += 128u) { ulong b = i / p.hw; ulong k = i % p.hw; ulong idx = (b*p.ch+c)*p.hw+k; d_store_f(y, idx, (d_load_f(x,idx,p.dt)-m)*inv*wc+bc, p.dt); }\n"
 "}\n"
-"kernel void md_bn2d_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* sm [[buffer(3)]], device const float* sr [[buffer(4)]], device void* dx [[buffer(5)]], device float* dw [[buffer(6)]], device float* db [[buffer(7)]], constant Norm4P& p [[buffer(8)]], uint c [[thread_position_in_grid]]) {\n"
+"kernel void md_bn2d_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* sm [[buffer(3)]], device const float* sr [[buffer(4)]], device void* dx [[buffer(5)]], device float* dw [[buffer(6)]], device float* db [[buffer(7)]], constant Norm4P& p [[buffer(8)]], uint c [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 "    if (ulong(c) >= p.ch) return; float m = sm[c]; float inv = sr[c]; float n = float(p.batch * p.hw);\n"
-"    float sdy = 0.0f, sdyx = 0.0f;\n"
-"    for (ulong b = 0; b < p.batch; ++b) { ulong bs=(b*p.ch+c)*p.hw; for (ulong k = 0; k < p.hw; ++k) { float g=d_load_f(dy,bs+k,p.dt); float xh=(d_load_f(x,bs+k,p.dt)-m)*inv; sdy += g; sdyx += g*xh; } }\n"
-"    if (p.need_dw) dw[c] = sdyx; if (p.need_db) db[c] = sdy;\n"
+"    threadgroup float sm1[4]; threadgroup float sm2[4];\n"
+"    float sdy = 0.0f, sdyx = 0.0f; ulong nhw = p.batch * p.hw;\n"
+"    for (ulong i = tid; i < nhw; i += 128u) {\n"
+"        ulong b = i / p.hw; ulong k = i % p.hw; ulong idx = (b * p.ch + c) * p.hw + k;\n"
+"        float g = d_load_f(dy, idx, p.dt); float xh = (d_load_f(x, idx, p.dt) - m) * inv;\n"
+"        sdy += g; sdyx += g * xh;\n"
+"    }\n"
+"    sdy = simd_sum(sdy); sdyx = simd_sum(sdyx);\n"
+"    if (lane == 0u) { sm1[sg] = sdy; sm2[sg] = sdyx; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sg == 0u) { float t1 = (lane < 4u) ? sm1[lane] : 0.0f; float t2 = (lane < 4u) ? sm2[lane] : 0.0f; t1 = simd_sum(t1); t2 = simd_sum(t2); if (lane == 0u) { sm1[0] = t1; sm2[0] = t2; } }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float g_sdy = sm1[0]; float g_sdyx = sm2[0];\n"
+"    if (tid == 0u) { if (p.need_dw) dw[c] = g_sdyx; if (p.need_db) db[c] = g_sdy; }\n"
 "    if (p.need_dx) {\n"
-"        float wc = p.has_w ? d_load_f(w, c, p.dt) : 1.0f;\n"
-"        for (ulong b = 0; b < p.batch; ++b) { ulong bs=(b*p.ch+c)*p.hw; for (ulong k = 0; k < p.hw; ++k) {\n"
-"            float g=d_load_f(dy,bs+k,p.dt); float xh=(d_load_f(x,bs+k,p.dt)-m)*inv;\n"
-"            d_store_f(dx, bs+k, wc*inv*(g - sdy/n - xh*sdyx/n), p.dt);\n"
-"        } }\n"
+"        float wc = p.has_w ? d_load_f(w, c, p.dt) : 1.0f; float inv_n = 1.0f / n;\n"
+"        for (ulong i = tid; i < nhw; i += 128u) {\n"
+"            ulong b = i / p.hw; ulong k = i % p.hw; ulong idx = (b * p.ch + c) * p.hw + k;\n"
+"            float g = d_load_f(dy, idx, p.dt); float xh = (d_load_f(x, idx, p.dt) - m) * inv;\n"
+"            d_store_f(dx, idx, wc * inv * (g - g_sdy * inv_n - xh * g_sdyx * inv_n), p.dt);\n"
+"        }\n"
 "    }\n"
 "}\n"
 "kernel void md_gn_fwd(device const void* x [[buffer(0)]], device const void* w [[buffer(1)]], device const void* bi [[buffer(2)]], device void* y [[buffer(3)]], device float* mo [[buffer(4)]], device float* ro [[buffer(5)]], constant Norm4P& p [[buffer(6)]], uint bg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
@@ -398,20 +564,24 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (tid == 0u) { mo[bg] = m; ro[bg] = inv; }\n"
 "    for (ulong k = tid; k < span; k += 128u) { ulong c = g*cpg + k/p.hw; float nv = (d_load_f(x,base+k,p.dt)-m)*inv; if (p.has_w) nv *= d_load_f(w,c,p.dt); if (p.has_b) nv += d_load_f(bi,c,p.dt); d_store_f(y, base+k, nv, p.dt); }\n"
 "}\n"
-"kernel void md_gn_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* mi [[buffer(3)]], device const float* ri [[buffer(4)]], device void* dx [[buffer(5)]], device atomic_float* dw [[buffer(6)]], device atomic_float* db [[buffer(7)]], constant Norm4P& p [[buffer(8)]], uint bg [[thread_position_in_grid]]) {\n"
+"kernel void md_gn_bwd(device const void* dy [[buffer(0)]], device const void* x [[buffer(1)]], device const void* w [[buffer(2)]], device const float* mi [[buffer(3)]], device const float* ri [[buffer(4)]], device void* dx [[buffer(5)]], device atomic_float* dw [[buffer(6)]], device atomic_float* db [[buffer(7)]], constant Norm4P& p [[buffer(8)]], uint bg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 "    if (ulong(bg) >= p.batch * p.groups) return;\n"
 "    ulong b = ulong(bg) / p.groups; ulong g = ulong(bg) % p.groups; ulong cpg = p.ch / p.groups; ulong span = cpg * p.hw; ulong base = (b*p.ch + g*cpg)*p.hw;\n"
-"    float m = mi[bg]; float inv = ri[bg]; float s1 = 0.0f, s2 = 0.0f;\n"
-"    for (ulong k = 0; k < span; ++k) {\n"
+"    float m = mi[bg]; float inv = ri[bg]; threadgroup float sm1[4]; threadgroup float sm2[4]; float s1 = 0.0f, s2 = 0.0f;\n"
+"    for (ulong k = tid; k < span; k += 128u) {\n"
 "        ulong c = g*cpg + k/p.hw; float gv = d_load_f(dy,base+k,p.dt); float xh = (d_load_f(x,base+k,p.dt)-m)*inv; float wc = p.has_w ? d_load_f(w,c,p.dt) : 1.0f;\n"
 "        s1 += gv*wc; s2 += gv*wc*xh;\n"
 "        if (p.need_dw) atomic_add_f(&dw[c], gv*xh); if (p.need_db) atomic_add_f(&db[c], gv);\n"
 "    }\n"
+"    s1 = simd_sum(s1); s2 = simd_sum(s2); if (lane == 0u) { sm1[sg] = s1; sm2[sg] = s2; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sg == 0u) { float t1 = (lane < 4u) ? sm1[lane] : 0.0f; float t2 = (lane < 4u) ? sm2[lane] : 0.0f; t1 = simd_sum(t1); t2 = simd_sum(t2); if (lane == 0u) { sm1[0] = t1; sm2[0] = t2; } }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (p.need_dx) {\n"
-"        float inv_s = 1.0f / float(span);\n"
-"        for (ulong k = 0; k < span; ++k) {\n"
+"        float inv_s = 1.0f / float(span); float gs1 = sm1[0]; float gs2 = sm2[0];\n"
+"        for (ulong k = tid; k < span; k += 128u) {\n"
 "            ulong c = g*cpg + k/p.hw; float gv = d_load_f(dy,base+k,p.dt); float xh = (d_load_f(x,base+k,p.dt)-m)*inv; float wc = p.has_w ? d_load_f(w,c,p.dt) : 1.0f;\n"
-"            d_store_f(dx, base+k, (gv*wc - s1*inv_s - xh*s2*inv_s)*inv, p.dt);\n"
+"            d_store_f(dx, base+k, (gv*wc - gs1*inv_s - xh*gs2*inv_s)*inv, p.dt);\n"
 "        }\n"
 "    }\n"
 "}\n"
@@ -1610,6 +1780,30 @@ static NSString *const kMarrowDevOpsMsl = @
 "    d_store_f(dS_out, idx, dsv, p.dt);\n"
 "    d_store_f(P_out, idx, pv, p.dt);\n"
 "}\n"
+"kernel void md_sdpa_vjp_ds4(device const void* S [[buffer(0)]], device const void* dP [[buffer(1)]], device const float* lse [[buffer(2)]], device const float* odo [[buffer(3)]], device void* dS_out [[buffer(4)]], device void* P_out [[buffer(5)]], constant VjpDsP& p [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {\n"
+"    ulong bk4 = p.bk >> 2; ulong c4 = ulong(gid.x); ulong row = ulong(gid.y); ulong bh = ulong(gid.z);\n"
+"    if (c4 >= bk4 || row >= p.bq || bh >= p.bh) return;\n"
+"    ulong sq_i = p.i0 + row; ulong col0 = c4 << 2; ulong sk_j0 = p.j0 + col0;\n"
+"    ulong idx4 = (bh * p.bq + row) * bk4 + c4;\n"
+"    if (sq_i >= p.sq || sk_j0 >= p.sk) { d_store_f4(dS_out, idx4, float4(0.0f), p.dt); d_store_f4(P_out, idx4, float4(0.0f), p.dt); return; }\n"
+"    ulong qi = bh * p.sq + sq_i;\n"
+"    float l = lse[qi]; float od = odo[qi];\n"
+"    bool dead = (l < 0.0f) && (isinf(l) || l < -3.0e38f);\n"
+"    float4 sv = d_load_f4(S, idx4, p.dt); float4 dpv = d_load_f4(dP, idx4, p.dt);\n"
+"    float4 pv = float4(0.0f);\n"
+"    if (!dead) {\n"
+"        if (p.causal == 0 && sk_j0 + 4ul <= p.sk) {\n"
+"            pv = fast::exp2((sv - l) * 1.4426950408889634f);\n"
+"        } else {\n"
+"            if (sk_j0 + 0ul < p.sk && !(p.causal != 0 && sk_j0 + 0ul > sq_i)) pv.x = fast::exp2((sv.x - l) * 1.4426950408889634f);\n"
+"            if (sk_j0 + 1ul < p.sk && !(p.causal != 0 && sk_j0 + 1ul > sq_i)) pv.y = fast::exp2((sv.y - l) * 1.4426950408889634f);\n"
+"            if (sk_j0 + 2ul < p.sk && !(p.causal != 0 && sk_j0 + 2ul > sq_i)) pv.z = fast::exp2((sv.z - l) * 1.4426950408889634f);\n"
+"            if (sk_j0 + 3ul < p.sk && !(p.causal != 0 && sk_j0 + 3ul > sq_i)) pv.w = fast::exp2((sv.w - l) * 1.4426950408889634f);\n"
+"        }\n"
+"    }\n"
+"    d_store_f4(dS_out, idx4, pv * (dpv - od), p.dt);\n"
+"    d_store_f4(P_out, idx4, pv, p.dt);\n"
+"}\n"
 "struct VjpTileP { ulong n_batch, tile_rows, full_rows, row_off, hd; int mode, accum, dt; };\n"
 "kernel void md_sdpa_vjp_tile(device void* full_buf [[buffer(0)]], device void* tile_buf [[buffer(1)]], constant VjpTileP& p [[buffer(2)]], uint3 gid [[thread_position_in_grid]]) {\n"
 "    ulong c = ulong(gid.x); ulong r = ulong(gid.y); ulong b = ulong(gid.z);\n"
@@ -1676,8 +1870,10 @@ static int32_t mdev_ensure_init(void) {
 #define g_mpso_sum_rows mdev_lazy(&g_mpso_sum_rows_slot, "md_sum_rows")
 #define g_mpso_rmsnorm_fwd mdev_lazy(&g_mpso_rmsnorm_fwd_slot, "md_rmsnorm_fwd")
 #define g_mpso_rmsnorm_bwd mdev_lazy(&g_mpso_rmsnorm_bwd_slot, "md_rmsnorm_bwd")
+#define g_mpso_rmsnorm_bwd_dw mdev_lazy(&g_mpso_rmsnorm_bwd_dw_slot, "md_rmsnorm_bwd_dw")
 #define g_mpso_layernorm_fwd mdev_lazy(&g_mpso_layernorm_fwd_slot, "md_layernorm_fwd")
 #define g_mpso_layernorm_bwd mdev_lazy(&g_mpso_layernorm_bwd_slot, "md_layernorm_bwd")
+#define g_mpso_layernorm_bwd_dwdb mdev_lazy(&g_mpso_layernorm_bwd_dwdb_slot, "md_layernorm_bwd_dwdb")
 #define g_mpso_bn2d_fwd mdev_lazy(&g_mpso_bn2d_fwd_slot, "md_bn2d_fwd")
 #define g_mpso_bn2d_bwd mdev_lazy(&g_mpso_bn2d_bwd_slot, "md_bn2d_bwd")
 #define g_mpso_gn_fwd mdev_lazy(&g_mpso_gn_fwd_slot, "md_gn_fwd")
@@ -1711,6 +1907,7 @@ static int32_t mdev_ensure_init(void) {
 #define g_mpso_sdpa_bwd_dkv_fa64_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa64_f16_slot, "md_sdpa_bwd_dkv_fa64_f16")
 #define g_mpso_sdpa_bwd_dkv_fa128_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa128_f16_slot, "md_sdpa_bwd_dkv_fa128_f16")
 #define g_mpso_sdpa_vjp_ds mdev_lazy(&g_mpso_sdpa_vjp_ds_slot, "md_sdpa_vjp_ds")
+#define g_mpso_sdpa_vjp_ds4 mdev_lazy(&g_mpso_sdpa_vjp_ds4_slot, "md_sdpa_vjp_ds4")
 #define g_mpso_sdpa_vjp_tile mdev_lazy(&g_mpso_sdpa_vjp_tile_slot, "md_sdpa_vjp_tile")
 #define g_mpso_conv2d_fwd mdev_lazy(&g_mpso_conv2d_fwd_slot, "md_conv2d_fwd")
 #define g_mpso_conv2d_bwd mdev_lazy(&g_mpso_conv2d_bwd_slot, "md_conv2d_bwd")
@@ -2106,10 +2303,13 @@ int32_t marrow_metal_dev_exec(
             case 13: { /* RMSNORM_BWD */
                 uint64_t rows = (uint64_t)ints[0], cols = (uint64_t)ints[1];
                 float eps = n_floats > 0 ? floats[0] : 1e-5f;
+                int need_dx = (int32_t)ints[3], need_dw = (int32_t)ints[4];
+                int use_split_dw = (need_dw && ptrs[5] && rows >= 8u);
                 size_t rs_need = ptrs[3] ? 0u : ((rows * 4u + 255u) & ~((size_t)255u));
                 size_t tmp_y_need = ptrs[3] ? 0u : ((rows * cols * 4u + 255u) & ~((size_t)255u));
-                id<MTLBuffer> sc_buf = mdev_scratch_ensure(cols * 4u + rs_need + tmp_y_need + 512u);
-                size_t od = mdev_scratch_alloc(cols * 4u);
+                size_t dw_sc_need = (need_dw && !use_split_dw) ? (cols * 4u) : 0u;
+                id<MTLBuffer> sc_buf = mdev_scratch_ensure(dw_sc_need + rs_need + tmp_y_need + 512u);
+                size_t od = (need_dw && !use_split_dw) ? mdev_scratch_alloc(cols * 4u) : 0u;
                 id<MTLBuffer> rs_buf = mt_buf(ptrs[3]);
                 size_t rs_off = 0u;
                 id<MTLComputeCommandEncoder> e = mt_enc();
@@ -2125,17 +2325,30 @@ int32_t marrow_metal_dev_exec(
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     mdev_disp_tg(e, g_mpso_rmsnorm_fwd, rows);
                 }
-                mdev_zero_f32(e, sc_buf, od, cols);
-                MDevRowColP p = { rows, cols, (int32_t)ints[2], dtype_code, (int32_t)ints[3], (int32_t)ints[4], 0, eps };
-                [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
-                [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
-                [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
-                [e setBuffer:rs_buf offset:rs_off atIndex:3];
-                [e setBuffer:mdev_buf_or_zero(ptrs[4]) offset:0 atIndex:4];
-                [e setBuffer:sc_buf offset:od atIndex:5];
-                [e setBytes:&p length:sizeof(p) atIndex:6];
-                mdev_disp_tg(e, g_mpso_rmsnorm_bwd, rows);
-                if (ints[4] && ptrs[5]) mdev_cast_buf(e, sc_buf, od, mt_buf(ptrs[5]), 0, cols, 0, dtype_code);
+                if (need_dw && !use_split_dw) mdev_zero_f32(e, sc_buf, od, cols);
+                if (need_dx || (need_dw && !use_split_dw)) {
+                    MDevRowColP p = { rows, cols, (int32_t)ints[2], dtype_code, need_dx, use_split_dw ? 0 : need_dw, 0, eps };
+                    [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
+                    [e setBuffer:rs_buf offset:rs_off atIndex:3];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[4]) offset:0 atIndex:4];
+                    [e setBuffer:use_split_dw ? mdev_buf_or_zero(0) : sc_buf offset:od atIndex:5];
+                    [e setBytes:&p length:sizeof(p) atIndex:6];
+                    mdev_disp_tg(e, g_mpso_rmsnorm_bwd, rows);
+                }
+                if (use_split_dw) {
+                    MDevRowColP dp = { rows, cols, (int32_t)ints[2], dtype_code, 0, 1, 0, eps };
+                    [e setComputePipelineState:g_mpso_rmsnorm_bwd_dw];
+                    [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                    [e setBuffer:rs_buf offset:rs_off atIndex:2];
+                    [e setBuffer:mt_buf(ptrs[5]) offset:0 atIndex:3];
+                    [e setBytes:&dp length:sizeof(dp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((cols + 31u) / 32u), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (need_dw && ptrs[5]) {
+                    mdev_cast_buf(e, sc_buf, od, mt_buf(ptrs[5]), 0, cols, 0, dtype_code);
+                }
                 return 0;
             }
             case 14: { /* LAYERNORM_FWD */
@@ -2154,10 +2367,14 @@ int32_t marrow_metal_dev_exec(
             case 15: { /* LAYERNORM_BWD */
                 uint64_t rows = (uint64_t)ints[0], cols = (uint64_t)ints[1];
                 float eps = n_floats > 0 ? floats[0] : 1e-5f;
+                int need_dx = (int32_t)ints[3], need_dw = (int32_t)ints[4], need_db = (int32_t)ints[5];
+                int use_split = ((need_dw || need_db) && rows >= 8u && (!need_dw || ptrs[6]) && (!need_db || ptrs[7]));
                 int need_stats = (!ptrs[3] || !ptrs[4]);
                 size_t extra_stats = need_stats ? (((rows * 8u + 512u) + (rows * cols * 4u + 255u)) & ~((size_t)255u)) : 0u;
-                id<MTLBuffer> sc_buf = mdev_scratch_ensure(cols * 8u + extra_stats + 1024u);
-                size_t odw = mdev_scratch_alloc(cols * 4u), odb = mdev_scratch_alloc(cols * 4u);
+                size_t dwb_sc = use_split ? 0u : (cols * 8u);
+                id<MTLBuffer> sc_buf = mdev_scratch_ensure(dwb_sc + extra_stats + 1024u);
+                size_t odw = use_split ? 0u : mdev_scratch_alloc(cols * 4u);
+                size_t odb = use_split ? 0u : mdev_scratch_alloc(cols * 4u);
                 id<MTLBuffer> m_buf = mt_buf(ptrs[3]), r_buf = mt_buf(ptrs[4]);
                 size_t m_off = 0u, r_off = 0u;
                 id<MTLComputeCommandEncoder> e = mt_enc();
@@ -2176,20 +2393,35 @@ int32_t marrow_metal_dev_exec(
                     [e setBytes:&fp length:sizeof(fp) atIndex:6];
                     mdev_disp_tg(e, g_mpso_layernorm_fwd, rows);
                 }
-                mdev_zero_f32(e, sc_buf, odw, cols); mdev_zero_f32(e, sc_buf, odb, cols);
-                MDevRowColP p = { rows, cols, (int32_t)ints[2], dtype_code, (int32_t)ints[3], (int32_t)ints[4], (int32_t)ints[5], eps };
-                [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
-                [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
-                [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
-                [e setBuffer:m_buf offset:m_off atIndex:3];
-                [e setBuffer:r_buf offset:r_off atIndex:4];
-                [e setBuffer:mdev_buf_or_zero(ptrs[5]) offset:0 atIndex:5];
-                [e setBuffer:sc_buf offset:odw atIndex:6];
-                [e setBuffer:sc_buf offset:odb atIndex:7];
-                [e setBytes:&p length:sizeof(p) atIndex:8];
-                mdev_disp_tg(e, g_mpso_layernorm_bwd, rows);
-                if (ints[4] && ptrs[6]) mdev_cast_buf(e, sc_buf, odw, mt_buf(ptrs[6]), 0, cols, 0, dtype_code);
-                if (ints[5] && ptrs[7]) mdev_cast_buf(e, sc_buf, odb, mt_buf(ptrs[7]), 0, cols, 0, dtype_code);
+                if (!use_split) { mdev_zero_f32(e, sc_buf, odw, cols); mdev_zero_f32(e, sc_buf, odb, cols); }
+                if (need_dx || !use_split) {
+                    MDevRowColP p = { rows, cols, (int32_t)ints[2], dtype_code, need_dx, use_split ? 0 : need_dw, use_split ? 0 : need_db, eps };
+                    [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
+                    [e setBuffer:m_buf offset:m_off atIndex:3];
+                    [e setBuffer:r_buf offset:r_off atIndex:4];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[5]) offset:0 atIndex:5];
+                    [e setBuffer:use_split ? mdev_buf_or_zero(0) : sc_buf offset:odw atIndex:6];
+                    [e setBuffer:use_split ? mdev_buf_or_zero(0) : sc_buf offset:odb atIndex:7];
+                    [e setBytes:&p length:sizeof(p) atIndex:8];
+                    mdev_disp_tg(e, g_mpso_layernorm_bwd, rows);
+                }
+                if (use_split) {
+                    MDevRowColP dp = { rows, cols, (int32_t)ints[2], dtype_code, 0, need_dw, need_db, eps };
+                    [e setComputePipelineState:g_mpso_layernorm_bwd_dwdb];
+                    [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                    [e setBuffer:m_buf offset:m_off atIndex:2];
+                    [e setBuffer:r_buf offset:r_off atIndex:3];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[6]) offset:0 atIndex:4];
+                    [e setBuffer:mdev_buf_or_zero(ptrs[7]) offset:0 atIndex:5];
+                    [e setBytes:&dp length:sizeof(dp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((cols + 31u) / 32u), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    if (need_dw && ptrs[6]) mdev_cast_buf(e, sc_buf, odw, mt_buf(ptrs[6]), 0, cols, 0, dtype_code);
+                    if (need_db && ptrs[7]) mdev_cast_buf(e, sc_buf, odb, mt_buf(ptrs[7]), 0, cols, 0, dtype_code);
+                }
                 return 0;
             }
             case 16: { /* BATCHNORM2D_FWD */
@@ -2222,7 +2454,7 @@ int32_t marrow_metal_dev_exec(
                 [e setBuffer:sc_buf offset:odw atIndex:6];
                 [e setBuffer:sc_buf offset:odb atIndex:7];
                 [e setBytes:&p length:sizeof(p) atIndex:8];
-                mt_disp_1d(e, g_mpso_bn2d_bwd, ch);
+                mdev_disp_tg(e, g_mpso_bn2d_bwd, ch);
                 if (ints[5] && ptrs[6]) mdev_cast_buf(e, sc_buf, odw, mt_buf(ptrs[6]), 0, ch, 0, dtype_code);
                 if (ints[6] && ptrs[7]) mdev_cast_buf(e, sc_buf, odb, mt_buf(ptrs[7]), 0, ch, 0, dtype_code);
                 return 0;
@@ -2256,7 +2488,7 @@ int32_t marrow_metal_dev_exec(
                 [e setBuffer:sc_buf offset:odw atIndex:6];
                 [e setBuffer:sc_buf offset:odb atIndex:7];
                 [e setBytes:&p length:sizeof(p) atIndex:8];
-                mt_disp_1d(e, g_mpso_gn_bwd, p.batch * p.groups);
+                mdev_disp_tg(e, g_mpso_gn_bwd, p.batch * p.groups);
                 if (ints[6] && ptrs[6]) mdev_cast_buf(e, sc_buf, odw, mt_buf(ptrs[6]), 0, ch, 0, dtype_code);
                 if (ints[7] && ptrs[7]) mdev_cast_buf(e, sc_buf, odb, mt_buf(ptrs[7]), 0, ch, 0, dtype_code);
                 return 0;
@@ -2512,16 +2744,30 @@ int32_t marrow_metal_dev_exec(
                             struct { uint64_t bh, bq, bk, sq, sk, i0, j0; int32_t causal, dt, pad0, pad1; } dp = {
                                 bh, cur_bq, cur_bk, sq, sk, i0, j0, p.causal, dtype_code, 0, 0
                             };
-                            [eds setComputePipelineState:g_mpso_sdpa_vjp_ds];
-                            [eds setBuffer:sc_buf offset:o_s atIndex:0];
-                            [eds setBuffer:sc_buf offset:o_dp atIndex:1];
-                            [eds setBuffer:b_lse offset:0 atIndex:2];
-                            [eds setBuffer:sc_buf offset:odel atIndex:3];
-                            [eds setBuffer:sc_buf offset:o_ds atIndex:4];
-                            [eds setBuffer:sc_buf offset:o_p atIndex:5];
-                            [eds setBytes:&dp length:sizeof(dp) atIndex:6];
-                            [eds dispatchThreads:MTLSizeMake((NSUInteger)cur_bk, (NSUInteger)cur_bq, (NSUInteger)bh)
-                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)((cur_bk >= 32u) ? 32u : cur_bk), 8, 1)];
+                            if ((cur_bk & 3u) == 0u) {
+                                uint64_t bk4 = cur_bk >> 2;
+                                [eds setComputePipelineState:g_mpso_sdpa_vjp_ds4];
+                                [eds setBuffer:sc_buf offset:o_s atIndex:0];
+                                [eds setBuffer:sc_buf offset:o_dp atIndex:1];
+                                [eds setBuffer:b_lse offset:0 atIndex:2];
+                                [eds setBuffer:sc_buf offset:odel atIndex:3];
+                                [eds setBuffer:sc_buf offset:o_ds atIndex:4];
+                                [eds setBuffer:sc_buf offset:o_p atIndex:5];
+                                [eds setBytes:&dp length:sizeof(dp) atIndex:6];
+                                [eds dispatchThreads:MTLSizeMake((NSUInteger)bk4, (NSUInteger)cur_bq, (NSUInteger)bh)
+                                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)((bk4 >= 32u) ? 32u : bk4), 8, 1)];
+                            } else {
+                                [eds setComputePipelineState:g_mpso_sdpa_vjp_ds];
+                                [eds setBuffer:sc_buf offset:o_s atIndex:0];
+                                [eds setBuffer:sc_buf offset:o_dp atIndex:1];
+                                [eds setBuffer:b_lse offset:0 atIndex:2];
+                                [eds setBuffer:sc_buf offset:odel atIndex:3];
+                                [eds setBuffer:sc_buf offset:o_ds atIndex:4];
+                                [eds setBuffer:sc_buf offset:o_p atIndex:5];
+                                [eds setBytes:&dp length:sizeof(dp) atIndex:6];
+                                [eds dispatchThreads:MTLSizeMake((NSUInteger)cur_bk, (NSUInteger)cur_bq, (NSUInteger)bh)
+                                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)((cur_bk >= 32u) ? 32u : cur_bk), 8, 1)];
+                            }
                             mt_end_enc();
                             mdev_mps_bmm_strided(
                                 sc_buf, o_ds, rbs, gmb_s,
