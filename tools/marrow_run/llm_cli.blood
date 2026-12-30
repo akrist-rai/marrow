@@ -752,6 +752,7 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     let model_path = ""
     let out_path = ""
     let mode_req = "i8"
+    let imatrix_path = ""
     let group_size: u64 = 64u64
     let json_mode = wants_json_output(args)
     let idx: u64 = 1u64
@@ -764,6 +765,10 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         } else if arg == "--mode" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --mode"); return 2u8 }
             mode_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--imatrix" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --imatrix"); return 2u8 }
+            imatrix_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if arg == "--group-size" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --group-size"); return 2u8 }
@@ -786,14 +791,19 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         }
     }
     if model_path.is_empty() || out_path.is_empty() {
-        emit_error(json_mode, 2u8, "usage: marrow_run quantize <in.gguf|in.safetensors> --out <out.safetensors> [--mode i8|i4] [--group-size 64] [--json]")
+        emit_error(json_mode, 2u8, "usage: marrow_run quantize <in.gguf|in.safetensors> --out <out.safetensors|out.gguf> [--mode i8|i4|q8_0|q4_0|q4_k|iq4_xs] [--imatrix PATH] [--group-size 64] [--json]")
         return 2u8
     }
-    if mode_req != "i8" && mode_req != "int8" && mode_req != "i4" && mode_req != "int4" {
-        emit_error(json_mode, 2u8, "invalid --mode (use i4 or i8)")
+    let is_gguf_mode = mode_req == "q8_0" || mode_req == "q4_0" || mode_req == "q4_k" || mode_req == "iq4_xs"
+    if !is_gguf_mode && mode_req != "i8" && mode_req != "int8" && mode_req != "i4" && mode_req != "int4" {
+        emit_error(json_mode, 2u8, "invalid --mode (use i4, i8, q8_0, q4_0, q4_k, or iq4_xs)")
         return 2u8
     }
-    if group_size == 0u64 || ((mode_req == "i4" || mode_req == "int4") && group_size % 2u64 != 0u64) { emit_error(json_mode, 2u8, "--group-size must be positive and even for INT4"); return 2u8 }
+    if is_gguf_mode && !ends_with_ci(out_path.clone(), ".gguf") {
+        emit_error(json_mode, 2u8, "GGUF quant modes (q8_0|q4_0|q4_k|iq4_xs) require --out ending in .gguf")
+        return 2u8
+    }
+    if !is_gguf_mode && (group_size == 0u64 || ((mode_req == "i4" || mode_req == "int4") && group_size % 2u64 != 0u64)) { emit_error(json_mode, 2u8, "--group-size must be positive and even for INT4"); return 2u8 }
     model_path = match resolve_model_arg(model_path.clone()) {
         .Ok(path) => path
         .Err(msg) => { emit_error_with_fix(json_mode, 3u8, msg, "run marrow_run models"); return 3u8 }
@@ -829,6 +839,89 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         marrow_io.read_safetensors(mut src_ctx, in_bytes.view_of(), false) catch {
             err => { emit_error(json_mode, 6u8, "failed reading safetensors: ${std.text.show(err)}"); return 6u8 }
         }
+    }
+    if is_gguf_mode {
+        let arch = if is_gguf {
+            match marrow_io.read_gguf_metadata(in_bytes.view_of()) {
+                .Ok(meta) => meta.architecture.clone()
+                .Err(_) => "llama"
+            }
+        } else {
+            model_arch(metadata_dir.clone())
+        }
+        let kv_entries = [marrow_io.GgufKvStr { key: "general.architecture", value: arch }]
+        let out_tensors = Vec.new<marrow_io.GgufTensorOut>()
+        let q_count: u64 = 0u64
+        let ents_g = loaded.entries()
+        let has_im = !imatrix_path.is_empty()
+        let im_weights = Vec.new<f32>()
+        if has_im {
+            let im_txt = std.sys.Fs.read_text(imatrix_path.clone()) catch {
+                err => { emit_error(json_mode, 5u8, "failed reading --imatrix file: ${std.text.show(err)}"); return 5u8 }
+            }
+            // Parse whitespace-separated calibration token importance scalars as a lightweight baseline.
+            let lines = std.text.split(im_txt, "\n")
+            for li in 0u64..lines.len() {
+                let s = std.text.trim(lines[li])
+                if !s.is_empty() {
+                    match std.num.parse_f64(s) {
+                        .Ok(fv) => im_weights.push(fv.to_f32())
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        for ei in 0u64..ents_g.len() {
+            let name = ents_g[ei].0.clone()
+            let t = ents_g[ei].1
+            let meta = src_ctx.resolve_meta(t) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let fdata = src_ctx.to_f32_vec(t) catch { err => { emit_error(json_mode, 6u8, "cannot quantize ${name}: ${std.text.show(err)}"); return 6u8 } }
+            let sh = Vec.with_capacity<u64>(meta.rank.to_u64())
+            for ri in 0u64..meta.rank.to_u64() { sh.push(meta.shape[ri]) }
+            let is_emb_or_norm = meta.rank != 2u8 || contains_str(name.clone(), "norm") || contains_str(name.clone(), "emb")
+            let numel = fdata.len()
+            let imp_opt: Option<[f32]> = if has_im && im_weights.len() == numel { .Some(im_weights.view_of()) } else { .None }
+            let can_q32 = !is_emb_or_norm && (numel % 32u64 == 0u64)
+            let can_q256 = !is_emb_or_norm && (numel % 256u64 == 0u64)
+            if mode_req == "q8_0" && can_q32 {
+                let qb = marrow_io.quantize_f32_to_gguf_q8_0(fdata.view_of(), imp_opt) catch { err => { emit_error(json_mode, 6u8, "Q8_0 quant failed on ${name}: ${std.text.show(err)}"); return 6u8 } }
+                out_tensors.push(marrow_io.GgufTensorOut { name: name, dims: move sh, elem_type: marrow_io.GGML_TYPE_Q8_0, raw_bytes: move qb })
+                q_count += 1u64
+            } else if mode_req == "q4_0" && can_q32 {
+                let qb = marrow_io.quantize_f32_to_gguf_q4_0(fdata.view_of(), imp_opt) catch { err => { emit_error(json_mode, 6u8, "Q4_0 quant failed on ${name}: ${std.text.show(err)}"); return 6u8 } }
+                out_tensors.push(marrow_io.GgufTensorOut { name: name, dims: move sh, elem_type: marrow_io.GGML_TYPE_Q4_0, raw_bytes: move qb })
+                q_count += 1u64
+            } else if mode_req == "q4_k" && can_q256 {
+                let qb = marrow_io.quantize_f32_to_gguf_q4_k(fdata.view_of(), imp_opt) catch { err => { emit_error(json_mode, 6u8, "Q4_K quant failed on ${name}: ${std.text.show(err)}"); return 6u8 } }
+                out_tensors.push(marrow_io.GgufTensorOut { name: name, dims: move sh, elem_type: marrow_io.GGML_TYPE_Q4_K, raw_bytes: move qb })
+                q_count += 1u64
+            } else if mode_req == "iq4_xs" && can_q256 {
+                let qb = marrow_io.quantize_f32_to_gguf_iq4_xs(fdata.view_of(), imp_opt) catch { err => { emit_error(json_mode, 6u8, "IQ4_XS quant failed on ${name}: ${std.text.show(err)}"); return 6u8 } }
+                out_tensors.push(marrow_io.GgufTensorOut { name: name, dims: move sh, elem_type: marrow_io.GGML_TYPE_IQ4_XS, raw_bytes: move qb })
+                q_count += 1u64
+            } else {
+                let raw = Vec.with_capacity<u8>(numel * 4u64)
+                for j in 0u64..numel {
+                    let bits = std.f32.to_bits(fdata[j])
+                    raw.push((bits & 0xFFu32).to_u8())
+                    raw.push(((bits >> 8u32) & 0xFFu32).to_u8())
+                    raw.push(((bits >> 16u32) & 0xFFu32).to_u8())
+                    raw.push(((bits >> 24u32) & 0xFFu32).to_u8())
+                }
+                out_tensors.push(marrow_io.GgufTensorOut { name: name, dims: move sh, elem_type: marrow_io.GGML_TYPE_F32, raw_bytes: move raw })
+            }
+        }
+        let gbytes = marrow_io.write_gguf_v3_bytes(kv_entries, out_tensors.view_of())
+        let gl = gbytes.len()
+        std.sys.Fs.write_atomic(out_path.clone(), gbytes.view_of()) catch {
+            err => { emit_error(json_mode, 7u8, "failed writing GGUF output: ${std.text.show(err)}"); return 7u8 }
+        }
+        if json_mode {
+            std.sys.Stdio.write_out("{\"status\":\"ok\",\"mode\":\"${mode_req}\",\"quantized_tensors\":${q_count},\"output_bytes\":${gl}}\n") catch { _ => {} }
+        } else {
+            std.sys.Stdio.write_out("quantize: wrote ${out_path} (${gl} bytes, ${q_count} quantized tensors, mode=${mode_req})\n") catch { _ => {} }
+        }
+        return 0u8
     }
     let out_map = Map.new<str, marrow_core.Tensor>()
     let quantized_count: u64 = 0u64

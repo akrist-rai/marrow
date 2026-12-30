@@ -302,3 +302,474 @@ pub fn gguf_q5_k_blocks(raw: [u8], rows: u64, cols: u64) -> (Vec<u8>, Vec<f32>, 
     }
     (move data, move scales, move offsets)
 }
+
+/// Unpacks GPTQ 4-bit column-packed weights (`qweight: [K/8, N]`, `qzeros: [K/gs, N/8]`, `scales: [K/gs, N]`)
+/// into row-major `[N, K]` F32 (GPTQ uses `+1` zero-point offset).
+pub fn unpack_gptq_q4_f32(
+    qweight_i32: [u32],
+    qzeros_i32: [u32],
+    scales_f32: [f32],
+    out_n: u64,
+    in_k: u64,
+    group_size: u64,
+) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if in_k % 8u64 != 0u64 || out_n % 8u64 != 0u64 || group_size == 0u64 || in_k % group_size != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_gptq_q4_f32 requires in_k/out_n divisible by 8 and group_size" }
+    }
+    let out = Vec.with_capacity<f32>(out_n * in_k)
+    for _z in 0u64..(out_n * in_k) { out.push(0.0f32) }
+    for n in 0u64..out_n {
+        for k in 0u64..in_k {
+            let g = k / group_size
+            let qw = qweight_i32[(k / 8u64) * out_n + n]
+            let q = ((qw >> ((k % 8u64) * 4u64).to_u32()) & 0x0Fu32).to_i32()
+            let qz_pack = qzeros_i32[g * (out_n / 8u64) + (n / 8u64)]
+            let zp = ((qz_pack >> ((n % 8u64) * 4u64).to_u32()) & 0x0Fu32).to_i32() + 1i32
+            let sc = scales_f32[g * out_n + n]
+            out[n * in_k + k] = (q - zp).to_f32() * sc
+        }
+    }
+    out
+}
+
+/// Unpacks AWQ 4-bit interleaved weights (`[0,2,4,6,1,3,5,7]` nibble order) into row-major `[N, K]` F32.
+pub fn unpack_awq_q4_f32(
+    qweight_i32: [u32],
+    qzeros_i32: [u32],
+    scales_f32: [f32],
+    out_n: u64,
+    in_k: u64,
+    group_size: u64,
+) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if in_k % group_size != 0u64 || out_n % 8u64 != 0u64 || group_size == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_awq_q4_f32 invalid dimensions" }
+    }
+    let out = Vec.with_capacity<f32>(out_n * in_k)
+    for _z in 0u64..(out_n * in_k) { out.push(0.0f32) }
+    let shifts = [0u32, 16u32, 4u32, 20u32, 8u32, 24u32, 12u32, 28u32]
+    let n_packed = out_n / 8u64
+    for k in 0u64..in_k {
+        let g = k / group_size
+        for np in 0u64..n_packed {
+            let qw = qweight_i32[k * n_packed + np]
+            let qz = qzeros_i32[g * n_packed + np]
+            for j in 0u64..8u64 {
+                let n = np * 8u64 + j
+                let sh = shifts[j]
+                let q = ((qw >> sh) & 0x0Fu32).to_i32()
+                let zp = ((qz >> sh) & 0x0Fu32).to_i32()
+                let sc = scales_f32[g * out_n + n]
+                out[n * in_k + k] = (q - zp).to_f32() * sc
+            }
+        }
+    }
+    out
+}
+
+/// Unpacks bitsandbytes NF4 weights (`packed: [N*K/2]` high nibble first) into `[N, K]` F32.
+pub fn unpack_bnb_nf4_f32(
+    packed: [u8],
+    absmax: [f32],
+    rows: u64,
+    cols: u64,
+    block_size: u64,
+) -> Vec<f32> fails { marrow_core.MarrowError } {
+    let total = rows * cols
+    if total % 2u64 != 0u64 || packed.len() < total / 2u64 || block_size == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_bnb_nf4_f32 invalid buffer size" }
+    }
+    let nf4 = marrow_core.NF4_LUT
+    let out = Vec.with_capacity<f32>(total)
+    for i in 0u64..(total / 2u64) {
+        let bv = packed[i]
+        let idx0 = (i * 2u64)
+        let idx1 = idx0 + 1u64
+        let s0 = absmax[idx0 / block_size]
+        let s1 = absmax[idx1 / block_size]
+        out.push(nf4[(bv >> 4u8).to_u64()] * s0)
+        out.push(nf4[(bv & 0x0Fu8).to_u64()] * s1)
+    }
+    out
+}
+
+/// Dequantizes 2D blockwise FP8 E4M3 weights (`weight_scale_inv` convention) into `[rows, cols]` F32.
+pub fn dequant_fp8_blockwise_f32(
+    w_fp8: [u8],
+    scale_inv: [f32],
+    rows: u64,
+    cols: u64,
+    block_r: u64,
+    block_c: u64,
+) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if block_r == 0u64 || block_c == 0u64 || w_fp8.len() < rows * cols {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "dequant_fp8_blockwise_f32 invalid dimensions" }
+    }
+    let sc_cols = (cols + block_c - 1u64) / block_c
+    let out = Vec.with_capacity<f32>(rows * cols)
+    for r in 0u64..rows {
+        let br = r / block_r
+        for c in 0u64..cols {
+            let bc = c / block_c
+            let s = scale_inv[br * sc_cols + bc]
+            out.push(marrow_core.f8e4m3_to_f32(w_fp8[r * cols + c]) * s)
+        }
+    }
+    out
+}
+
+priv fn push_f16_le(mut out: Vec<u8>, v: f32) {
+    let bits = std.f16.to_bits(v.to_f16())
+    out.push((bits & 0xFFu16).to_u8())
+    out.push((bits >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8()) }
+}
+
+/// Computes importance-weighted optimal symmetric scale for a block (`sum(w_i * q_i * x_i) / sum(w_i * q_i^2)`).
+priv fn refine_sym_scale_imatrix(vals: [f32], imp: [f32], use_imp: bool, init_d: f32, qmin: f32, qmax: f32) -> f32 {
+    if !use_imp || init_d <= 0.0f32 { return init_d }
+    let d = init_d
+    for _iter in 0u64..3u64 {
+        let inv = 1.0f32 / d
+        let num: f64 = 0.0f64
+        let den: f64 = 0.0f64
+        for i in 0u64..vals.len() {
+            let x = vals[i]
+            let q = std.f32.round(x * inv)
+            if q < qmin { q = qmin } else if q > qmax { q = qmax }
+            let wt = imp[i].to_f64()
+            if wt > 0.0f64 {
+                num += wt * x.to_f64() * q.to_f64()
+                den += wt * q.to_f64() * q.to_f64()
+            }
+        }
+        if den <= 1e-18f64 || num <= 0.0f64 { break }
+        d = (num / den).to_f32()
+    }
+    d
+}
+
+/// Native GGUF `Q8_0` encoder (`34 B / 32` elems) with optional importance matrix weighting.
+pub fn quantize_f32_to_gguf_q8_0(w: [f32], imatrix_opt: Option<[f32]>) -> Vec<u8> fails { marrow_core.MarrowError } {
+    if w.len() % 32u64 != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "quantize_f32_to_gguf_q8_0 requires numel divisible by 32" }
+    }
+    let nb = w.len() / 32u64
+    let out = Vec.with_capacity<u8>(nb * Q8_0_BLOCK_BYTES)
+    let use_imp = match imatrix_opt { .Some(im) => im.len() == w.len(), .None => false }
+    let empty_f = Vec.new<f32>()
+    for b in 0u64..nb {
+        let base = b * 32u64
+        let amax: f32 = 0.0f32
+        for j in 0u64..32u64 {
+            let a = std.f32.abs(w[base + j])
+            if a > amax { amax = a }
+        }
+        let d0 = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+        let d = match imatrix_opt {
+            .Some(im) => if use_imp { refine_sym_scale_imatrix(w[base..(base + 32u64)], im[base..(base + 32u64)], true, d0, -127.0f32, 127.0f32) } else { d0 }
+            .None => d0
+        }
+        let inv = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        push_f16_le(mut out, d)
+        for j in 0u64..32u64 {
+            let q = std.f32.round(w[base + j] * inv).to_i32()
+            if q < -127i32 { q = -127i32 } else if q > 127i32 { q = 127i32 }
+            out.push((q & 0xFFi32).to_u8())
+        }
+    }
+    let _ = empty_f
+    out
+}
+
+/// Native GGUF `Q4_0` encoder (`18 B / 32` elems) with optional importance matrix weighting.
+pub fn quantize_f32_to_gguf_q4_0(w: [f32], imatrix_opt: Option<[f32]>) -> Vec<u8> fails { marrow_core.MarrowError } {
+    if w.len() % 32u64 != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "quantize_f32_to_gguf_q4_0 requires numel divisible by 32" }
+    }
+    let nb = w.len() / 32u64
+    let out = Vec.with_capacity<u8>(nb * Q4_0_BLOCK_BYTES)
+    let use_imp = match imatrix_opt { .Some(im) => im.len() == w.len(), .None => false }
+    for b in 0u64..nb {
+        let base = b * 32u64
+        let amax: f32 = 0.0f32
+        for j in 0u64..32u64 {
+            let a = std.f32.abs(w[base + j])
+            if a > amax { amax = a }
+        }
+        let d0 = if amax > 0.0f32 { amax / 7.0f32 } else { 0.0f32 }
+        let d = match imatrix_opt {
+            .Some(im) => if use_imp { refine_sym_scale_imatrix(w[base..(base + 32u64)], im[base..(base + 32u64)], true, d0, -8.0f32, 7.0f32) } else { d0 }
+            .None => d0
+        }
+        let inv = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        push_f16_le(mut out, d)
+        for j in 0u64..16u64 {
+            let q0 = std.f32.round(w[base + j] * inv).to_i32() + 8i32
+            let q1 = std.f32.round(w[base + j + 16u64] * inv).to_i32() + 8i32
+            if q0 < 0i32 { q0 = 0i32 } else if q0 > 15i32 { q0 = 15i32 }
+            if q1 < 0i32 { q1 = 0i32 } else if q1 > 15i32 { q1 = 15i32 }
+            out.push(((q0 | (q1 << 4i32)) & 0xFFi32).to_u8())
+        }
+    }
+    out
+}
+
+/// Native GGUF `Q4_K` encoder (`144 B / 256` elems) with optional importance matrix weighting.
+pub fn quantize_f32_to_gguf_q4_k(w: [f32], imatrix_opt: Option<[f32]>) -> Vec<u8> fails { marrow_core.MarrowError } {
+    if w.len() % QK_K != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "quantize_f32_to_gguf_q4_k requires numel divisible by 256" }
+    }
+    let nb = w.len() / QK_K
+    let out = Vec.with_capacity<u8>(nb * Q4_K_BLOCK_BYTES)
+    let use_imp = match imatrix_opt { .Some(im) => im.len() == w.len(), .None => false }
+    for b in 0u64..nb {
+        let base = b * QK_K
+        let sub_sc = Vec.with_capacity<f32>(8u64)
+        let sub_mn = Vec.with_capacity<f32>(8u64)
+        let max_sc: f32 = 0.0f32
+        let max_mn: f32 = 0.0f32
+        for j in 0u64..8u64 {
+            let sb = base + j * 32u64
+            let mn_v = w[sb]
+            let mx_v = w[sb]
+            for l in 1u64..32u64 {
+                let v = w[sb + l]
+                if v < mn_v { mn_v = v }
+                if v > mx_v { mx_v = v }
+            }
+            let min_pos = if mn_v < 0.0f32 { -mn_v } else { 0.0f32 }
+            let hi = if mx_v > 0.0f32 { mx_v } else { 0.0f32 }
+            let sc = (hi + min_pos) / 15.0f32
+            if use_imp {
+                if imatrix_opt is .Some(im) {
+                    // Weighted least-squares affine refinement for `(sc, min_pos)`.
+                    let s_cur = sc
+                    let m_cur = min_pos
+                    if s_cur > 0.0f32 {
+                        for _it in 0u64..2u64 {
+                            let inv_s = 1.0f32 / s_cur
+                            let sw: f64 = 0.0f64
+                            let sq: f64 = 0.0f64
+                            let sq2: f64 = 0.0f64
+                            let sy: f64 = 0.0f64
+                            let sqy: f64 = 0.0f64
+                            for l in 0u64..32u64 {
+                                let y = w[sb + l].to_f64()
+                                let wt = im[sb + l].to_f64()
+                                let q = std.f32.round((w[sb + l] + m_cur) * inv_s)
+                                if q < 0.0f32 { q = 0.0f32 } else if q > 15.0f32 { q = 15.0f32 }
+                                let qd = q.to_f64()
+                                sw += wt; sq += wt * qd; sq2 += wt * qd * qd
+                                sy += wt * y; sqy += wt * qd * y
+                            }
+                            let det = sw * sq2 - sq * sq
+                            if det > 1e-12f64 {
+                                let a = (sw * sqy - sq * sy) / det
+                                let b0 = (sq * sqy - sq2 * sy) / det
+                                if a > 0.0f64 && b0 >= 0.0f64 {
+                                    s_cur = a.to_f32()
+                                    m_cur = b0.to_f32()
+                                }
+                            }
+                        }
+                        sc = s_cur
+                        min_pos = m_cur
+                    }
+                }
+            }
+            sub_sc.push(sc)
+            sub_mn.push(min_pos)
+            if sc > max_sc { max_sc = sc }
+            if min_pos > max_mn { max_mn = min_pos }
+        }
+        let d = if max_sc > 0.0f32 { max_sc / 63.0f32 } else { 0.0f32 }
+        let dmin = if max_mn > 0.0f32 { max_mn / 63.0f32 } else { 0.0f32 }
+        let qsc = Vec.with_capacity<u8>(8u64)
+        let qmn = Vec.with_capacity<u8>(8u64)
+        for j in 0u64..8u64 {
+            let s_q = if d > 0.0f32 { std.f32.round(sub_sc[j] / d).to_i32() } else { 0i32 }
+            let m_q = if dmin > 0.0f32 { std.f32.round(sub_mn[j] / dmin).to_i32() } else { 0i32 }
+            if s_q < 0i32 { s_q = 0i32 } else if s_q > 63i32 { s_q = 63i32 }
+            if m_q < 0i32 { m_q = 0i32 } else if m_q > 63i32 { m_q = 63i32 }
+            qsc.push(s_q.to_u8())
+            qmn.push(m_q.to_u8())
+        }
+        push_f16_le(mut out, d)
+        push_f16_le(mut out, dmin)
+        // Pack 8x 6-bit scales + 8x 6-bit mins into 12 bytes matching `get_scale_min_k4`.
+        for j in 0u64..4u64 {
+            out.push((qsc[j] & 63u8) | ((qsc[j + 4u64] >> 4u8) << 6u8))
+        }
+        for j in 0u64..4u64 {
+            out.push((qmn[j] & 63u8) | ((qmn[j + 4u64] >> 4u8) << 6u8))
+        }
+        for j in 0u64..4u64 {
+            out.push((qsc[j + 4u64] & 15u8) | ((qmn[j + 4u64] & 15u8) << 4u8))
+        }
+        // Quantize nibbles using effective quantized `d_eff`, `m_eff`.
+        for j in 0u64..4u64 {
+            let d1 = d * qsc[j * 2u64].to_f32()
+            let m1 = dmin * qmn[j * 2u64].to_f32()
+            let d2 = d * qsc[j * 2u64 + 1u64].to_f32()
+            let m2 = dmin * qmn[j * 2u64 + 1u64].to_f32()
+            let inv1 = if d1 > 0.0f32 { 1.0f32 / d1 } else { 0.0f32 }
+            let inv2 = if d2 > 0.0f32 { 1.0f32 / d2 } else { 0.0f32 }
+            let sb0 = base + j * 64u64
+            let sb1 = sb0 + 32u64
+            for l in 0u64..32u64 {
+                let q0 = std.f32.round((w[sb0 + l] + m1) * inv1).to_i32()
+                let q1 = std.f32.round((w[sb1 + l] + m2) * inv2).to_i32()
+                if q0 < 0i32 { q0 = 0i32 } else if q0 > 15i32 { q0 = 15i32 }
+                if q1 < 0i32 { q1 = 0i32 } else if q1 > 15i32 { q1 = 15i32 }
+                out.push(((q0 | (q1 << 4i32)) & 0xFFi32).to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn nearest_iq4nl_idx(val: f32) -> u8 {
+    let best: u8 = 0u8
+    let best_d: f32 = std.f32.abs(val - iq4nl_value(0u8))
+    for i in 1u64..16u64 {
+        let d = std.f32.abs(val - iq4nl_value(i.to_u8()))
+        if d < best_d {
+            best_d = d
+            best = i.to_u8()
+        }
+    }
+    best
+}
+
+/// Native GGUF `IQ4_XS` encoder (`136 B / 256` elems) with optional importance matrix weighting.
+pub fn quantize_f32_to_gguf_iq4_xs(w: [f32], imatrix_opt: Option<[f32]>) -> Vec<u8> fails { marrow_core.MarrowError } {
+    if w.len() % QK_K != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "quantize_f32_to_gguf_iq4_xs requires numel divisible by 256" }
+    }
+    let nb = w.len() / QK_K
+    let out = Vec.with_capacity<u8>(nb * IQ4_XS_BLOCK_BYTES)
+    let use_imp = match imatrix_opt { .Some(im) => im.len() == w.len(), .None => false }
+    for b in 0u64..nb {
+        let base = b * QK_K
+        let sub_d = Vec.with_capacity<f32>(8u64)
+        let max_d: f32 = 0.0f32
+        for ib in 0u64..8u64 {
+            let sb = base + ib * 32u64
+            let amax: f32 = 0.0f32
+            for j in 0u64..32u64 {
+                let a = std.f32.abs(w[sb + j])
+                if a > amax { amax = a }
+            }
+            let d_ib = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+            if use_imp && d_ib > 0.0f32 {
+                if imatrix_opt is .Some(im) {
+                    let num: f64 = 0.0f64
+                    let den: f64 = 0.0f64
+                    for j in 0u64..32u64 {
+                        let qv = iq4nl_value(nearest_iq4nl_idx(w[sb + j] / d_ib)).to_f64()
+                        let wt = im[sb + j].to_f64()
+                        num += wt * w[sb + j].to_f64() * qv
+                        den += wt * qv * qv
+                    }
+                    if den > 1e-18f64 && num > 0.0f64 { d_ib = (num / den).to_f32() }
+                }
+            }
+            sub_d.push(d_ib)
+            if d_ib > max_d { max_d = d_ib }
+        }
+        let d_super = if max_d > 0.0f32 { max_d / 31.0f32 } else { 0.0f32 }
+        let ls_vec = Vec.with_capacity<u8>(8u64)
+        let scales_h: u16 = 0u16
+        for ib in 0u64..8u64 {
+            let q = if d_super > 0.0f32 { std.f32.round(sub_d[ib] / d_super).to_i32() + 32i32 } else { 32i32 }
+            if q < 0i32 { q = 0i32 } else if q > 63i32 { q = 63i32 }
+            ls_vec.push(q.to_u8())
+            scales_h = scales_h | (((q.to_u16() >> 4u16) & 3u16) << (2u16 * ib.to_u16()))
+        }
+        push_f16_le(mut out, d_super)
+        out.push((scales_h & 0xFFu16).to_u8())
+        out.push((scales_h >> 8u16).to_u8())
+        for ib in 0u64..4u64 {
+            let lo = ls_vec[ib * 2u64] & 15u8
+            let hi = ls_vec[ib * 2u64 + 1u64] & 15u8
+            out.push(lo | (hi << 4u8))
+        }
+        for ib in 0u64..8u64 {
+            let dl = d_super * (ls_vec[ib].to_i32() - 32i32).to_f32()
+            let inv = if dl != 0.0f32 { 1.0f32 / dl } else { 0.0f32 }
+            let sb = base + ib * 32u64
+            for j in 0u64..16u64 {
+                let i0 = nearest_iq4nl_idx(w[sb + j] * inv)
+                let i1 = nearest_iq4nl_idx(w[sb + j + 16u64] * inv)
+                out.push(i0 | (i1 << 4u8))
+            }
+        }
+    }
+    out
+}
+
+pub struct GgufTensorOut {
+    pub name: str
+    pub dims: Vec<u64>
+    pub elem_type: u32
+    pub raw_bytes: Vec<u8>
+}
+
+pub struct GgufKvStr {
+    pub key: str
+    pub value: str
+}
+
+/// Serializes tensors and string KV metadata into a 32-byte aligned GGUF v3 file buffer.
+pub fn write_gguf_v3_bytes(kv_entries: [GgufKvStr], tensors: [GgufTensorOut]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    // Magic "GGUF"
+    out.push(0x47u8); out.push(0x47u8); out.push(0x55u8); out.push(0x46u8)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, tensors.len())
+    push_u64_le(mut out, kv_entries.len())
+    for ki in 0u64..kv_entries.len() {
+        let kb = std.bytes.of_str(kv_entries[ki].key)
+        let vb = std.bytes.of_str(kv_entries[ki].value)
+        push_u64_le(mut out, kb.len())
+        for j in 0u64..kb.len() { out.push(kb[j]) }
+        push_u32_le(mut out, 8u32) // GGUF_TYPE_STRING
+        push_u64_le(mut out, vb.len())
+        for j in 0u64..vb.len() { out.push(vb[j]) }
+    }
+    let rel_off: u64 = 0u64
+    for ti in 0u64..tensors.len() {
+        let nb = std.bytes.of_str(tensors[ti].name)
+        push_u64_le(mut out, nb.len())
+        for j in 0u64..nb.len() { out.push(nb[j]) }
+        let nd = tensors[ti].dims.len()
+        push_u32_le(mut out, nd.to_u32())
+        // GGUF stores dimensions inner-first (reversed relative to row-major).
+        for di in 0u64..nd {
+            push_u64_le(mut out, tensors[ti].dims[nd - 1u64 - di])
+        }
+        push_u32_le(mut out, tensors[ti].elem_type)
+        push_u64_le(mut out, rel_off)
+        let pad = (32u64 - (tensors[ti].raw_bytes.len() % 32u64)) % 32u64
+        rel_off += tensors[ti].raw_bytes.len() + pad
+    }
+    let hdr_pad = (32u64 - (out.len() % 32u64)) % 32u64
+    for _p in 0u64..hdr_pad { out.push(0u8) }
+    for ti in 0u64..tensors.len() {
+        let rb = tensors[ti].raw_bytes.view_of()
+        for j in 0u64..rb.len() { out.push(rb[j]) }
+        let pad = (32u64 - (rb.len() % 32u64)) % 32u64
+        for _p in 0u64..pad { out.push(0u8) }
+    }
+    out
+}

@@ -1,0 +1,51 @@
+/// Wave 14 tests for CpuMt 2D (M, N) GEMM tiling and SIMD rmsnorm/softmax parity.
+namespace marrow_cpu_mt
+
+test "wave14 CpuMt 2D GEMM tiling and SIMD rmsnorm/softmax parity" {
+    let m = 16u64
+    let n = 320u64
+    let k = 128u64
+    let a = Vec.with_capacity<f32>(m * k)
+    let b = Vec.with_capacity<f32>(k * n)
+    for i in 0u64..(m * k) { a.push(((i % 19u64).to_f32() - 9.0f32) * 0.05f32) }
+    for i in 0u64..(k * n) { b.push(((i % 23u64).to_f32() - 11.0f32) * 0.04f32) }
+    let c_mt = Vec.with_capacity<f32>(m * n)
+    let c_ref = Vec.with_capacity<f32>(m * n)
+    for _i in 0u64..(m * n) { c_mt.push(0.0f32); c_ref.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        gemm_f32_mt(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut c_mt, n)
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut c_ref, n)
+    }
+    for i in 0u64..(m * n) {
+        assert(std.f32.abs(c_mt[i] - c_ref[i]) < 1e-4f32)
+    }
+
+    // SIMD rmsnorm & softmax parity on CpuMt path (rows >= 4, total >= 16384).
+    let rn = 8u64
+    let rc = 2048u64
+    let x = Vec.with_capacity<f32>(rn * rc)
+    let wt = Vec.with_capacity<f32>(rc)
+    for i in 0u64..(rn * rc) { x.push(((i % 29u64).to_f32() - 14.0f32) * 0.1f32) }
+    for i in 0u64..rc { wt.push(0.5f32 + (i % 7u64).to_f32() * 0.1f32) }
+    let ym = Vec.with_capacity<f32>(rn * rc)
+    let yr = Vec.with_capacity<f32>(rn * rc)
+    let sm = Vec.with_capacity<f32>(rn * rc)
+    let sr = Vec.with_capacity<f32>(rn * rc)
+    for _i in 0u64..(rn * rc) { ym.push(0.0f32); yr.push(0.0f32); sm.push(0.0f32); sr.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { CpuMt } {
+            marrow_core.Backend.rmsnorm_f32(x.view_of(), wt.view_of(), 1e-5f32, mut ym)
+            marrow_core.Backend.softmax_f32(x.view_of(), rn, rc, mut sm)
+        }
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.rmsnorm_f32(x.view_of(), wt.view_of(), 1e-5f32, mut yr)
+        marrow_core.Backend.softmax_f32(x.view_of(), rn, rc, mut sr)
+    }
+    for i in 0u64..(rn * rc) {
+        assert(std.f32.abs(ym[i] - yr[i]) < 1e-5f32)
+        assert(std.f32.abs(sm[i] - sr[i]) < 1e-5f32)
+    }
+}

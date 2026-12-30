@@ -4,23 +4,42 @@ namespace marrow_io
 pub const GGML_TYPE_F32: u32 = 0u32
 pub const GGML_TYPE_F16: u32 = 1u32
 pub const GGML_TYPE_Q4_0: u32 = 2u32
+pub const GGML_TYPE_Q4_1: u32 = 3u32
 pub const GGML_TYPE_Q5_0: u32 = 6u32
+pub const GGML_TYPE_Q5_1: u32 = 7u32
 pub const GGML_TYPE_Q8_0: u32 = 8u32
+pub const GGML_TYPE_Q8_1: u32 = 9u32
 pub const GGML_TYPE_Q2_K: u32 = 10u32
 pub const GGML_TYPE_Q3_K: u32 = 11u32
 pub const GGML_TYPE_Q4_K: u32 = 12u32
 pub const GGML_TYPE_Q5_K: u32 = 13u32
 pub const GGML_TYPE_Q6_K: u32 = 14u32
+pub const GGML_TYPE_Q8_K: u32 = 15u32
+pub const GGML_TYPE_IQ2_XXS: u32 = 16u32
+pub const GGML_TYPE_IQ2_XS: u32 = 17u32
+pub const GGML_TYPE_IQ3_XXS: u32 = 18u32
+pub const GGML_TYPE_IQ1_S: u32 = 19u32
 pub const GGML_TYPE_IQ4_NL: u32 = 20u32
+pub const GGML_TYPE_IQ3_S: u32 = 21u32
+pub const GGML_TYPE_IQ2_S: u32 = 22u32
 pub const GGML_TYPE_IQ4_XS: u32 = 23u32
+pub const GGML_TYPE_IQ1_M: u32 = 29u32
 pub const GGML_TYPE_BF16: u32 = 30u32
+pub const GGML_TYPE_Q4_0_4_4: u32 = 31u32
+pub const GGML_TYPE_Q4_0_4_8: u32 = 32u32
+pub const GGML_TYPE_Q4_0_8_8: u32 = 33u32
+pub const GGML_TYPE_TQ1_0: u32 = 34u32
+pub const GGML_TYPE_TQ2_0: u32 = 35u32
 pub const GGML_TYPE_MXFP4: u32 = 39u32
 
 pub const Q4_0_BLOCK_ELEMS: u64 = 32u64
 pub const Q4_0_BLOCK_BYTES: u64 = 18u64
+pub const Q4_1_BLOCK_BYTES: u64 = 20u64
 pub const Q5_0_BLOCK_BYTES: u64 = 22u64
+pub const Q5_1_BLOCK_BYTES: u64 = 24u64
 pub const Q8_0_BLOCK_ELEMS: u64 = 32u64
 pub const Q8_0_BLOCK_BYTES: u64 = 34u64
+pub const Q8_1_BLOCK_BYTES: u64 = 36u64
 pub const IQ4_NL_BLOCK_BYTES: u64 = 18u64
 pub const MXFP4_BLOCK_BYTES: u64 = 17u64
 pub const QK_K: u64 = 256u64
@@ -29,7 +48,17 @@ pub const Q3_K_BLOCK_BYTES: u64 = 110u64
 pub const Q4_K_BLOCK_BYTES: u64 = 144u64
 pub const Q5_K_BLOCK_BYTES: u64 = 176u64
 pub const Q6_K_BLOCK_BYTES: u64 = 210u64
+pub const Q8_K_BLOCK_BYTES: u64 = 292u64
+pub const IQ2_XXS_BLOCK_BYTES: u64 = 66u64
+pub const IQ2_XS_BLOCK_BYTES: u64 = 74u64
+pub const IQ2_S_BLOCK_BYTES: u64 = 82u64
+pub const IQ3_XXS_BLOCK_BYTES: u64 = 98u64
+pub const IQ3_S_BLOCK_BYTES: u64 = 110u64
+pub const IQ1_S_BLOCK_BYTES: u64 = 50u64
+pub const IQ1_M_BLOCK_BYTES: u64 = 56u64
 pub const IQ4_XS_BLOCK_BYTES: u64 = 136u64
+pub const TQ1_0_BLOCK_BYTES: u64 = 54u64
+pub const TQ2_0_BLOCK_BYTES: u64 = 66u64
 
 pub fn dequant_q4_0_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
     let scale = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset)))
@@ -39,6 +68,203 @@ pub fn dequant_q4_0_block(raw: [u8], block_offset: u64, mut out: [f32], out_offs
         let x1 = (byte_val >> 4u8).to_i32() - 8i32
         out[out_offset + j] = scale * x0.to_f32()
         out[out_offset + j + 16u64] = scale * x1.to_f32()
+    }
+}
+
+pub fn dequant_q4_1_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset)))
+    let m = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset + 2u64)))
+    for j in 0u64..16u64 {
+        let bv = raw[block_offset + 4u64 + j]
+        out[out_offset + j] = d * (bv & 0x0Fu8).to_f32() + m
+        out[out_offset + j + 16u64] = d * (bv >> 4u8).to_f32() + m
+    }
+}
+
+pub fn dequant_q5_1_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset)))
+    let m = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset + 2u64)))
+    let qh = std.bytes.load_u32_le(raw, block_offset + 4u64)
+    for j in 0u64..16u64 {
+        let bv = raw[block_offset + 8u64 + j]
+        let xh0 = ((qh >> j.to_u32()) & 1u32) << 4u32
+        let xh1 = ((qh >> (j.to_u32() + 16u32)) & 1u32) << 4u32
+        let q0 = (bv & 0x0Fu8).to_u32() | xh0
+        let q1 = (bv >> 4u8).to_u32() | xh1
+        out[out_offset + j] = d * q0.to_f32() + m
+        out[out_offset + j + 16u64] = d * q1.to_f32() + m
+    }
+}
+
+pub fn dequant_q8_1_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset)))
+    for j in 0u64..32u64 {
+        let q = raw[block_offset + 4u64 + j].to_i32()
+        let qi = if q >= 128i32 { q - 256i32 } else { q }
+        out[out_offset + j] = d * qi.to_f32()
+    }
+}
+
+pub fn dequant_q8_k_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f32.from_bits(std.bytes.load_u32_le(raw, block_offset))
+    for j in 0u64..256u64 {
+        let q = raw[block_offset + 4u64 + j].to_i32()
+        let qi = if q >= 128i32 { q - 256i32 } else { q }
+        out[out_offset + j] = d * qi.to_f32()
+    }
+}
+
+/// Decodes GGUF `TQ1_0` (54 bytes / 256 ternary trits): 48 base-3 bytes (240 trits) + 4 qh bytes (16 trits) + f16 scale.
+pub fn dequant_tq1_0_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset + 52u64)))
+    let idx: u64 = 0u64
+    for b in 0u64..48u64 {
+        let v = raw[block_offset + b].to_u32()
+        out[out_offset + idx] = d * ((v % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 1u64] = d * (((v / 3u32) % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 2u64] = d * (((v / 9u32) % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 3u64] = d * (((v / 27u32) % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 4u64] = d * (((v / 81u32) % 3u32).to_i32() - 1i32).to_f32()
+        idx += 5u64
+    }
+    for b in 0u64..4u64 {
+        let v = raw[block_offset + 48u64 + b].to_u32()
+        out[out_offset + idx] = d * ((v % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 1u64] = d * (((v / 3u32) % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 2u64] = d * (((v / 9u32) % 3u32).to_i32() - 1i32).to_f32()
+        out[out_offset + idx + 3u64] = d * (((v / 27u32) % 3u32).to_i32() - 1i32).to_f32()
+        idx += 4u64
+    }
+}
+
+/// Decodes GGUF `TQ2_0` (66 bytes / 256 ternary trits): 64 2-bit bytes + f16 scale (`{0,1,2} -> {-1,0,+1}`).
+pub fn dequant_tq2_0_block(raw: [u8], block_offset: u64, mut out: [f32], out_offset: u64) {
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, block_offset + 64u64)))
+    for b in 0u64..64u64 {
+        let q = raw[block_offset + b]
+        let base = out_offset + b * 4u64
+        out[base] = d * ((q & 3u8).to_i32() - 1i32).to_f32()
+        out[base + 1u64] = d * (((q >> 2u8) & 3u8).to_i32() - 1i32).to_f32()
+        out[base + 2u64] = d * (((q >> 4u8) & 3u8).to_i32() - 1i32).to_f32()
+        out[base + 3u64] = d * (((q >> 6u8) & 3u8).to_i32() - 1i32).to_f32()
+    }
+}
+
+/// Pure-Blood multiplication-free 15-entry `int8_t` ternary LUT GEMV (`TQ2_0` / BitNet-style).
+/// Precomputes 16 partial sums for pairs of activations (`4` ternary combinations in 4-bit code `0..15`),
+/// then accumulates each row via table lookups with zero multiplies inside the inner loop.
+pub fn ternary_lut15_gemv_f32(w_tq2: [u8], x: [f32], rows: u64, cols: u64) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if cols % QK_K != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ternary_lut15_gemv_f32 requires cols divisible by 256" }
+    }
+    let blocks_per_row = cols / QK_K
+    if w_tq2.len() < rows * blocks_per_row * TQ2_0_BLOCK_BYTES || x.len() < cols {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ternary_lut15_gemv_f32 buffer too small" }
+    }
+    // Precompute quantized LUT per pair of activations across each 256-elem block.
+    // Two 2-bit trits (a, b) in {0,1,2}->{-1,0,+1} give 9 active codes packed into 4-bit index `a | (b<<2)`.
+    let n_pairs = cols / 2u64
+    let lut = Vec.with_capacity<f32>(n_pairs * 16u64)
+    for p in 0u64..n_pairs {
+        let x0 = x[p * 2u64]
+        let x1 = x[p * 2u64 + 1u64]
+        for code in 0u64..16u64 {
+            let t0 = ((code & 3u64).to_i32() - 1i32)
+            let t1 = (((code >> 2u64) & 3u64).to_i32() - 1i32)
+            let v0: f32 = if t0 < 0i32 { -x0 } else if t0 > 0i32 { x0 } else { 0.0f32 }
+            let v1: f32 = if t1 < 0i32 { -x1 } else if t1 > 0i32 { x1 } else { 0.0f32 }
+            lut.push(v0 + v1)
+        }
+    }
+    let y = Vec.with_capacity<f32>(rows)
+    for r in 0u64..rows {
+        let acc: f32 = 0.0f32
+        let rb = r * blocks_per_row * TQ2_0_BLOCK_BYTES
+        for bk in 0u64..blocks_per_row {
+            let bo = rb + bk * TQ2_0_BLOCK_BYTES
+            let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(w_tq2, bo + 64u64)))
+            let bacc: f32 = 0.0f32
+            let p_base = bk * 128u64
+            for jb in 0u64..64u64 {
+                let q = w_tq2[bo + jb].to_u64()
+                let lo = q & 15u64
+                let hi = (q >> 4u64) & 15u64
+                bacc += lut[(p_base + jb * 2u64) * 16u64 + lo]
+                bacc += lut[(p_base + jb * 2u64 + 1u64) * 16u64 + hi]
+            }
+            acc += d * bacc
+        }
+        y.push(acc)
+    }
+    y
+}
+
+/// Pure-Blood `Q4_0` block repack detector (`Q4_0_4_4=31`, `Q4_0_4_8=32`, `Q4_0_8_8=33`).
+pub fn is_gguf_repacked_q4_0(elem_type: u32) -> bool {
+    elem_type == GGML_TYPE_Q4_0_4_4 || elem_type == GGML_TYPE_Q4_0_4_8 || elem_type == GGML_TYPE_Q4_0_8_8
+}
+
+/// Returns expected byte length for `numel` elements of a known GGUF element type, or `None` if unsupported.
+pub fn gguf_tensor_byte_len(elem_type: u32, numel: u64) -> Option<u64> {
+    match elem_type {
+        0u32 => .Some(numel * 4u64)
+        1u32 => .Some(numel * 2u64)
+        2u32 => .Some((numel / 32u64) * Q4_0_BLOCK_BYTES)
+        3u32 => .Some((numel / 32u64) * Q4_1_BLOCK_BYTES)
+        6u32 => .Some((numel / 32u64) * Q5_0_BLOCK_BYTES)
+        7u32 => .Some((numel / 32u64) * Q5_1_BLOCK_BYTES)
+        8u32 => .Some((numel / 32u64) * Q8_0_BLOCK_BYTES)
+        9u32 => .Some((numel / 32u64) * Q8_1_BLOCK_BYTES)
+        10u32 => .Some((numel / 256u64) * Q2_K_BLOCK_BYTES)
+        11u32 => .Some((numel / 256u64) * Q3_K_BLOCK_BYTES)
+        12u32 => .Some((numel / 256u64) * Q4_K_BLOCK_BYTES)
+        13u32 => .Some((numel / 256u64) * Q5_K_BLOCK_BYTES)
+        14u32 => .Some((numel / 256u64) * Q6_K_BLOCK_BYTES)
+        15u32 => .Some((numel / 256u64) * Q8_K_BLOCK_BYTES)
+        16u32 => .Some((numel / 256u64) * IQ2_XXS_BLOCK_BYTES)
+        17u32 => .Some((numel / 256u64) * IQ2_XS_BLOCK_BYTES)
+        18u32 => .Some((numel / 256u64) * IQ3_XXS_BLOCK_BYTES)
+        19u32 => .Some((numel / 256u64) * IQ1_S_BLOCK_BYTES)
+        20u32 => .Some((numel / 32u64) * IQ4_NL_BLOCK_BYTES)
+        21u32 => .Some((numel / 256u64) * IQ3_S_BLOCK_BYTES)
+        22u32 => .Some((numel / 256u64) * IQ2_S_BLOCK_BYTES)
+        23u32 => .Some((numel / 256u64) * IQ4_XS_BLOCK_BYTES)
+        29u32 => .Some((numel / 256u64) * IQ1_M_BLOCK_BYTES)
+        30u32 => .Some(numel * 2u64)
+        31u32 => .Some((numel / 32u64) * Q4_0_BLOCK_BYTES)
+        32u32 => .Some((numel / 32u64) * Q4_0_BLOCK_BYTES)
+        33u32 => .Some((numel / 32u64) * Q4_0_BLOCK_BYTES)
+        34u32 => .Some((numel / 256u64) * TQ1_0_BLOCK_BYTES)
+        35u32 => .Some((numel / 256u64) * TQ2_0_BLOCK_BYTES)
+        39u32 => .Some((numel / 32u64) * MXFP4_BLOCK_BYTES)
+        _ => .None
+    }
+}
+
+/// Decodes repacked `Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8` tiles into row-major F32 (`interleave` = 4 or 8).
+pub fn dequant_q4_0_repacked(raw: [u8], numel: u64, elem_type: u32, mut out: [f32]) fails { marrow_core.MarrowError } {
+    if numel % 32u64 != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "repacked Q4_0 numel not divisible by 32" }
+    }
+    let nr = if elem_type == GGML_TYPE_Q4_0_8_8 { 8u64 } else { 4u64 }
+    let nb = numel / 32u64
+    let group_bytes = nr * Q4_0_BLOCK_BYTES
+    let full_groups = nb / nr
+    for g in 0u64..full_groups {
+        let g_off = g * group_bytes
+        for r in 0u64..nr {
+            let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, g_off + r * 2u64)))
+            let out_base = (g * nr + r) * 32u64
+            let qs_base = g_off + nr * 2u64
+            for j in 0u64..16u64 {
+                let bv = raw[qs_base + r * 16u64 + j]
+                out[out_base + j] = d * ((bv & 0x0Fu8).to_i32() - 8i32).to_f32()
+                out[out_base + j + 16u64] = d * ((bv >> 4u8).to_i32() - 8i32).to_f32()
+            }
+        }
+    }
+    for b in (full_groups * nr)..nb {
+        dequant_q4_0_block(raw, b * Q4_0_BLOCK_BYTES, mut out, b * 32u64)
     }
 }
 
@@ -449,6 +675,39 @@ priv fn decode_gguf_tensor(mut ctx: marrow_core.Context, bytes: [u8], info: gguf
         let n_blocks = numel / 32u64
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..n_blocks { dequant_mxfp4_block(raw, b * MXFP4_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if t_info.elem_type == GGML_TYPE_Q4_1 {
+        if numel % 32u64 != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "Q4_1 tensor numel not divisible by 32" } }
+        let n_blocks = numel / 32u64
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_q4_1_block(raw, b * Q4_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if t_info.elem_type == GGML_TYPE_Q5_1 {
+        if numel % 32u64 != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "Q5_1 tensor numel not divisible by 32" } }
+        let n_blocks = numel / 32u64
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_q5_1_block(raw, b * Q5_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if t_info.elem_type == GGML_TYPE_Q8_1 {
+        if numel % 32u64 != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "Q8_1 tensor numel not divisible by 32" } }
+        let n_blocks = numel / 32u64
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_q8_1_block(raw, b * Q8_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if t_info.elem_type == GGML_TYPE_Q8_K {
+        if numel % QK_K != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "Q8_K tensor numel not divisible by 256" } }
+        let n_blocks = numel / QK_K
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_q8_k_block(raw, b * Q8_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if t_info.elem_type == GGML_TYPE_TQ1_0 {
+        if numel % QK_K != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "TQ1_0 tensor numel not divisible by 256" } }
+        let n_blocks = numel / QK_K
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_tq1_0_block(raw, b * TQ1_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if t_info.elem_type == GGML_TYPE_TQ2_0 {
+        if numel % QK_K != 0u64 { fail marrow_core.MarrowError.InvalidArchive { detail: "TQ2_0 tensor numel not divisible by 256" } }
+        let n_blocks = numel / QK_K
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..n_blocks { dequant_tq2_0_block(raw, b * TQ2_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if is_gguf_repacked_q4_0(t_info.elem_type) {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        dequant_q4_0_repacked(raw, numel, t_info.elem_type, mut out_f32)?
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "GGUF elem_type ${std.text.show(t_info.elem_type)}" }
     }
@@ -618,6 +877,27 @@ pub fn decode_gguf_raw_to_f32(raw: [u8], elem_type: u32, numel: u64) -> Vec<f32>
     } else if elem_type == GGML_TYPE_MXFP4 {
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_mxfp4_block(raw, b * MXFP4_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if elem_type == GGML_TYPE_Q4_1 {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / 32u64) { dequant_q4_1_block(raw, b * Q4_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if elem_type == GGML_TYPE_Q5_1 {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / 32u64) { dequant_q5_1_block(raw, b * Q5_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if elem_type == GGML_TYPE_Q8_1 {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / 32u64) { dequant_q8_1_block(raw, b * Q8_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
+    } else if elem_type == GGML_TYPE_Q8_K {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / QK_K) { dequant_q8_k_block(raw, b * Q8_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if elem_type == GGML_TYPE_TQ1_0 {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / QK_K) { dequant_tq1_0_block(raw, b * TQ1_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if elem_type == GGML_TYPE_TQ2_0 {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        for b in 0u64..(numel / QK_K) { dequant_tq2_0_block(raw, b * TQ2_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
+    } else if is_gguf_repacked_q4_0(elem_type) {
+        for _i in 0u64..numel { out_f32.push(0.0f32) }
+        dequant_q4_0_repacked(raw, numel, elem_type, mut out_f32)?
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "GGUF elem_type ${std.text.show(elem_type)}" }
     }

@@ -132,3 +132,321 @@ fn decode_attention(
     }
     ctx.register_f32_tensor(move output, bucket, qm.shape, 4u8, false)
 }
+
+/// Configuration for asymmetric KIVI Q4_0 KV-cache compression with sink preservation.
+@derive(Copy)
+pub struct KvQuantConfig {
+    pub use_q4_kivi: bool
+    pub group_size: u64
+    pub quant_start: u64
+    pub sink_tokens: u64
+}
+
+pub fn KvQuantConfig.default_q4(quant_start: u64) -> KvQuantConfig {
+    KvQuantConfig { use_q4_kivi: true, group_size: 32u64, quant_start: quant_start, sink_tokens: 4u64 }
+}
+
+/// Round-half-to-even (`rint`) matching IEEE-754 ties-to-even quantization behavior.
+priv fn rint_f32(x: f32) -> f32 {
+    let f = std.f32.floor(x)
+    let diff = x - f
+    if diff > 0.5f32 {
+        f + 1.0f32
+    } else if diff < 0.5f32 {
+        f
+    } else {
+        let fi = f.to_i64()
+        if (fi % 2i64) == 0i64 { f } else { f + 1.0f32 }
+    }
+}
+
+/// Packs 4-bit unsigned quantized codes (`0..15`) into bytes along a group of `n` elements.
+priv fn kivi_quant_group(src: [f32]) -> (Vec<u8>, f32, f32) {
+    let n = src.len()
+    let gmin = src[0u64]
+    let gmax = src[0u64]
+    for i in 1u64..n {
+        let v = src[i]
+        if v < gmin { gmin = v }
+        if v > gmax { gmax = v }
+    }
+    let scale = if gmax > gmin { (gmax - gmin) / 15.0f32 } else { 0.0f32 }
+    let inv = if scale > 0.0f32 { 1.0f32 / scale } else { 0.0f32 }
+    let n_bytes = (n + 1u64) / 2u64
+    let packed = Vec.with_capacity<u8>(n_bytes)
+    let i: u64 = 0u64
+    while i < n {
+        let q0 = rint_f32((src[i] - gmin) * inv).to_i32()
+        if q0 < 0i32 { q0 = 0i32 } else if q0 > 15i32 { q0 = 15i32 }
+        let q1: i32 = 0i32
+        if i + 1u64 < n {
+            q1 = rint_f32((src[i + 1u64] - gmin) * inv).to_i32()
+            if q1 < 0i32 { q1 = 0i32 } else if q1 > 15i32 { q1 = 15i32 }
+        }
+        packed.push((q0 | (q1 << 4i32)).to_u8())
+        i += 2u64
+    }
+    (move packed, scale, gmin)
+}
+
+/// Dequantizes a packed 4-bit group via separated `q * scale` then `+ gmin`.
+priv fn kivi_dequant_group(packed: [u8], scale: f32, gmin: f32, count: u64, mut out: [f32], out_off: u64) {
+    for i in 0u64..count {
+        let bv = packed[i / 2u64]
+        let q = if (i % 2u64) == 0u64 { bv & 0x0Fu8 } else { bv >> 4u8 }
+        let prod = q.to_f32() * scale
+        out[out_off + i] = prod + gmin
+    }
+}
+
+/// Asymmetric KIVI Q4_0 KV cache (pure CPU, `caps: []`, zero `unsafe`).
+/// Preserves the first `cfg.quant_start` (and `cfg.sink_tokens`) positions in full F32,
+/// quantizes older Keys per-channel along the token axis, and older Values per-token along `head_dim`.
+pub struct KiviQ4KvCache {
+    pub cfg: KvQuantConfig
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub total_len: u64
+    pub full_k: Vec<f32>
+    pub full_v: Vec<f32>
+    pub qk_packed: Vec<Vec<u8>>
+    pub qk_scales: Vec<Vec<f32>>
+    pub qk_mins: Vec<Vec<f32>>
+    pub qk_group_lens: Vec<u64>
+    pub qv_packed: Vec<Vec<u8>>
+    pub qv_scales: Vec<Vec<f32>>
+    pub qv_mins: Vec<Vec<f32>>
+}
+
+pub fn KiviQ4KvCache.new(kv_heads: u64, head_dim: u64, cfg: KvQuantConfig) -> KiviQ4KvCache {
+    let gs = if cfg.group_size == 0u64 { 32u64 } else { cfg.group_size }
+    let eff = KvQuantConfig { use_q4_kivi: cfg.use_q4_kivi, group_size: gs, quant_start: cfg.quant_start, sink_tokens: cfg.sink_tokens }
+    KiviQ4KvCache {
+        cfg: eff,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+        total_len: 0u64,
+        full_k: Vec.new<f32>(),
+        full_v: Vec.new<f32>(),
+        qk_packed: Vec.new<Vec<u8>>(),
+        qk_scales: Vec.new<Vec<f32>>(),
+        qk_mins: Vec.new<Vec<f32>>(),
+        qk_group_lens: Vec.new<u64>(),
+        qv_packed: Vec.new<Vec<u8>>(),
+        qv_scales: Vec.new<Vec<f32>>(),
+        qv_mins: Vec.new<Vec<f32>>(),
+    }
+}
+
+/// Number of tokens currently preserved in full F32 precision.
+pub fn KiviQ4KvCache.uncompressed_len(c: KiviQ4KvCache) -> u64 {
+    let stride = c.kv_heads * c.head_dim
+    if stride == 0u64 { 0u64 } else { c.full_k.len() / stride }
+}
+
+/// Number of tokens currently compressed in KIVI Q4_0 groups.
+pub fn KiviQ4KvCache.compressed_len(c: KiviQ4KvCache) -> u64 {
+    let s: u64 = 0u64
+    for i in 0u64..c.qk_group_lens.len() { s += c.qk_group_lens[i] }
+    s
+}
+
+/// Appends `[new_tokens, kv_heads, head_dim]` K and V into the cache, compressing the middle window
+/// once `total_len` exceeds `max(quant_start, sink_tokens) + group_size`.
+pub fn KiviQ4KvCache.append(mut c: KiviQ4KvCache, k_new: [f32], v_new: [f32], new_tokens: u64) fails { marrow_core.MarrowError } {
+    let stride = c.kv_heads * c.head_dim
+    if k_new.len() != new_tokens * stride || v_new.len() != new_tokens * stride {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "KiviQ4KvCache.append expects [T, kv_heads, head_dim]" }
+    }
+    for i in 0u64..k_new.len() {
+        c.full_k.push(k_new[i])
+        c.full_v.push(v_new[i])
+    }
+    c.total_len += new_tokens
+    let keep_prefix = if c.cfg.quant_start > c.cfg.sink_tokens { c.cfg.quant_start } else { c.cfg.sink_tokens }
+    let gs = c.cfg.group_size
+    if !c.cfg.use_q4_kivi || gs == 0u64 { return () }
+    // Wait until at least `keep_prefix + gs` tokens are resident before flushing one group.
+    while c.full_k.len() / stride >= keep_prefix + gs {
+        // Compress tokens `[keep_prefix .. keep_prefix + gs)` into one KIVI group.
+        let tok0 = keep_prefix
+        // K: per-channel along token axis (`kv_heads * head_dim` channels, each `gs` tokens).
+        let kp_all = Vec.new<u8>()
+        let ks_all = Vec.with_capacity<f32>(stride)
+        let km_all = Vec.with_capacity<f32>(stride)
+        let ch_buf = Vec.with_capacity<f32>(gs)
+        for _z in 0u64..gs { ch_buf.push(0.0f32) }
+        for h in 0u64..c.kv_heads {
+            for d in 0u64..c.head_dim {
+                for t in 0u64..gs {
+                    ch_buf[t] = c.full_k[(tok0 + t) * stride + h * c.head_dim + d]
+                }
+                let (pk, sc, mn) = kivi_quant_group(ch_buf.view_of())
+                for j in 0u64..pk.len() { kp_all.push(pk[j]) }
+                ks_all.push(sc)
+                km_all.push(mn)
+            }
+        }
+        // V: per-token along `head_dim` (`gs * kv_heads` rows, each `head_dim` elements).
+        let vp_all = Vec.new<u8>()
+        let vs_all = Vec.with_capacity<f32>(gs * c.kv_heads)
+        let vm_all = Vec.with_capacity<f32>(gs * c.kv_heads)
+        for t in 0u64..gs {
+            for h in 0u64..c.kv_heads {
+                let off = (tok0 + t) * stride + h * c.head_dim
+                let (pk, sc, mn) = kivi_quant_group(c.full_v.view_of()[off..(off + c.head_dim)])
+                for j in 0u64..pk.len() { vp_all.push(pk[j]) }
+                vs_all.push(sc)
+                vm_all.push(mn)
+            }
+        }
+        c.qk_packed.push(move kp_all)
+        c.qk_scales.push(move ks_all)
+        c.qk_mins.push(move km_all)
+        c.qk_group_lens.push(gs)
+        c.qv_packed.push(move vp_all)
+        c.qv_scales.push(move vs_all)
+        c.qv_mins.push(move vm_all)
+        // Compact `full_k` and `full_v` removing `[tok0 .. tok0 + gs)`.
+        let cur_toks = c.full_k.len() / stride
+        let next_toks = cur_toks - gs
+        let nk = Vec.with_capacity<f32>(next_toks * stride)
+        let nv = Vec.with_capacity<f32>(next_toks * stride)
+        for t in 0u64..tok0 {
+            let off = t * stride
+            for j in 0u64..stride {
+                nk.push(c.full_k[off + j])
+                nv.push(c.full_v[off + j])
+            }
+        }
+        for t in (tok0 + gs)..cur_toks {
+            let off = t * stride
+            for j in 0u64..stride {
+                nk.push(c.full_k[off + j])
+                nv.push(c.full_v[off + j])
+            }
+        }
+        c.full_k = move nk
+        c.full_v = move nv
+    }
+}
+
+/// Reconstructs logical chronological `(K, V)` arrays of shape `[total_len, kv_heads, head_dim]`.
+pub fn KiviQ4KvCache.materialize_f32(c: KiviQ4KvCache) -> (Vec<f32>, Vec<f32>) {
+    let stride = c.kv_heads * c.head_dim
+    let full_toks = if stride > 0u64 { c.full_k.len() / stride } else { 0u64 }
+    let keep_prefix = if c.cfg.quant_start > c.cfg.sink_tokens { c.cfg.quant_start } else { c.cfg.sink_tokens }
+    let prefix_toks = if keep_prefix < full_toks { keep_prefix } else { full_toks }
+    let out_k = Vec.with_capacity<f32>(c.total_len * stride)
+    let out_v = Vec.with_capacity<f32>(c.total_len * stride)
+    for _z in 0u64..(c.total_len * stride) { out_k.push(0.0f32); out_v.push(0.0f32) }
+    // 1. Copy preserved sink/prefix tokens.
+    for t in 0u64..prefix_toks {
+        let off = t * stride
+        for j in 0u64..stride {
+            out_k[off + j] = c.full_k[off + j]
+            out_v[off + j] = c.full_v[off + j]
+        }
+    }
+    // 2. Dequantize compressed middle groups.
+    let write_tok = prefix_toks
+    let tmp_ch = Vec.with_capacity<f32>(c.cfg.group_size)
+    for _z in 0u64..c.cfg.group_size { tmp_ch.push(0.0f32) }
+    for g in 0u64..c.qk_group_lens.len() {
+        let gl = c.qk_group_lens[g]
+        let kb_per_ch = (gl + 1u64) / 2u64
+        let vb_per_row = (c.head_dim + 1u64) / 2u64
+        for h in 0u64..c.kv_heads {
+            for d in 0u64..c.head_dim {
+                let ch = h * c.head_dim + d
+                let p_off = ch * kb_per_ch
+                kivi_dequant_group(
+                    c.qk_packed[g].view_of()[p_off..(p_off + kb_per_ch)],
+                    c.qk_scales[g][ch],
+                    c.qk_mins[g][ch],
+                    gl,
+                    mut tmp_ch,
+                    0u64,
+                )
+                for t in 0u64..gl {
+                    out_k[(write_tok + t) * stride + ch] = tmp_ch[t]
+                }
+            }
+        }
+        for t in 0u64..gl {
+            for h in 0u64..c.kv_heads {
+                let ri = t * c.kv_heads + h
+                let p_off = ri * vb_per_row
+                kivi_dequant_group(
+                    c.qv_packed[g].view_of()[p_off..(p_off + vb_per_row)],
+                    c.qv_scales[g][ri],
+                    c.qv_mins[g][ri],
+                    c.head_dim,
+                    mut out_v,
+                    (write_tok + t) * stride + h * c.head_dim,
+                )
+            }
+        }
+        write_tok += gl
+    }
+    // 3. Copy trailing uncompressed window tokens.
+    for t in prefix_toks..full_toks {
+        let src_off = t * stride
+        let dst_off = write_tok * stride
+        for j in 0u64..stride {
+            out_k[dst_off + j] = c.full_k[src_off + j]
+            out_v[dst_off + j] = c.full_v[src_off + j]
+        }
+        write_tok += 1u64
+    }
+    (move out_k, move out_v)
+}
+
+/// Single-token GQA decode attention over `KiviQ4KvCache` with optional per-head learnable attention sink logits.
+/// `q: [q_heads * head_dim]`, `sink_logits: Option<[q_heads]>`. Returns `[q_heads * head_dim]`.
+pub fn KiviQ4KvCache.decode_attention(
+    c: KiviQ4KvCache,
+    q: [f32],
+    q_heads: u64,
+    scale: f32,
+    sink_logits: Option<[f32]>,
+) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if q_heads == 0u64 || c.kv_heads == 0u64 || (q_heads % c.kv_heads) != 0u64 || q.len() != q_heads * c.head_dim {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "KiviQ4KvCache.decode_attention shape mismatch" }
+    }
+    let (km, vm) = c.materialize_f32()
+    let stride = c.kv_heads * c.head_dim
+    let group = q_heads / c.kv_heads
+    let out = Vec.with_capacity<f32>(q_heads * c.head_dim)
+    for _z in 0u64..(q_heads * c.head_dim) { out.push(0.0f32) }
+    for qh in 0u64..q_heads {
+        let kvh = qh / group
+        let q_off = qh * c.head_dim
+        let m_max: f32 = match sink_logits {
+            .Some(sl) => if qh < sl.len() { sl[qh] } else { -1.0e30f32 }
+            .None => -1.0e30f32
+        }
+        let scores = Vec.with_capacity<f32>(c.total_len)
+        for t in 0u64..c.total_len {
+            let k_off = t * stride + kvh * c.head_dim
+            let dot: f32 = 0.0f32
+            for d in 0u64..c.head_dim { dot += q[q_off + d] * km[k_off + d] }
+            let sc = dot * scale
+            scores.push(sc)
+            if sc > m_max { m_max = sc }
+        }
+        let denom: f32 = match sink_logits {
+            .Some(sl) => if qh < sl.len() { std.f32.exp(sl[qh] - m_max) } else { 0.0f32 }
+            .None => 0.0f32
+        }
+        for t in 0u64..c.total_len {
+            let w = std.f32.exp(scores[t] - m_max)
+            denom += w
+            let v_off = t * stride + kvh * c.head_dim
+            for d in 0u64..c.head_dim { out[q_off + d] += w * vm[v_off + d] }
+        }
+        let inv = if denom > 0.0f32 { 1.0f32 / denom } else { 0.0f32 }
+        for d in 0u64..c.head_dim { out[q_off + d] *= inv }
+    }
+    out
+}

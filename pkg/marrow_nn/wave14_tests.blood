@@ -1,0 +1,77 @@
+/// Wave 14 tests for asymmetric KIVI Q4_0 KV cache, sink preservation, and learnable sink logits.
+namespace marrow_nn
+
+test "wave14 KiviQ4KvCache compression sink preservation and GQA attention parity" {
+    let kv_heads = 2u64
+    let head_dim = 8u64
+    let q_heads = 4u64
+    let total_t = 40u64
+    let cfg = KvQuantConfig { use_q4_kivi: true, group_size: 16u64, quant_start: 4u64, sink_tokens: 4u64 }
+    let cache = KiviQ4KvCache.new(kv_heads, head_dim, cfg)
+    let stride = kv_heads * head_dim
+    let full_k = Vec.with_capacity<f32>(total_t * stride)
+    let full_v = Vec.with_capacity<f32>(total_t * stride)
+    for t in 0u64..total_t {
+        for j in 0u64..stride {
+            let kv = (((t * 17u64 + j * 13u64) % 41u64).to_f32() - 20.0f32) * 0.05f32
+            let vv = (((t * 11u64 + j * 23u64) % 37u64).to_f32() - 18.0f32) * 0.05f32
+            full_k.push(kv)
+            full_v.push(vv)
+        }
+    }
+    cache.append(full_k.view_of(), full_v.view_of(), total_t) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(cache.total_len == total_t)
+    assert(cache.compressed_len() == 32u64)
+    assert(cache.uncompressed_len() == 8u64) // 4 sink + 4 trailing
+
+    let (rk, rv) = cache.materialize_f32()
+    // First 4 sink tokens must be bit-exact.
+    for t in 0u64..4u64 {
+        for j in 0u64..stride {
+            assert(rk[t * stride + j] == full_k[t * stride + j])
+            assert(rv[t * stride + j] == full_v[t * stride + j])
+        }
+    }
+    // Check cosine similarity against full F32 attention output.
+    let q = Vec.with_capacity<f32>(q_heads * head_dim)
+    for i in 0u64..(q_heads * head_dim) {
+        q.push(((i * 7u64 + 3u64) % 19u64).to_f32() / 9.5f32 - 1.0f32)
+    }
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let out_q = cache.decode_attention(q.view_of(), q_heads, scale, .None) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let ref_cfg = KvQuantConfig { use_q4_kivi: false, group_size: 16u64, quant_start: 4u64, sink_tokens: 4u64 }
+    let ref_cache = KiviQ4KvCache.new(kv_heads, head_dim, ref_cfg)
+    ref_cache.append(full_k.view_of(), full_v.view_of(), total_t) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let out_r = ref_cache.decode_attention(q.view_of(), q_heads, scale, .None) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let dot: f64 = 0.0f64
+    let nr: f64 = 0.0f64
+    let nq: f64 = 0.0f64
+    for i in 0u64..out_r.len() {
+        dot += out_r[i].to_f64() * out_q[i].to_f64()
+        nr += out_r[i].to_f64() * out_r[i].to_f64()
+        nq += out_q[i].to_f64() * out_q[i].to_f64()
+    }
+    let cos = dot / std.f64.sqrt(nr * nq)
+    assert(cos > 0.99f64)
+
+    // Learnable attention sink logits shift attention mass smoothly down when large positive.
+    let sinks = [10.0f32, 10.0f32, 10.0f32, 10.0f32]
+    let out_sink = cache.decode_attention(q.view_of(), q_heads, scale, .Some(sinks)) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let norm_no_sink: f32 = 0.0f32
+    let norm_sink: f32 = 0.0f32
+    for i in 0u64..out_q.len() {
+        norm_no_sink += out_q[i] * out_q[i]
+        norm_sink += out_sink[i] * out_sink[i]
+    }
+    assert(norm_sink < norm_no_sink * 0.1f32)
+}

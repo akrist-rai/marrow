@@ -445,6 +445,39 @@ static inline void mcm_gemv_f32_neon(const float* w, const float* x, float* y, i
 static inline void mcm_gemv_q8_0_neon(const uint8_t* w_bytes, const float* x, float* y, int rows, int cols) {
     int n_blocks = cols >> 5;
     size_t row_bytes = (size_t)n_blocks * 34u;
+#if defined(__ARM_FEATURE_DOTPROD)
+    /* Pre-quantize input activations once to int8 per 32-elem block for SDOT. */
+    int8_t* xq = (int8_t*)alloca((size_t)n_blocks * 32u);
+    float* xd = (float*)alloca((size_t)n_blocks * sizeof(float));
+    for (int b = 0; b < n_blocks; ++b) {
+        const float* xb = x + (size_t)b * 32u;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) { float a = xb[i] < 0 ? -xb[i] : xb[i]; if (a > amax) amax = a; }
+        float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+        float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        xd[b] = d;
+        for (int i = 0; i < 32; ++i) {
+            int q = (int)lrintf(xb[i] * inv);
+            xq[(size_t)b * 32u + i] = (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = w_bytes + (size_t)r * row_bytes;
+        float sum = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = wr + (size_t)b * 34u;
+            float dw = mcm_f16_to_f32(mcm_read_u16_le(blk));
+            const int8_t* qs = (const int8_t*)(blk + 2);
+            const int8_t* xb_q = xq + (size_t)b * 32u;
+            int32x4_t acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, vld1q_s8(qs), vld1q_s8(xb_q));
+            acc = vdotq_s32(acc, vld1q_s8(qs + 16), vld1q_s8(xb_q + 16));
+            sum += dw * xd[b] * (float)vaddvq_s32(acc);
+        }
+        y[r] = sum;
+    }
+    return;
+#else
     for (int r = 0; r < rows; ++r) {
         const uint8_t* wr = w_bytes + (size_t)r * row_bytes;
         float sum = 0.0f;
@@ -466,7 +499,41 @@ static inline void mcm_gemv_q8_0_neon(const uint8_t* w_bytes, const float* x, fl
         }
         y[r] = sum;
     }
+#endif
 }
+
+static inline void mcm_gemv_bf16_neon(const uint16_t* w, const float* x, float* y, int rows, int cols) {
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* wr = w + (size_t)r * (size_t)cols;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            uint16x4_t h = vld1_u16(wr + c);
+            uint32x4_t u = vshlq_n_u32(vmovl_u16(h), 16);
+            acc = vmlaq_f32(acc, vreinterpretq_f32_u32(u), vld1q_f32(x + c));
+        }
+        float sum = vaddvq_f32(acc);
+        for (; c < cols; ++c) sum += mcm_bf16_to_f32(wr[c]) * x[c];
+        y[r] = sum;
+    }
+}
+
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+static inline void mcm_gemv_f16_neon(const uint16_t* w, const float* x, float* y, int rows, int cols) {
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* wr = w + (size_t)r * (size_t)cols;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            float16x4_t h = vreinterpret_f16_u16(vld1_u16(wr + c));
+            acc = vmlaq_f32(acc, vcvt_f32_f16(h), vld1q_f32(x + c));
+        }
+        float sum = vaddvq_f32(acc);
+        for (; c < cols; ++c) sum += mcm_f16_to_f32(wr[c]) * x[c];
+        y[r] = sum;
+    }
+}
+#endif
 
 static inline void mcm_gemv_q4_k_neon(const uint8_t* w_bytes, const float* x, float* y, int rows, int cols) {
     int n_blocks = cols >> 8;
@@ -530,6 +597,8 @@ static inline void marrow_cpu_gemv_bf16_c(const uint16_t* w, const float* x, flo
     if (!w || !x || !y || rows <= 0 || cols <= 0) return;
 #if defined(_M_X64) || defined(__x86_64__)
     if (marrow_cpu_has_avx2_fma_c()) { mcm_gemv_bf16_avx2(w, x, y, rows, cols); return; }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    mcm_gemv_bf16_neon(w, x, y, rows, cols); return;
 #endif
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t)r * (size_t)cols;

@@ -403,6 +403,96 @@ pub fn gemm_f32_mt(
     }
     let tile_rows: u64 = if m <= 512u64 { 24u64 } else { GEMM_MC }
     let n_tiles = (m + tile_rows - 1u64) / tile_rows
+    // When M is small (few row tiles) and N is wide, split along N panels too so workers stay utilized.
+    if n_tiles < 4u64 && n >= 256u64 && n_panels >= 4u64 {
+        let panels_per_chunk: u64 = if n_panels >= 32u64 { 8u64 } else { 4u64 }
+        let n_col_chunks = (n_panels + panels_per_chunk - 1u64) / panels_per_chunk
+        let total_jobs = n_tiles * n_col_chunks
+        let job_ids = Vec.with_capacity<u64>(total_jobs)
+        for jid in 0u64..total_jobs { job_ids.push(jid) }
+        let results = std.tasks.par_map(job_ids.view_of(), |jid: u64| {
+            let tid = jid / n_col_chunks
+            let cid = jid % n_col_chunks
+            let i0 = tid * tile_rows
+            let tm = if m - i0 < tile_rows { m - i0 } else { tile_rows }
+            let jp0 = cid * panels_per_chunk
+            let jp1 = if jp0 + panels_per_chunk < n_panels { jp0 + panels_per_chunk } else { n_panels }
+            let j0 = jp0 * GEMM_NR
+            let j1 = if jp1 * GEMM_NR < n { jp1 * GEMM_NR } else { n }
+            let chunk_n = j1 - j0
+            let out = Vec.with_capacity<f32>(tm * chunk_n)
+            for _z in 0u64..(tm * chunk_n) { out.push(0.0f32) }
+            let a_panel = Vec.with_capacity<f32>(tm * GEMM_KC)
+            for _z in 0u64..(tm * GEMM_KC) { a_panel.push(0.0f32) }
+            let kb_stride = n_panels * GEMM_KC * GEMM_NR
+            let kb: u64 = 0u64
+            let p0: u64 = 0u64
+            while p0 < k {
+                let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+                if !trans_a {
+                    for r in 0u64..tm {
+                        let src = (i0 + r) * lda + p0
+                        let dst = r * p_len
+                        let p: u64 = 0u64
+                        while p + 8u64 <= p_len {
+                            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, src + p), mut a_panel, dst + p)
+                            p += 8u64
+                        }
+                        while p < p_len { a_panel[dst + p] = a[src + p]; p += 1u64 }
+                    }
+                } else {
+                    for r in 0u64..tm {
+                        let col_a = i0 + r
+                        let dst = r * p_len
+                        for p in 0u64..p_len { a_panel[dst + p] = a[(p0 + p) * lda + col_a] }
+                    }
+                }
+                let kb_off = kb * kb_stride
+                let pb_stride = p_len * GEMM_NR
+                for jp in jp0..jp1 {
+                    let local_j = (jp - jp0) * GEMM_NR
+                    let valid_n = if chunk_n - local_j < GEMM_NR { chunk_n - local_j } else { GEMM_NR }
+                    let pb_off = kb_off + jp * pb_stride
+                    let pb_sl = packed_all_b[pb_off..(pb_off + pb_stride)]
+                    let r: u64 = 0u64
+                    while r < tm {
+                        let valid_m = if tm - r < 6u64 { tm - r } else { 6u64 }
+                        let a_off = r * p_len
+                        let a_sl = a_panel[a_off..(a_off + valid_m * p_len)]
+                        micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, local_j, chunk_n, valid_m, valid_n, alpha)
+                        r += 6u64
+                    }
+                }
+                p0 += GEMM_KC
+                kb += 1u64
+            }
+            out
+        })
+        for jid in 0u64..total_jobs {
+            let tid = jid / n_col_chunks
+            let cid = jid % n_col_chunks
+            let i0 = tid * tile_rows
+            let tm = if m - i0 < tile_rows { m - i0 } else { tile_rows }
+            let j0 = cid * panels_per_chunk * GEMM_NR
+            let j1 = if (cid + 1u64) * panels_per_chunk * GEMM_NR < n { (cid + 1u64) * panels_per_chunk * GEMM_NR } else { n }
+            let chunk_n = j1 - j0
+            if results.get_view(jid) is .Some(tile) {
+                for r in 0u64..tm {
+                    let cr = (i0 + r) * ldc + j0
+                    let tr = r * chunk_n
+                    let col: u64 = 0u64
+                    while col + 8u64 <= chunk_n {
+                        let cv = std.simd.f32x8.load_slice(c, cr + col)
+                        let tv = std.simd.f32x8.load_slice(tile.view_of(), tr + col)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.add(cv, tv), mut c, cr + col)
+                        col += 8u64
+                    }
+                    while col < chunk_n { c[cr + col] = c[cr + col] + tile[tr + col]; col += 1u64 }
+                }
+            }
+        }
+        return ()
+    }
     let tile_ids = Vec.with_capacity<u64>(n_tiles)
     for tid in 0u64..n_tiles { tile_ids.push(tid) }
     let results = std.tasks.par_map(tile_ids.view_of(), |tid: u64| {
@@ -1151,11 +1241,27 @@ pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
         for r in 0u64..rows { rids.push(r) }
         let parts = std.tasks.par_map(rids.view_of(), |r: u64| {
             let base = r * cols
-            let sq: f32 = 0.0f32
-            for c in 0u64..cols { let v = input[base + c]; sq += v * v }
+            let v_sq = std.simd.f32x8.splat(0.0f32)
+            let c: u64 = 0u64
+            while c + 8u64 <= cols {
+                let x8 = std.simd.f32x8.load_slice(input, base + c)
+                v_sq = std.simd.f32x8.fma(x8, x8, v_sq)
+                c += 8u64
+            }
+            let sq = std.simd.f32x8.reduce_add(v_sq)
+            while c < cols { let v = input[base + c]; sq += v * v; c += 1u64 }
             let inv = 1.0f32 / std.f32.sqrt(sq / cols.to_f32() + eps)
+            let v_inv = std.simd.f32x8.splat(inv)
             let buf = Vec.with_capacity<f32>(cols)
-            for c in 0u64..cols { buf.push(input[base + c] * inv * weight[c]) }
+            for _z in 0u64..cols { buf.push(0.0f32) }
+            let k: u64 = 0u64
+            while k + 8u64 <= cols {
+                let x8 = std.simd.f32x8.load_slice(input, base + k)
+                let w8 = std.simd.f32x8.load_slice(weight, k)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(x8, v_inv), w8), mut buf, k)
+                k += 8u64
+            }
+            while k < cols { buf[k] = input[base + k] * inv * weight[k]; k += 1u64 }
             buf
         })
         for r in 0u64..rows {
@@ -1187,7 +1293,14 @@ pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
                 sm += e.to_f64()
             }
             let inv = if sm > 0.0f64 { (1.0f64 / sm).to_f32() } else { 0.0f32 }
-            for c in 0u64..cols { buf[c] = buf[c] * inv }
+            let v_inv = std.simd.f32x8.splat(inv)
+            let c: u64 = 0u64
+            while c + 8u64 <= cols {
+                let bv = std.simd.f32x8.load_slice(buf.view_of(), c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(bv, v_inv), mut buf, c)
+                c += 8u64
+            }
+            while c < cols { buf[c] = buf[c] * inv; c += 1u64 }
             buf
         })
         for r in 0u64..rows {
