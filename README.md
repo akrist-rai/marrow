@@ -13,7 +13,7 @@
 
 </div>
 
-[![Median time to generate 16 tokens on Qwen3-0.6B with a 4,096-token prompt on one NVIDIA T4. Marrow took 427.8 ms and torch.compile GQA took 630.2 ms.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
+[![Qwen3-0.6B on one NVIDIA T4. Compared with torch.compile GQA, Marrow took 32.1% less time to generate 16 tokens from a 4,096-token prompt. At 512 input tokens, the first token took 1.5% longer.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
 
 ## Install
 
@@ -64,7 +64,7 @@ task, run a small example and verify its output before scaling up.
 
 ### Qwen3-0.6B on one NVIDIA T4
 
-Marrow had the lowest median time to generate 16 tokens at all four prompt lengths in this [development build](results/t4-prefill-900mhz.json). At 4,096 input tokens it took **428 ms**. The fastest tested alternative, `torch.compile` with GQA, took **630 ms**.
+Marrow had the lowest median time to generate 16 tokens at all four prompt lengths in this [development build](results/t4-prefill-900mhz.json). At 4,096 input tokens, Marrow took **427.8 ms** versus **630.2 ms** for the fastest alternative tested, `torch.compile` with GQA. That reduced total time by **32.1%**.
 
 The table shows milliseconds at default clocks, batch size one, with weights already on the GPU. Each median covers eight passes after three warmups.
 

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree
 
 import numpy as np
 
@@ -990,15 +991,13 @@ class PublishedRowsTests(unittest.TestCase):
                 self.assertIn(f"**{diagnostic}**", page)
 
     def test_readme_chart_matches_t4_medians(self):
-        from xml.etree import ElementTree
-
         root = Path(__file__).resolve().parents[1]
         source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
         totals = {k: v["4096"]["total_ms"] for k, v in source["default_clock"].items()
                   if k != "marrow_before"}
         self.assertIn("(assets/t4-latency.svg)", (root / "README.md").read_text(encoding="utf-8"))
         svg = ElementTree.parse(root / "assets/t4-latency.svg")
-        groups = svg.findall("{*}g")
+        groups = svg.findall("{*}g[@class='engine']")
         self.assertEqual([g.get("id") for g in groups], sorted(totals, key=totals.get))
         for group in groups:
             ms = totals[group.get("id")]
@@ -1006,6 +1005,34 @@ class PublishedRowsTests(unittest.TestCase):
             width = float(group.find("{*}rect[@class='bar']").get("width"))
             track = float(group.find("{*}rect[@class='track']").get("width"))
             self.assertAlmostEqual(width, track * ms / max(totals.values()), places=2)
+
+    def test_readme_chart_changes_vs_compiled_gqa(self):
+        root = Path(__file__).resolve().parents[1]
+        source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
+        runs = source["default_clock"]
+        svg = ElementTree.parse(root / "assets/t4-latency.svg")
+        changes = {
+            (metric, length): 100 * (row[metric] / runs["torch_gqa"][length][metric] - 1)
+            for metric in ("total_ms", "prefill_ms")
+            for length, row in runs["marrow_f2f2"].items()
+        }
+        headline = f'{-changes["total_ms", "4096"]:.1f}%'
+        self.assertEqual(svg.find("{*}g[@id='lead']").get("aria-label"), headline)
+        self.assertIn(f"**{headline}**", (root / "README.md").read_text(encoding="utf-8"))
+        rows = svg.findall("{*}g[@data-metric]")
+        self.assertCountEqual([(g.get("data-metric"), g.get("data-tokens")) for g in rows], changes.keys())
+        for group in rows:
+            length = group.get("data-tokens")
+            change = changes[group.get("data-metric"), length]
+            self.assertEqual(group.find("{*}text[@class='label']").text, f"{int(length):,}")
+            self.assertEqual(group.get("class"), "gain" if change < 0 else "loss")
+            label = f"{change:+.1f}%".replace("-", "−")
+            self.assertEqual(group.find("{*}text[@class='num']").text, label)
+            # The chart spans 225 SVG units from -30% to the zero line at x=1216.
+            bar = group.find("{*}rect[@class='delta']")
+            width = abs(change) * 225 / 30
+            self.assertAlmostEqual(float(bar.get("width")), width, places=2)
+            self.assertAlmostEqual(float(bar.get("x")), 1216 - width if change < 0 else 1216, places=2)
 
     def test_t4_total_latency_per_prompt_and_clock(self):
         root = Path(__file__).resolve().parents[1]
