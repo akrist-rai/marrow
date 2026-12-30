@@ -4,6 +4,11 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+### Toolchain and packaging
+
+- Upgraded Blood workspace, lockfile (`blas`, `csv`, `gguf`, `zip`), CI workflows, scripts, and docs from `0.0.25` to `0.0.28`.
+- Fixed stricter `0.0.28` checker and lint findings: `GrammarState.is_complete(schema)` in `marrow_grammar`, `shard.entries()` cloning in `marrow_io`, explicit `marrow_autograd` dependency in `tools/marrow_run/package.blood`, dead `g_u` local in `pkg/marrow_core/ops_math.blood`, and end-to-end `--kv-quant-start` wiring across `marrow_run` and `marrow_serve` (`marrow_run_kv_set_default_quant_start` applied before `kv_finalize` on Metal and CUDA).
+
 ### Apple Metal and CUDA
 
 - Added Apple10 Metal 4 register-only `16x16` SDPA forward and stacked/tile-packed MPS blocked VJP backward, lazy Metal pipeline compilation, opt-in `MARROW_METAL_ARCHIVE=1` binary archive caching, and vectorized BF16/tail Cross-Entropy.

@@ -6,7 +6,7 @@ For each rerun, record the commit or source tree hash, toolchain, device, input 
 
 ## Start with the CPU checks
 
-Use Blood 0.0.25, a C toolchain and uv. Run these commands from the source root. Fetching dependencies needs network access on a fresh machine. The versions in the [original specifications](../specs/README.md) describe the initial implementation.
+Use Blood 0.0.28, a C toolchain and uv. Run these commands from the source root. Fetching dependencies needs network access on a fresh machine. The versions in the [original specifications](../specs/README.md) describe the initial implementation.
 
 ~~~sh
 blood --version
@@ -19,6 +19,7 @@ uv run --no-project python tests/hybrid25_consumer.py
 uv run --no-project python tests/ddp_processes.py
 ~~~
 
+- [x] Blood `0.0.28` upgrade audit passed on Windows PC (`blood check --frozen --all-errors`, 432/432 fresh uncached native tests in 37.0s, all 5 release binaries built cleanly, `regression_guard.py` 9/9, `mcp_client_regression.py` 23/23, `new_project.py`, `hybrid25_consumer.py`, and `onnx_axis_gate.py`) and Apple M5 Metal (all 5 release binaries in 36s, `gpu_general_autograd_gate.py` 21/21 with `LEAK STATUS=PASS BASE=0 AFTER=0`, `phase_e4_serve_grammar_gate.py` 4/4, and `bench_quant.py` parity OK with `live_allocs=0` at 1271.80 tok/s for 8-layer and 714.49 tok/s for 12-layer `int4_g64`).
 - [x] Windows ran 432 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
 - [x] CUDA fatbin build (`uv run --no-project python tools/cuda_build.py --all --check-spills`) passed with 0 register spills across `e4_ops`, `graph_ops`, `hybrid_ops`, and `train_ops`.
 - [x] Apple M5 Metal (`tests/gpu_general_autograd_gate.py`) passed 21/21 checks across F32, F16, and Bf16 with `LEAK STATUS=PASS BASE=0 AFTER=0`, and ARM64 NEON `SDOT` syntax check passed on `pkg/marrow_cuda/marrow_cpu_moe.h`.
