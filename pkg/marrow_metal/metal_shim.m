@@ -219,20 +219,193 @@ static float bf16_to_f32(uint16_t bits) {
     return out;
 }
 
-static id<MTLComputePipelineState> build_pso(NSString *name) {
+#include <unistd.h>
+
+typedef struct MarrowBinArchive {
+    id<MTLBinaryArchive> arch;
+    NSString *path;
+    NSString *keys_path;
+    NSMutableSet<NSString *> *keys;
+    BOOL dirty;
+    BOOL enabled;
+} MarrowBinArchive;
+
+static MarrowBinArchive *g_mm_archives[8];
+static int g_mm_archive_count = 0;
+static int g_mm_atexit_reg = 0;
+
+static void mm_fnv1a_feed(uint64_t *h1, uint64_t *h2, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t a = *h1, b = *h2;
+    for (size_t i = 0; i < len; ++i) {
+        a ^= (uint64_t)p[i];
+        a *= 1099511628211ULL;
+        b ^= (uint64_t)p[i];
+        b *= 14695981039346656037ULL ^ 0x9e3779b97f4a7c15ULL;
+    }
+    *h1 = a;
+    *h2 = b;
+}
+
+static void mm_archive_flush_one(MarrowBinArchive *ar) {
+    if (!ar || !ar->enabled || !ar->dirty || !ar->arch || !ar->path) return;
+    @autoreleasepool {
+        NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", ar->path, (int)getpid()];
+        NSURL *tmpUrl = [NSURL fileURLWithPath:tmp];
+        NSError *err = nil;
+        if ([ar->arch serializeToURL:tmpUrl error:&err]) {
+            if (rename([tmp UTF8String], [ar->path UTF8String]) == 0) {
+                NSString *joined = [[ar->keys allObjects] componentsJoinedByString:@"\n"];
+                NSString *ktmp = [NSString stringWithFormat:@"%@.tmp.%d", ar->keys_path, (int)getpid()];
+                if ([joined writeToFile:ktmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) {
+                    rename([ktmp UTF8String], [ar->keys_path UTF8String]);
+                } else {
+                    unlink([ktmp UTF8String]);
+                }
+                ar->dirty = NO;
+            } else {
+                unlink([tmp UTF8String]);
+            }
+        } else {
+            unlink([tmp UTF8String]);
+        }
+    }
+}
+
+static void mm_archives_flush(void) {
+    for (int i = 0; i < g_mm_archive_count; ++i) {
+        mm_archive_flush_one(g_mm_archives[i]);
+    }
+}
+
+static NSString *mm_archive_dir(void) {
+    // Live macOS benchmarks showed the OS shader cache beats loading a multi-MB archive (+63ms warm),
+    // so persistent MTLBinaryArchive is opt-in for cold/ephemeral CI caches via MARROW_METAL_ARCHIVE=1.
+    const char *use_arch = getenv("MARROW_METAL_ARCHIVE");
+    if (!use_arch || use_arch[0] != '1') return nil;
+    const char *base = getenv("DARWIN_USER_CACHE_DIR");
+    NSString *dir = nil;
+    if (base && base[0] != '\0') {
+        dir = [[NSString stringWithUTF8String:base] stringByAppendingPathComponent:@"com.codepawl.marrow/metal"];
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') return nil;
+        dir = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Library/Caches/com.codepawl.marrow/metal"];
+    }
     NSError *err = nil;
-    id<MTLFunction> fn = [g_library newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "marrow_metal: missing MSL function %s\n", [name UTF8String]);
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
         return nil;
     }
-    id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    return dir;
+}
+
+static void mm_archive_open(MarrowBinArchive *ar, NSString *tag, NSString *source, NSString *extra) {
+    if (!ar || !g_device) return;
+    if (ar->enabled) return;
+    if (![g_device respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) return;
+    NSString *dir = mm_archive_dir();
+    if (!dir) return;
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0xcbf29ce484222325ULL ^ 0x517cc1b727220a95ULL;
+    const char *s_tag = [tag UTF8String];
+    if (s_tag) mm_fnv1a_feed(&h1, &h2, s_tag, strlen(s_tag));
+    const char *s_src = source ? [source UTF8String] : "";
+    if (s_src) mm_fnv1a_feed(&h1, &h2, s_src, strlen(s_src));
+    const char *s_ext = extra ? [extra UTF8String] : "";
+    if (s_ext) mm_fnv1a_feed(&h1, &h2, s_ext, strlen(s_ext));
+    NSString *dev_name = [g_device name] ?: @"unknown";
+    const char *s_dev = [dev_name UTF8String];
+    if (s_dev) mm_fnv1a_feed(&h1, &h2, s_dev, strlen(s_dev));
+    NSString *os_ver = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"unknown";
+    const char *s_os = [os_ver UTF8String];
+    if (s_os) mm_fnv1a_feed(&h1, &h2, s_os, strlen(s_os));
+
+    NSString *stem = [NSString stringWithFormat:@"%@-%016llx%016llx", tag, (unsigned long long)h1, (unsigned long long)h2];
+    ar->path = [dir stringByAppendingPathComponent:[stem stringByAppendingString:@".binarch"]];
+    ar->keys_path = [dir stringByAppendingPathComponent:[stem stringByAppendingString:@".keys"]];
+    ar->keys = [NSMutableSet set];
+    ar->dirty = NO;
+
+    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+    BOOL existed = [[NSFileManager defaultManager] fileExistsAtPath:ar->path];
+    if (existed) desc.url = [NSURL fileURLWithPath:ar->path];
+    NSError *err = nil;
+    id<MTLBinaryArchive> arch = [g_device newBinaryArchiveWithDescriptor:desc error:&err];
+    if (!arch && existed) {
+        desc.url = nil;
+        arch = [g_device newBinaryArchiveWithDescriptor:desc error:&err];
+        existed = NO;
+    }
+    if (!arch) return;
+    if (existed) {
+        NSString *ktext = [NSString stringWithContentsOfFile:ar->keys_path encoding:NSUTF8StringEncoding error:nil];
+        if (ktext) {
+            for (NSString *line in [ktext componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                if ([line length] > 0) [ar->keys addObject:line];
+            }
+        }
+    }
+    ar->arch = arch;
+    ar->enabled = YES;
+    if (g_mm_archive_count < 8) g_mm_archives[g_mm_archive_count++] = ar;
+    if (!g_mm_atexit_reg) {
+        g_mm_atexit_reg = 1;
+        atexit(mm_archives_flush);
+    }
+}
+
+static id<MTLComputePipelineState> mm_archive_pso(id<MTLLibrary> lib, MarrowBinArchive *ar, NSString *name) {
+    if (!lib || !name) return nil;
+    NSError *err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) return nil;
+    if (ar && ar->enabled && ar->arch) {
+        MTLComputePipelineDescriptor *pdesc = [[MTLComputePipelineDescriptor alloc] init];
+        pdesc.computeFunction = fn;
+        pdesc.binaryArchives = @[ar->arch];
+        id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithDescriptor:pdesc
+                                                                               options:MTLPipelineOptionNone
+                                                                            reflection:nil
+                                                                                 error:&err];
+        if (pso) {
+            if (![ar->keys containsObject:name]) {
+                NSError *aerr = nil;
+                if ([ar->arch addComputePipelineFunctionsWithDescriptor:pdesc error:&aerr]) {
+                    [ar->keys addObject:name];
+                    ar->dirty = YES;
+                }
+            }
+            return pso;
+        }
+        err = nil;
+    }
+    return [g_device newComputePipelineStateWithFunction:fn error:&err];
+}
+
+static MarrowBinArchive g_mm_core_archive = {0};
+static MarrowBinArchive g_mm_train_archive = {0};
+
+static id<MTLComputePipelineState> build_pso(NSString *name) {
+    id<MTLComputePipelineState> pso = mm_archive_pso(g_library, &g_mm_core_archive, name);
     if (!pso) {
-        fprintf(stderr, "marrow_metal: pipeline compile failed for %s: %s\n",
-                [name UTF8String], [[err localizedDescription] UTF8String]);
-        return nil;
+        fprintf(stderr, "marrow_metal: pipeline compile failed for %s\n", [name UTF8String]);
     }
     return pso;
+}
+
+int32_t marrow_metal_device_ready(void) {
+    @autoreleasepool {
+        if (g_device && g_queue) return 0;
+        if (!g_device) {
+            g_device = MTLCreateSystemDefaultDevice();
+            if (!g_device) return -1;
+        }
+        if (!g_queue) {
+            g_queue = [g_device newCommandQueue];
+            if (!g_queue) return -2;
+        }
+        return 0;
+    }
 }
 
 int32_t marrow_metal_init(void) {
@@ -240,14 +413,8 @@ int32_t marrow_metal_init(void) {
         if (g_device && g_queue && g_pso_flash_attn) {
             return 0;
         }
-        g_device = MTLCreateSystemDefaultDevice();
-        if (!g_device) {
-            return -1;
-        }
-        g_queue = [g_device newCommandQueue];
-        if (!g_queue) {
-            return -2;
-        }
+        int32_t drc = marrow_metal_device_ready();
+        if (drc != 0) return drc;
         NSError *err = nil;
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
         g_library = [g_device newLibraryWithSource:kMarrowMslSource options:opts error:&err];
@@ -256,11 +423,13 @@ int32_t marrow_metal_init(void) {
                     [[err localizedDescription] UTF8String]);
             return -3;
         }
+        mm_archive_open(&g_mm_core_archive, @"core", kMarrowMslSource, @"");
         g_pso_add = build_pso(@"k_vec_add_f32");
         g_pso_rmsnorm = build_pso(@"k_rmsnorm_f32");
         g_pso_softmax = build_pso(@"k_softmax_f32");
         g_pso_rope = build_pso(@"k_rope_f32");
         g_pso_flash_attn = build_pso(@"k_flash_attn_f32");
+        mm_archive_flush_one(&g_mm_core_archive);
         if (!g_pso_add || !g_pso_rmsnorm || !g_pso_softmax || !g_pso_rope || !g_pso_flash_attn) {
             return -4;
         }
@@ -4431,16 +4600,9 @@ static id<MTLComputePipelineState> g_mt_gap_f, g_mt_gap_b, g_mt_emb_f, g_mt_emb_
 static id<MTLComputePipelineState> g_mt_gnorm, g_mt_gunscale, g_mt_adamw, g_mt_adamw_cond;
 
 static id<MTLComputePipelineState> mt_build_pso(NSString *name) {
-    NSError *err = nil;
-    id<MTLFunction> fn = [g_mt_lib newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "marrow_mt: missing MSL fn %s\n", [name UTF8String]);
-        return nil;
-    }
-    id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLComputePipelineState> pso = mm_archive_pso(g_mt_lib, &g_mm_train_archive, name);
     if (!pso) {
-        fprintf(stderr, "marrow_mt: pso fail %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
-        return nil;
+        fprintf(stderr, "marrow_mt: pso fail %s\n", [name UTF8String]);
     }
     return pso;
 }
@@ -4491,6 +4653,7 @@ int32_t marrow_metal_train_init(void) {
             fprintf(stderr, "marrow_mt: MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return -10;
         }
+        mm_archive_open(&g_mm_train_archive, @"train", kMarrowTrainMslSource, @"");
         g_mt_zero = mt_build_pso(@"mt_zero_f32");
         g_mt_add = mt_build_pso(@"mt_add_f32");
         g_mt_add_ip = mt_build_pso(@"mt_add_inplace_f32");
@@ -4532,6 +4695,7 @@ int32_t marrow_metal_train_init(void) {
         g_mt_gunscale = mt_build_pso(@"mt_grad_unscale_clip_f32");
         g_mt_adamw = mt_build_pso(@"mt_adamw_step_f32");
         g_mt_adamw_cond = mt_build_pso(@"mt_adamw_step_cond_f32");
+        mm_archive_flush_one(&g_mm_train_archive);
         if (!g_mt_zero || !g_mt_sdpa_dkv || !g_mt_adamw || !g_mt_adamw_cond || !g_mt_bn_b || !g_mt_ce_fb) return -11;
         g_mt_ready = 1;
         return 0;
@@ -4539,7 +4703,7 @@ int32_t marrow_metal_train_init(void) {
 }
 
 int32_t marrow_metal_train_alloc(uint64_t bytes, uint64_t *out_ptr) {
-    if (!g_mt_ready) { int32_t rc = marrow_metal_train_init(); if (rc != 0) return rc; }
+    if (!g_device || !g_queue) { int32_t rc = marrow_metal_device_ready(); if (rc != 0) return rc; }
     uint64_t need = (bytes == 0u) ? 256u : ((bytes + 255u) & ~((uint64_t)255u));
     int32_t best = -1;
     uint64_t best_sz = UINT64_MAX;

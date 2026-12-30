@@ -51,16 +51,17 @@ static NSDictionary *md_pipelines(BOOL mixed) {
         @"qkv", @"ff", @"encoder_ff", @"encoder_sdpa", @"prefill_sdpa", @"add_norm", @"add_gelu", @"complete_softmax",
         @"pred_rms", @"pred_add", @"cs_load"
     ];
+    static MarrowBinArchive md_arch[2];
+    mm_archive_open(&md_arch[mixed], @"decoder_m4", md_source, mixed ? @"MD_MIXED=1" : @"MD_MIXED=0");
     for (NSString *name in kernels) {
-        id<MTLFunction> fn = [lib newFunctionWithName:name];
-        if (!fn) return nil;
-        MdPipeline ps = [g_device newComputePipelineStateWithFunction:fn error:&err];
+        MdPipeline ps = mm_archive_pso(lib, &md_arch[mixed], name);
         if (!ps || ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 128) {
-            fprintf(stderr, "marrow Metal 4 decoder unavailable: %s\n", err.localizedDescription.UTF8String);
+            fprintf(stderr, "marrow Metal 4 decoder unavailable: %s\n", [name UTF8String]);
             return nil;
         }
         table[name] = ps;
     }
+    mm_archive_flush_one(&md_arch[mixed]);
     compiled[mixed] = table;
     return table;
 }

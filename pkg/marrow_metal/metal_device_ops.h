@@ -9,86 +9,86 @@ static id<MTLLibrary> g_mdev_lib = nil;
 static id<MTLBuffer> g_mdev_scratch = nil;
 static size_t g_mdev_scratch_off = 0;
 
-static id<MTLComputePipelineState> g_mpso_fill = nil;
-static id<MTLComputePipelineState> g_mpso_cast = nil;
-static id<MTLComputePipelineState> g_mpso_copy_contig = nil;
-static id<MTLComputePipelineState> g_mpso_unary_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_unary_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_bin_contig = nil;
-static id<MTLComputePipelineState> g_mpso_bin_bcast = nil;
-static id<MTLComputePipelineState> g_mpso_where_contig = nil;
-static id<MTLComputePipelineState> g_mpso_where_bcast = nil;
-static id<MTLComputePipelineState> g_mpso_add_row_bias = nil;
-static id<MTLComputePipelineState> g_mpso_sum_rows = nil;
-static id<MTLComputePipelineState> g_mpso_rmsnorm_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_rmsnorm_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_layernorm_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_layernorm_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_bn2d_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_bn2d_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_gn_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_gn_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_softmax_axis = nil;
-static id<MTLComputePipelineState> g_mpso_softmax_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_ce_ext = nil;
-static id<MTLComputePipelineState> g_mpso_emb_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_emb_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_rope = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa32_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa64_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa128_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa32_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa64_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa128_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_delta = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa32_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa64_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa128_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa32_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa64_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa128_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f32 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f16 = nil;
-static id<MTLComputePipelineState> g_mpso_conv2d_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_conv2d_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_conv_tr2d_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_conv_tr2d_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_add_chan_bias = nil;
-static id<MTLComputePipelineState> g_mpso_sum_nhw = nil;
-static id<MTLComputePipelineState> g_mpso_pool2d_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_pool2d_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_upsample_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_upsample_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_reduce_axis = nil;
-static id<MTLComputePipelineState> g_mpso_cat_slice = nil;
-static id<MTLComputePipelineState> g_mpso_slice_copy = nil;
-static id<MTLComputePipelineState> g_mpso_gather = nil;
-static id<MTLComputePipelineState> g_mpso_index_select = nil;
-static id<MTLComputePipelineState> g_mpso_scatter_add = nil;
-static id<MTLComputePipelineState> g_mpso_topk = nil;
-static id<MTLComputePipelineState> g_mpso_adamw = nil;
-static id<MTLComputePipelineState> g_mpso_sgd = nil;
-static id<MTLComputePipelineState> g_mpso_linear_comb = nil;
-static id<MTLComputePipelineState> g_mpso_norm_sq = nil;
-static id<MTLComputePipelineState> g_mpso_scale_inv_sqrt = nil;
-static id<MTLComputePipelineState> g_mpso_muon_update = nil;
-static id<MTLComputePipelineState> g_mpso_dequant_4bit = nil;
-static id<MTLComputePipelineState> g_mpso_gemm_typed = nil;
-static id<MTLComputePipelineState> g_mpso_moe_router = nil;
-static id<MTLComputePipelineState> g_mpso_fp8_gemv = nil;
-static id<MTLComputePipelineState> g_mpso_ssm_step = nil;
-static id<MTLComputePipelineState> g_mpso_affine_scan_fwd = nil;
-static id<MTLComputePipelineState> g_mpso_affine_scan_bwd = nil;
-static id<MTLComputePipelineState> g_mpso_affine_scan_reduce = nil;
-static id<MTLComputePipelineState> g_mpso_flag_nonfinite = nil;
-static id<MTLComputePipelineState> g_mpso_class_count = nil;
+static id<MTLComputePipelineState> g_mpso_fill_slot = nil;
+static id<MTLComputePipelineState> g_mpso_cast_slot = nil;
+static id<MTLComputePipelineState> g_mpso_copy_contig_slot = nil;
+static id<MTLComputePipelineState> g_mpso_unary_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_unary_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_bin_contig_slot = nil;
+static id<MTLComputePipelineState> g_mpso_bin_bcast_slot = nil;
+static id<MTLComputePipelineState> g_mpso_where_contig_slot = nil;
+static id<MTLComputePipelineState> g_mpso_where_bcast_slot = nil;
+static id<MTLComputePipelineState> g_mpso_add_row_bias_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sum_rows_slot = nil;
+static id<MTLComputePipelineState> g_mpso_rmsnorm_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_rmsnorm_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_layernorm_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_layernorm_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_bn2d_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_bn2d_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_gn_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_gn_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_softmax_axis_slot = nil;
+static id<MTLComputePipelineState> g_mpso_softmax_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_ce_ext_slot = nil;
+static id<MTLComputePipelineState> g_mpso_emb_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_emb_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_rope_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa32_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa64_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa128_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa32_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa64_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_fwd_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_delta_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa32_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa64_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa128_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa32_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa64_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dq_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f32_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_conv2d_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_conv2d_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_conv_tr2d_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_conv_tr2d_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_add_chan_bias_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sum_nhw_slot = nil;
+static id<MTLComputePipelineState> g_mpso_pool2d_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_pool2d_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_upsample_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_upsample_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_reduce_axis_slot = nil;
+static id<MTLComputePipelineState> g_mpso_cat_slice_slot = nil;
+static id<MTLComputePipelineState> g_mpso_slice_copy_slot = nil;
+static id<MTLComputePipelineState> g_mpso_gather_slot = nil;
+static id<MTLComputePipelineState> g_mpso_index_select_slot = nil;
+static id<MTLComputePipelineState> g_mpso_scatter_add_slot = nil;
+static id<MTLComputePipelineState> g_mpso_topk_slot = nil;
+static id<MTLComputePipelineState> g_mpso_adamw_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sgd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_linear_comb_slot = nil;
+static id<MTLComputePipelineState> g_mpso_norm_sq_slot = nil;
+static id<MTLComputePipelineState> g_mpso_scale_inv_sqrt_slot = nil;
+static id<MTLComputePipelineState> g_mpso_muon_update_slot = nil;
+static id<MTLComputePipelineState> g_mpso_dequant_4bit_slot = nil;
+static id<MTLComputePipelineState> g_mpso_gemm_typed_slot = nil;
+static id<MTLComputePipelineState> g_mpso_moe_router_slot = nil;
+static id<MTLComputePipelineState> g_mpso_fp8_gemv_slot = nil;
+static id<MTLComputePipelineState> g_mpso_ssm_step_slot = nil;
+static id<MTLComputePipelineState> g_mpso_affine_scan_fwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_affine_scan_bwd_slot = nil;
+static id<MTLComputePipelineState> g_mpso_affine_scan_reduce_slot = nil;
+static id<MTLComputePipelineState> g_mpso_flag_nonfinite_slot = nil;
+static id<MTLComputePipelineState> g_mpso_class_count_slot = nil;
 
 static NSString *const kMarrowDevOpsMsl = @
 "#include <metal_stdlib>\n"
@@ -427,38 +427,55 @@ static NSString *const kMarrowDevOpsMsl = @
 "kernel void md_ce_ext(device const void* logits [[buffer(0)]], device const long* targets [[buffer(1)]], device void* dlogits [[buffer(2)]], device atomic_float* loss_out [[buffer(3)]], constant CeP& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint ntg [[threads_per_threadgroup]]) {\n"
 "    if (ulong(r) >= p.rows) return; long tgt = targets[r]; ulong base = ulong(r) * p.vocab; threadgroup float sm_m[8]; threadgroup float sm_b[8]; threadgroup float sl_b[8];\n"
 "    constexpr float LOG2E = 1.4426950408889634f;\n"
-"    bool vec4_ok = ((p.vocab & 3u) == 0u) && (p.dt == 0 || p.dt == 1);\n"
+"    ulong v4 = p.vocab >> 2;\n"
+"    ulong tail0 = v4 << 2;\n"
 "    if (tgt == p.ignore_idx || tgt < 0 || ulong(tgt) >= p.vocab) {\n"
 "        if (p.need_dl) {\n"
-"            if (vec4_ok && p.dt == 0) { device float4* d4 = (device float4*)((device float*)dlogits + base); for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) d4[c4] = float4(0.0f); }\n"
-"            else if (vec4_ok && p.dt == 1) { device half4* d4 = (device half4*)((device half*)dlogits + base); for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) d4[c4] = half4(0.0h); }\n"
-"            else { for (ulong c = tid; c < p.vocab; c += ntg) d_store_f(dlogits, base+c, 0.0f, p.dt); }\n"
+"            if (p.dt == 0) { device float4* d4 = (device float4*)((device float*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = float4(0.0f); }\n"
+"            else if (p.dt == 1) { device half4* d4 = (device half4*)((device half*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = half4(0.0h); }\n"
+"            else if (p.dt == 2) { device ushort4* d4 = (device ushort4*)((device ushort*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = ushort4(0u); }\n"
+"            for (ulong c = tail0 + tid; c < p.vocab; c += ntg) d_store_f(dlogits, base+c, 0.0f, p.dt);\n"
 "        }\n"
 "        return;\n"
 "    }\n"
 "    float mx = -3.4028235e38f; float sm = 0.0f; float sl = 0.0f; bool need_ls = (p.ls != 0.0f);\n"
-"    if (vec4_ok && p.dt == 0) {\n"
+"    if (p.dt == 0) {\n"
 "        device const float4* l4 = (device const float4*)((device const float*)logits + base);\n"
-"        for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) {\n"
+"        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "            float4 v = l4[c4]; float vm = max(max(v.x, v.y), max(v.z, v.w));\n"
 "            if (vm > mx) { sm = (mx > -3.0e38f) ? sm * fast::exp2((mx - vm) * LOG2E) : 0.0f; mx = vm; }\n"
 "            float4 e = fast::exp2((v - mx) * LOG2E); sm += (e.x + e.y) + (e.z + e.w);\n"
 "            if (need_ls) sl += (v.x + v.y) + (v.z + v.w);\n"
 "        }\n"
-"    } else if (vec4_ok && p.dt == 1) {\n"
+"    } else if (p.dt == 1) {\n"
 "        device const half4* l4 = (device const half4*)((device const half*)logits + base);\n"
-"        for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) {\n"
+"        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "            float4 v = float4(l4[c4]); float vm = max(max(v.x, v.y), max(v.z, v.w));\n"
 "            if (vm > mx) { sm = (mx > -3.0e38f) ? sm * fast::exp2((mx - vm) * LOG2E) : 0.0f; mx = vm; }\n"
 "            float4 e = fast::exp2((v - mx) * LOG2E); sm += (e.x + e.y) + (e.z + e.w);\n"
 "            if (need_ls) sl += (v.x + v.y) + (v.z + v.w);\n"
 "        }\n"
+"    } else if (p.dt == 2) {\n"
+"        device const ushort4* l4 = (device const ushort4*)((device const ushort*)logits + base);\n"
+"        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
+"            ushort4 raw = l4[c4];\n"
+"            float4 v = float4(d_bf16_to_f32(raw.x), d_bf16_to_f32(raw.y), d_bf16_to_f32(raw.z), d_bf16_to_f32(raw.w));\n"
+"            float vm = max(max(v.x, v.y), max(v.z, v.w));\n"
+"            if (vm > mx) { sm = (mx > -3.0e38f) ? sm * fast::exp2((mx - vm) * LOG2E) : 0.0f; mx = vm; }\n"
+"            float4 e = fast::exp2((v - mx) * LOG2E); sm += (e.x + e.y) + (e.z + e.w);\n"
+"            if (need_ls) sl += (v.x + v.y) + (v.z + v.w);\n"
+"        }\n"
 "    } else {\n"
-"        for (ulong c = tid; c < p.vocab; c += ntg) {\n"
+"        for (ulong c = tid; c < tail0; c += ntg) {\n"
 "            float v = d_load_f(logits, base+c, p.dt);\n"
 "            if (v > mx) { sm = (mx > -3.0e38f) ? sm * fast::exp2((mx - v) * LOG2E) : 0.0f; mx = v; }\n"
 "            sm += fast::exp2((v - mx) * LOG2E); if (need_ls) sl += v;\n"
 "        }\n"
+"    }\n"
+"    for (ulong c = tail0 + tid; c < p.vocab; c += ntg) {\n"
+"        float v = d_load_f(logits, base+c, p.dt);\n"
+"        if (v > mx) { sm = (mx > -3.0e38f) ? sm * fast::exp2((mx - v) * LOG2E) : 0.0f; mx = v; }\n"
+"        sm += fast::exp2((v - mx) * LOG2E); if (need_ls) sl += v;\n"
 "    }\n"
 "    float sgm = simd_max(mx);\n"
 "    float sgs = simd_sum((sgm > -3.0e38f && mx > -3.0e38f) ? sm * fast::exp2((mx - sgm) * LOG2E) : 0.0f);\n"
@@ -485,28 +502,44 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (p.need_dl) {\n"
 "        float inv_s = 1.0f/gsum; float sc = p.lscale*inv_v; float base_oh = p.ls * inv_c; float wt_oh = 1.0f - p.ls;\n"
 "        ulong tgt4 = ulong(tgt) >> 2; ulong tgt_rem = ulong(tgt) & 3u;\n"
-"        if (vec4_ok && p.dt == 0) {\n"
+"        if (p.dt == 0) {\n"
 "            device const float4* l4 = (device const float4*)((device const float*)logits + base);\n"
 "            device float4* d4 = (device float4*)((device float*)dlogits + base);\n"
-"            for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) {\n"
+"            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "                float4 pr = fast::exp2((l4[c4] - gmax) * LOG2E) * inv_s - base_oh;\n"
 "                if (c4 == tgt4) pr[tgt_rem] -= wt_oh;\n"
 "                d4[c4] = pr * sc;\n"
 "            }\n"
-"        } else if (vec4_ok && p.dt == 1) {\n"
+"        } else if (p.dt == 1) {\n"
 "            device const half4* l4 = (device const half4*)((device const half*)logits + base);\n"
 "            device half4* d4 = (device half4*)((device half*)dlogits + base);\n"
-"            for (ulong c4 = tid; c4 < (p.vocab >> 2); c4 += ntg) {\n"
+"            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "                float4 pr = fast::exp2((float4(l4[c4]) - gmax) * LOG2E) * inv_s - base_oh;\n"
 "                if (c4 == tgt4) pr[tgt_rem] -= wt_oh;\n"
 "                d4[c4] = half4(pr * sc);\n"
 "            }\n"
+"        } else if (p.dt == 2) {\n"
+"            device const ushort4* l4 = (device const ushort4*)((device const ushort*)logits + base);\n"
+"            device ushort4* d4 = (device ushort4*)((device ushort*)dlogits + base);\n"
+"            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
+"                ushort4 raw = l4[c4];\n"
+"                float4 v = float4(d_bf16_to_f32(raw.x), d_bf16_to_f32(raw.y), d_bf16_to_f32(raw.z), d_bf16_to_f32(raw.w));\n"
+"                float4 pr = fast::exp2((v - gmax) * LOG2E) * inv_s - base_oh;\n"
+"                if (c4 == tgt4) pr[tgt_rem] -= wt_oh;\n"
+"                pr *= sc;\n"
+"                d4[c4] = ushort4(d_f32_to_bf16(pr.x), d_f32_to_bf16(pr.y), d_f32_to_bf16(pr.z), d_f32_to_bf16(pr.w));\n"
+"            }\n"
 "        } else {\n"
-"            for (ulong c = tid; c < p.vocab; c += ntg) {\n"
+"            for (ulong c = tid; c < tail0; c += ntg) {\n"
 "                float pr = fast::exp2((d_load_f(logits, base+c, p.dt)-gmax)*LOG2E)*inv_s;\n"
 "                float oh = (long(c) == tgt) ? 1.0f : 0.0f;\n"
 "                d_store_f(dlogits, base+c, (pr - (wt_oh*oh + base_oh))*sc, p.dt);\n"
 "            }\n"
+"        }\n"
+"        for (ulong c = tail0 + tid; c < p.vocab; c += ntg) {\n"
+"            float pr = fast::exp2((d_load_f(logits, base+c, p.dt)-gmax)*LOG2E)*inv_s;\n"
+"            float oh = (long(c) == tgt) ? 1.0f : 0.0f;\n"
+"            d_store_f(dlogits, base+c, (pr - (wt_oh*oh + base_oh))*sc, p.dt);\n"
 "        }\n"
 "    }\n"
 "}\n"
@@ -768,17 +801,9 @@ static NSString *const kMarrowDevOpsMsl = @
 "        float rc = row_corr[sgm_r];\n"
 "        for (uint c0 = 0; c0 < HD; c0 += ST_BLK) {\n"
 "            if (bc > 0) {\n"
-"                if (HD <= 64u) {\n"
-"                    for (uint st = 0; st < ST_T; ++st) {\n"
-"                        o_acc[(c0 / 8u) + st].thread_elements()[0] *= rc;\n"
-"                        o_acc[(c0 / 8u) + st].thread_elements()[1] *= rc;\n"
-"                    }\n"
-"                } else {\n"
-"                    for (uint st = 0; st < ST_T; ++st) simdgroup_store(o_acc[(c0 / 8u) + st], smS + sg_r * SS + st * 8u, SS);\n"
-"                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-"                    if (lane < ST_BLK) { for (uint r = 0; r < 8u; ++r) smS[(sg_r + r) * SS + lane] *= row_corr[r]; }\n"
-"                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-"                    for (uint st = 0; st < ST_T; ++st) simdgroup_load(o_acc[(c0 / 8u) + st], smS + sg_r * SS + st * 8u, SS);\n"
+"                for (uint st = 0; st < ST_T; ++st) {\n"
+"                    o_acc[(c0 / 8u) + st].thread_elements()[0] *= rc;\n"
+"                    o_acc[(c0 / 8u) + st].thread_elements()[1] *= rc;\n"
 "                }\n"
 "            }\n"
 "            for (uint kk = 0; kk < BC; kk += 8u) {\n"
@@ -824,7 +849,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "}\n"
 "DEFINE_MD_FA_FWD(md_sdpa_fwd_fa32_f32, float, 32u, 32u, 32u)\n"
 "DEFINE_MD_FA_FWD(md_sdpa_fwd_fa64_f32, float, 64u, 32u, 32u)\n"
-"DEFINE_MD_FA_FWD(md_sdpa_fwd_fa128_f32, float, 128u, 16u, 16u)\n"
+"DEFINE_MD_FA_FWD(md_sdpa_fwd_fa128_f32, float, 128u, 32u, 16u)\n"
 "DEFINE_MD_FA_FWD(md_sdpa_fwd_fa32_f16, half, 32u, 32u, 32u)\n"
 "DEFINE_MD_FA_FWD(md_sdpa_fwd_fa64_f16, half, 64u, 32u, 32u)\n"
 "DEFINE_MD_FA_FWD(md_sdpa_fwd_fa128_f16, half, 128u, 32u, 32u)\n"
@@ -923,7 +948,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "        if (lane < BC) {\n"
 "            for (uint r = 0; r < 8u; ++r) {\n"
 "                float pr = float(smP[(sg_r + r) * SS + lane]);\n"
-"                float dS = pr * (smS[(sg_r + r) * SS + lane] - r_del[r]) * p.scale;\n"
+"                float dS = pr * (smS[(sg_r + r) * SS + lane] - r_del[r]);\n"
 "                smP[(sg_r + r) * SS + lane] = (T)dS;\n"
 "            }\n"
 "        }\n"
@@ -957,7 +982,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "        if (lane < ST_BLK) {\n"
 "            for (uint r = 0; r < 8u; ++r) {\n"
 "                ulong sq = t0 + sg_r + r;\n"
-"                if (sq < p.sq) d_store_f(dq, q_hb + sq * HD + c0 + lane, smS[(sg_r + r) * SS + lane], p.dt);\n"
+"                if (sq < p.sq) d_store_f(dq, q_hb + sq * HD + c0 + lane, smS[(sg_r + r) * SS + lane] * p.scale, p.dt);\n"
 "            }\n"
 "        }\n"
 "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -974,7 +999,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "DEFINE_MD_FA_BWD_DQ(md_sdpa_bwd_dq_fa128_f32, float, 128u, 16u, 16u, false)\n"
 "DEFINE_MD_FA_BWD_DQ(md_sdpa_bwd_dq_fa32_f16, half, 32u, 32u, 32u, true)\n"
 "DEFINE_MD_FA_BWD_DQ(md_sdpa_bwd_dq_fa64_f16, half, 64u, 32u, 32u, true)\n"
-"DEFINE_MD_FA_BWD_DQ(md_sdpa_bwd_dq_fa128_f16, half, 128u, 16u, 16u, true)\n"
+"DEFINE_MD_FA_BWD_DQ(md_sdpa_bwd_dq_fa128_f16, half, 128u, 16u, 32u, true)\n"
 "template <typename T, uint HD, uint BR, uint BC, bool SPLIT_KV>\n"
 "inline void md_fa_bwd_dkv_impl(\n"
 "    device const void* dout, device const void* q, device const void* k, device const void* v,\n"
@@ -989,7 +1014,6 @@ static NSString *const kMarrowDevOpsMsl = @
 "    constexpr uint NTG = NSG * 32u;\n"
 "    constexpr uint NT = HD / 8u;\n"
 "    constexpr uint RT = BR / 8u;\n"
-"    constexpr uint CT = BC / 8u;\n"
 "    constexpr float LOG2E = 1.4426950408889634f;\n"
 "    ulong bkv = ulong(bid.y); ulong k0 = ulong(bid.x) * BC;\n"
 "    if (bkv >= p.batch * p.kvh || k0 >= p.sk) return;\n"
@@ -1092,7 +1116,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "                    ulong sq = br + r;\n"
 "                    float dl = (sq < p.sq) ? delta[bh * p.sq + sq] : 0.0f;\n"
 "                    float pr = float(smP[r * SS + lane]);\n"
-"                    smP[r * SS + lane] = (T)(pr * (smS[r * SS + lane] - dl) * p.scale);\n"
+"                    smP[r * SS + lane] = (T)(pr * (smS[r * SS + lane] - dl));\n"
 "                }\n"
 "            }\n"
 "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1108,7 +1132,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "    for (uint c0 = 0; c0 < HD; c0 += ST_BLK) {\n"
 "        for (uint st = 0; st < ST_T; ++st) simdgroup_store(dk_acc[(c0 / 8u) + st], smS + sg_k * SS + st * 8u, SS);\n"
 "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-"        if (lane < ST_BLK) { for (uint r = 0; r < 8u; ++r) { ulong sk = k0 + sg_k + r; if (sk < p.sk) d_store_f(dk, kv_hb + sk * HD + c0 + lane, smS[(sg_k + r) * SS + lane], p.dt); } }\n"
+"        if (lane < ST_BLK) { for (uint r = 0; r < 8u; ++r) { ulong sk = k0 + sg_k + r; if (sk < p.sk) d_store_f(dk, kv_hb + sk * HD + c0 + lane, smS[(sg_k + r) * SS + lane] * p.scale, p.dt); } }\n"
 "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "        for (uint st = 0; st < ST_T; ++st) simdgroup_store(dv_acc[(c0 / 8u) + st], smS + sg_k * SS + st * 8u, SS);\n"
 "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1127,7 +1151,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "DEFINE_MD_FA_BWD_DKV(md_sdpa_bwd_dkv_fa128_f32, float, 128u, 16u, 16u, false)\n"
 "DEFINE_MD_FA_BWD_DKV(md_sdpa_bwd_dkv_fa32_f16, half, 32u, 32u, 32u, true)\n"
 "DEFINE_MD_FA_BWD_DKV(md_sdpa_bwd_dkv_fa64_f16, half, 64u, 32u, 32u, true)\n"
-"DEFINE_MD_FA_BWD_DKV(md_sdpa_bwd_dkv_fa128_f16, half, 128u, 16u, 16u, true)\n"
+"DEFINE_MD_FA_BWD_DKV(md_sdpa_bwd_dkv_fa128_f16, half, 128u, 16u, 32u, true)\n"
 "struct ConvP { ulong b, ci, hi, wi, co, ho, wo, kh, kw, groups; long sh, sw, ph, pw, dh, dw; int has_b, need_dx, need_dw, need_db, dt; };\n"
 "kernel void md_conv2d_fwd(device const void* x [[buffer(0)]], device const void* w [[buffer(1)]], device const void* bi [[buffer(2)]], device void* y [[buffer(3)]], constant ConvP& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.b*p.co*p.ho*p.wo) return;\n"
@@ -1489,18 +1513,22 @@ static NSString *const kMarrowDevOpsMsl = @
 "}\n"
 ;
 
+static MarrowBinArchive g_mm_dev_archive = {0};
+
 static id<MTLComputePipelineState> mdev_pso(const char *name) {
-    NSError *err = nil;
-    id<MTLFunction> fn = [g_mdev_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-    if (!fn) { fprintf(stderr, "marrow_metal: missing dev_op kernel %s\n", name); return nil; }
-    id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) fprintf(stderr, "marrow_metal: PSO fail %s: %s\n", name, [[err localizedDescription] UTF8String]);
+    id<MTLComputePipelineState> pso = mm_archive_pso(g_mdev_lib, &g_mm_dev_archive, [NSString stringWithUTF8String:name]);
+    if (!pso) fprintf(stderr, "marrow_metal: PSO fail %s\n", name);
     return pso;
+}
+
+static inline id<MTLComputePipelineState> mdev_lazy(__strong id<MTLComputePipelineState> *slot, const char *name) {
+    if (!*slot) *slot = mdev_pso(name);
+    return *slot;
 }
 
 static int32_t mdev_ensure_init(void) {
     if (g_mdev_ready) return 0;
-    int32_t rc = marrow_metal_init();
+    int32_t rc = marrow_metal_device_ready();
     if (rc != 0) return rc;
     NSError *err = nil;
     g_mdev_lib = [g_device newLibraryWithSource:kMarrowDevOpsMsl options:nil error:&err];
@@ -1508,92 +1536,91 @@ static int32_t mdev_ensure_init(void) {
         fprintf(stderr, "marrow_metal: dev_ops MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
         return -10;
     }
-    g_mpso_fill = mdev_pso("md_fill");
-    g_mpso_cast = mdev_pso("md_cast");
-    g_mpso_copy_contig = mdev_pso("md_copy_contig");
-    g_mpso_unary_fwd = mdev_pso("md_unary_fwd");
-    g_mpso_unary_bwd = mdev_pso("md_unary_bwd");
-    g_mpso_bin_contig = mdev_pso("md_bin_contig");
-    g_mpso_bin_bcast = mdev_pso("md_bin_bcast");
-    g_mpso_where_contig = mdev_pso("md_where_contig");
-    g_mpso_where_bcast = mdev_pso("md_where_bcast");
-    g_mpso_gemm_typed = mdev_pso("md_gemm_typed");
-    g_mpso_add_row_bias = mdev_pso("md_add_row_bias");
-    g_mpso_sum_rows = mdev_pso("md_sum_rows");
-    g_mpso_rmsnorm_fwd = mdev_pso("md_rmsnorm_fwd");
-    g_mpso_rmsnorm_bwd = mdev_pso("md_rmsnorm_bwd");
-    g_mpso_layernorm_fwd = mdev_pso("md_layernorm_fwd");
-    g_mpso_layernorm_bwd = mdev_pso("md_layernorm_bwd");
-    g_mpso_bn2d_fwd = mdev_pso("md_bn2d_fwd");
-    g_mpso_bn2d_bwd = mdev_pso("md_bn2d_bwd");
-    g_mpso_gn_fwd = mdev_pso("md_gn_fwd");
-    g_mpso_gn_bwd = mdev_pso("md_gn_bwd");
-    g_mpso_softmax_axis = mdev_pso("md_softmax_axis");
-    g_mpso_softmax_bwd = mdev_pso("md_softmax_bwd");
-    g_mpso_ce_ext = mdev_pso("md_ce_ext");
-    g_mpso_emb_fwd = mdev_pso("md_emb_fwd");
-    g_mpso_emb_bwd = mdev_pso("md_emb_bwd");
-    g_mpso_rope = mdev_pso("md_rope");
-    g_mpso_sdpa_fwd = mdev_pso("md_sdpa_fwd");
-    g_mpso_sdpa_fwd_fa32_f32 = mdev_pso("md_sdpa_fwd_fa32_f32");
-    g_mpso_sdpa_fwd_fa64_f32 = mdev_pso("md_sdpa_fwd_fa64_f32");
-    g_mpso_sdpa_fwd_fa128_f32 = mdev_pso("md_sdpa_fwd_fa128_f32");
-    g_mpso_sdpa_fwd_fa32_f16 = mdev_pso("md_sdpa_fwd_fa32_f16");
-    g_mpso_sdpa_fwd_fa64_f16 = mdev_pso("md_sdpa_fwd_fa64_f16");
-    g_mpso_sdpa_fwd_fa128_f16 = mdev_pso("md_sdpa_fwd_fa128_f16");
-    g_mpso_sdpa_bwd_delta = mdev_pso("md_sdpa_bwd_delta");
-    g_mpso_sdpa_bwd_dq = mdev_pso("md_sdpa_bwd_dq");
-    g_mpso_sdpa_bwd_dkv = mdev_pso("md_sdpa_bwd_dkv");
-    g_mpso_sdpa_bwd_dq_fa32_f32 = mdev_pso("md_sdpa_bwd_dq_fa32_f32");
-    g_mpso_sdpa_bwd_dq_fa64_f32 = mdev_pso("md_sdpa_bwd_dq_fa64_f32");
-    g_mpso_sdpa_bwd_dq_fa128_f32 = mdev_pso("md_sdpa_bwd_dq_fa128_f32");
-    g_mpso_sdpa_bwd_dq_fa32_f16 = mdev_pso("md_sdpa_bwd_dq_fa32_f16");
-    g_mpso_sdpa_bwd_dq_fa64_f16 = mdev_pso("md_sdpa_bwd_dq_fa64_f16");
-    g_mpso_sdpa_bwd_dq_fa128_f16 = mdev_pso("md_sdpa_bwd_dq_fa128_f16");
-    g_mpso_sdpa_bwd_dkv_fa32_f32 = mdev_pso("md_sdpa_bwd_dkv_fa32_f32");
-    g_mpso_sdpa_bwd_dkv_fa64_f32 = mdev_pso("md_sdpa_bwd_dkv_fa64_f32");
-    g_mpso_sdpa_bwd_dkv_fa128_f32 = mdev_pso("md_sdpa_bwd_dkv_fa128_f32");
-    g_mpso_sdpa_bwd_dkv_fa32_f16 = mdev_pso("md_sdpa_bwd_dkv_fa32_f16");
-    g_mpso_sdpa_bwd_dkv_fa64_f16 = mdev_pso("md_sdpa_bwd_dkv_fa64_f16");
-    g_mpso_sdpa_bwd_dkv_fa128_f16 = mdev_pso("md_sdpa_bwd_dkv_fa128_f16");
-    g_mpso_conv2d_fwd = mdev_pso("md_conv2d_fwd");
-    g_mpso_conv2d_bwd = mdev_pso("md_conv2d_bwd");
-    g_mpso_conv_tr2d_fwd = mdev_pso("md_conv_tr2d_fwd");
-    g_mpso_conv_tr2d_bwd = mdev_pso("md_conv_tr2d_bwd");
-    g_mpso_add_chan_bias = mdev_pso("md_add_chan_bias");
-    g_mpso_sum_nhw = mdev_pso("md_sum_nhw");
-    g_mpso_pool2d_fwd = mdev_pso("md_pool2d_fwd");
-    g_mpso_pool2d_bwd = mdev_pso("md_pool2d_bwd");
-    g_mpso_upsample_fwd = mdev_pso("md_upsample_fwd");
-    g_mpso_upsample_bwd = mdev_pso("md_upsample_bwd");
-    g_mpso_reduce_axis = mdev_pso("md_reduce_axis");
-    g_mpso_cat_slice = mdev_pso("md_cat_slice");
-    g_mpso_slice_copy = mdev_pso("md_slice_copy");
-    g_mpso_gather = mdev_pso("md_gather");
-    g_mpso_index_select = mdev_pso("md_index_select");
-    g_mpso_scatter_add = mdev_pso("md_scatter_add");
-    g_mpso_topk = mdev_pso("md_topk");
-    g_mpso_adamw = mdev_pso("md_adamw");
-    g_mpso_sgd = mdev_pso("md_sgd");
-    g_mpso_linear_comb = mdev_pso("md_linear_comb");
-    g_mpso_norm_sq = mdev_pso("md_norm_sq");
-    g_mpso_scale_inv_sqrt = mdev_pso("md_scale_inv_sqrt");
-    g_mpso_muon_update = mdev_pso("md_muon_update");
-    g_mpso_dequant_4bit = mdev_pso("md_dequant_4bit");
-    g_mpso_moe_router = mdev_pso("md_moe_topk_router");
-    g_mpso_fp8_gemv = mdev_pso("md_fp8_e4m3_gemv");
-    g_mpso_ssm_step = mdev_pso("md_ssm_deltanet_step");
-    g_mpso_affine_scan_fwd = mdev_pso("md_affine_scan_f32");
-    g_mpso_affine_scan_bwd = mdev_pso("md_affine_scan_bwd_f32");
-    g_mpso_affine_scan_reduce = mdev_pso("md_affine_scan_reduce_f32");
-    g_mpso_flag_nonfinite = mdev_pso("md_flag_nonfinite");
-    g_mpso_class_count = mdev_pso("md_class_count");
-    if (!g_mpso_fill || !g_mpso_gemm_typed || !g_mpso_conv2d_bwd || !g_mpso_sdpa_bwd_delta || !g_mpso_sdpa_bwd_dq || !g_mpso_sdpa_bwd_dkv || !g_mpso_adamw) {
-        return -11;
-    }
+    mm_archive_open(&g_mm_dev_archive, @"dev_ops", kMarrowDevOpsMsl, @"");
     g_mdev_ready = 1;
     return 0;
 }
+
+#define g_mpso_fill mdev_lazy(&g_mpso_fill_slot, "md_fill")
+#define g_mpso_cast mdev_lazy(&g_mpso_cast_slot, "md_cast")
+#define g_mpso_copy_contig mdev_lazy(&g_mpso_copy_contig_slot, "md_copy_contig")
+#define g_mpso_unary_fwd mdev_lazy(&g_mpso_unary_fwd_slot, "md_unary_fwd")
+#define g_mpso_unary_bwd mdev_lazy(&g_mpso_unary_bwd_slot, "md_unary_bwd")
+#define g_mpso_bin_contig mdev_lazy(&g_mpso_bin_contig_slot, "md_bin_contig")
+#define g_mpso_bin_bcast mdev_lazy(&g_mpso_bin_bcast_slot, "md_bin_bcast")
+#define g_mpso_where_contig mdev_lazy(&g_mpso_where_contig_slot, "md_where_contig")
+#define g_mpso_where_bcast mdev_lazy(&g_mpso_where_bcast_slot, "md_where_bcast")
+#define g_mpso_gemm_typed mdev_lazy(&g_mpso_gemm_typed_slot, "md_gemm_typed")
+#define g_mpso_add_row_bias mdev_lazy(&g_mpso_add_row_bias_slot, "md_add_row_bias")
+#define g_mpso_sum_rows mdev_lazy(&g_mpso_sum_rows_slot, "md_sum_rows")
+#define g_mpso_rmsnorm_fwd mdev_lazy(&g_mpso_rmsnorm_fwd_slot, "md_rmsnorm_fwd")
+#define g_mpso_rmsnorm_bwd mdev_lazy(&g_mpso_rmsnorm_bwd_slot, "md_rmsnorm_bwd")
+#define g_mpso_layernorm_fwd mdev_lazy(&g_mpso_layernorm_fwd_slot, "md_layernorm_fwd")
+#define g_mpso_layernorm_bwd mdev_lazy(&g_mpso_layernorm_bwd_slot, "md_layernorm_bwd")
+#define g_mpso_bn2d_fwd mdev_lazy(&g_mpso_bn2d_fwd_slot, "md_bn2d_fwd")
+#define g_mpso_bn2d_bwd mdev_lazy(&g_mpso_bn2d_bwd_slot, "md_bn2d_bwd")
+#define g_mpso_gn_fwd mdev_lazy(&g_mpso_gn_fwd_slot, "md_gn_fwd")
+#define g_mpso_gn_bwd mdev_lazy(&g_mpso_gn_bwd_slot, "md_gn_bwd")
+#define g_mpso_softmax_axis mdev_lazy(&g_mpso_softmax_axis_slot, "md_softmax_axis")
+#define g_mpso_softmax_bwd mdev_lazy(&g_mpso_softmax_bwd_slot, "md_softmax_bwd")
+#define g_mpso_ce_ext mdev_lazy(&g_mpso_ce_ext_slot, "md_ce_ext")
+#define g_mpso_emb_fwd mdev_lazy(&g_mpso_emb_fwd_slot, "md_emb_fwd")
+#define g_mpso_emb_bwd mdev_lazy(&g_mpso_emb_bwd_slot, "md_emb_bwd")
+#define g_mpso_rope mdev_lazy(&g_mpso_rope_slot, "md_rope")
+#define g_mpso_sdpa_fwd mdev_lazy(&g_mpso_sdpa_fwd_slot, "md_sdpa_fwd")
+#define g_mpso_sdpa_fwd_fa32_f32 mdev_lazy(&g_mpso_sdpa_fwd_fa32_f32_slot, "md_sdpa_fwd_fa32_f32")
+#define g_mpso_sdpa_fwd_fa64_f32 mdev_lazy(&g_mpso_sdpa_fwd_fa64_f32_slot, "md_sdpa_fwd_fa64_f32")
+#define g_mpso_sdpa_fwd_fa128_f32 mdev_lazy(&g_mpso_sdpa_fwd_fa128_f32_slot, "md_sdpa_fwd_fa128_f32")
+#define g_mpso_sdpa_fwd_fa32_f16 mdev_lazy(&g_mpso_sdpa_fwd_fa32_f16_slot, "md_sdpa_fwd_fa32_f16")
+#define g_mpso_sdpa_fwd_fa64_f16 mdev_lazy(&g_mpso_sdpa_fwd_fa64_f16_slot, "md_sdpa_fwd_fa64_f16")
+#define g_mpso_sdpa_fwd_fa128_f16 mdev_lazy(&g_mpso_sdpa_fwd_fa128_f16_slot, "md_sdpa_fwd_fa128_f16")
+#define g_mpso_sdpa_bwd_delta mdev_lazy(&g_mpso_sdpa_bwd_delta_slot, "md_sdpa_bwd_delta")
+#define g_mpso_sdpa_bwd_dq mdev_lazy(&g_mpso_sdpa_bwd_dq_slot, "md_sdpa_bwd_dq")
+#define g_mpso_sdpa_bwd_dkv mdev_lazy(&g_mpso_sdpa_bwd_dkv_slot, "md_sdpa_bwd_dkv")
+#define g_mpso_sdpa_bwd_dq_fa32_f32 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa32_f32_slot, "md_sdpa_bwd_dq_fa32_f32")
+#define g_mpso_sdpa_bwd_dq_fa64_f32 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa64_f32_slot, "md_sdpa_bwd_dq_fa64_f32")
+#define g_mpso_sdpa_bwd_dq_fa128_f32 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa128_f32_slot, "md_sdpa_bwd_dq_fa128_f32")
+#define g_mpso_sdpa_bwd_dq_fa32_f16 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa32_f16_slot, "md_sdpa_bwd_dq_fa32_f16")
+#define g_mpso_sdpa_bwd_dq_fa64_f16 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa64_f16_slot, "md_sdpa_bwd_dq_fa64_f16")
+#define g_mpso_sdpa_bwd_dq_fa128_f16 mdev_lazy(&g_mpso_sdpa_bwd_dq_fa128_f16_slot, "md_sdpa_bwd_dq_fa128_f16")
+#define g_mpso_sdpa_bwd_dkv_fa32_f32 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa32_f32_slot, "md_sdpa_bwd_dkv_fa32_f32")
+#define g_mpso_sdpa_bwd_dkv_fa64_f32 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa64_f32_slot, "md_sdpa_bwd_dkv_fa64_f32")
+#define g_mpso_sdpa_bwd_dkv_fa128_f32 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa128_f32_slot, "md_sdpa_bwd_dkv_fa128_f32")
+#define g_mpso_sdpa_bwd_dkv_fa32_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa32_f16_slot, "md_sdpa_bwd_dkv_fa32_f16")
+#define g_mpso_sdpa_bwd_dkv_fa64_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa64_f16_slot, "md_sdpa_bwd_dkv_fa64_f16")
+#define g_mpso_sdpa_bwd_dkv_fa128_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa128_f16_slot, "md_sdpa_bwd_dkv_fa128_f16")
+#define g_mpso_conv2d_fwd mdev_lazy(&g_mpso_conv2d_fwd_slot, "md_conv2d_fwd")
+#define g_mpso_conv2d_bwd mdev_lazy(&g_mpso_conv2d_bwd_slot, "md_conv2d_bwd")
+#define g_mpso_conv_tr2d_fwd mdev_lazy(&g_mpso_conv_tr2d_fwd_slot, "md_conv_tr2d_fwd")
+#define g_mpso_conv_tr2d_bwd mdev_lazy(&g_mpso_conv_tr2d_bwd_slot, "md_conv_tr2d_bwd")
+#define g_mpso_add_chan_bias mdev_lazy(&g_mpso_add_chan_bias_slot, "md_add_chan_bias")
+#define g_mpso_sum_nhw mdev_lazy(&g_mpso_sum_nhw_slot, "md_sum_nhw")
+#define g_mpso_pool2d_fwd mdev_lazy(&g_mpso_pool2d_fwd_slot, "md_pool2d_fwd")
+#define g_mpso_pool2d_bwd mdev_lazy(&g_mpso_pool2d_bwd_slot, "md_pool2d_bwd")
+#define g_mpso_upsample_fwd mdev_lazy(&g_mpso_upsample_fwd_slot, "md_upsample_fwd")
+#define g_mpso_upsample_bwd mdev_lazy(&g_mpso_upsample_bwd_slot, "md_upsample_bwd")
+#define g_mpso_reduce_axis mdev_lazy(&g_mpso_reduce_axis_slot, "md_reduce_axis")
+#define g_mpso_cat_slice mdev_lazy(&g_mpso_cat_slice_slot, "md_cat_slice")
+#define g_mpso_slice_copy mdev_lazy(&g_mpso_slice_copy_slot, "md_slice_copy")
+#define g_mpso_gather mdev_lazy(&g_mpso_gather_slot, "md_gather")
+#define g_mpso_index_select mdev_lazy(&g_mpso_index_select_slot, "md_index_select")
+#define g_mpso_scatter_add mdev_lazy(&g_mpso_scatter_add_slot, "md_scatter_add")
+#define g_mpso_topk mdev_lazy(&g_mpso_topk_slot, "md_topk")
+#define g_mpso_adamw mdev_lazy(&g_mpso_adamw_slot, "md_adamw")
+#define g_mpso_sgd mdev_lazy(&g_mpso_sgd_slot, "md_sgd")
+#define g_mpso_linear_comb mdev_lazy(&g_mpso_linear_comb_slot, "md_linear_comb")
+#define g_mpso_norm_sq mdev_lazy(&g_mpso_norm_sq_slot, "md_norm_sq")
+#define g_mpso_scale_inv_sqrt mdev_lazy(&g_mpso_scale_inv_sqrt_slot, "md_scale_inv_sqrt")
+#define g_mpso_muon_update mdev_lazy(&g_mpso_muon_update_slot, "md_muon_update")
+#define g_mpso_dequant_4bit mdev_lazy(&g_mpso_dequant_4bit_slot, "md_dequant_4bit")
+#define g_mpso_moe_router mdev_lazy(&g_mpso_moe_router_slot, "md_moe_topk_router")
+#define g_mpso_fp8_gemv mdev_lazy(&g_mpso_fp8_gemv_slot, "md_fp8_e4m3_gemv")
+#define g_mpso_ssm_step mdev_lazy(&g_mpso_ssm_step_slot, "md_ssm_deltanet_step")
+#define g_mpso_affine_scan_fwd mdev_lazy(&g_mpso_affine_scan_fwd_slot, "md_affine_scan_f32")
+#define g_mpso_affine_scan_bwd mdev_lazy(&g_mpso_affine_scan_bwd_slot, "md_affine_scan_bwd_f32")
+#define g_mpso_affine_scan_reduce mdev_lazy(&g_mpso_affine_scan_reduce_slot, "md_affine_scan_reduce_f32")
+#define g_mpso_flag_nonfinite mdev_lazy(&g_mpso_flag_nonfinite_slot, "md_flag_nonfinite")
+#define g_mpso_class_count mdev_lazy(&g_mpso_class_count_slot, "md_class_count")
 
 static id<MTLBuffer> mdev_scratch_ensure(size_t need) {
     if (g_mdev_scratch && [g_mdev_scratch length] >= need) return g_mdev_scratch;
@@ -2160,7 +2187,7 @@ int32_t marrow_metal_dev_exec(
                     if (dtype_code == 0 || dtype_code == 2) {
                         if (p.hd == 32u) fa_pso = g_mpso_sdpa_fwd_fa32_f32;
                         else if (p.hd == 64u) fa_pso = g_mpso_sdpa_fwd_fa64_f32;
-                        else if (p.hd == 128u) { fa_pso = g_mpso_sdpa_fwd_fa128_f32; br = 16u; ntg = 64u; }
+                        else if (p.hd == 128u) fa_pso = g_mpso_sdpa_fwd_fa128_f32;
                     } else if (dtype_code == 1) {
                         if (p.hd == 32u) fa_pso = g_mpso_sdpa_fwd_fa32_f16;
                         else if (p.hd == 64u) fa_pso = g_mpso_sdpa_fwd_fa64_f16;
@@ -2205,7 +2232,7 @@ int32_t marrow_metal_dev_exec(
                     } else if (dtype_code == 1) {
                         if (hd == 32u) { dq_pso = g_mpso_sdpa_bwd_dq_fa32_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa32_f16; }
                         else if (hd == 64u) { dq_pso = g_mpso_sdpa_bwd_dq_fa64_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa64_f16; }
-                        else if (hd == 128u) { dq_pso = g_mpso_sdpa_bwd_dq_fa128_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa128_f16; dq_br = 16u; dq_ntg = 64u; dkv_bc = 16u; dkv_ntg = 64u; }
+                        else if (hd == 128u) { dq_pso = g_mpso_sdpa_bwd_dq_fa128_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa128_f16; dq_br = 16u; dq_ntg = 64u; dkv_bc = 32u; dkv_ntg = 128u; }
                     }
                 }
                 [e setComputePipelineState:dq_pso ? dq_pso : g_mpso_sdpa_bwd_dq];

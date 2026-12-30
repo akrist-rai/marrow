@@ -3899,80 +3899,112 @@ static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q8 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q4 = nil;
 
 static id<MTLLibrary> g_mt_kv_lib = nil;
-static id<MTLComputePipelineState> g_mt_kv_emb = nil;
-static id<MTLComputePipelineState> g_mt_kv_emb_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_emb_q8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_emb_q4 = nil;
-static id<MTLComputePipelineState> g_mt_kv_qk_norm = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemm_q4_h = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemv_q4_rms_h = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_q8_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_rms_unit = nil;
-static id<MTLComputePipelineState> g_mt_kv_rms_add = nil;
-static id<MTLComputePipelineState> g_mt_kv_scale = nil;
-static id<MTLComputePipelineState> g_mt_kv_swi = nil;
-static id<MTLComputePipelineState> g_mt_kv_f32_to_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append_freq = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_i8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append_tab_f32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_rope_append_tab_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_add_row_bias = nil;
-static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa = nil;
-static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa_i8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa64 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa128 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa32_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa64_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_fa128_f16 = nil;
-static id<MTLComputePipelineState> g_mt_kv_gguf_emb = nil;
-static id<MTLComputePipelineState> g_mt_kv_gguf_gemv = nil;
-static id<MTLComputePipelineState> g_mt_kv_gguf_prefill = nil;
-static id<MTLComputePipelineState> g_mt_kv_gguf_qkv = nil;
-static id<MTLComputePipelineState> g_mt_kv_gguf_swiglu = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemv_f32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemv_f16w = nil;
-static id<MTLComputePipelineState> g_mt_kv_argmax = nil;
-static id<MTLComputePipelineState> g_mt_kv_argmax_store = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemm_q8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemm_q4 = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_f32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_f16w = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_q8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_q4 = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_f32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_f16w = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_q8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_q4 = nil;
-static id<MTLComputePipelineState> g_mt_kv_prefill_f32 = nil;
-static id<MTLComputePipelineState> g_mt_kv_prefill_f16w = nil;
-static id<MTLComputePipelineState> g_mt_kv_prefill_q8 = nil;
-static id<MTLComputePipelineState> g_mt_kv_prefill_q4 = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemv_f16w_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_f16w_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_f16w_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_gemv_q8_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_q8_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_qkv_q4_rms = nil;
-static id<MTLComputePipelineState> g_mt_kv_swiglu_q4_rms = nil;
+static id<MTLComputePipelineState> g_mt_kv_emb_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_emb_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_emb_q8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_emb_q4_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qk_norm_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemm_q4_h_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemv_q4_rms_h_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_q8_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rms_unit_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rms_add_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_scale_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swi_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_f32_to_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_i8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_tab_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rope_append_tab_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_add_row_bias_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gqa_sdpa_i8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa64_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa128_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa32_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa64_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_emb_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_gemv_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_prefill_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_qkv_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_swiglu_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemv_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemv_f16w_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_argmax_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_argmax_store_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemm_q8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemm_q4_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_f16w_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_q8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_q4_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_f16w_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_q8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_q4_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_prefill_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_prefill_f16w_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_prefill_q8_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_prefill_q4_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemv_f16w_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_f16w_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_f16w_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gemv_q8_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_q8_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_qkv_q4_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_swiglu_q4_rms_slot = nil;
+
+static MarrowBinArchive g_mm_kv_archive = {0};
+static MarrowBinArchive g_mm_kv_nax_archive = {0};
+static int g_mt_kv_nax_tried = 0;
 
 static id<MTLComputePipelineState> mt_kv_build_pso(NSString *name) {
-    id<MTLFunction> fn = [g_mt_kv_lib newFunctionWithName:name];
-    if (!fn) return nil;
-    NSError *err = nil;
-    return [g_device newComputePipelineStateWithFunction:fn error:&err];
+    return mm_archive_pso(g_mt_kv_lib, &g_mm_kv_archive, name);
+}
+
+static void mt_kv_ensure_nax_psos(void) {
+    if (g_mt_kv_nax_tried) return;
+    g_mt_kv_nax_tried = 1;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        const char *force_m3 = getenv("MARROW_METAL_FORCE_M3");
+        const char *mpp_env = getenv("MARROW_METAL_MPP");
+        int allow_m4 = !(force_m3 && force_m3[0] == '1') && !(mpp_env && strcmp(mpp_env, "0") == 0);
+        if (allow_m4 && g_device && [g_device supportsFamily:MTLGPUFamilyApple10]) {
+            NSError *nerr = nil;
+            MTLCompileOptions *nopts = [[MTLCompileOptions alloc] init];
+            nopts.languageVersion = MTLLanguageVersion4_0;
+            g_mt_kv_nax_lib = [g_device newLibraryWithSource:kMarrowMetalKvNaxMslSource options:nopts error:&nerr];
+            if (g_mt_kv_nax_lib) {
+                mm_archive_open(&g_mm_kv_nax_archive, @"kv_nax", kMarrowMetalKvNaxMslSource, @"msl4");
+                g_mt_kv_nax_prefill_f16 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_64x64");
+                g_mt_kv_nax_prefill_f16_acc = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_64x64_acc");
+                g_mt_kv_nax_prefill_q8 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q8_32x64");
+                g_mt_kv_nax_prefill_q4 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q4_32x64");
+                mm_archive_flush_one(&g_mm_kv_nax_archive);
+            } else if (nerr) {
+                fprintf(stderr, "marrow_mt_kv: Metal 4 NAX prefill unavailable: %s\n", [[nerr localizedDescription] UTF8String]);
+            }
+        }
+    }
+#endif
+}
+
+static inline id<MTLComputePipelineState> mt_kv_lazy(__strong id<MTLComputePipelineState> *slot, NSString *name) {
+    if (!*slot) *slot = mt_kv_build_pso(name);
+    return *slot;
 }
 
 static int32_t mt_kv_init_pipelines(void) {
     if (g_mt_kv_lib) return 0;
-    if (!g_mt_ready) {
-        int32_t rc = marrow_metal_train_init();
-        if (rc != 0) return rc;
-    }
+    int32_t rc = marrow_metal_device_ready();
+    if (rc != 0) return rc;
     NSError *err = nil;
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     g_mt_kv_lib = [g_device newLibraryWithSource:kMarrowMetalKvMslSource options:opts error:&err];
@@ -3980,101 +4012,70 @@ static int32_t mt_kv_init_pipelines(void) {
         fprintf(stderr, "marrow_mt_kv: MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
         return -10;
     }
-    g_mt_kv_emb = mt_kv_build_pso(@"mt_kv_emb_f32");
-    g_mt_kv_emb_f16 = mt_kv_build_pso(@"mt_kv_emb_f16");
-    g_mt_kv_emb_q8 = mt_kv_build_pso(@"mt_kv_emb_q8");
-    g_mt_kv_emb_q4 = mt_kv_build_pso(@"mt_kv_emb_q4");
-    g_mt_kv_qk_norm = mt_kv_build_pso(@"mt_kv_qk_norm");
-    g_mt_kv_gemm_q4_h = mt_kv_build_pso(@"mt_kv_gemm_q4_h");
-    g_mt_kv_gemv_q4_rms_h = mt_kv_build_pso(@"mt_kv_gemv_q4_rms_h");
-    g_mt_kv_swiglu_q8_rms = mt_kv_build_pso(@"mt_kv_swiglu_gemv_q8_rms");
-    g_mt_kv_rms = mt_kv_build_pso(@"mt_kv_rmsnorm_f32");
-    g_mt_kv_rms_unit = mt_kv_build_pso(@"mt_kv_rmsnorm_unit_f32");
-    g_mt_kv_rms_add = mt_kv_build_pso(@"mt_kv_rmsnorm_add_f32");
-    g_mt_kv_scale = mt_kv_build_pso(@"mt_kv_scale_f32");
-    g_mt_kv_swi = mt_kv_build_pso(@"mt_kv_swiglu_f32");
-    g_mt_kv_f32_to_f16 = mt_kv_build_pso(@"mt_kv_f32_to_f16");
-    g_mt_kv_rope_append = mt_kv_build_pso(@"mt_kv_rope_append_f32");
-    g_mt_kv_rope_append_freq = mt_kv_build_pso(@"mt_kv_rope_append_freq_f32");
-    g_mt_kv_rope_append_freq_f16 = mt_kv_build_pso(@"mt_kv_rope_append_freq_f16");
-    g_mt_kv_rope_append_freq_i8 = mt_kv_build_pso(@"mt_kv_rope_append_freq_i8");
-    g_mt_kv_rope_append_tab_f32 = mt_kv_build_pso(@"mt_kv_rope_append_tab_f32");
-    g_mt_kv_rope_append_tab_f16 = mt_kv_build_pso(@"mt_kv_rope_append_tab_f16");
-    g_mt_kv_add_row_bias = mt_kv_build_pso(@"mt_kv_add_row_bias_f32");
-    g_mt_kv_gqa_sdpa = mt_kv_build_pso(@"mt_kv_gqa_sdpa_f32");
-    g_mt_kv_gqa_sdpa_f16 = mt_kv_build_pso(@"mt_kv_gqa_sdpa_f16");
-    g_mt_kv_gqa_sdpa_i8 = mt_kv_build_pso(@"mt_kv_gqa_sdpa_i8");
-    g_mt_kv_fa32 = mt_kv_build_pso(@"mt_kv_flash_attn_32_f32");
-    g_mt_kv_fa64 = mt_kv_build_pso(@"mt_kv_flash_attn_64_f32");
-    g_mt_kv_fa128 = mt_kv_build_pso(@"mt_kv_flash_attn_128_f32");
-    g_mt_kv_fa32_f16 = mt_kv_build_pso(@"mt_kv_flash_attn_32_f16");
-    g_mt_kv_fa64_f16 = mt_kv_build_pso(@"mt_kv_flash_attn_64_f16");
-    g_mt_kv_fa128_f16 = mt_kv_build_pso(@"mt_kv_flash_attn_128_f16");
-    g_mt_kv_gguf_emb = mt_kv_build_pso(@"mt_kv_gguf_embed_f32");
-    g_mt_kv_gguf_gemv = mt_kv_build_pso(@"mt_kv_gguf_gemv_f32");
-    g_mt_kv_gguf_prefill = mt_kv_build_pso(@"mt_kv_gguf_prefill_f32");
-    g_mt_kv_gguf_qkv = mt_kv_build_pso(@"mt_kv_gguf_qkv_f32");
-    g_mt_kv_gguf_swiglu = mt_kv_build_pso(@"mt_kv_gguf_swiglu_f32");
-    g_mt_kv_gemv_f32 = mt_kv_build_pso(@"mt_kv_gemv_f32");
-    g_mt_kv_gemv_f16w = mt_kv_build_pso(@"mt_kv_gemv_f16w_f32");
-    g_mt_kv_argmax = mt_kv_build_pso(@"mt_kv_argmax_f32");
-    g_mt_kv_argmax_store = mt_kv_build_pso(@"mt_kv_argmax_store_f32");
-    g_mt_kv_gemm_q8 = mt_kv_build_pso(@"mt_kv_gemm_q8_f32");
-    g_mt_kv_gemm_q4 = mt_kv_build_pso(@"mt_kv_gemm_q4_f32");
-    g_mt_kv_qkv_f32 = mt_kv_build_pso(@"mt_kv_qkv_f32");
-    g_mt_kv_qkv_f16w = mt_kv_build_pso(@"mt_kv_qkv_f16w");
-    g_mt_kv_qkv_q8 = mt_kv_build_pso(@"mt_kv_qkv_q8");
-    g_mt_kv_qkv_q4 = mt_kv_build_pso(@"mt_kv_qkv_q4");
-    g_mt_kv_swiglu_f32 = mt_kv_build_pso(@"mt_kv_swiglu_gemv_f32");
-    g_mt_kv_swiglu_f16w = mt_kv_build_pso(@"mt_kv_swiglu_gemv_f16w");
-    g_mt_kv_swiglu_q8 = mt_kv_build_pso(@"mt_kv_swiglu_gemv_q8");
-    g_mt_kv_swiglu_q4 = mt_kv_build_pso(@"mt_kv_swiglu_gemv_q4");
-    g_mt_kv_prefill_f32 = mt_kv_build_pso(@"mt_kv_prefill_f32");
-    g_mt_kv_prefill_f16w = mt_kv_build_pso(@"mt_kv_prefill_f16w");
-    g_mt_kv_prefill_q8 = mt_kv_build_pso(@"mt_kv_prefill_q8");
-    g_mt_kv_prefill_q4 = mt_kv_build_pso(@"mt_kv_prefill_q4");
-    g_mt_kv_gemv_f16w_rms = mt_kv_build_pso(@"mt_kv_gemv_f16w_rms");
-    g_mt_kv_qkv_f16w_rms = mt_kv_build_pso(@"mt_kv_qkv_f16w_rms");
-    g_mt_kv_swiglu_f16w_rms = mt_kv_build_pso(@"mt_kv_swiglu_gemv_f16w_rms");
-    g_mt_kv_gemv_q8_rms = mt_kv_build_pso(@"mt_kv_gemv_q8_rms");
-    g_mt_kv_qkv_q8_rms = mt_kv_build_pso(@"mt_kv_qkv_q8_rms");
-    g_mt_kv_qkv_q4_rms = mt_kv_build_pso(@"mt_kv_qkv_q4_rms");
-    g_mt_kv_swiglu_q4_rms = mt_kv_build_pso(@"mt_kv_swiglu_gemv_q4_rms");
-    if (!g_mt_kv_emb || !g_mt_kv_rms || !g_mt_kv_swi || !g_mt_kv_f32_to_f16 ||
-        !g_mt_kv_rope_append || !g_mt_kv_gqa_sdpa || !g_mt_kv_gemv_f32 ||
-        !g_mt_kv_gemv_f16w || !g_mt_kv_argmax || !g_mt_kv_argmax_store || !g_mt_kv_gemm_q8 || !g_mt_kv_gemm_q4 ||
-        !g_mt_kv_qkv_f32 || !g_mt_kv_qkv_f16w || !g_mt_kv_qkv_q8 || !g_mt_kv_qkv_q4 ||
-        !g_mt_kv_swiglu_f32 || !g_mt_kv_swiglu_f16w || !g_mt_kv_swiglu_q8 || !g_mt_kv_swiglu_q4) {
-        return -11;
-    }
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-    if (@available(macOS 26.0, *)) {
-        const char *force_m3 = getenv("MARROW_METAL_FORCE_M3");
-        const char *mpp_env = getenv("MARROW_METAL_MPP");
-        int allow_m4 = !(force_m3 && force_m3[0] == '1') && !(mpp_env && strcmp(mpp_env, "0") == 0);
-        if (allow_m4 && [g_device supportsFamily:MTLGPUFamilyApple10]) {
-            NSError *nerr = nil;
-            MTLCompileOptions *nopts = [[MTLCompileOptions alloc] init];
-            nopts.languageVersion = MTLLanguageVersion4_0;
-            g_mt_kv_nax_lib = [g_device newLibraryWithSource:kMarrowMetalKvNaxMslSource options:nopts error:&nerr];
-            if (g_mt_kv_nax_lib) {
-                id<MTLFunction> fn;
-                fn = [g_mt_kv_nax_lib newFunctionWithName:@"mt_kv_nax_prefill_f16_64x64"];
-                if (fn) g_mt_kv_nax_prefill_f16 = [g_device newComputePipelineStateWithFunction:fn error:&nerr];
-                fn = [g_mt_kv_nax_lib newFunctionWithName:@"mt_kv_nax_prefill_f16_64x64_acc"];
-                if (fn) g_mt_kv_nax_prefill_f16_acc = [g_device newComputePipelineStateWithFunction:fn error:&nerr];
-                fn = [g_mt_kv_nax_lib newFunctionWithName:@"mt_kv_nax_prefill_q8_32x64"];
-                if (fn) g_mt_kv_nax_prefill_q8 = [g_device newComputePipelineStateWithFunction:fn error:&nerr];
-                fn = [g_mt_kv_nax_lib newFunctionWithName:@"mt_kv_nax_prefill_q4_32x64"];
-                if (fn) g_mt_kv_nax_prefill_q4 = [g_device newComputePipelineStateWithFunction:fn error:&nerr];
-            } else if (nerr) {
-                fprintf(stderr, "marrow_mt_kv: Metal 4 NAX prefill unavailable: %s\n", [[nerr localizedDescription] UTF8String]);
-            }
-        }
-    }
-#endif
+    mm_archive_open(&g_mm_kv_archive, @"kv", kMarrowMetalKvMslSource, @"");
     return 0;
 }
+
+#define g_mt_kv_emb mt_kv_lazy(&g_mt_kv_emb_slot, @"mt_kv_emb_f32")
+#define g_mt_kv_emb_f16 mt_kv_lazy(&g_mt_kv_emb_f16_slot, @"mt_kv_emb_f16")
+#define g_mt_kv_emb_q8 mt_kv_lazy(&g_mt_kv_emb_q8_slot, @"mt_kv_emb_q8")
+#define g_mt_kv_emb_q4 mt_kv_lazy(&g_mt_kv_emb_q4_slot, @"mt_kv_emb_q4")
+#define g_mt_kv_qk_norm mt_kv_lazy(&g_mt_kv_qk_norm_slot, @"mt_kv_qk_norm")
+#define g_mt_kv_gemm_q4_h mt_kv_lazy(&g_mt_kv_gemm_q4_h_slot, @"mt_kv_gemm_q4_h")
+#define g_mt_kv_gemv_q4_rms_h mt_kv_lazy(&g_mt_kv_gemv_q4_rms_h_slot, @"mt_kv_gemv_q4_rms_h")
+#define g_mt_kv_swiglu_q8_rms mt_kv_lazy(&g_mt_kv_swiglu_q8_rms_slot, @"mt_kv_swiglu_gemv_q8_rms")
+#define g_mt_kv_rms mt_kv_lazy(&g_mt_kv_rms_slot, @"mt_kv_rmsnorm_f32")
+#define g_mt_kv_rms_unit mt_kv_lazy(&g_mt_kv_rms_unit_slot, @"mt_kv_rmsnorm_unit_f32")
+#define g_mt_kv_rms_add mt_kv_lazy(&g_mt_kv_rms_add_slot, @"mt_kv_rmsnorm_add_f32")
+#define g_mt_kv_scale mt_kv_lazy(&g_mt_kv_scale_slot, @"mt_kv_scale_f32")
+#define g_mt_kv_swi mt_kv_lazy(&g_mt_kv_swi_slot, @"mt_kv_swiglu_f32")
+#define g_mt_kv_f32_to_f16 mt_kv_lazy(&g_mt_kv_f32_to_f16_slot, @"mt_kv_f32_to_f16")
+#define g_mt_kv_rope_append mt_kv_lazy(&g_mt_kv_rope_append_slot, @"mt_kv_rope_append_f32")
+#define g_mt_kv_rope_append_freq mt_kv_lazy(&g_mt_kv_rope_append_freq_slot, @"mt_kv_rope_append_freq_f32")
+#define g_mt_kv_rope_append_freq_f16 mt_kv_lazy(&g_mt_kv_rope_append_freq_f16_slot, @"mt_kv_rope_append_freq_f16")
+#define g_mt_kv_rope_append_freq_i8 mt_kv_lazy(&g_mt_kv_rope_append_freq_i8_slot, @"mt_kv_rope_append_freq_i8")
+#define g_mt_kv_rope_append_tab_f32 mt_kv_lazy(&g_mt_kv_rope_append_tab_f32_slot, @"mt_kv_rope_append_tab_f32")
+#define g_mt_kv_rope_append_tab_f16 mt_kv_lazy(&g_mt_kv_rope_append_tab_f16_slot, @"mt_kv_rope_append_tab_f16")
+#define g_mt_kv_add_row_bias mt_kv_lazy(&g_mt_kv_add_row_bias_slot, @"mt_kv_add_row_bias_f32")
+#define g_mt_kv_gqa_sdpa mt_kv_lazy(&g_mt_kv_gqa_sdpa_slot, @"mt_kv_gqa_sdpa_f32")
+#define g_mt_kv_gqa_sdpa_f16 mt_kv_lazy(&g_mt_kv_gqa_sdpa_f16_slot, @"mt_kv_gqa_sdpa_f16")
+#define g_mt_kv_gqa_sdpa_i8 mt_kv_lazy(&g_mt_kv_gqa_sdpa_i8_slot, @"mt_kv_gqa_sdpa_i8")
+#define g_mt_kv_fa32 mt_kv_lazy(&g_mt_kv_fa32_slot, @"mt_kv_flash_attn_32_f32")
+#define g_mt_kv_fa64 mt_kv_lazy(&g_mt_kv_fa64_slot, @"mt_kv_flash_attn_64_f32")
+#define g_mt_kv_fa128 mt_kv_lazy(&g_mt_kv_fa128_slot, @"mt_kv_flash_attn_128_f32")
+#define g_mt_kv_fa32_f16 mt_kv_lazy(&g_mt_kv_fa32_f16_slot, @"mt_kv_flash_attn_32_f16")
+#define g_mt_kv_fa64_f16 mt_kv_lazy(&g_mt_kv_fa64_f16_slot, @"mt_kv_flash_attn_64_f16")
+#define g_mt_kv_fa128_f16 mt_kv_lazy(&g_mt_kv_fa128_f16_slot, @"mt_kv_flash_attn_128_f16")
+#define g_mt_kv_gguf_emb mt_kv_lazy(&g_mt_kv_gguf_emb_slot, @"mt_kv_gguf_embed_f32")
+#define g_mt_kv_gguf_gemv mt_kv_lazy(&g_mt_kv_gguf_gemv_slot, @"mt_kv_gguf_gemv_f32")
+#define g_mt_kv_gguf_prefill mt_kv_lazy(&g_mt_kv_gguf_prefill_slot, @"mt_kv_gguf_prefill_f32")
+#define g_mt_kv_gguf_qkv mt_kv_lazy(&g_mt_kv_gguf_qkv_slot, @"mt_kv_gguf_qkv_f32")
+#define g_mt_kv_gguf_swiglu mt_kv_lazy(&g_mt_kv_gguf_swiglu_slot, @"mt_kv_gguf_swiglu_f32")
+#define g_mt_kv_gemv_f32 mt_kv_lazy(&g_mt_kv_gemv_f32_slot, @"mt_kv_gemv_f32")
+#define g_mt_kv_gemv_f16w mt_kv_lazy(&g_mt_kv_gemv_f16w_slot, @"mt_kv_gemv_f16w_f32")
+#define g_mt_kv_argmax mt_kv_lazy(&g_mt_kv_argmax_slot, @"mt_kv_argmax_f32")
+#define g_mt_kv_argmax_store mt_kv_lazy(&g_mt_kv_argmax_store_slot, @"mt_kv_argmax_store_f32")
+#define g_mt_kv_gemm_q8 mt_kv_lazy(&g_mt_kv_gemm_q8_slot, @"mt_kv_gemm_q8_f32")
+#define g_mt_kv_gemm_q4 mt_kv_lazy(&g_mt_kv_gemm_q4_slot, @"mt_kv_gemm_q4_f32")
+#define g_mt_kv_qkv_f32 mt_kv_lazy(&g_mt_kv_qkv_f32_slot, @"mt_kv_qkv_f32")
+#define g_mt_kv_qkv_f16w mt_kv_lazy(&g_mt_kv_qkv_f16w_slot, @"mt_kv_qkv_f16w")
+#define g_mt_kv_qkv_q8 mt_kv_lazy(&g_mt_kv_qkv_q8_slot, @"mt_kv_qkv_q8")
+#define g_mt_kv_qkv_q4 mt_kv_lazy(&g_mt_kv_qkv_q4_slot, @"mt_kv_qkv_q4")
+#define g_mt_kv_swiglu_f32 mt_kv_lazy(&g_mt_kv_swiglu_f32_slot, @"mt_kv_swiglu_gemv_f32")
+#define g_mt_kv_swiglu_f16w mt_kv_lazy(&g_mt_kv_swiglu_f16w_slot, @"mt_kv_swiglu_gemv_f16w")
+#define g_mt_kv_swiglu_q8 mt_kv_lazy(&g_mt_kv_swiglu_q8_slot, @"mt_kv_swiglu_gemv_q8")
+#define g_mt_kv_swiglu_q4 mt_kv_lazy(&g_mt_kv_swiglu_q4_slot, @"mt_kv_swiglu_gemv_q4")
+#define g_mt_kv_prefill_f32 mt_kv_lazy(&g_mt_kv_prefill_f32_slot, @"mt_kv_prefill_f32")
+#define g_mt_kv_prefill_f16w mt_kv_lazy(&g_mt_kv_prefill_f16w_slot, @"mt_kv_prefill_f16w")
+#define g_mt_kv_prefill_q8 mt_kv_lazy(&g_mt_kv_prefill_q8_slot, @"mt_kv_prefill_q8")
+#define g_mt_kv_prefill_q4 mt_kv_lazy(&g_mt_kv_prefill_q4_slot, @"mt_kv_prefill_q4")
+#define g_mt_kv_gemv_f16w_rms mt_kv_lazy(&g_mt_kv_gemv_f16w_rms_slot, @"mt_kv_gemv_f16w_rms")
+#define g_mt_kv_qkv_f16w_rms mt_kv_lazy(&g_mt_kv_qkv_f16w_rms_slot, @"mt_kv_qkv_f16w_rms")
+#define g_mt_kv_swiglu_f16w_rms mt_kv_lazy(&g_mt_kv_swiglu_f16w_rms_slot, @"mt_kv_swiglu_gemv_f16w_rms")
+#define g_mt_kv_gemv_q8_rms mt_kv_lazy(&g_mt_kv_gemv_q8_rms_slot, @"mt_kv_gemv_q8_rms")
+#define g_mt_kv_qkv_q8_rms mt_kv_lazy(&g_mt_kv_qkv_q8_rms_slot, @"mt_kv_qkv_q8_rms")
+#define g_mt_kv_qkv_q4_rms mt_kv_lazy(&g_mt_kv_qkv_q4_rms_slot, @"mt_kv_qkv_q4_rms")
+#define g_mt_kv_swiglu_q4_rms mt_kv_lazy(&g_mt_kv_swiglu_q4_rms_slot, @"mt_kv_swiglu_gemv_q4_rms")
 
 typedef struct {
     int32_t kind; /* 0=F32, 1=FP16, 2=INT8, 3=INT4, 4=GGML_PACKED */
@@ -4841,6 +4842,7 @@ static void mt_kv_encode_linear(
         return;
     }
     if (seq_q >= 8u) {
+        if (seq_q >= 16u) mt_kv_ensure_nax_psos();
         NSUInteger gx_p = (NSUInteger)((n + 31u) / 32u);
         NSUInteger gx_p64 = (NSUInteger)((n + 63u) / 64u);
         NSUInteger gy_p = (NSUInteger)((seq_q + 31u) / 32u);
@@ -5005,6 +5007,7 @@ static void mt_kv_encode_qkv(
 ) {
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     if (seq_q >= 8u || s->has_qkv_bias) {
+        if (seq_q >= 16u) mt_kv_ensure_nax_psos();
         int32_t x_f16_ready = 0;
         if (seq_q >= 16u && s->d_x_f16 != 0u &&
             (((wq->kind == 1 && wq->d_f16 != 0u) || (wk->kind == 1 && wk->d_f16 != 0u) || (wv->kind == 1 && wv->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16 ||
@@ -5111,6 +5114,7 @@ static void mt_kv_encode_swiglu(
     uint64_t seq_q
 ) {
     if (seq_q >= 8u) {
+        if (seq_q >= 16u) mt_kv_ensure_nax_psos();
         int32_t x_f16_ready = 0;
         if (seq_q >= 16u && s->d_x_f16 != 0u &&
             ((((wg->kind == 1 && wg->d_f16 != 0u) || (wu->kind == 1 && wu->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16) ||

@@ -251,15 +251,8 @@ kernel void causal_b(device const Scalar *p [[buffer(0)]], device const float *r
 kernel void ce(device const Scalar *x [[buffer(0)]], device const uint *labels [[buffer(1)]],
                device Scalar *dy [[buffer(2)]], device atomic_float *loss [[buffer(3)]],
                constant Shape &s [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    constexpr float LOG2E = 1.4426950408889634f;
     uint row = i / 32, lane = i % 32, start = row * s.vocab;
-    float peak = -INFINITY;
-    for (uint j = lane; j < s.vocab; j += 32)
-        peak = max(peak, float(x[start + j]));
-    peak = simd_max(peak);
-    float acc = 0;
-    for (uint j = lane; j < s.vocab; j += 32)
-        acc += exp(float(x[start + j]) - peak);
-    float total = simd_sum(acc), inv = 1.f / (s.batch * s.seq);
     uint label = labels[row];
     if (label >= s.vocab) {
         if (!lane) atomic_fetch_add_explicit(loss, NAN, memory_order_relaxed);
@@ -267,11 +260,47 @@ kernel void ce(device const Scalar *x [[buffer(0)]], device const uint *labels [
             dy[start + j] = Scalar(NAN);
         return;
     }
+    uint v4 = s.vocab >> 2;
+    uint tail0 = v4 << 2;
+    float mx = -INFINITY;
+    float acc = 0.0f;
+    device const Vec *xv = (device const Vec *)(x + start);
+    for (uint j4 = lane; j4 < v4; j4 += 32) {
+        float4 v = float4(xv[j4]);
+        float vm = max(max(v.x, v.y), max(v.z, v.w));
+        if (vm > mx) {
+            acc = (mx > -3.0e38f) ? acc * fast::exp2((mx - vm) * LOG2E) : 0.0f;
+            mx = vm;
+        }
+        float4 e = fast::exp2((v - mx) * LOG2E);
+        acc += (e.x + e.y) + (e.z + e.w);
+    }
+    for (uint j = tail0 + lane; j < s.vocab; j += 32) {
+        float v = float(x[start + j]);
+        if (v > mx) {
+            acc = (mx > -3.0e38f) ? acc * fast::exp2((mx - v) * LOG2E) : 0.0f;
+            mx = v;
+        }
+        acc += fast::exp2((v - mx) * LOG2E);
+    }
+    float peak = simd_max(mx);
+    float total = simd_sum((peak > -3.0e38f && mx > -3.0e38f) ? acc * fast::exp2((mx - peak) * LOG2E) : 0.0f);
+    float inv = 1.f / (s.batch * s.seq);
     if (!lane)
         atomic_fetch_add_explicit(loss, (log(total) + peak - float(x[start + label])) * inv, memory_order_relaxed);
-    for (uint j = lane; j < s.vocab; j += 32) {
-        float prob = exp(float(x[start + j]) - peak) / total;
-        dy[start + j] = Scalar((prob - float(j == label)) * s.loss_scale * inv);
+    float inv_tot = 1.0f / total;
+    float sc = s.loss_scale * inv;
+    uint l4 = label >> 2;
+    uint lrem = label & 3u;
+    device Vec *dyv = (device Vec *)(dy + start);
+    for (uint j4 = lane; j4 < v4; j4 += 32) {
+        float4 pr = fast::exp2((float4(xv[j4]) - peak) * LOG2E) * inv_tot;
+        if (j4 == l4) pr[lrem] -= 1.0f;
+        dyv[j4] = Vec(pr * sc);
+    }
+    for (uint j = tail0 + lane; j < s.vocab; j += 32) {
+        float prob = fast::exp2((float(x[start + j]) - peak) * LOG2E) * inv_tot;
+        dy[start + j] = Scalar((prob - float(j == label)) * sc);
     }
 }
 kernel void embed_b(device const float *dx [[buffer(0)]], device const uint *ids [[buffer(1)]],

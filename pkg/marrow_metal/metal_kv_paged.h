@@ -654,9 +654,11 @@ static id<MTLComputePipelineState> g_mp_rope_q_chunk = nil;
 static id<MTLComputePipelineState> g_mp_kv_append_chunk = nil;
 static id<MTLComputePipelineState> g_mp_sdpa_chunk = nil;
 
+static MarrowBinArchive g_mm_paged_archive = {0};
+
 static int32_t mp_ensure_init(void) {
     if (g_mp_ready) return 0;
-    int32_t rc = marrow_metal_init();
+    int32_t rc = marrow_metal_device_ready();
     if (rc != 0) return rc;
     NSError *err = nil;
     g_mp_lib = [g_device newLibraryWithSource:kMarrowMetalPagedMsl options:nil error:&err];
@@ -664,11 +666,9 @@ static int32_t mp_ensure_init(void) {
         fprintf(stderr, "marrow_metal_paged: MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
         return -10;
     }
+    mm_archive_open(&g_mm_paged_archive, @"paged", kMarrowMetalPagedMsl, @"");
     id<MTLComputePipelineState> (^make_pso)(NSString *) = ^id<MTLComputePipelineState>(NSString *name) {
-        id<MTLFunction> fn = [g_mp_lib newFunctionWithName:name];
-        if (!fn) return nil;
-        NSError *pe = nil;
-        return [g_device newComputePipelineStateWithFunction:fn error:&pe];
+        return mm_archive_pso(g_mp_lib, &g_mm_paged_archive, name);
     };
     g_mp_emb = make_pso(@"mp_emb_any");
     g_mp_rms = make_pso(@"mp_rmsnorm");
@@ -682,6 +682,7 @@ static int32_t mp_ensure_init(void) {
     g_mp_rope_q_chunk = make_pso(@"mp_paged_rope_q_chunk");
     g_mp_kv_append_chunk = make_pso(@"mp_paged_kv_append_chunk");
     g_mp_sdpa_chunk = make_pso(@"mp_paged_causal_sdpa_chunk");
+    mm_archive_flush_one(&g_mm_paged_archive);
     if (!g_mp_emb || !g_mp_rms || !g_mp_lin || !g_mp_rope_q || !g_mp_kv_append || !g_mp_sdpa ||
         !g_mp_rope_q_chunk || !g_mp_kv_append_chunk || !g_mp_sdpa_chunk) return -11;
     g_mp_ready = 1;
