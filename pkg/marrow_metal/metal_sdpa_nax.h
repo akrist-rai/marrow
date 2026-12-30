@@ -16,18 +16,21 @@ static id<MTLComputePipelineState> g_nax_sdpa_hd64_f32 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd128_f32 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd64_bf16 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd128_bf16 = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd64_f16_a = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd128_f16_a = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd64_f32_a = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd128_f32_a = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd64_bf16_a = nil;
-static id<MTLComputePipelineState> g_nax_sdpa_hd128_bf16_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_f16_a[2][2] = {{nil, nil}, {nil, nil}};
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_f16_a[2][2] = {{nil, nil}, {nil, nil}};
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_f32_a[2][2] = {{nil, nil}, {nil, nil}};
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_f32_a[2][2] = {{nil, nil}, {nil, nil}};
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_bf16_a[2][2] = {{nil, nil}, {nil, nil}};
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_bf16_a[2][2] = {{nil, nil}, {nil, nil}};
 
 static NSString *const kMarrowSdpaNaxMsl = @R"MSL(
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+
+constant bool fc_causal [[function_constant(0)]];
+constant bool fc_write_lse [[function_constant(1)]];
 
 struct NaxSdpaP {
     ulong batch, heads, kvh, sq, sk, hd;
@@ -77,6 +80,75 @@ struct MarrowNaxFrag {
         for (short j = 0; j < 4; ++j) {
             dst[j] = v0[j];
             dst[4 + j] = v1[j];
+        }
+    }
+
+    template <typename CT, typename T>
+    static inline void load_a_ct(thread CT& dst, device const T* src, int ld) {
+        const short2 sc = coord();
+        src += sc.y * ld + sc.x;
+        const vec<T, 4> v0 = *reinterpret_cast<device const vec<T, 4>*>(src);
+        const vec<T, 4> v1 = *reinterpret_cast<device const vec<T, 4>*>(src + 8 * ld);
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) { dst[j] = v0[j]; dst[4 + j] = v1[j]; }
+    }
+
+    template <typename CT, typename T>
+    static inline void load_b2_ct(thread CT& dst, device const T* src, int ld, int row_stride) {
+        const short2 sc = coord();
+        src += sc.y * ld + sc.x;
+        const vec<T, 4> a0 = *reinterpret_cast<device const vec<T, 4>*>(src);
+        const vec<T, 4> a1 = *reinterpret_cast<device const vec<T, 4>*>(src + 8 * ld);
+        device const T* s2 = src + row_stride;
+        const vec<T, 4> b0 = *reinterpret_cast<device const vec<T, 4>*>(s2);
+        const vec<T, 4> b1 = *reinterpret_cast<device const vec<T, 4>*>(s2 + 8 * ld);
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+            dst[j] = a0[j]; dst[4 + j] = a1[j];
+            dst[8 + j] = b0[j]; dst[12 + j] = b1[j];
+        }
+    }
+
+    template <typename CT, typename T>
+    static inline void store_c2_ct(const thread CT& src, device T* dst, int ld) {
+        const short2 sc = coord();
+        dst += sc.y * ld + sc.x;
+        vec<T, 4> a0, a1, b0, b1;
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+            a0[j] = static_cast<T>(src[j]); a1[j] = static_cast<T>(src[4 + j]);
+            b0[j] = static_cast<T>(src[8 + j]); b1[j] = static_cast<T>(src[12 + j]);
+        }
+        *reinterpret_cast<device vec<T, 4>*>(dst) = a0;
+        *reinterpret_cast<device vec<T, 4>*>(dst + 8 * ld) = a1;
+        *reinterpret_cast<device vec<T, 4>*>(dst + 16) = b0;
+        *reinterpret_cast<device vec<T, 4>*>(dst + 8 * ld + 16) = b1;
+    }
+
+    template <typename CT>
+    static inline void rmax_c2(const thread CT& x, thread float* o, bool skip_hi) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            float m0 = max(max(x[i * 4], x[i * 4 + 1]), max(x[i * 4 + 2], x[i * 4 + 3]));
+            if (!skip_hi) {
+                float m1 = max(max(x[8 + i * 4], x[8 + i * 4 + 1]), max(x[8 + i * 4 + 2], x[8 + i * 4 + 3]));
+                m0 = max(m0, m1);
+            }
+            m0 = max(m0, simd_shuffle_xor(m0, ushort(1)));
+            m0 = max(m0, simd_shuffle_xor(m0, ushort(8)));
+            o[i] = max(o[i], m0);
+        }
+    }
+
+    template <typename CT>
+    static inline void rsum_c2(const thread CT& x, thread float* o, bool skip_hi) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            float s = (x[i * 4] + x[i * 4 + 1]) + (x[i * 4 + 2] + x[i * 4 + 3]);
+            if (!skip_hi) s += (x[8 + i * 4] + x[8 + i * 4 + 1]) + (x[8 + i * 4 + 2] + x[8 + i * 4 + 3]);
+            s += simd_shuffle_xor(s, ushort(1));
+            s += simd_shuffle_xor(s, ushort(8));
+            o[i] += s;
         }
     }
 
@@ -168,7 +240,7 @@ struct MarrowNaxFrag {
     }
 };
 
-template <typename T, int HD, int BQ = 64, int BK = 32, bool HOIST_Q = false, bool ALIGNED = false, bool PRE_Q = false, bool V_BAR = true>
+template <typename T, int HD, int BQ = 64, int BK = 32, bool HOIST_Q = false, bool ALIGNED = false, bool PRE_Q = false, bool V_BAR = true, bool USE_FC = false>
 inline void md_nax_sdpa_fwd_impl(
     device const T* Q,
     device const T* K,
@@ -184,6 +256,8 @@ inline void md_nax_sdpa_fwd_impl(
     constexpr float NEG_INF = -3.4028235e38f;
     constexpr int TD = HD / 16;
     constexpr int TK = BK / 16;
+    const bool is_causal = USE_FC ? fc_causal : (p.causal != 0);
+    const bool wr_lse = USE_FC ? fc_write_lse : (p.write_lse != 0);
 
     const ulong bh = ulong(bid.y);
     if (bh >= p.batch * p.heads) return;
@@ -212,8 +286,8 @@ inline void md_nax_sdpa_fwd_impl(
     const metal::uniform<float> scale2 = make_uniform(p.scale) * make_uniform(LOG2E);
 
     const int nk = (int(p.sk) + BK - 1) / BK;
-    const int kb_lim = p.causal ? min(nk, (q_base_row + 16 + BK - 1) / BK) : nk;
-    const int kb_full_end = p.causal ? min(nk, q_base_row / BK) : nk;
+    const int kb_lim = is_causal ? min(nk, (q_base_row + 16 + BK - 1) / BK) : nk;
+    const int kb_full_end = is_causal ? min(nk, q_base_row / BK) : nk;
 
     vec<T, 8> q_reg[HOIST_Q ? TD : 1];
     if constexpr (HOIST_Q) {
@@ -422,7 +496,7 @@ inline void md_nax_sdpa_fwd_impl(
     };
 
     if constexpr (ALIGNED) {
-        if (p.causal != 0) {
+        if (is_causal) {
             for (int kb = 0; kb < kb_full_end; ++kb) step_kb(kb, false, false);
             for (int kb = kb_full_end; kb < kb_lim; ++kb) {
                 const bool skip_hi = (BK == 32) && ((q_base_row & 31) == 0);
@@ -433,7 +507,7 @@ inline void md_nax_sdpa_fwd_impl(
         }
     } else {
         for (int kb = 0; kb < kb_lim; ++kb) {
-            step_kb(kb, (p.causal != 0 && kb >= kb_full_end), false);
+            step_kb(kb, (is_causal && kb >= kb_full_end), false);
         }
     }
 
@@ -458,7 +532,7 @@ inline void md_nax_sdpa_fwd_impl(
         }
     }
 
-    if (p.write_lse != 0 && sc.x == 0) {
+    if (wr_lse && sc.x == 0) {
         device float* lrow = lse + bh * p.sq;
         #pragma clang loop unroll(full)
         for (short ii = 0; ii < 2; ++ii) {
@@ -487,7 +561,174 @@ inline void md_nax_sdpa_fwd_impl(
     }
 }
 
-#define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR) \
+template <typename T, int HD>
+inline void md_nax_sdpa_fwd_ct_impl(
+    device const T* Q,
+    device const T* K,
+    device const T* V,
+    device T* O,
+    device float* lse,
+    constant NaxSdpaP& p,
+    uint2 bid,
+    uint sg
+) {
+    constexpr int BQ = 32, BK = 32, TD = HD / 16;
+    constexpr float LOG2E = 1.4426950408889634f, LN2 = 0.6931471805599453f, NEG_INF = -3.4028235e38f;
+    const ulong bh = ulong(bid.y);
+    if (bh >= p.batch * p.heads) return;
+    const ulong qs = ulong(bid.x) * BQ;
+    if (qs >= p.sq) return;
+    const ulong b = bh / p.heads, h = bh % p.heads, kvh = h / (p.heads / p.kvh);
+    const int qbr = int(qs) + int(sg) * 16;
+    device const T* qp = Q + bh * p.sq * HD + ulong(qbr) * HD;
+    device const T* kp = K + (b * p.kvh + kvh) * p.sk * HD;
+    device const T* vp0 = V + (b * p.kvh + kvh) * p.sk * HD;
+    device T* op = O + bh * p.sq * HD + ulong(qbr) * HD;
+    const short2 sc = MarrowNaxFrag::coord();
+    const metal::uniform<float> scale2 = make_uniform(p.scale) * make_uniform(LOG2E);
+    const int nk = int(p.sk) / BK;
+    const int kb_lim = fc_causal ? min(nk, (qbr + 16 + BK - 1) / BK) : nk;
+    const int kb_full = fc_causal ? min(nk, qbr / BK) : nk;
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroup> op_qk;
+    mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> op_pv;
+    using cta_qk_t = decltype(op_qk.template get_left_input_cooperative_tensor<T, T, float>());
+    using ctb_qk_t = decltype(op_qk.template get_right_input_cooperative_tensor<T, T, float>());
+    using ctc_qk_t = decltype(op_qk.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_qk_t>, metal::remove_addrspace_t<ctb_qk_t>, float>());
+    using cta_pv_t = decltype(op_pv.template get_left_input_cooperative_tensor<T, T, float>());
+    using ctb_pv_t = decltype(op_pv.template get_right_input_cooperative_tensor<T, T, float>());
+    using ctc_pv_t = decltype(op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_pv_t>, metal::remove_addrspace_t<ctb_pv_t>, float>());
+
+    cta_qk_t q0 = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+    cta_qk_t q1 = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+    cta_qk_t q2 = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+    cta_qk_t q3 = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+    MarrowNaxFrag::load_a_ct(q0, qp, HD);
+    MarrowNaxFrag::load_a_ct(q1, qp + 16, HD);
+    MarrowNaxFrag::load_a_ct(q2, qp + 32, HD);
+    MarrowNaxFrag::load_a_ct(q3, qp + 48, HD);
+
+    auto init_o = [&](thread ctc_pv_t& o) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 16; ++i) o[i] = 0.0f;
+    };
+    auto scale_o = [&](thread ctc_pv_t& o, const thread float* fc) {
+        #pragma clang loop unroll(full)
+        for (short ii = 0; ii < 2; ++ii) {
+            const float f = fc[ii];
+            #pragma clang loop unroll(full)
+            for (short jj = 0; jj < 4; ++jj) {
+                o[ii * 4 + jj] *= f;
+                o[8 + ii * 4 + jj] *= f;
+            }
+        }
+    };
+    auto qk_one = [&](thread ctc_qk_t& s_ct, int id, thread cta_qk_t& qh) {
+        ctb_qk_t k_ct = op_qk.template get_right_input_cooperative_tensor<T, T, float>();
+        MarrowNaxFrag::load_b2_ct(k_ct, kp + id * 16, HD, 16 * HD);
+        op_qk.run(qh, k_ct, s_ct);
+    };
+    auto pv_step = [&](thread ctc_pv_t& o, thread cta_pv_t& p0, thread cta_pv_t& p1, int d2, bool skip_hi) {
+        ctb_pv_t v0 = op_pv.template get_right_input_cooperative_tensor<T, T, float>();
+        MarrowNaxFrag::load_b2_ct(v0, vp0 + d2 * 32, HD, 16);
+        op_pv.run(p0, v0, o);
+        if (!skip_hi) {
+            ctb_pv_t v1 = op_pv.template get_right_input_cooperative_tensor<T, T, float>();
+            MarrowNaxFrag::load_b2_ct(v1, vp0 + 16 * HD + d2 * 32, HD, 16);
+            op_pv.run(p1, v1, o);
+        }
+    };
+
+    ctc_pv_t o0 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_pv_t>, metal::remove_addrspace_t<ctb_pv_t>, float>();
+    ctc_pv_t o1 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_pv_t>, metal::remove_addrspace_t<ctb_pv_t>, float>();
+    ctc_pv_t o2 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_pv_t>, metal::remove_addrspace_t<ctb_pv_t>, float>();
+    ctc_pv_t o3 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_pv_t>, metal::remove_addrspace_t<ctb_pv_t>, float>();
+    init_o(o0); init_o(o1);
+    if constexpr (HD == 128) { init_o(o2); init_o(o3); }
+
+    float mx[2] = { NEG_INF, NEG_INF }, sm[2] = { 0.0f, 0.0f };
+    auto step = [&](int kb, bool do_c, bool skip_hi) {
+        ctc_qk_t s_ct = op_qk.template get_destination_cooperative_tensor<metal::remove_addrspace_t<cta_qk_t>, metal::remove_addrspace_t<ctb_qk_t>, float>();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+        qk_one(s_ct, 0, q0); qk_one(s_ct, 1, q1); qk_one(s_ct, 2, q2); qk_one(s_ct, 3, q3);
+        if constexpr (HD == 128) {
+            #pragma clang loop unroll_count(4)
+            for (int id = 4; id < TD; ++id) {
+                cta_qk_t ql = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+                MarrowNaxFrag::load_a_ct(ql, qp + id * 16, HD);
+                ctb_qk_t k_ct = op_qk.template get_right_input_cooperative_tensor<T, T, float>();
+                MarrowNaxFrag::load_b2_ct(k_ct, kp + id * 16, HD, 16 * HD);
+                op_qk.run(ql, k_ct, s_ct);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 16; ++i) s_ct[i] *= float(scale2);
+        if (do_c) {
+            const int k_base = kb * BK;
+            #pragma clang loop unroll(full)
+            for (short ii = 0; ii < 2; ++ii) {
+                const int r = qbr + ii * 8 + sc.y;
+                #pragma clang loop unroll(full)
+                for (short jj = 0; jj < 4; ++jj) {
+                    const short l = ii * 4 + jj;
+                    if (k_base + sc.x + jj > r) s_ct[l] = NEG_INF;
+                    if (!skip_hi && (k_base + 16 + sc.x + jj > r)) s_ct[8 + l] = NEG_INF;
+                }
+            }
+        }
+        float nmx[2] = { mx[0], mx[1] };
+        MarrowNaxFrag::rmax_c2(s_ct, nmx, skip_hi);
+        float fc[2];
+        #pragma clang loop unroll(full)
+        for (short ii = 0; ii < 2; ++ii) {
+            const float nm = nmx[ii]; const float ns = (nm > -3.0e38f) ? nm : 0.0f;
+            fc[ii] = (nm > -3.0e38f && mx[ii] > -3.0e38f) ? fast::exp2(mx[ii] - nm) : 0.0f;
+            mx[ii] = nm; sm[ii] *= fc[ii];
+            #pragma clang loop unroll(full)
+            for (short jj = 0; jj < 4; ++jj) {
+                const short l = ii * 4 + jj;
+                s_ct[l] = fast::exp2(s_ct[l] - ns);
+                s_ct[8 + l] = skip_hi ? 0.0f : fast::exp2(s_ct[8 + l] - ns);
+            }
+        }
+        MarrowNaxFrag::rsum_c2(s_ct, sm, skip_hi);
+        scale_o(o0, fc); scale_o(o1, fc);
+        if constexpr (HD == 128) { scale_o(o2, fc); scale_o(o3, fc); }
+        simdgroup_barrier(mem_flags::mem_none);
+        cta_pv_t p0 = op_pv.template get_left_input_cooperative_tensor<T, T, float>();
+        cta_pv_t p1 = op_pv.template get_left_input_cooperative_tensor<T, T, float>();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) { p0[i] = static_cast<T>(s_ct[i]); p1[i] = static_cast<T>(s_ct[8 + i]); }
+        pv_step(o0, p0, p1, 0, skip_hi);
+        pv_step(o1, p0, p1, 1, skip_hi);
+        if constexpr (HD == 128) { pv_step(o2, p0, p1, 2, skip_hi); pv_step(o3, p0, p1, 3, skip_hi); }
+        kp += BK * HD; vp0 += BK * HD;
+    };
+    if (fc_causal) {
+        for (int kb = 0; kb < kb_full; ++kb) step(kb, false, false);
+        for (int kb = kb_full; kb < kb_lim; ++kb) step(kb, true, ((qbr & 31) == 0));
+    } else {
+        for (int kb = 0; kb < nk; ++kb) step(kb, false, false);
+    }
+    float iv[2] = {
+        (sm[0] > 0.0f) ? (1.0f / sm[0]) : 0.0f,
+        (sm[1] > 0.0f) ? (1.0f / sm[1]) : 0.0f
+    };
+    scale_o(o0, iv); scale_o(o1, iv);
+    if constexpr (HD == 128) { scale_o(o2, iv); scale_o(o3, iv); }
+    if (fc_write_lse && sc.x == 0) {
+        device float* lr = lse + bh * p.sq;
+        lr[qbr + sc.y] = (sm[0] > 0.0f) ? (mx[0] * LN2 + metal::log(sm[0])) : NEG_INF;
+        lr[qbr + 8 + sc.y] = (sm[1] > 0.0f) ? (mx[1] * LN2 + metal::log(sm[1])) : NEG_INF;
+    }
+    MarrowNaxFrag::store_c2_ct(o0, op, HD); MarrowNaxFrag::store_c2_ct(o1, op + 32, HD);
+    if constexpr (HD == 128) { MarrowNaxFrag::store_c2_ct(o2, op + 64, HD); MarrowNaxFrag::store_c2_ct(o3, op + 96, HD); }
+}
+
+#define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR, USE_FC) \
 [[kernel, max_total_threads_per_threadgroup((BQ / 16) * 32)]] void NAME( \
     device const T* Q [[buffer(0)]], \
     device const T* K [[buffer(1)]], \
@@ -498,23 +739,37 @@ inline void md_nax_sdpa_fwd_impl(
     uint2 bid [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]] \
 ) { \
-    md_nax_sdpa_fwd_impl<T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR>(Q, K, V, O, lse, p, bid, sg); \
+    md_nax_sdpa_fwd_impl<T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR, USE_FC>(Q, K, V, O, lse, p, bid, sg); \
 }
 
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32, 64, 32, true, false, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64, 64, 32, true, false, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96, 64, 32, true, false, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128, 64, 32, true, false, false, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64, 64, 32, true, false, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128, 64, 32, false, false, false, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64, 64, 32, true, false, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128, 64, 32, true, false, false, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16_a, half, 64, 32, 32, false, true, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16_a, half, 128, 32, 32, false, true, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32_a, float, 64, 32, 32, true, true, true, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32_a, float, 128, 32, 32, false, true, false, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16_a, bfloat, 64, 32, 32, false, true, false, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16_a, bfloat, 128, 32, 32, false, true, false, false)
+#define DEFINE_NAX_SDPA_FWD_CT(NAME, T, HD) \
+[[kernel, max_total_threads_per_threadgroup(64)]] void NAME( \
+    device const T* Q [[buffer(0)]], \
+    device const T* K [[buffer(1)]], \
+    device const T* V [[buffer(2)]], \
+    device T* O [[buffer(3)]], \
+    device float* lse [[buffer(4)]], \
+    constant NaxSdpaP& p [[buffer(5)]], \
+    uint2 bid [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]] \
+) { \
+    md_nax_sdpa_fwd_ct_impl<T, HD>(Q, K, V, O, lse, p, bid, sg); \
+}
+
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32, 64, 32, true, false, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64, 64, 32, true, false, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96, 64, 32, true, false, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128, 64, 32, true, false, false, true, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64, 64, 32, true, false, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128, 64, 32, false, false, false, true, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64, 64, 32, true, false, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128, 64, 32, true, false, false, true, false)
+DEFINE_NAX_SDPA_FWD_CT(md_nax_sdpa_fwd_hd64_f16_a, half, 64)
+DEFINE_NAX_SDPA_FWD_CT(md_nax_sdpa_fwd_hd128_f16_a, half, 128)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32_a, float, 64, 32, 32, true, true, true, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32_a, float, 128, 32, 32, false, true, false, true, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16_a, bfloat, 64, 32, 32, false, true, false, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16_a, bfloat, 128, 32, 32, false, true, false, false, true)
 )MSL";
 
 static void mdev_ensure_nax_sdpa(void) {
@@ -549,38 +804,62 @@ static inline id<MTLComputePipelineState> mdev_nax_lazy(__strong id<MTLComputePi
     return *slot;
 }
 
-static id<MTLComputePipelineState> mdev_pick_nax_sdpa_fwd(int32_t dt, uint64_t hd, uint64_t sq, uint64_t sk, uint64_t *out_bq) {
+static inline id<MTLComputePipelineState> mdev_nax_lazy_fc(__strong id<MTLComputePipelineState> *slot, NSString *name, int causal, int write_lse) {
+    if (!g_mdev_nax_sdpa_lib) return nil;
+    if (!*slot) {
+        bool c = (causal != 0);
+        bool wl = (write_lse != 0);
+        MTLFunctionConstantValues *fv = [[MTLFunctionConstantValues alloc] init];
+        [fv setConstantValue:&c type:MTLDataTypeBool atIndex:0];
+        [fv setConstantValue:&wl type:MTLDataTypeBool atIndex:1];
+        NSError *err = nil;
+        id<MTLFunction> fn = [g_mdev_nax_sdpa_lib newFunctionWithName:name constantValues:fv error:&err];
+        if (!fn) {
+            if (err) fprintf(stderr, "marrow_metal: NAX SDPA fn %s err: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+            return nil;
+        }
+        *slot = [g_device newComputePipelineStateWithFunction:fn error:&err];
+        if (!*slot && err) {
+            fprintf(stderr, "marrow_metal: NAX SDPA pso %s err: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        }
+    }
+    return *slot;
+}
+
+static id<MTLComputePipelineState> mdev_pick_nax_sdpa_fwd(int32_t dt, uint64_t hd, uint64_t sq, uint64_t sk, int32_t causal, int32_t write_lse, uint64_t *out_bq) {
     mdev_ensure_nax_sdpa();
     if (!g_mdev_nax_sdpa_lib) return nil;
     int aligned = ((sq & 31u) == 0u && (sk & 31u) == 0u);
+    int ci = causal ? 1 : 0;
+    int wi = write_lse ? 1 : 0;
     if (out_bq) *out_bq = 64u;
     if (dt == 1) {
         if (hd == 32u) return mdev_nax_lazy(&g_nax_sdpa_hd32_f16, @"md_nax_sdpa_fwd_hd32_f16");
         if (hd == 64u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_f16_a, @"md_nax_sdpa_fwd_hd64_f16_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd64_f16_a[ci][wi], @"md_nax_sdpa_fwd_hd64_f16_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd64_f16, @"md_nax_sdpa_fwd_hd64_f16");
         }
         if (hd == 96u) return mdev_nax_lazy(&g_nax_sdpa_hd96_f16, @"md_nax_sdpa_fwd_hd96_f16");
         if (hd == 128u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_f16_a, @"md_nax_sdpa_fwd_hd128_f16_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd128_f16_a[ci][wi], @"md_nax_sdpa_fwd_hd128_f16_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd128_f16, @"md_nax_sdpa_fwd_hd128_f16");
         }
     } else if (dt == 0) {
         if (hd == 64u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_f32_a, @"md_nax_sdpa_fwd_hd64_f32_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd64_f32_a[ci][wi], @"md_nax_sdpa_fwd_hd64_f32_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd64_f32, @"md_nax_sdpa_fwd_hd64_f32");
         }
         if (hd == 128u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_f32_a, @"md_nax_sdpa_fwd_hd128_f32_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd128_f32_a[ci][wi], @"md_nax_sdpa_fwd_hd128_f32_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd128_f32, @"md_nax_sdpa_fwd_hd128_f32");
         }
     } else if (dt == 2) {
         if (hd == 64u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_bf16_a, @"md_nax_sdpa_fwd_hd64_bf16_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd64_bf16_a[ci][wi], @"md_nax_sdpa_fwd_hd64_bf16_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd64_bf16, @"md_nax_sdpa_fwd_hd64_bf16");
         }
         if (hd == 128u) {
-            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_bf16_a, @"md_nax_sdpa_fwd_hd128_bf16_a"); }
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy_fc(&g_nax_sdpa_hd128_bf16_a[ci][wi], @"md_nax_sdpa_fwd_hd128_bf16_a", ci, wi); }
             return mdev_nax_lazy(&g_nax_sdpa_hd128_bf16, @"md_nax_sdpa_fwd_hd128_bf16");
         }
     }

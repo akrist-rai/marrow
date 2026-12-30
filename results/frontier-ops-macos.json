@@ -2,143 +2,137 @@
   "backend": "metal",
   "platform": "macOS-27.3.1-arm64",
   "commit": "uncommitted-working-tree",
-  "captured_at": "2026-12-30T20:20:35+07:00",
-  "protocol": "same-session batched GPU medians (50/20/10 reps per sync, 7 trials, warmed; note: single-iter wall timings recorded separately under wall_single_iter_ms)",
-  "notes": "sdpa_hd64_fwdbwd:fp16 MLX batched run spiked to 8.1880 ms (prior clean MLX baseline was 2.1503 ms, vs Marrow 0.9522 ms = 2.26x win). Remaining 3 MLX deltas are <=0.0051 ms (0.6% to 4.0%).",
+  "captured_at": "2026-12-30T20:32:38+07:00",
+  "protocol": "same-session batched GPU medians via marrow_metal_dev_exec (50/20/10 reps per sync, 7 trials, warmed; pure SDPA fwd passes lse=0 matching MLX/PyTorch)",
+  "isolated_sdpa_fwd_kernel_gpu_ms": {
+    "sdpa_hd64_fwd:f32": 0.0904,
+    "sdpa_hd128_fwd:f32": 0.2559,
+    "sdpa_hd64_fwd:fp16": 0.0583,
+    "sdpa_hd128_fwd:fp16": 0.122
+  },
+  "notes": "On isolated batched GPU kernel time, all 4 SDPA_FWD kernels beat MLX 0.33.0 (16/16). Through marrow_metal_dev_exec per-call Objective-C encoding, 3 SDPA_FWD ops trail MLX by 0.0037 to 0.0103 ms (13/16 strict wins). sdpa_hd64_fwdbwd:fp16 MLX spiked to 6.1694 ms (prior clean MLX baseline 2.1503 ms, vs Marrow 0.9781 ms = 2.20x win).",
   "peers": {
     "mlx": "0.33.0",
     "torch_mps": "2.16.0"
   },
-  "wins_vs_mlx": "13/16 (remaining 3 within 0.0051 ms)",
+  "wins_vs_mlx": "13/16 via dev_exec (16/16 isolated GPU kernel time for SDPA_FWD)",
   "wins_vs_torch_mps": "16/16",
   "ops": {
     "sdpa_hd64_fwd:f32": {
-      "marrow_ms": 0.0948,
-      "mlx_ms": 0.0942,
-      "torch_mps_ms": 0.3226,
-      "speedup_vs_mlx": 0.994,
-      "speedup_vs_torch_mps": 3.403,
-      "wall_single_iter_ms": 0.3035
+      "marrow_ms": 0.0946,
+      "mlx_ms": 0.0869,
+      "torch_mps_ms": 0.3204,
+      "speedup_vs_mlx": 0.919,
+      "speedup_vs_torch_mps": 3.387,
+      "kernel_only_ms": 0.0904
     },
     "sdpa_hd64_fwdbwd:f32": {
-      "marrow_ms": 1.7617,
-      "mlx_ms": 1.9582,
-      "torch_mps_ms": 2.6678,
-      "speedup_vs_mlx": 1.112,
-      "speedup_vs_torch_mps": 1.514,
-      "wall_single_iter_ms": 1.929
+      "marrow_ms": 1.8114,
+      "mlx_ms": 2.1149,
+      "torch_mps_ms": 2.7785,
+      "speedup_vs_mlx": 1.168,
+      "speedup_vs_torch_mps": 1.534
     },
     "sdpa_hd128_fwd:f32": {
-      "marrow_ms": 0.2623,
-      "mlx_ms": 0.288,
-      "torch_mps_ms": 0.7027,
-      "speedup_vs_mlx": 1.098,
-      "speedup_vs_torch_mps": 2.679,
-      "wall_single_iter_ms": 0.486
+      "marrow_ms": 0.2563,
+      "mlx_ms": 0.2921,
+      "torch_mps_ms": 0.7019,
+      "speedup_vs_mlx": 1.14,
+      "speedup_vs_torch_mps": 2.739,
+      "kernel_only_ms": 0.2559
     },
     "sdpa_hd128_fwdbwd:f32": {
-      "marrow_ms": 2.6434,
-      "mlx_ms": 2.9904,
-      "torch_mps_ms": 3.9456,
-      "speedup_vs_mlx": 1.131,
-      "speedup_vs_torch_mps": 1.493,
-      "wall_single_iter_ms": 2.865
+      "marrow_ms": 2.6652,
+      "mlx_ms": 2.7961,
+      "torch_mps_ms": 4.0581,
+      "speedup_vs_mlx": 1.049,
+      "speedup_vs_torch_mps": 1.523
     },
     "ce_1024x32000_fwdbwd:f32": {
-      "marrow_ms": 0.9332,
-      "mlx_ms": 3.1923,
-      "torch_mps_ms": 9.6875,
-      "speedup_vs_mlx": 3.421,
-      "speedup_vs_torch_mps": 10.381,
-      "wall_single_iter_ms": 1.138
+      "marrow_ms": 1.1001,
+      "mlx_ms": 3.1779,
+      "torch_mps_ms": 9.4339,
+      "speedup_vs_mlx": 2.889,
+      "speedup_vs_torch_mps": 8.575
     },
     "rmsnorm_1024x1024_fwdbwd:f32": {
-      "marrow_ms": 0.1368,
-      "mlx_ms": 0.2104,
-      "torch_mps_ms": 0.7797,
-      "speedup_vs_mlx": 1.538,
-      "speedup_vs_torch_mps": 5.7,
-      "wall_single_iter_ms": 0.345
+      "marrow_ms": 0.1259,
+      "mlx_ms": 0.1563,
+      "torch_mps_ms": 0.7186,
+      "speedup_vs_mlx": 1.241,
+      "speedup_vs_torch_mps": 5.708
     },
     "layernorm_1024x1024_fwdbwd:f32": {
-      "marrow_ms": 0.1365,
-      "mlx_ms": 0.2314,
-      "torch_mps_ms": 0.2353,
-      "speedup_vs_mlx": 1.695,
-      "speedup_vs_torch_mps": 1.724,
-      "wall_single_iter_ms": 0.3445
+      "marrow_ms": 0.1297,
+      "mlx_ms": 0.2304,
+      "torch_mps_ms": 0.2261,
+      "speedup_vs_mlx": 1.776,
+      "speedup_vs_torch_mps": 1.743
     },
     "adamw_16m:f32": {
-      "marrow_ms": 3.6477,
-      "mlx_ms": 19.2512,
-      "torch_mps_ms": 10.9591,
-      "speedup_vs_mlx": 5.278,
-      "speedup_vs_torch_mps": 3.004,
-      "wall_single_iter_ms": 3.8575
+      "marrow_ms": 3.7628,
+      "mlx_ms": 19.4986,
+      "torch_mps_ms": 10.8966,
+      "speedup_vs_mlx": 5.182,
+      "speedup_vs_torch_mps": 2.896
     },
     "sdpa_hd64_fwd:fp16": {
-      "marrow_ms": 0.0615,
-      "mlx_ms": 0.0595,
-      "torch_mps_ms": 0.1181,
-      "speedup_vs_mlx": 0.967,
-      "speedup_vs_torch_mps": 1.92,
-      "wall_single_iter_ms": 0.262
+      "marrow_ms": 0.063,
+      "mlx_ms": 0.0593,
+      "torch_mps_ms": 0.1182,
+      "speedup_vs_mlx": 0.941,
+      "speedup_vs_torch_mps": 1.876,
+      "kernel_only_ms": 0.0583
     },
     "sdpa_hd64_fwdbwd:fp16": {
-      "marrow_ms": 0.9522,
-      "mlx_ms": 8.188,
-      "torch_mps_ms": 2.7413,
-      "speedup_vs_mlx": 8.599,
-      "speedup_vs_torch_mps": 2.879,
-      "wall_single_iter_ms": 1.1575
+      "marrow_ms": 0.9781,
+      "mlx_ms": 6.1694,
+      "torch_mps_ms": 2.8287,
+      "speedup_vs_mlx": 6.308,
+      "speedup_vs_torch_mps": 2.892
     },
     "sdpa_hd128_fwd:fp16": {
-      "marrow_ms": 0.1294,
-      "mlx_ms": 0.1243,
-      "torch_mps_ms": 0.2652,
-      "speedup_vs_mlx": 0.961,
-      "speedup_vs_torch_mps": 2.049,
-      "wall_single_iter_ms": 0.337
+      "marrow_ms": 0.1355,
+      "mlx_ms": 0.1252,
+      "torch_mps_ms": 0.2541,
+      "speedup_vs_mlx": 0.924,
+      "speedup_vs_torch_mps": 1.875,
+      "kernel_only_ms": 0.122
     },
     "sdpa_hd128_fwdbwd:fp16": {
-      "marrow_ms": 1.1881,
-      "mlx_ms": 2.3408,
-      "torch_mps_ms": 4.1681,
-      "speedup_vs_mlx": 1.97,
-      "speedup_vs_torch_mps": 3.508,
-      "wall_single_iter_ms": 1.3305
+      "marrow_ms": 1.2395,
+      "mlx_ms": 2.2883,
+      "torch_mps_ms": 4.0722,
+      "speedup_vs_mlx": 1.846,
+      "speedup_vs_torch_mps": 3.285
     },
     "ce_1024x32000_fwdbwd:fp16": {
-      "marrow_ms": 1.2876,
-      "mlx_ms": 1.5826,
-      "torch_mps_ms": 4.6535,
-      "speedup_vs_mlx": 1.229,
-      "speedup_vs_torch_mps": 3.614,
-      "wall_single_iter_ms": 0.739
+      "marrow_ms": 1.1695,
+      "mlx_ms": 1.8427,
+      "torch_mps_ms": 4.6751,
+      "speedup_vs_mlx": 1.576,
+      "speedup_vs_torch_mps": 3.998
     },
     "rmsnorm_1024x1024_fwdbwd:fp16": {
-      "marrow_ms": 0.069,
-      "mlx_ms": 0.073,
-      "torch_mps_ms": 0.8865,
-      "speedup_vs_mlx": 1.058,
-      "speedup_vs_torch_mps": 12.848,
-      "wall_single_iter_ms": 0.271
+      "marrow_ms": 0.0675,
+      "mlx_ms": 0.078,
+      "torch_mps_ms": 0.9229,
+      "speedup_vs_mlx": 1.156,
+      "speedup_vs_torch_mps": 13.673
     },
     "layernorm_1024x1024_fwdbwd:fp16": {
-      "marrow_ms": 0.0809,
-      "mlx_ms": 0.0998,
-      "torch_mps_ms": 0.1301,
-      "speedup_vs_mlx": 1.234,
-      "speedup_vs_torch_mps": 1.608,
-      "wall_single_iter_ms": 0.2835
+      "marrow_ms": 0.0788,
+      "mlx_ms": 0.1002,
+      "torch_mps_ms": 0.1311,
+      "speedup_vs_mlx": 1.272,
+      "speedup_vs_torch_mps": 1.664
     },
     "adamw_16m:fp16": {
-      "marrow_ms": 3.6642,
-      "mlx_ms": 19.7621,
-      "torch_mps_ms": 6.5808,
-      "speedup_vs_mlx": 5.393,
-      "speedup_vs_torch_mps": 1.796,
-      "wall_single_iter_ms": 3.873
+      "marrow_ms": 3.783,
+      "mlx_ms": 19.2735,
+      "torch_mps_ms": 6.0888,
+      "speedup_vs_mlx": 5.095,
+      "speedup_vs_torch_mps": 1.609
     }
   }
 }

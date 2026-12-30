@@ -2824,7 +2824,7 @@ int32_t marrow_metal_dev_exec(
                 id<MTLBuffer> lse_b = ptrs[5] ? mt_buf(ptrs[5]) : mdev_scratch_ensure(p.batch * p.heads * p.sq * 4u + 256u);
                 if (p.has_mask == 0 && (p.sq >= 16u || p.sk >= 16u)) {
                     uint64_t nax_bq = 64u;
-                    id<MTLComputePipelineState> nax_pso = mdev_pick_nax_sdpa_fwd(dtype_code, p.hd, p.sq, p.sk, &nax_bq);
+                    id<MTLComputePipelineState> nax_pso = mdev_pick_nax_sdpa_fwd(dtype_code, p.hd, p.sq, p.sk, p.causal, p.write_lse, &nax_bq);
                     if (nax_pso) {
                         id<MTLComputeCommandEncoder> e = mt_enc();
                         [e setComputePipelineState:nax_pso];
