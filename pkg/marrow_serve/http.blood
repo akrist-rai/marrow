@@ -105,17 +105,19 @@ pub fn parse_header_value(data: [u8], header_end: u64, name: str) -> str {
 
 pub fn is_chunked_complete(raw: [u8], body_start: u64) -> bool {
     let pos = body_start
+    let total: u64 = 0u64
     while pos < raw.len() {
         let le = pos
         while le < raw.len() && raw[le] != 10u8 { le += 1u64 }
         if le >= raw.len() { return false }
-        let sz_s = trim_ascii(raw, pos, le)
-        let sz = parse_hex_u64(sz_s)
+        let .Some(sz) = parse_hex_u64_checked(trim_ascii(raw, pos, le)) else { return false }
         pos = le + 1u64
         if sz == 0u64 {
-            return pos + 1u64 <= raw.len()
+            return pos < raw.len() && (raw[pos] == 10u8 || (pos + 1u64 < raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8))
         }
-        if pos + sz + 2u64 > raw.len() { return false }
+        if sz > MAX_HTTP_BODY_BYTES || total > MAX_HTTP_BODY_BYTES - sz { return false }
+        if pos > raw.len() || sz > raw.len() - pos || raw.len() - pos - sz < 2u64 { return false }
+        total += sz
         pos = pos + sz
         if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
         if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
@@ -123,18 +125,22 @@ pub fn is_chunked_complete(raw: [u8], body_start: u64) -> bool {
     false
 }
 
-fn parse_hex_u64(s: str) -> u64 {
+fn parse_hex_u64_checked(s: str) -> Option<u64> {
     let bs = std.bytes.of_str(s)
     let val: u64 = 0u64
+    let digits: u64 = 0u64
     for i in 0u64..bs.len() {
         let b = bs[i]
         if b == 59u8 || b == 32u8 { break }
-        if b >= 48u8 && b <= 57u8 { val = (val << 4u64) | (b - 48u8).to_u64() }
-        else if b >= 97u8 && b <= 102u8 { val = (val << 4u64) | (b - 87u8).to_u64() }
-        else if b >= 65u8 && b <= 70u8 { val = (val << 4u64) | (b - 55u8).to_u64() }
-        else { break }
+        if digits >= 16u64 { return .None }
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else { return .None }
+        val = (val << 4u64) | d
+        digits += 1u64
     }
-    val
+    if digits == 0u64 { .None } else { .Some(val) }
 }
 
 pub fn decode_chunked_body(raw: [u8], body_start: u64) -> (str, u64) {
@@ -144,15 +150,20 @@ pub fn decode_chunked_body(raw: [u8], body_start: u64) -> (str, u64) {
         let le = pos
         while le < raw.len() && raw[le] != 10u8 { le += 1u64 }
         if le >= raw.len() { break }
-        let sz = parse_hex_u64(trim_ascii(raw, pos, le))
+        let .Some(sz) = parse_hex_u64_checked(trim_ascii(raw, pos, le)) else { break }
         pos = le + 1u64
         if sz == 0u64 {
             if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
             if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
             break
         }
-        let end = pos + sz
-        if end > raw.len() { end = raw.len() }
+        if sz > MAX_HTTP_BODY_BYTES || out.len() > MAX_HTTP_BODY_BYTES - sz { break }
+        let rem = raw.len() - pos
+        let take = if sz > rem { rem } else { sz }
+        if out.len() >= MAX_HTTP_BODY_BYTES { break }
+        let room = MAX_HTTP_BODY_BYTES - out.len()
+        if take > room { take = room }
+        let end = pos + take
         for i in pos..end { out.push_byte(raw[i]) }
         pos = end
         if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
@@ -248,4 +259,19 @@ pub fn build_sse_event(data_json: str) -> str {
 
 pub fn build_sse_done() -> str {
     "data: [DONE]\n\n"
+}
+
+test "chunked_http_rejects_overflow_and_invalid_hex" {
+    assert(!is_chunked_complete(std.bytes.of_str("ffffffffffffffff\r\nabc\r\n0\r\n\r\n"), 0u64))
+    assert(!is_chunked_complete(std.bytes.of_str("1000001\r\n0\r\n\r\n"), 0u64))
+    assert(!is_chunked_complete(std.bytes.of_str("zzzz\r\nabc\r\n0\r\n\r\n"), 0u64))
+    assert(is_chunked_complete(std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n"), 0u64))
+    let (decoded, _end) = decode_chunked_body(std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n"), 0u64)
+    assert(decoded == "hello")
+    let (bad, _bend) = decode_chunked_body(std.bytes.of_str("ffffffffffffffff\r\nhi\r\n0\r\n\r\n"), 0u64)
+    assert(bad == "")
+    let (bad17, _b17) = decode_chunked_body(std.bytes.of_str("10000000000000000\r\nhi\r\n0\r\n\r\n"), 0u64)
+    assert(bad17 == "")
+    let (badz, _bz) = decode_chunked_body(std.bytes.of_str("zzzz\r\nhi\r\n0\r\n\r\n"), 0u64)
+    assert(badz == "")
 }

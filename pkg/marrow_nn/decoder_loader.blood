@@ -139,6 +139,16 @@ fn upload_hf_tensor_from_shards(
     fail marrow_core.MarrowError.InvalidArchive { detail: "shard not loaded for ${name}" }
 }
 
+fn has_hf_tensor(shards: [ShardCache], shard_by_name: view Option<Map<str, str>>, name: str) -> bool {
+    if shard_by_name is .Some(wmap) {
+        return wmap.lookup(name).is_some()
+    }
+    for si in 0u64..shards.len() {
+        if shards[si].emap.lookup(name).is_some() { return true }
+    }
+    false
+}
+
 fn upload_hf_aux_from_shards(
     gen: DecoderGenerator,
     shards: [ShardCache],
@@ -259,7 +269,18 @@ pub fn load_hf_generator(
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 2u64, "model.layers.${layer_idx}.self_attn.k_proj.weight", mode, true, gs)?
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 3u64, "model.layers.${layer_idx}.self_attn.v_proj.weight", mode, true, gs)?
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 4u64, "model.layers.${layer_idx}.self_attn.o_proj.weight", mode, true, gs)?
-            upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 5u64, "model.layers.${layer_idx}.post_attention_layernorm.weight", mode, false, gs)?
+            let pre_ffn_name = "model.layers.${layer_idx}.pre_feedforward_layernorm.weight"
+            let post_attn_name = "model.layers.${layer_idx}.post_attention_layernorm.weight"
+            let post_ffn_name = "model.layers.${layer_idx}.post_feedforward_layernorm.weight"
+            if has_hf_tensor(shards.view_of(), shard_by_name, pre_ffn_name.clone()) {
+                upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 5u64, pre_ffn_name, mode, false, gs)?
+                upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 5u32, post_attn_name)?
+                if has_hf_tensor(shards.view_of(), shard_by_name, post_ffn_name.clone()) {
+                    upload_hf_aux_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), layer_idx, 6u32, post_ffn_name)?
+                }
+            } else {
+                upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 5u64, post_attn_name, mode, false, gs)?
+            }
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 6u64, "model.layers.${layer_idx}.mlp.gate_proj.weight", mode, true, gs)?
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 7u64, "model.layers.${layer_idx}.mlp.up_proj.weight", mode, true, gs)?
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base + 8u64, "model.layers.${layer_idx}.mlp.down_proj.weight", mode, true, gs)?
@@ -464,11 +485,11 @@ fn gguf_decoder_shape(meta: view marrow_io.GgufModelMeta, max_seq: u64) -> Decod
         has_qk_norm: meta.has_qk_norm,
         has_qkv_bias: meta.has_qkv_bias,
         tied_lm_head: meta.tied_lm_head,
-        rope_scale_type: 0u8,
-        rope_factor: 1.0f32,
-        rope_low_freq_factor: 1.0f32,
-        rope_high_freq_factor: 4.0f32,
-        rope_orig_ctx: 0u64,
+        rope_scale_type: meta.rope_scale_type,
+        rope_factor: meta.rope_factor,
+        rope_low_freq_factor: meta.rope_low_freq_factor,
+        rope_high_freq_factor: meta.rope_high_freq_factor,
+        rope_orig_ctx: meta.rope_orig_ctx,
         ffn_act: meta.ffn_act,
         rmsnorm_unit_offset: meta.rmsnorm_unit_offset,
         attn_logit_softcap: meta.attn_logit_softcap,
@@ -520,6 +541,12 @@ pub fn load_gguf_generator_streaming(
                 upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 2u32, "blk.${layer_idx}.attn_q.bias")?
                 upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 3u32, "blk.${layer_idx}.attn_k.bias")?
                 upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 4u32, "blk.${layer_idx}.attn_v.bias")?
+            }
+            if gguf.find_tensor(hdr.view_of(), info, "blk.${layer_idx}.post_attention_norm.weight").is_some() {
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 5u32, "blk.${layer_idx}.post_attention_norm.weight")?
+            }
+            if gguf.find_tensor(hdr.view_of(), info, "blk.${layer_idx}.post_ffw_norm.weight").is_some() {
+                upload_gguf_aux_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, layer_idx, 6u32, "blk.${layer_idx}.post_ffw_norm.weight")?
             }
         }
         let last_norm = 1u64 + 9u64 * meta.depth
@@ -575,11 +602,11 @@ pub fn load_gguf_generator_bytes(
         has_qk_norm: meta.has_qk_norm,
         has_qkv_bias: meta.has_qkv_bias,
         tied_lm_head: meta.tied_lm_head,
-        rope_scale_type: 0u8,
-        rope_factor: 1.0f32,
-        rope_low_freq_factor: 1.0f32,
-        rope_high_freq_factor: 4.0f32,
-        rope_orig_ctx: 0u64,
+        rope_scale_type: meta.rope_scale_type,
+        rope_factor: meta.rope_factor,
+        rope_low_freq_factor: meta.rope_low_freq_factor,
+        rope_high_freq_factor: meta.rope_high_freq_factor,
+        rope_orig_ctx: meta.rope_orig_ctx,
         ffn_act: meta.ffn_act,
         rmsnorm_unit_offset: meta.rmsnorm_unit_offset,
         attn_logit_softcap: meta.attn_logit_softcap,

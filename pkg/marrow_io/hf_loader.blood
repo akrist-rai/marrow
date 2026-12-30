@@ -108,13 +108,17 @@ pub fn parse_hf_config_json(json_bytes: [u8]) -> HfConfig fails { marrow_core.Ma
             rope_scale_type = 1u8
         } else if rt == "llama3" {
             rope_scale_type = 2u8
-        } else if rt == "yarn" {
+        } else if rt == "yarn" || rt == "longrope" {
             rope_scale_type = 3u8
+        } else if rt == "dynamic" || rt == "ntk" {
+            rope_scale_type = 4u8
         }
         if rope_scale_type != 0u8 {
             rope_factor = json_f64(rs, "factor", 1.0f64).to_f32()
-            rope_low_freq = json_f64(rs, "low_freq_factor", 1.0f64).to_f32()
-            rope_high_freq = json_f64(rs, "high_freq_factor", 4.0f64).to_f32()
+            let default_low = if rope_scale_type == 3u8 { 1.0f64 } else { 1.0f64 }
+            let default_high = if rope_scale_type == 3u8 { 32.0f64 } else { 4.0f64 }
+            rope_low_freq = json_f64(rs, "low_freq_factor", json_f64(rs, "beta_slow", default_low)).to_f32()
+            rope_high_freq = json_f64(rs, "high_freq_factor", json_f64(rs, "beta_fast", default_high)).to_f32()
             rope_orig_ctx = json_u64(rs, "original_max_position_embeddings", 0u64)
         }
     }

@@ -260,6 +260,32 @@ static void kv_paged_rmsnorm(CUfunction fn_std, CUfunction fn_unit, int32_t unit
     p_cuLaunchKernel(fn, (unsigned int)rows, 1, 1, block, 1, 1, 0, st, p, NULL);
 }
 
+static void kv_paged_maybe_scale_emb(const CudaKvSession* s, uint64_t d_x, uint64_t rows, CUstream st) {
+    if (s->rmsnorm_unit_offset && g_train.fn_scale) {
+        uint64_t n = rows * s->dim;
+        float sc = sqrtf((float)s->dim);
+        void* sp[4] = { &d_x, &d_x, &sc, &n };
+        kv_launch_1d_s(g_train.fn_scale, n, sp, st);
+    }
+}
+
+static int32_t kv_paged_residual_proj(
+    CudaKvSession* s, const CudaKvWeight* w, uint64_t d_in, uint64_t d_x, uint64_t d_scratch,
+    uint64_t d_rstd, uint64_t post_norm, uint64_t rows, uint64_t n, uint64_t k, CUstream st
+) {
+    if (post_norm && g_train.fn_add_inplace) {
+        int32_t rc = kv_linear_dispatch_s(s, w, d_in, d_scratch, rows, n, k, 0, 0);
+        if (rc != 0) return rc;
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+                         d_scratch, post_norm, d_scratch, d_rstd, rows, n, s->eps, 256, st);
+        uint64_t total = rows * n;
+        void* ap[3] = { &d_x, &d_scratch, &total };
+        kv_launch_1d_s(g_train.fn_add_inplace, total, ap, st);
+        return 0;
+    }
+    return kv_linear_dispatch_s(s, w, d_in, d_x, rows, n, k, 1, 0);
+}
+
 /* A prompt's intermediate tokens need KV updates but no vocabulary projection. */
 static int32_t kv_paged_decode_step(
     uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out
@@ -315,6 +341,7 @@ static int32_t kv_paged_decode_step(
     p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, tokens, (size_t)(batch_n * sizeof(uint32_t)), st);
 
     kv_launch_emb_buffers(s, p->d_tokens, p->d_x, batch_n, st);
+    kv_paged_maybe_scale_emb(s, p->d_x, batch_n, st);
 
     float scale = 1.0f / sqrtf((float)s->head_dim);
     for (uint64_t l = 0u; l < s->depth; ++l) {
@@ -409,7 +436,7 @@ static int32_t kv_paged_decode_step(
             }
         }
 
-        rc = kv_linear_dispatch_s(s, &s->weights[base_w + 4u], p->d_attn_out, p->d_x, batch_n, s->dim, qd, 1, 0);
+        rc = kv_paged_residual_proj(s, &s->weights[base_w + 4u], p->d_attn_out, p->d_x, p->d_q_in, p->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, batch_n, s->dim, qd, st);
         if (rc != 0) return rc;
 
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
@@ -426,7 +453,7 @@ static int32_t kv_paged_decode_step(
         } else {
             kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
         }
-        rc = kv_linear_dispatch_s(s, &s->weights[base_w + 8u], p->d_gate, p->d_x, batch_n, s->dim, s->hidden, 1, 0);
+        rc = kv_paged_residual_proj(s, &s->weights[base_w + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, batch_n, s->dim, s->hidden, st);
         if (rc != 0) return rc;
     }
 
@@ -530,6 +557,7 @@ static int32_t kv_paged_prefill_chunk_internal(
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_block_table, row, (size_t)(p->max_blocks_per_seq * sizeof(int32_t)), st);
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, tokens + done, (size_t)(chunk * sizeof(uint32_t)), st);
         kv_launch_emb_buffers(s, s->d_tokens, s->d_x, chunk, st);
+        kv_paged_maybe_scale_emb(s, s->d_x, chunk, st);
 
         for (uint64_t l = 0u; l < s->depth; ++l) {
             uint64_t bw = 1u + l * 9u;
@@ -593,7 +621,7 @@ static int32_t kv_paged_prefill_chunk_internal(
                 p_cuLaunchKernel(g_train.fn_e4_kv_paged_causal_sdpa_f32, (unsigned int)chunk, (unsigned int)s->heads, 1, 256, 1, 1, 0, st, ap, NULL);
             }
 
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], s->d_attn_out, s->d_x, chunk, s->dim, qd, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 4u], s->d_attn_out, s->d_x, s->d_q_in, s->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, chunk, s->dim, qd, st);
             if (rc != 0) return rc;
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              s->d_x, s->weights[bw + 5u].d_f32, s->d_h, s->d_rstd, chunk, s->dim, s->eps, 256, st);
@@ -605,7 +633,7 @@ static int32_t kv_paged_prefill_chunk_internal(
             void* swp[4] = { &s->d_gate, &s->d_up, &s->d_gate, &sw_n };
             if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
             else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], s->d_gate, s->d_x, chunk, s->dim, s->hidden, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 8u], s->d_gate, s->d_x, s->d_q_in, s->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, chunk, s->dim, s->hidden, st);
             if (rc != 0) return rc;
         }
         p->h_slot_pos[slot] += (uint32_t)chunk;
@@ -714,6 +742,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, &tok, sizeof(uint32_t), st);
 
         kv_launch_emb_buffers(s, p->d_tokens, p->d_x, one, st);
+        kv_paged_maybe_scale_emb(s, p->d_x, one, st);
         float scale = 1.0f / sqrtf((float)s->head_dim);
         uint64_t qd_l = (s->q_dim > 0u) ? s->q_dim : s->dim;
         for (uint64_t l = 0u; l < s->depth; ++l) {
@@ -759,7 +788,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
                     p_cuLaunchKernel(g_train.fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 }
             }
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, 1u, s->dim, qd_l, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, p->d_q_in, p->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, 1u, s->dim, qd_l, st);
             if (rc != 0) break;
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], p->d_h, p->d_gate, 1u, s->hidden, s->dim, 0, 0);
@@ -769,7 +798,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
             void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
             if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
             else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], p->d_gate, p->d_x, 1u, s->dim, s->hidden, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, 1u, s->dim, s->hidden, st);
             if (rc != 0) break;
         }
         if (rc != 0) break;
@@ -975,6 +1004,7 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
         p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, &tok, sizeof(uint32_t), st);
 
         kv_launch_emb_buffers(s, p->d_tokens, p->d_x, one, st);
+        kv_paged_maybe_scale_emb(s, p->d_x, one, st);
 
         for (uint64_t l = 0u; l < s->depth; ++l) {
             uint64_t bw = 1u + l * 9u;
@@ -1019,7 +1049,7 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
                     p_cuLaunchKernel(g_train.fn_kv_paged_gqa_sdpa, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
                 }
             }
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, 1u, s->dim, qd, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 4u], p->d_attn_out, p->d_x, p->d_q_in, p->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, 1u, s->dim, qd, st);
             if (rc != 0) return rc;
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, p->d_x, s->weights[bw + 5u].d_f32, p->d_h, p->d_rstd, 1u, s->dim, s->eps, 256, st);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], p->d_h, p->d_gate, 1u, s->hidden, s->dim, 0, 0);
@@ -1029,7 +1059,7 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
             void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
             if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
             else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
-            rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], p->d_gate, p->d_x, 1u, s->dim, s->hidden, 1, 0);
+            rc = kv_paged_residual_proj(s, &s->weights[bw + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, 1u, s->dim, s->hidden, st);
             if (rc != 0) return rc;
         }
         p_cuStreamSynchronize(st);

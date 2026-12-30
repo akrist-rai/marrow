@@ -497,6 +497,11 @@ pub struct GgufModelMeta {
     pub context_length: u64
     pub rms_eps: f32
     pub rope_theta: f32
+    pub rope_scale_type: u8
+    pub rope_factor: f32
+    pub rope_low_freq_factor: f32
+    pub rope_high_freq_factor: f32
+    pub rope_orig_ctx: u64
     pub eos_token_id: i64
     pub bos_token_id: i64
     pub has_qk_norm: bool
@@ -640,6 +645,28 @@ pub fn read_gguf_metadata_with_size(bytes: [u8], file_size: u64) -> GgufModelMet
     let context_length = gguf_get_u64_default(bytes, "${arch}.context_length", 2048u64)
     let rms_eps = gguf_get_f32_default(bytes, "${arch}.attention.layer_norm_rms_epsilon", 1.0e-5f32)
     let rope_theta = gguf_get_f32_default(bytes, "${arch}.rope.freq_base", 10000.0f32)
+    let rope_scale_str = if gguf.find_kv(bytes, "${arch}.rope.scaling.type") is .Some(re) {
+        match re.to_str(bytes) { .Some(s) => s, .None => "" }
+    } else {
+        ""
+    }
+    let rope_scale_type: u8 = if rope_scale_str == "linear" {
+        1u8
+    } else if rope_scale_str == "llama3" {
+        2u8
+    } else if rope_scale_str == "yarn" || rope_scale_str == "longrope" {
+        3u8
+    } else if rope_scale_str == "dynamic" || rope_scale_str == "ntk" {
+        4u8
+    } else {
+        0u8
+    }
+    let rope_factor = gguf_get_f32_default(bytes, "${arch}.rope.scaling.factor", 1.0f32)
+    let def_low = if rope_scale_type == 3u8 { 1.0f32 } else { 1.0f32 }
+    let def_high = if rope_scale_type == 3u8 { 32.0f32 } else { 4.0f32 }
+    let rope_low_freq = gguf_get_f32_default(bytes, "${arch}.rope.scaling.beta_slow", def_low)
+    let rope_high_freq = gguf_get_f32_default(bytes, "${arch}.rope.scaling.beta_fast", def_high)
+    let rope_orig_ctx = gguf_get_u64_default(bytes, "${arch}.rope.scaling.original_context_length", 0u64)
     let eos_token_id = gguf_get_i64_default(bytes, "tokenizer.ggml.eos_token_id", -1i64)
     let bos_token_id = gguf_get_i64_default(bytes, "tokenizer.ggml.bos_token_id", -1i64)
     let has_qk_norm = gguf.find_tensor(bytes, info, "blk.0.attn_q_norm.weight").is_some()
@@ -671,6 +698,11 @@ pub fn read_gguf_metadata_with_size(bytes: [u8], file_size: u64) -> GgufModelMet
         context_length: context_length,
         rms_eps: rms_eps,
         rope_theta: rope_theta,
+        rope_scale_type: rope_scale_type,
+        rope_factor: rope_factor,
+        rope_low_freq_factor: rope_low_freq,
+        rope_high_freq_factor: rope_high_freq,
+        rope_orig_ctx: rope_orig_ctx,
         eos_token_id: eos_token_id,
         bos_token_id: bos_token_id,
         has_qk_norm: has_qk_norm,

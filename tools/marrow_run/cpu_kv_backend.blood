@@ -16,6 +16,8 @@ struct CpuKvWeight {
 struct CpuKvLayer {
     norm1_w: Vec<f32>
     norm2_w: Vec<f32>
+    post_attn_norm_w: Vec<f32>
+    post_ffn_norm_w: Vec<f32>
     q_norm_w: Vec<f32>
     k_norm_w: Vec<f32>
     q_bias: Vec<f32>
@@ -47,6 +49,11 @@ struct CpuKvEngine {
     layer_offset: u64
     eps: f32
     theta: f32
+    rope_scale_type: u8
+    rope_factor: f32
+    rope_low_freq: f32
+    rope_high_freq: f32
+    rope_orig_ctx: u64
     use_gelu: bool
     unit_offset_norm: bool
     attn_logit_softcap: f32
@@ -147,15 +154,63 @@ fn cpu_rmsnorm_inplace(mut x: [f32], w: [f32], rows: u64, cols: u64, eps: f32, u
 }
 
 // Each position uses the same angles across all layers and query/key heads.
-fn cpu_rope_table(seq: u64, head_dim: u64, pos_offset: u64, theta: f32) -> Vec<f32> {
+fn cpu_rope_table(
+    seq: u64,
+    head_dim: u64,
+    pos_offset: u64,
+    theta: f32,
+    rope_scale_type: u8,
+    rope_factor: f32,
+    rope_low_freq: f32,
+    rope_high_freq: f32,
+    rope_orig_ctx: u64,
+) -> Vec<f32> {
     let half = head_dim / 2u64
+    let pi_f: f32 = 3.14159265358979323846f32
+    let eff_theta = if rope_scale_type == 4u8 && rope_factor > 1.0f32 && head_dim > 2u64 {
+        theta * std.f32.pow(rope_factor, head_dim.to_f32() / (head_dim - 2u64).to_f32())
+    } else {
+        theta
+    }
+    let mscale: f32 = if rope_scale_type == 3u8 && rope_factor > 1.0f32 {
+        0.1f32 * std.f32.ln(rope_factor) + 1.0f32
+    } else {
+        1.0f32
+    }
     let table = Vec.filled<f32>(seq * head_dim, 0.0f32)
     for d in 0u64..half {
-        let freq = std.f32.pow(theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
+        let freq = std.f32.pow(eff_theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
+        if rope_scale_type == 1u8 && rope_factor > 0.0f32 {
+            freq = freq / rope_factor
+        } else if rope_scale_type == 2u8 && rope_orig_ctx > 0u64 && rope_factor > 1.0f32 {
+            let wavelen = 2.0f32 * pi_f / freq
+            let low_w = rope_orig_ctx.to_f32() / rope_low_freq
+            let high_w = rope_orig_ctx.to_f32() / rope_high_freq
+            if wavelen > low_w {
+                freq = freq / rope_factor
+            } else if wavelen >= high_w && low_w > high_w {
+                let smooth = (rope_orig_ctx.to_f32() / wavelen - rope_low_freq) / (rope_high_freq - rope_low_freq)
+                freq = (1.0f32 - smooth) * (freq / rope_factor) + smooth * freq
+            }
+        } else if rope_scale_type == 3u8 && rope_orig_ctx > 0u64 && rope_factor > 1.0f32 {
+            let beta_slow = if rope_low_freq > 0.0f32 { rope_low_freq } else { 1.0f32 }
+            let beta_fast = if rope_high_freq > 0.0f32 { rope_high_freq } else { 32.0f32 }
+            let dim_f = head_dim.to_f32()
+            let denom = 2.0f32 * std.f32.ln(eff_theta)
+            let low_d = std.f32.floor(dim_f * std.f32.ln(rope_orig_ctx.to_f32() / (beta_fast * 2.0f32 * pi_f)) / denom)
+            let high_d = std.f32.ceil(dim_f * std.f32.ln(rope_orig_ctx.to_f32() / (beta_slow * 2.0f32 * pi_f)) / denom)
+            if low_d < 0.0f32 { low_d = 0.0f32 }
+            if high_d > dim_f - 1.0f32 { high_d = dim_f - 1.0f32 }
+            let ramp = if high_d == low_d { 1.0f32 } else { (d.to_f32() - low_d) / (high_d - low_d) }
+            if ramp < 0.0f32 { ramp = 0.0f32 }
+            if ramp > 1.0f32 { ramp = 1.0f32 }
+            let interp = 1.0f32 - ramp
+            freq = (freq / rope_factor) * (1.0f32 - interp) + freq * interp
+        }
         for s in 0u64..seq {
             let angle = (pos_offset + s).to_f32() * freq
-            table[s * head_dim + d] = std.f32.cos(angle)
-            table[s * head_dim + half + d] = std.f32.sin(angle)
+            table[s * head_dim + d] = std.f32.cos(angle) * mscale
+            table[s * head_dim + half + d] = std.f32.sin(angle) * mscale
         }
     }
     table
@@ -431,6 +486,8 @@ fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_cor
     for i in 0u64..meta.depth {
         let n1 = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_norm.weight")?
         let n2 = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.ffn_norm.weight")?
+        let pan = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.post_attention_norm.weight")?
+        let pfn = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.post_ffw_norm.weight")?
         let qn = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_q_norm.weight")?
         let kn = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_k_norm.weight")?
         let qb = cpu_load_gguf_f32_opt(bytes, info, meta, "blk.${i}.attn_q.bias")?
@@ -443,11 +500,12 @@ fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_cor
         let wg = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_gate.weight")?
         let wu = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_up.weight")?
         let wd = cpu_load_gguf_weight(bytes, info, meta, "blk.${i}.ffn_down.weight")?
-        w_bytes += (n1.len() + n2.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
+        w_bytes += (n1.len() + n2.len() + pan.len() + pfn.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
         w_bytes += cpu_w_bytes(wq) + cpu_w_bytes(wk) + cpu_w_bytes(wv) + cpu_w_bytes(wo)
         w_bytes += cpu_w_bytes(wg) + cpu_w_bytes(wu) + cpu_w_bytes(wd)
         layers.push(CpuKvLayer {
-            norm1_w: move n1, norm2_w: move n2, q_norm_w: move qn, k_norm_w: move kn,
+            norm1_w: move n1, norm2_w: move n2, post_attn_norm_w: move pan, post_ffn_norm_w: move pfn,
+            q_norm_w: move qn, k_norm_w: move kn,
             q_bias: move qb, k_bias: move kb, v_bias: move vb,
             wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
         })
@@ -475,6 +533,9 @@ fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_cor
         vocab: meta.vocab, dim: meta.dim, hidden: meta.hidden, depth: meta.depth,
         heads: meta.heads, kv_heads: meta.kv_heads, head_dim: head_dim,
         q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: 0u64, eps: meta.rms_eps, theta: meta.rope_theta,
+        rope_scale_type: meta.rope_scale_type, rope_factor: meta.rope_factor,
+        rope_low_freq: meta.rope_low_freq_factor, rope_high_freq: meta.rope_high_freq_factor,
+        rope_orig_ctx: meta.rope_orig_ctx,
         use_gelu: meta.ffn_act == 1u8,
         unit_offset_norm: meta.rmsnorm_unit_offset,
         attn_logit_softcap: meta.attn_logit_softcap,
@@ -531,7 +592,19 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     for li in start_layer..hcfg.depth {
         let pfx = "model.layers.${li}"
         let n1 = kv_dense_f32(store, "${pfx}.input_layernorm.weight", [hcfg.dim])?
-        let n2 = kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        let has_pre_ffn = store.entries.lookup("${pfx}.pre_feedforward_layernorm.weight").is_some()
+        let n2 = if has_pre_ffn {
+            kv_dense_f32(store, "${pfx}.pre_feedforward_layernorm.weight", [hcfg.dim])?
+        } else {
+            kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        }
+        let pan = if has_pre_ffn {
+            kv_aux_f32(store, "${pfx}.post_attention_layernorm.weight", hcfg.dim, true)?
+        } else {
+            Vec.new<f32>()
+        }
+        let has_post_ffn = store.entries.lookup("${pfx}.post_feedforward_layernorm.weight").is_some()
+        let pfn = kv_aux_f32(store, "${pfx}.post_feedforward_layernorm.weight", hcfg.dim, has_post_ffn)?
         let qn = kv_aux_f32(store, "${pfx}.self_attn.q_norm.weight", hcfg.head_dim, hcfg.has_qk_norm)?
         let kn = kv_aux_f32(store, "${pfx}.self_attn.k_norm.weight", hcfg.head_dim, hcfg.has_qk_norm)?
         let qb = kv_aux_f32(store, "${pfx}.self_attn.q_proj.bias", q_dim, hcfg.attention_bias)?
@@ -544,11 +617,12 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
         let wg = cpu_load_hf_weight(store, "${pfx}.mlp.gate_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
         let wu = cpu_load_hf_weight(store, "${pfx}.mlp.up_proj.weight", hcfg.hidden, hcfg.dim, q_mode, gs)?
         let wd = cpu_load_hf_weight(store, "${pfx}.mlp.down_proj.weight", hcfg.dim, hcfg.hidden, q_mode, gs)?
-        w_bytes += (n1.len() + n2.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
+        w_bytes += (n1.len() + n2.len() + pan.len() + pfn.len() + qn.len() + kn.len() + qb.len() + kb.len() + vb.len()) * 4u64
         w_bytes += cpu_w_bytes(wq) + cpu_w_bytes(wk) + cpu_w_bytes(wv) + cpu_w_bytes(wo)
         w_bytes += cpu_w_bytes(wg) + cpu_w_bytes(wu) + cpu_w_bytes(wd)
         layers.push(CpuKvLayer {
-            norm1_w: move n1, norm2_w: move n2, q_norm_w: move qn, k_norm_w: move kn,
+            norm1_w: move n1, norm2_w: move n2, post_attn_norm_w: move pan, post_ffn_norm_w: move pfn,
+            q_norm_w: move qn, k_norm_w: move kn,
             q_bias: move qb, k_bias: move kb, v_bias: move vb,
             wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
         })
@@ -576,6 +650,9 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
         heads: hcfg.heads, kv_heads: hcfg.kv_heads, head_dim: hcfg.head_dim,
         q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: start_layer,
         eps: hcfg.eps, theta: hcfg.rope_theta,
+        rope_scale_type: hcfg.rope_scale_type, rope_factor: hcfg.rope_factor,
+        rope_low_freq: hcfg.rope_low_freq_factor, rope_high_freq: hcfg.rope_high_freq_factor,
+        rope_orig_ctx: hcfg.rope_orig_ctx,
         use_gelu: hcfg.ffn_act == 1u8, unit_offset_norm: hcfg.rmsnorm_unit_offset,
         attn_logit_softcap: hcfg.attn_logit_softcap, final_logit_softcap: hcfg.final_logit_softcap,
         sliding_window: hcfg.sliding_window, swa_pattern: hcfg.swa_pattern,
@@ -616,7 +693,10 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
     for _z in 0u64..(seq * hidden) { up.push(0.0f32) }
     let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
     let group = eng.heads / eng.kv_heads
-    let rope = cpu_rope_table(seq, hd, pos0, eng.theta)
+    let rope = cpu_rope_table(
+        seq, hd, pos0, eng.theta,
+        eng.rope_scale_type, eng.rope_factor, eng.rope_low_freq, eng.rope_high_freq, eng.rope_orig_ctx,
+    )
 
     for li in 0u64..eng.depth {
         let .Some(lyr) = eng.layers.get_view(li) else { continue }
@@ -677,6 +757,9 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
         let rows = seq - first
         let offset = first * dim
         cpu_linear_rows(lyr.wo, attn_out[(first * q_dim)..(seq * q_dim)], rows, seq, mut proj.view_of_mut())
+        if !lyr.post_attn_norm_w.is_empty() {
+            cpu_rmsnorm_inplace(mut proj[0u64..(rows * dim)], lyr.post_attn_norm_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm)
+        }
         for i in 0u64..(rows * dim) { x[offset + i] = x[offset + i] + proj[i] }
 
         cpu_rmsnorm(x[offset..(seq * dim)], lyr.norm2_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
@@ -684,6 +767,9 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
         cpu_linear_rows(lyr.wu, h.view_of(), rows, seq, mut up.view_of_mut())
         cpu_gate(eng.use_gelu, rows, up.view_of(), mut gate[0u64..(rows * hidden)])
         cpu_linear_rows(lyr.wd, gate.view_of(), rows, seq, mut proj.view_of_mut())
+        if !lyr.post_ffn_norm_w.is_empty() {
+            cpu_rmsnorm_inplace(mut proj[0u64..(rows * dim)], lyr.post_ffn_norm_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm)
+        }
         for i in 0u64..(rows * dim) { x[offset + i] = x[offset + i] + proj[i] }
     }
     eng.pos += seq
@@ -735,6 +821,10 @@ fn cpu_kv_forward_logits(mut eng: CpuKvEngine, tokens: [i64]) -> Vec<f32> needs 
                 x.push(q.to_f32() * eng.tok_emb.scales[group] + eng.tok_emb.zeros[group])
             }
         }
+    }
+    if eng.unit_offset_norm {
+        let emb_scale = std.f32.sqrt(dim.to_f32())
+        for i in 0u64..x.len() { x[i] = x[i] * emb_scale }
     }
     cpu_kv_forward_from_hidden(mut eng, x.view_of(), seq)?
 }

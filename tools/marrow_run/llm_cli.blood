@@ -1012,31 +1012,53 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         }
     }
     let g = load_res.0
-    let _ = stride
+    let eff_stride = if stride == 0u64 || max_seq <= 1u64 || stride >= max_seq {
+        if max_seq > 1u64 { max_seq - 1u64 } else { 1u64 }
+    } else {
+        stride
+    }
     let nll_sum: f64 = 0.0f64
     let scored: u64 = 0u64
     let vocab = g.plan.shape.vocab
     provide { RunKvInferBackend } {
-        g.reset() catch { _ => {} }
-        for pos in 0u64..(limit - 1u64) {
-            let cur_tok = ids_u[pos].to_i64()
-            let nxt_tok = ids_u[pos + 1u64].to_u64()
-            let lv = g.step_logits([cur_tok]) catch {
-                err => { g.close() catch { _ => {} }; emit_error(json_mode, 7u8, "perplexity forward failed: ${std.text.show(err)}"); return 7u8 }
+        let win_start: u64 = 0u64
+        let prev_end: u64 = 0u64
+        while prev_end + 1u64 < limit {
+            let win_end = win_start + max_seq
+            if win_end > limit { win_end = limit }
+            g.reset() catch { _ => {} }
+            let score_from = if win_start == 0u64 { 0u64 } else { prev_end }
+            if score_from > win_start {
+                let prefix = Vec.with_capacity<i64>(score_from - win_start)
+                for p_i in win_start..score_from { prefix.push(ids_u[p_i].to_i64()) }
+                let _ = g.step_logits(prefix.view_of()) catch {
+                    err => { g.close() catch { _ => {} }; emit_error(json_mode, 7u8, "perplexity prefill failed: ${std.text.show(err)}"); return 7u8 }
+                }
             }
-            let mval: f64 = -1.0e38f64
-            for vi in 0u64..vocab {
-                let x = lv[vi].to_f64()
-                if x > mval { mval = x }
+            for pos in score_from..(win_end - 1u64) {
+                let cur_tok = ids_u[pos].to_i64()
+                let nxt_tok = ids_u[pos + 1u64].to_u64()
+                let lv = g.step_logits([cur_tok]) catch {
+                    err => { g.close() catch { _ => {} }; emit_error(json_mode, 7u8, "perplexity forward failed: ${std.text.show(err)}"); return 7u8 }
+                }
+                let mval: f64 = -1.0e38f64
+                for vi in 0u64..vocab {
+                    let x = lv[vi].to_f64()
+                    if x > mval { mval = x }
+                }
+                let esum: f64 = 0.0f64
+                for vi in 0u64..vocab {
+                    esum += std.f64.exp(lv[vi].to_f64() - mval)
+                }
+                let lse = mval + std.f64.ln(esum)
+                let logp = lv[nxt_tok].to_f64() - lse
+                nll_sum -= logp
+                scored += 1u64
             }
-            let esum: f64 = 0.0f64
-            for vi in 0u64..vocab {
-                esum += std.f64.exp(lv[vi].to_f64() - mval)
-            }
-            let lse = mval + std.f64.ln(esum)
-            let logp = lv[nxt_tok].to_f64() - lse
-            nll_sum -= logp
-            scored += 1u64
+            prev_end = win_end - 1u64
+            if win_end >= limit { break }
+            win_start += eff_stride
+            if win_start > prev_end { win_start = prev_end }
         }
         g.close() catch { _ => {} }
     }
@@ -1382,9 +1404,14 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         if max_seq > 128u64 { max_seq = 128u64 }
         kv_dtype_req = "f32"
         chat_fmt_req = "raw"
-    } else if req_gl == 0i64 && (device_req == "auto" || device_req == "cuda" || device_req == "metal") {
+    } else if req_gl == 0i64 && (device_req == "auto" || device_req == "metal" || parse_cuda_device_index(device_req.clone()).is_some()) {
         active_dev_name = "cpu"
-    } else if device_req == "cuda" {
+    } else if parse_cuda_device_index(device_req.clone()) is .Some(cuda_idx) {
+        let src = RunGpuSys.set_device(cuda_idx)
+        if src != 0i32 {
+            emit_error(json_mode, 2u8, "invalid or unavailable CUDA device index ${cuda_idx} (rc=${src})")
+            return 2u8
+        }
         let status = RunGpuSys.gpu_init(1i32)
         if status != 0i32 {
             emit_error(json_mode, 4u8, marrow_nn.gpu_init_message(status))

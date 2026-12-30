@@ -46,6 +46,7 @@ pub struct SGD {
     pub param_wds: Vec<f32>
     pub velocities: Vec<Option<Vec<f32>>>
     pub dev_v: Vec<Option<marrow_core.Tensor>>
+    pub dev_master: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub momentum: f32
     pub dampening: f32
@@ -61,6 +62,7 @@ pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: 
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let v_vec = Vec.with_capacity<Option<Vec<f32>>>(params.len())
     let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         p_vec.push(params[i])
         lr_vec.push(lr)
@@ -68,23 +70,26 @@ pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: 
         wd_vec.push(weight_decay)
         v_vec.push(.None)
         dv_vec.push(.None)
+        dms_vec.push(.None)
     }
-    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
 }
 
 pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32, nesterov: bool) -> SGD {
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
     let v_vec = Vec.with_capacity<Option<Vec<f32>>>(p_vec.len())
     let dv_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     let sc_vec = Vec.with_capacity<f32>(p_vec.len())
     let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
     for i in 0u64..p_vec.len() {
         v_vec.push(.None)
         dv_vec.push(.None)
+        dms_vec.push(.None)
         sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
     }
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
-    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
@@ -148,6 +153,30 @@ pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.
                     }
                 }
                 let nest_i = if opt.nesterov { 1i64 } else { 0i64 }
+                if meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16 {
+                    let smark = ctx.begin_scope()
+                    defer ctx.end_scope_backend(smark)
+                    let master_t = match opt.dev_master[i] {
+                        .Some(mt) => mt
+                        .None => {
+                            let mt = ctx.dev_cast_dtype(p, marrow_core.DType.F32)?
+                            ctx.pin(mt)?
+                            opt.dev_master[i] = .Some(mt)
+                            mt
+                        }
+                    }
+                    let g_f32 = ctx.dev_cast_dtype(g_t, marrow_core.DType.F32)?
+                    let (m_ptr, _md, _mm) = ctx.dev_tensor_ptr(master_t)?
+                    let (gf_ptr, _gfd, _gfm) = ctx.dev_ptr_contig(g_f32)?
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, marrow_core.DType.F32, [m_ptr, gf_ptr, v_ptr], [numel.to_i64(), had_vel, nest_i], [p_lr, opt.momentum, opt.dampening, p_wd]) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                    let p_cast = ctx.dev_cast_dtype(master_t, meta.dtype)?
+                    ctx.dev_copy_into_inplace(p, p_cast)?
+                    ctx.bump_version(p)?
+                    continue
+                }
                 match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, meta.dtype, [p_ptr, g_ptr, v_ptr], [numel.to_i64(), had_vel, nest_i], [p_lr, opt.momentum, opt.dampening, p_wd]) {
                     .Ok(_) => {}
                     .Err(err) => fail err
@@ -194,6 +223,12 @@ pub fn SGD.release_device_state(mut opt: SGD, mut ctx: marrow_core.Context) need
             opt.dev_v[i] = .None
         }
     }
+    for i in 0u64..opt.dev_master.len() {
+        if opt.dev_master[i] is .Some(mt) {
+            ctx.unpin_and_release(mt)?
+            opt.dev_master[i] = .None
+        }
+    }
     ctx.drain_external_frees_backend()
 }
 
@@ -238,6 +273,9 @@ pub fn SGD.export_state_dict_backend(opt: SGD, mut ctx: marrow_core.Context, par
             let t = ctx.from_f32_slice(vel.view_of(), dims.view_of(), false)?
             out.insert("${name}.v", t)
         }
+        if opt.dev_master[i] is .Some(dms) {
+            out.insert("${name}.master", ctx.to_device_backend(dms, marrow_core.Device.Cpu)?)
+        }
     }
     out
 }
@@ -255,6 +293,15 @@ pub fn SGD.load_state_dict_backend(mut opt: SGD, mut ctx: marrow_core.Context, p
                 opt.dev_v[i] = .Some(dt)
             } else {
                 opt.velocities[i] = .Some(ctx.to_f32_vec(vt)?)
+            }
+        }
+        if state.lookup("${name}.master") is .Some(mst) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dms = ctx.to_device_backend(mst, meta.device)?
+                ctx.pin(dms)?
+                if opt.dev_master[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_master[i] = .Some(dms)
             }
         }
     }
@@ -584,6 +631,9 @@ pub fn AdamW.export_state_dict_backend(opt: AdamW, mut ctx: marrow_core.Context,
         } else if opt.v_states.get_view(i) is .Some(vv) {
             if !vv.is_empty() { out.insert("${name}.v", ctx.from_f32_slice(vv.view_of(), dims.view_of(), false)?) }
         }
+        if opt.dev_master[i] is .Some(dms) {
+            out.insert("${name}.master", ctx.to_device_backend(dms, marrow_core.Device.Cpu)?)
+        }
     }
     out
 }
@@ -614,6 +664,14 @@ pub fn AdamW.load_state_dict_backend(mut opt: AdamW, mut ctx: marrow_core.Contex
                 opt.dev_v[i] = .Some(dv)
             } else {
                 opt.v_states[i] = ctx.to_f32_vec(vt)?
+            }
+        }
+        if state.lookup("${name}.master") is .Some(mst) {
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dms = ctx.to_device_backend(mst, meta.device)?
+                ctx.pin(dms)?
+                if opt.dev_master[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_master[i] = .Some(dms)
             }
         }
     }
@@ -738,11 +796,14 @@ pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marr
                 let smark = ctx.begin_scope()
                 defer ctx.end_scope_backend(smark)
                 let dims = meta.shape[0u64..meta.rank.to_u64()]
-                let g = if p_wd != 0.0f32 { ctx.add(g_t, ctx.mul_scalar(p, p_wd)?)? } else { g_t }
+                let is_low = meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16
+                let g_work = if is_low { ctx.dev_cast_dtype(g_t, marrow_core.DType.F32)? } else { g_t }
+                let p_work = if is_low { ctx.dev_cast_dtype(p, marrow_core.DType.F32)? } else { p }
+                let g = if p_wd != 0.0f32 { ctx.add(g_work, ctx.mul_scalar(p_work, p_wd)?)? } else { g_work }
                 let sq = match opt.dev_sq[i] {
                     .Some(t) => t
                     .None => {
-                        let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                        let t = ctx.full_on_device(dims, 0.0f32, marrow_core.DType.F32, meta.device, true)?
                         opt.dev_sq[i] = .Some(t)
                         t
                     }
@@ -753,7 +814,7 @@ pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marr
                     let ga = match opt.dev_ga[i] {
                         .Some(t) => t
                         .None => {
-                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            let t = ctx.full_on_device(dims, 0.0f32, marrow_core.DType.F32, meta.device, true)?
                             opt.dev_ga[i] = .Some(t)
                             t
                         }
@@ -768,7 +829,7 @@ pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marr
                     let mb = match opt.dev_mb[i] {
                         .Some(t) => t
                         .None => {
-                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            let t = ctx.full_on_device(dims, 0.0f32, marrow_core.DType.F32, meta.device, true)?
                             opt.dev_mb[i] = .Some(t)
                             t
                         }
@@ -779,8 +840,9 @@ pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marr
                 } else {
                     ctx.div(g, avg)?
                 }
-                let next_p = ctx.sub(p, ctx.mul_scalar(upd, p_lr)?)?
-                ctx.dev_copy_into_inplace(p, next_p)?
+                let next_p = ctx.sub(p_work, ctx.mul_scalar(upd, p_lr)?)?
+                let out_p = if is_low { ctx.dev_cast_dtype(next_p, meta.dtype)? } else { next_p }
+                ctx.dev_copy_into_inplace(p, out_p)?
                 continue
             }
             ctx.rmsprop_update_f32(
@@ -974,11 +1036,14 @@ pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marr
                 let smark = ctx.begin_scope()
                 defer ctx.end_scope_backend(smark)
                 let dims = meta.shape[0u64..meta.rank.to_u64()]
-                let g = if p_wd != 0.0f32 { ctx.add(g_t, ctx.mul_scalar(p, p_wd)?)? } else { g_t }
+                let is_low = meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16
+                let g_work = if is_low { ctx.dev_cast_dtype(g_t, marrow_core.DType.F32)? } else { g_t }
+                let p_work = if is_low { ctx.dev_cast_dtype(p, marrow_core.DType.F32)? } else { p }
+                let g = if p_wd != 0.0f32 { ctx.add(g_work, ctx.mul_scalar(p_work, p_wd)?)? } else { g_work }
                 let sm = match opt.dev_sums[i] {
                     .Some(t) => t
                     .None => {
-                        let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                        let t = ctx.full_on_device(dims, 0.0f32, marrow_core.DType.F32, meta.device, true)?
                         opt.dev_sums[i] = .Some(t)
                         t
                     }
@@ -986,8 +1051,9 @@ pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marr
                 let next_s = ctx.add(sm, ctx.mul(g, g)?)?
                 ctx.dev_copy_into_inplace(sm, next_s)?
                 let denom = ctx.add_scalar(ctx.sqrt(sm)?, opt.eps)?
-                let next_p = ctx.sub(p, ctx.mul_scalar(ctx.div(g, denom)?, clr.to_f32())?)?
-                ctx.dev_copy_into_inplace(p, next_p)?
+                let next_p = ctx.sub(p_work, ctx.mul_scalar(ctx.div(g, denom)?, clr.to_f32())?)?
+                let out_p = if is_low { ctx.dev_cast_dtype(next_p, meta.dtype)? } else { next_p }
+                ctx.dev_copy_into_inplace(p, out_p)?
                 continue
             }
             ctx.adagrad_update_f32(p, g_t, mut opt.sums[i], clr, p_wd.to_f64(), opt.eps.to_f64())?
@@ -1131,6 +1197,7 @@ pub struct Muon {
     pub param_wds: Vec<f32>
     pub momentum_bufs: Vec<Vec<f32>>
     pub dev_m: Vec<Option<marrow_core.Tensor>>
+    pub dev_master: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
     pub momentum: f32
     pub ns_steps: u64
@@ -1143,6 +1210,7 @@ pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let m_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
@@ -1157,14 +1225,16 @@ pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
         wd_vec.push(0.0f32)
         m_vec.push(move buf)
         dm_vec.push(.None)
+        dms_vec.push(.None)
     }
-    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
 }
 
 pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], momentum: f32) -> Muon fails { marrow_core.MarrowError } {
     let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
     let m_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
     let dm_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(p_vec.len())
     let sc_vec = Vec.with_capacity<f32>(p_vec.len())
     let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
     for i in 0u64..p_vec.len() {
@@ -1177,9 +1247,10 @@ pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], mo
         }
         m_vec.push(move buf)
         dm_vec.push(.None)
+        dms_vec.push(.None)
         sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
     }
-    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
@@ -1235,6 +1306,39 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
                         opt.dev_m[i] = .Some(mt)
                         mp
                     }
+                }
+                if meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16 {
+                    let smark = ctx.begin_scope()
+                    defer ctx.end_scope_backend(smark)
+                    let master_t = match opt.dev_master[i] {
+                        .Some(mt) => mt
+                        .None => {
+                            let mt = ctx.dev_cast_dtype(p, marrow_core.DType.F32)?
+                            ctx.pin(mt)?
+                            opt.dev_master[i] = .Some(mt)
+                            mt
+                        }
+                    }
+                    let g_f32 = ctx.dev_cast_dtype(g_t, marrow_core.DType.F32)?
+                    let (mp_ptr, _md, _mm) = ctx.dev_tensor_ptr(master_t)?
+                    let (gf_ptr, _gfd, _gfm) = ctx.dev_ptr_contig(g_f32)?
+                    if meta.rank == 2u8 {
+                        let rows = meta.shape[0u64]
+                        let cols = meta.shape[1u64]
+                        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_MUON_STEP, marrow_core.DType.F32, [mp_ptr, gf_ptr, m_ptr], [rows.to_i64(), cols.to_i64(), opt.ns_steps.to_i64()], [p_lr, opt.momentum, p_wd]) {
+                            .Ok(_) => {}
+                            .Err(err) => fail err
+                        }
+                    } else {
+                        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, marrow_core.DType.F32, [mp_ptr, gf_ptr, m_ptr], [numel.to_i64(), 1i64, 1i64], [p_lr, opt.momentum, 0.0f32, p_wd]) {
+                            .Ok(_) => {}
+                            .Err(err) => fail err
+                        }
+                    }
+                    let p_cast = ctx.dev_cast_dtype(master_t, meta.dtype)?
+                    ctx.dev_copy_into_inplace(p, p_cast)?
+                    ctx.bump_version(p)?
+                    continue
                 }
                 if meta.rank == 2u8 {
                     let rows = meta.shape[0u64]
@@ -1304,6 +1408,12 @@ pub fn Muon.release_device_state(mut opt: Muon, mut ctx: marrow_core.Context) ne
             opt.dev_m[i] = .None
         }
     }
+    for i in 0u64..opt.dev_master.len() {
+        if opt.dev_master[i] is .Some(mt) {
+            ctx.unpin_and_release(mt)?
+            opt.dev_master[i] = .None
+        }
+    }
     ctx.drain_external_frees_backend()
 }
 
@@ -1348,6 +1458,9 @@ pub fn Muon.export_state_dict_backend(opt: Muon, mut ctx: marrow_core.Context, p
                 out.insert("${name}.m", ctx.from_f32_slice(mv.view_of(), dims.view_of(), false)?)
             }
         }
+        if opt.dev_master[i] is .Some(dms) {
+            out.insert("${name}.master", ctx.to_device_backend(dms, marrow_core.Device.Cpu)?)
+        }
     }
     out
 }
@@ -1365,6 +1478,15 @@ pub fn Muon.load_state_dict_backend(mut opt: Muon, mut ctx: marrow_core.Context,
                 opt.dev_m[i] = .Some(dm)
             } else {
                 opt.momentum_bufs[i] = ctx.to_f32_vec(mt)?
+            }
+        }
+        if state.lookup("${name}.master") is .Some(mst) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            if marrow_core.dev_is_gpu(meta.device) {
+                let dms = ctx.to_device_backend(mst, meta.device)?
+                ctx.pin(dms)?
+                if opt.dev_master[i] is .Some(old) { ctx.unpin_and_release(old)? }
+                opt.dev_master[i] = .Some(dms)
             }
         }
     }
@@ -1494,8 +1616,11 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
             if marrow_core.dev_is_gpu(meta.device) {
                 let smark = ctx.begin_scope()
                 defer ctx.end_scope_backend(smark)
-                let p_cur = if p_wd > 0.0f32 { ctx.mul_scalar(p, 1.0f32 - p_lr * p_wd)? } else { p }
-                let g2 = ctx.mul(g_t, g_t)?
+                let is_low = meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16
+                let p_work = if is_low { ctx.dev_cast_dtype(p, marrow_core.DType.F32)? } else { p }
+                let g_work = if is_low { ctx.dev_cast_dtype(g_t, marrow_core.DType.F32)? } else { g_t }
+                let p_cur = if p_wd > 0.0f32 { ctx.mul_scalar(p_work, 1.0f32 - p_lr * p_wd)? } else { p_work }
+                let g2 = ctx.mul(g_work, g_work)?
                 let b2 = opt.beta2
                 let omb2 = 1.0f32 - b2
                 if meta.rank == 2u8 {
@@ -1504,7 +1629,7 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
                     let rf = match opt.dev_rf[i] {
                         .Some(t) => t
                         .None => {
-                            let t = ctx.full_on_device([rows], 0.0f32, meta.dtype, meta.device, true)?
+                            let t = ctx.full_on_device([rows], 0.0f32, marrow_core.DType.F32, meta.device, true)?
                             opt.dev_rf[i] = .Some(t)
                             t
                         }
@@ -1512,7 +1637,7 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
                     let cf = match opt.dev_cf[i] {
                         .Some(t) => t
                         .None => {
-                            let t = ctx.full_on_device([cols], 0.0f32, meta.dtype, meta.device, true)?
+                            let t = ctx.full_on_device([cols], 0.0f32, marrow_core.DType.F32, meta.device, true)?
                             opt.dev_cf[i] = .Some(t)
                             t
                         }
@@ -1526,14 +1651,15 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
                     let c_row = ctx.view(cf, [1u64, cols])?
                     let v_approx = ctx.div(ctx.mul(r_col, c_row)?, rf_mean)?
                     let denom = ctx.add_scalar(ctx.sqrt(v_approx)?, opt.eps)?
-                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_t, denom)?, p_lr)?)?
-                    ctx.dev_copy_into_inplace(p, next_p)?
+                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_work, denom)?, p_lr)?)?
+                    let out_p = if is_low { ctx.dev_cast_dtype(next_p, meta.dtype)? } else { next_p }
+                    ctx.dev_copy_into_inplace(p, out_p)?
                 } else {
                     let dims = meta.shape[0u64..meta.rank.to_u64()]
                     let rf = match opt.dev_rf[i] {
                         .Some(t) => t
                         .None => {
-                            let t = ctx.full_on_device(dims, 0.0f32, meta.dtype, meta.device, true)?
+                            let t = ctx.full_on_device(dims, 0.0f32, marrow_core.DType.F32, meta.device, true)?
                             opt.dev_rf[i] = .Some(t)
                             t
                         }
@@ -1541,8 +1667,9 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
                     let next_rf = ctx.add(ctx.mul_scalar(rf, b2)?, ctx.mul_scalar(ctx.add_scalar(g2, opt.eps)?, omb2)?)?
                     ctx.dev_copy_into_inplace(rf, next_rf)?
                     let denom = ctx.add_scalar(ctx.sqrt(rf)?, opt.eps)?
-                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_t, denom)?, p_lr)?)?
-                    ctx.dev_copy_into_inplace(p, next_p)?
+                    let next_p = ctx.sub(p_cur, ctx.mul_scalar(ctx.div(g_work, denom)?, p_lr)?)?
+                    let out_p = if is_low { ctx.dev_cast_dtype(next_p, meta.dtype)? } else { next_p }
+                    ctx.dev_copy_into_inplace(p, out_p)?
                 }
                 continue
             }

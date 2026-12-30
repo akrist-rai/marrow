@@ -154,6 +154,86 @@ kernel void mt_kv_rmsnorm_f32(
     }
 }
 
+kernel void mt_kv_rmsnorm_unit_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KvRmsParams& p [[buffer(3)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint64_t r = (uint64_t)bid;
+    if (r >= p.rows || p.cols == 0) return;
+    uint64_t x_base = p.x_offset + r * p.cols;
+    uint64_t y_base = r * p.cols;
+    threadgroup float smem[8];
+    float s = 0.0f;
+    for (uint64_t c = tid; c < p.cols; c += 256u) {
+        float v = x[x_base + c];
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0u) smem[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) smem[0] = rsqrt(total / (float)p.cols + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    for (uint64_t c = tid; c < p.cols; c += 256u) {
+        y[y_base + c] = x[x_base + c] * inv * (w[c] + 1.0f);
+    }
+}
+
+struct KvRmsAddParams { uint64_t rows; uint64_t cols; float eps; int32_t unit_offset; };
+kernel void mt_kv_rmsnorm_add_f32(
+    device const float* src [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* dst [[buffer(2)]],
+    constant KvRmsAddParams& p [[buffer(3)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint64_t r = (uint64_t)bid;
+    if (r >= p.rows || p.cols == 0) return;
+    uint64_t base = r * p.cols;
+    threadgroup float smem[8];
+    float s = 0.0f;
+    for (uint64_t c = tid; c < p.cols; c += 256u) {
+        float v = src[base + c];
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0u) smem[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) smem[0] = rsqrt(total / (float)p.cols + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    for (uint64_t c = tid; c < p.cols; c += 256u) {
+        float g = p.unit_offset ? (w[c] + 1.0f) : w[c];
+        dst[base + c] += src[base + c] * inv * g;
+    }
+}
+
+struct KvScaleParams { uint64_t n; float scale; uint32_t _pad; };
+kernel void mt_kv_scale_f32(
+    device float* x [[buffer(0)]],
+    constant KvScaleParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if ((uint64_t)gid < p.n) x[gid] *= p.scale;
+}
+
 kernel void mt_kv_swiglu_f32(
     device float* gate [[buffer(0)]],
     device const float* up [[buffer(1)]],
@@ -3822,6 +3902,9 @@ static id<MTLComputePipelineState> g_mt_kv_gemm_q4_h = nil;
 static id<MTLComputePipelineState> g_mt_kv_gemv_q4_rms_h = nil;
 static id<MTLComputePipelineState> g_mt_kv_swiglu_q8_rms = nil;
 static id<MTLComputePipelineState> g_mt_kv_rms = nil;
+static id<MTLComputePipelineState> g_mt_kv_rms_unit = nil;
+static id<MTLComputePipelineState> g_mt_kv_rms_add = nil;
+static id<MTLComputePipelineState> g_mt_kv_scale = nil;
 static id<MTLComputePipelineState> g_mt_kv_swi = nil;
 static id<MTLComputePipelineState> g_mt_kv_f32_to_f16 = nil;
 static id<MTLComputePipelineState> g_mt_kv_rope_append = nil;
@@ -3900,6 +3983,9 @@ static int32_t mt_kv_init_pipelines(void) {
     g_mt_kv_gemv_q4_rms_h = mt_kv_build_pso(@"mt_kv_gemv_q4_rms_h");
     g_mt_kv_swiglu_q8_rms = mt_kv_build_pso(@"mt_kv_swiglu_gemv_q8_rms");
     g_mt_kv_rms = mt_kv_build_pso(@"mt_kv_rmsnorm_f32");
+    g_mt_kv_rms_unit = mt_kv_build_pso(@"mt_kv_rmsnorm_unit_f32");
+    g_mt_kv_rms_add = mt_kv_build_pso(@"mt_kv_rmsnorm_add_f32");
+    g_mt_kv_scale = mt_kv_build_pso(@"mt_kv_scale_f32");
     g_mt_kv_swi = mt_kv_build_pso(@"mt_kv_swiglu_f32");
     g_mt_kv_f32_to_f16 = mt_kv_build_pso(@"mt_kv_f32_to_f16");
     g_mt_kv_rope_append = mt_kv_build_pso(@"mt_kv_rope_append_f32");
@@ -3952,10 +4038,10 @@ static int32_t mt_kv_init_pipelines(void) {
         !g_mt_kv_rope_append || !g_mt_kv_gqa_sdpa || !g_mt_kv_gemv_f32 ||
         !g_mt_kv_gemv_f16w || !g_mt_kv_argmax || !g_mt_kv_argmax_store || !g_mt_kv_gemm_q8 || !g_mt_kv_gemm_q4 ||
         !g_mt_kv_qkv_f32 || !g_mt_kv_qkv_f16w || !g_mt_kv_qkv_q8 || !g_mt_kv_qkv_q4 ||
-        !g_mt_kv_swiglu_f32 || !g_mt_kv_swiglu_f16w || !g_mt_kv_swiglu_q8 || !g_mt_kv_swiglu_q4 ||
-        !g_mt_kv_prefill_f32 || !g_mt_kv_prefill_f16w || !g_mt_kv_prefill_q8 || !g_mt_kv_prefill_q4) {
+        !g_mt_kv_swiglu_f32 || !g_mt_kv_swiglu_f16w || !g_mt_kv_swiglu_q8 || !g_mt_kv_swiglu_q4) {
         return -11;
     }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         const char *force_m3 = getenv("MARROW_METAL_FORCE_M3");
         const char *mpp_env = getenv("MARROW_METAL_MPP");
@@ -3980,6 +4066,7 @@ static int32_t mt_kv_init_pipelines(void) {
             }
         }
     }
+#endif
     return 0;
 }
 
@@ -4035,6 +4122,8 @@ typedef struct {
     uint64_t *d_q_bias;
     uint64_t *d_k_bias;
     uint64_t *d_v_bias;
+    uint64_t *d_post_attn_norm;
+    uint64_t *d_post_ffn_norm;
     int32_t kv_dtype; /* 0=F32, 1=FP16, 2=INT8 */
     int32_t ffn_act; /* 0=SwiGLU, 1=GeGLU */
     int32_t rmsnorm_unit_offset;
@@ -4168,6 +4257,14 @@ void marrow_metal_kv_close(uint64_t handle) {
         for (uint64_t l = 0; l < s->depth; ++l) if (s->d_v_bias[l]) marrow_metal_train_free(s->d_v_bias[l]);
         free(s->d_v_bias);
     }
+    if (s->d_post_attn_norm) {
+        for (uint64_t l = 0; l < s->depth; ++l) if (s->d_post_attn_norm[l]) marrow_metal_train_free(s->d_post_attn_norm[l]);
+        free(s->d_post_attn_norm);
+    }
+    if (s->d_post_ffn_norm) {
+        for (uint64_t l = 0; l < s->depth; ++l) if (s->d_post_ffn_norm[l]) marrow_metal_train_free(s->d_post_ffn_norm[l]);
+        free(s->d_post_ffn_norm);
+    }
     if (s->d_inv_freq) marrow_metal_train_free(s->d_inv_freq);
     if (s->d_rope_cos) marrow_metal_train_free(s->d_rope_cos);
     if (s->d_rope_sin) marrow_metal_train_free(s->d_rope_sin);
@@ -4247,7 +4344,9 @@ int32_t marrow_metal_kv_create(
         s->d_q_bias = (uint64_t *)calloc((size_t)depth, sizeof(uint64_t));
         s->d_k_bias = (uint64_t *)calloc((size_t)depth, sizeof(uint64_t));
         s->d_v_bias = (uint64_t *)calloc((size_t)depth, sizeof(uint64_t));
-        if (!s->weights || !s->k_cache || !s->v_cache || !s->d_q_norm || !s->d_k_norm || !s->d_q_bias || !s->d_k_bias || !s->d_v_bias) {
+        s->d_post_attn_norm = (uint64_t *)calloc((size_t)depth, sizeof(uint64_t));
+        s->d_post_ffn_norm = (uint64_t *)calloc((size_t)depth, sizeof(uint64_t));
+        if (!s->weights || !s->k_cache || !s->v_cache || !s->d_q_norm || !s->d_k_norm || !s->d_q_bias || !s->d_k_bias || !s->d_v_bias || !s->d_post_attn_norm || !s->d_post_ffn_norm) {
             marrow_metal_kv_close((uint64_t)(slot + 1));
             return -3;
         }
@@ -4323,6 +4422,8 @@ int32_t marrow_metal_kv_set_layer_aux(
         case 2: slot = &s->d_q_bias[layer]; exp_n = qd; s->has_qkv_bias = 1; break;
         case 3: slot = &s->d_k_bias[layer]; exp_n = s->kv_dim; s->has_qkv_bias = 1; break;
         case 4: slot = &s->d_v_bias[layer]; exp_n = s->kv_dim; s->has_qkv_bias = 1; break;
+        case 5: slot = &s->d_post_attn_norm[layer]; exp_n = s->dim; break;
+        case 6: slot = &s->d_post_ffn_norm[layer]; exp_n = s->dim; break;
         default: return -2;
     }
     if (numel != exp_n) return -3;
@@ -4575,6 +4676,8 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
         if (s->d_q_bias[l]) wb += qd * sizeof(float);
         if (s->d_k_bias[l]) wb += s->kv_dim * sizeof(float);
         if (s->d_v_bias[l]) wb += s->kv_dim * sizeof(float);
+        if (s->d_post_attn_norm[l]) wb += s->dim * sizeof(float);
+        if (s->d_post_ffn_norm[l]) wb += s->dim * sizeof(float);
     }
     s->weight_bytes = wb;
 
@@ -4595,12 +4698,16 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
     float *h_inv = (float *)malloc((size_t)(half_hd * sizeof(float)));
     if (!h_inv) return -4;
     const float pi_f = 3.14159265358979323846f;
+    float eff_theta = s->theta;
+    if (s->rope_scale_type == 4 && s->rope_factor > 1.0f && s->head_dim > 2u) {
+        eff_theta = s->theta * powf(s->rope_factor, (float)s->head_dim / (float)(s->head_dim - 2u));
+    }
     s->rope_mscale = 1.0f;
     if (s->rope_scale_type == 3 && s->rope_factor > 1.0f) {
         s->rope_mscale = 0.1f * logf(s->rope_factor) + 1.0f;
     }
     for (uint64_t d = 0; d < half_hd; ++d) {
-        float freq = powf(s->theta, -2.0f * (float)d / (float)s->head_dim);
+        float freq = powf(eff_theta, -2.0f * (float)d / (float)s->head_dim);
         if (s->rope_scale_type == 1 && s->rope_factor > 0.0f) {
             freq /= s->rope_factor;
         } else if (s->rope_scale_type == 2 && s->rope_orig_ctx > 0u && s->rope_factor > 1.0f) {
@@ -4614,10 +4721,11 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
                 freq = (1.0f - smooth) * (freq / s->rope_factor) + smooth * freq;
             }
         } else if (s->rope_scale_type == 3 && s->rope_orig_ctx > 0u && s->rope_factor > 1.0f) {
-            float beta_fast = 32.0f, beta_slow = 1.0f;
+            float beta_slow = (s->rope_low_freq > 0.0f) ? s->rope_low_freq : 1.0f;
+            float beta_fast = (s->rope_high_freq > 0.0f) ? s->rope_high_freq : 32.0f;
             float dim_f = (float)s->head_dim;
-            float low_d = floorf(dim_f * logf((float)s->rope_orig_ctx / (beta_fast * 2.0f * pi_f)) / (2.0f * logf(s->theta)));
-            float high_d = ceilf(dim_f * logf((float)s->rope_orig_ctx / (beta_slow * 2.0f * pi_f)) / (2.0f * logf(s->theta)));
+            float low_d = floorf(dim_f * logf((float)s->rope_orig_ctx / (beta_fast * 2.0f * pi_f)) / (2.0f * logf(eff_theta)));
+            float high_d = ceilf(dim_f * logf((float)s->rope_orig_ctx / (beta_slow * 2.0f * pi_f)) / (2.0f * logf(eff_theta)));
             if (low_d < 0.0f) low_d = 0.0f;
             if (high_d > dim_f - 1.0f) high_d = dim_f - 1.0f;
             float ramp = (high_d == low_d) ? 1.0f : ((float)d - low_d) / (high_d - low_d);
@@ -4751,14 +4859,16 @@ static void mt_kv_encode_linear(
                 [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
-            [e setComputePipelineState:g_mt_kv_prefill_q8];
-            [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
-            [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
-            [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
-            [e setBuffer:mt_buf(d_y) offset:0 atIndex:3];
-            [e setBytes:&pp length:sizeof(pp) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            return;
+            if (g_mt_kv_prefill_q8) {
+                [e setComputePipelineState:g_mt_kv_prefill_q8];
+                [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
+                [e setBuffer:mt_buf(d_y) offset:0 atIndex:3];
+                [e setBytes:&pp length:sizeof(pp) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
         }
         if (w->kind == 3 && w->d_q != 0u && w->d_scales != 0u && w->d_zeros != 0u) {
             if (g_mt_kv_nax_prefill_q4 && d_x_f16 != 0u && seq_q >= 16u) {
@@ -4780,15 +4890,17 @@ static void mt_kv_encode_linear(
                 [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
-            [e setComputePipelineState:g_mt_kv_prefill_q4];
-            [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
-            [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
-            [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
-            [e setBuffer:mt_buf(w->d_zeros) offset:0 atIndex:3];
-            [e setBuffer:mt_buf(d_y) offset:0 atIndex:4];
-            [e setBytes:&pp length:sizeof(pp) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            return;
+            if (g_mt_kv_prefill_q4) {
+                [e setComputePipelineState:g_mt_kv_prefill_q4];
+                [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
+                [e setBuffer:mt_buf(w->d_zeros) offset:0 atIndex:3];
+                [e setBuffer:mt_buf(d_y) offset:0 atIndex:4];
+                [e setBytes:&pp length:sizeof(pp) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
         }
         if (w->kind == 1 && w->d_f16 != 0u) {
             id<MTLComputePipelineState> nax_pso = add_to_out ? g_mt_kv_nax_prefill_f16_acc : g_mt_kv_nax_prefill_f16;
@@ -4810,23 +4922,27 @@ static void mt_kv_encode_linear(
                 g_mt_f16_hits += 1u;
                 return;
             }
-            [e setComputePipelineState:g_mt_kv_prefill_f16w];
+            if (g_mt_kv_prefill_f16w) {
+                [e setComputePipelineState:g_mt_kv_prefill_f16w];
+                [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(w->d_f16) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
+                [e setBytes:&pp length:sizeof(pp) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                g_mt_f16_hits += 1u;
+                return;
+            }
+        }
+        if (g_mt_kv_prefill_f32 && w->kind == 0) {
+            [e setComputePipelineState:g_mt_kv_prefill_f32];
             [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
-            [e setBuffer:mt_buf(w->d_f16) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(w->d_f32) offset:0 atIndex:1];
             [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
             [e setBytes:&pp length:sizeof(pp) atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            g_mt_f16_hits += 1u;
+            [e dispatchThreadgroups:MTLSizeMake(gx_p, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            g_mt_f32_hits += 1u;
             return;
         }
-        [e setComputePipelineState:g_mt_kv_prefill_f32];
-        [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
-        [e setBuffer:mt_buf(w->d_f32) offset:0 atIndex:1];
-        [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
-        [e setBytes:&pp length:sizeof(pp) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(gx_p, gy_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        g_mt_f32_hits += 1u;
-        return;
     }
     NSUInteger gx2 = (NSUInteger)((n + 1u) / 2u);
     NSUInteger gx16 = (NSUInteger)((n + 15u) / 16u);
@@ -5133,16 +5249,24 @@ static void mt_kv_encode_forward_step(
             [e dispatchThreads:MTLSizeMake((NSUInteger)(seq_q * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
+        if (s->rmsnorm_unit_offset && g_mt_kv_scale) {
+            struct { uint64_t n; float scale; uint32_t _pad; } esc = { seq_q * s->dim, sqrtf((float)s->dim), 0u };
+            [e setComputePipelineState:g_mt_kv_scale];
+            [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+            [e setBytes:&esc length:sizeof(esc) atIndex:1];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)esc.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         uint64_t half_d = s->head_dim / 2u;
         uint64_t rope_n = seq_q * s->heads * half_d;
         float scale = 1.0f / sqrtf((float)s->head_dim);
 
         uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
-        int32_t can_fuse_rms = (seq_q == 1u && (s->dim & 7u) == 0u && s->dim <= 4096u);
-        int32_t can_fuse_q4_rms = (seq_q == 1u && (s->dim & 15u) == 0u && s->dim <= 4096u);
+        int32_t can_fuse_rms = (!s->rmsnorm_unit_offset && seq_q == 1u && (s->dim & 7u) == 0u && s->dim <= 4096u);
+        int32_t can_fuse_q4_rms = (!s->rmsnorm_unit_offset && seq_q == 1u && (s->dim & 15u) == 0u && s->dim <= 4096u);
+        id<MTLComputePipelineState> rms_pso = (s->rmsnorm_unit_offset && g_mt_kv_rms_unit) ? g_mt_kv_rms_unit : g_mt_kv_rms;
         for (uint64_t l = 0; l < s->depth; ++l) {
             uint64_t b = 1u + 9u * l;
-            NSUInteger rms_tg = (seq_q == 1u && (s->dim & 3u) == 0u) ? 32 : 256;
+            NSUInteger rms_tg = (!s->rmsnorm_unit_offset && seq_q == 1u && (s->dim & 3u) == 0u) ? 32 : 256;
             struct { uint64_t rows, cols, x_offset; float eps; } rp1 = { seq_q, s->dim, 0u, s->eps };
             const MetalKvWeight *wq = &s->weights[b + 1u];
             const MetalKvWeight *wk = &s->weights[b + 2u];
@@ -5205,7 +5329,7 @@ static void mt_kv_encode_forward_step(
                 [e setBytes:&qrp length:sizeof(qrp) atIndex:14];
                 [e dispatchThreadgroups:MTLSizeMake(gx16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [e setComputePipelineState:g_mt_kv_rms];
+                [e setComputePipelineState:rms_pso];
                 [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(s->weights[b].d_f32) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
@@ -5427,7 +5551,18 @@ static void mt_kv_encode_forward_step(
             }
             }
 
-            mt_kv_encode_linear(e, &s->weights[b + 4u], s->d_attn_out, s->d_x_f16, s->d_x, seq_q, s->dim, qd, 1, 0);
+            if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
+                mt_kv_encode_linear(e, &s->weights[b + 4u], s->d_attn_out, s->d_x_f16, s->d_q_in, seq_q, s->dim, qd, 0, 0);
+                struct { uint64_t rows, cols; float eps; int32_t unit_offset; } rap = { seq_q, s->dim, s->eps, s->rmsnorm_unit_offset };
+                [e setComputePipelineState:g_mt_kv_rms_add];
+                [e setBuffer:mt_buf(s->d_q_in) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(s->d_post_attn_norm[l]) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:2];
+                [e setBytes:&rap length:sizeof(rap) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                mt_kv_encode_linear(e, &s->weights[b + 4u], s->d_attn_out, s->d_x_f16, s->d_x, seq_q, s->dim, qd, 1, 0);
+            }
 
             const MetalKvWeight *wg = &s->weights[b + 6u];
             const MetalKvWeight *wu = &s->weights[b + 7u];
@@ -5477,7 +5612,7 @@ static void mt_kv_encode_forward_step(
                 [e setBytes:&srp length:sizeof(srp) atIndex:9];
                 [e dispatchThreadgroups:MTLSizeMake(gx8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [e setComputePipelineState:g_mt_kv_rms];
+                [e setComputePipelineState:rms_pso];
                 [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(s->weights[b + 5u].d_f32) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
@@ -5487,7 +5622,18 @@ static void mt_kv_encode_forward_step(
                 mt_kv_encode_swiglu(e, s, wg, wu, seq_q);
             }
 
-            mt_kv_encode_linear(e, &s->weights[b + 8u], s->d_gate, s->d_x_f16, s->d_x, seq_q, s->dim, s->hidden, 1, 0);
+            if (s->d_post_ffn_norm && s->d_post_ffn_norm[l] && g_mt_kv_rms_add) {
+                mt_kv_encode_linear(e, &s->weights[b + 8u], s->d_gate, s->d_x_f16, s->d_q_in, seq_q, s->dim, s->hidden, 0, 0);
+                struct { uint64_t rows, cols; float eps; int32_t unit_offset; } rap = { seq_q, s->dim, s->eps, s->rmsnorm_unit_offset };
+                [e setComputePipelineState:g_mt_kv_rms_add];
+                [e setBuffer:mt_buf(s->d_q_in) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(s->d_post_ffn_norm[l]) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:2];
+                [e setBytes:&rap length:sizeof(rap) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                mt_kv_encode_linear(e, &s->weights[b + 8u], s->d_gate, s->d_x_f16, s->d_x, seq_q, s->dim, s->hidden, 1, 0);
+            }
         }
 
         const MetalKvWeight *w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
@@ -5537,9 +5683,9 @@ static void mt_kv_encode_forward_step(
             [e setBytes:&grp length:sizeof(grp) atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake(gx8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            NSUInteger rpf_tg = ((s->dim & 3u) == 0u) ? 32 : 256;
+            NSUInteger rpf_tg = (!s->rmsnorm_unit_offset && (s->dim & 3u) == 0u) ? 32 : 256;
             struct { uint64_t rows, cols, x_offset; float eps; } rpf = { 1u, s->dim, (seq_q - 1u) * s->dim, s->eps };
-            [e setComputePipelineState:g_mt_kv_rms];
+            [e setComputePipelineState:rms_pso];
             [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
             [e setBuffer:mt_buf(s->weights[s->n_weights - 2u].d_f32) offset:0 atIndex:1];
             [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];

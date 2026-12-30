@@ -1,6 +1,23 @@
 /// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json]`.
 namespace marrow_run
 
+fn parse_cuda_device_index(device_req: str) -> Option<i32> {
+    if device_req == "cuda" { return .Some(0i32) }
+    let bs = std.bytes.of_str(device_req)
+    if bs.len() <= 5u64 { return .None }
+    if bs[0u64] != 99u8 || bs[1u64] != 117u8 || bs[2u64] != 100u8 || bs[3u64] != 97u8 || bs[4u64] != 58u8 {
+        return .None
+    }
+    let val: i32 = 0i32
+    for i in 5u64..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        if val > 25i32 { return .None }
+        val = val * 10i32 + (b - 48u8).to_i32()
+    }
+    if val >= 0i32 && val <= 7i32 { .Some(val) } else { .None }
+}
+
 extern service DiskFsSys {
     fn file_size(@ptr path_ptr: [u8], path_len: u64) -> u64 = "marrow_fs_file_size"
     fn pread_bytes(@ptr path_ptr: [u8], path_len: u64, offset: u64, @ptr mut dst: [u8], count: u64) -> i32 = "marrow_fs_pread_bytes"
@@ -17,6 +34,7 @@ extern service RunGpuSys {
     fn has_cuda() -> i32 = "marrow_run_has_cuda"
     fn has_metal() -> i32 = "marrow_run_has_metal"
     fn has_accel() -> i32 = "marrow_run_has_accel"
+    fn set_device(dev_idx: i32) -> i32 = "marrow_run_set_device"
     fn dev_alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_run_dev_alloc"
     fn dev_free(ptr: u64) = "marrow_run_dev_free"
     fn h2d_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_run_h2d_bytes"
@@ -814,7 +832,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         let active_dev = marrow_core.Device.Cpu
         let use_gpu = false
         let use_accel = false
-        if device_req == "cuda" {
+        if parse_cuda_device_index(device_req.clone()) is .Some(cuda_idx) {
+            let src = RunGpuSys.set_device(cuda_idx)
+            if src != 0i32 {
+                emit_error(json_mode, 2u8, "invalid or unavailable CUDA device index ${cuda_idx} (rc=${src})")
+                return 2u8
+            }
             let status = RunGpuSys.gpu_init(1i32)
             if status != 0i32 {
                 emit_error(json_mode, 4u8, marrow_nn.gpu_init_message(status))
@@ -822,7 +845,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
             active_dev_name = "cuda"
             active_backend = "marrow_cuda"
-            active_dev = marrow_core.Device.Cuda { index: 0u8 }
+            active_dev = marrow_core.Device.Cuda { index: cuda_idx.to_u8() }
             use_gpu = true
         } else if device_req == "metal" {
             if RunGpuSys.gpu_init(2i32) != 0i32 {

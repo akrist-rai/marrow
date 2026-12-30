@@ -74,6 +74,7 @@ int32_t marrow_run_has_packed_gguf(void) { return 1; }
 int32_t marrow_run_has_cuda(void) { return 0; }
 int32_t marrow_run_has_metal(void) { return marrow_metal_train_init() == 0 ? 1 : 0; }
 int32_t marrow_run_has_accel(void) { return 1; }
+int32_t marrow_run_set_device(int32_t dev_idx) { return marrow_metal_set_device(dev_idx); }
 
 int32_t marrow_run_dev_alloc(uint64_t bytes, uint64_t* out_ptr) {
     return marrow_metal_train_alloc(bytes, out_ptr);

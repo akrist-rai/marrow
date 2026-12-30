@@ -68,6 +68,8 @@ typedef struct {
     uint64_t* d_q_bias;
     uint64_t* d_k_bias;
     uint64_t* d_v_bias;
+    uint64_t* d_post_attn_norm;
+    uint64_t* d_post_ffn_norm;
 
     uint64_t* k_cache;
     uint64_t* v_cache;
@@ -941,6 +943,14 @@ MARROW_API void marrow_cuda_kv_close(uint64_t handle) {
         for (uint64_t l = 0; l < s->depth; ++l) if (s->d_v_bias[l]) marrow_cuda_train_free(s->d_v_bias[l]);
         free(s->d_v_bias);
     }
+    if (s->d_post_attn_norm) {
+        for (uint64_t l = 0; l < s->depth; ++l) if (s->d_post_attn_norm[l]) marrow_cuda_train_free(s->d_post_attn_norm[l]);
+        free(s->d_post_attn_norm);
+    }
+    if (s->d_post_ffn_norm) {
+        for (uint64_t l = 0; l < s->depth; ++l) if (s->d_post_ffn_norm[l]) marrow_cuda_train_free(s->d_post_ffn_norm[l]);
+        free(s->d_post_ffn_norm);
+    }
     if (s->d_inv_freq) marrow_cuda_train_free(s->d_inv_freq);
     if (s->d_tokens) marrow_cuda_train_free(s->d_tokens);
     if (s->d_pos) marrow_cuda_train_free(s->d_pos);
@@ -1020,7 +1030,9 @@ MARROW_API int32_t marrow_cuda_kv_create(
     s->d_q_bias = (uint64_t*)calloc((size_t)depth, sizeof(uint64_t));
     s->d_k_bias = (uint64_t*)calloc((size_t)depth, sizeof(uint64_t));
     s->d_v_bias = (uint64_t*)calloc((size_t)depth, sizeof(uint64_t));
-    if (!s->weights || !s->k_cache || !s->v_cache || !s->d_q_norm || !s->d_k_norm || !s->d_q_bias || !s->d_k_bias || !s->d_v_bias) {
+    s->d_post_attn_norm = (uint64_t*)calloc((size_t)depth, sizeof(uint64_t));
+    s->d_post_ffn_norm = (uint64_t*)calloc((size_t)depth, sizeof(uint64_t));
+    if (!s->weights || !s->k_cache || !s->v_cache || !s->d_q_norm || !s->d_k_norm || !s->d_q_bias || !s->d_k_bias || !s->d_v_bias || !s->d_post_attn_norm || !s->d_post_ffn_norm) {
         marrow_cuda_kv_close((uint64_t)(slot + 1));
         return -3;
     }
@@ -1095,6 +1107,8 @@ MARROW_API int32_t marrow_cuda_kv_set_layer_aux(
         case 2: slot = &s->d_q_bias[layer]; exp_n = qd; s->has_qkv_bias = 1; break;
         case 3: slot = &s->d_k_bias[layer]; exp_n = s->kv_dim; s->has_qkv_bias = 1; break;
         case 4: slot = &s->d_v_bias[layer]; exp_n = s->kv_dim; s->has_qkv_bias = 1; break;
+        case 5: slot = &s->d_post_attn_norm[layer]; exp_n = s->dim; break;
+        case 6: slot = &s->d_post_ffn_norm[layer]; exp_n = s->dim; break;
         default: return -2;
     }
     if (numel != exp_n) return -3;
@@ -1418,6 +1432,8 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
         if (s->d_q_bias[l]) wb += qd * sizeof(float);
         if (s->d_k_bias[l]) wb += s->kv_dim * sizeof(float);
         if (s->d_v_bias[l]) wb += s->kv_dim * sizeof(float);
+        if (s->d_post_attn_norm[l]) wb += s->dim * sizeof(float);
+        if (s->d_post_ffn_norm[l]) wb += s->dim * sizeof(float);
     }
     s->weight_bytes = wb;
 
@@ -1436,17 +1452,21 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
     }
     s->kv_bytes = s->depth * 2u * (kv_layer_bytes + kv_scale_bytes);
 
-    /* Precompute RoPE inverse frequencies (supports none, linear, llama3, yarn). */
+    /* Precompute RoPE inverse frequencies (supports none, linear, llama3, yarn, ntk/dynamic). */
     uint64_t half_hd = s->head_dim / 2u;
     float* h_inv = (float*)malloc((size_t)(half_hd * sizeof(float)));
     if (!h_inv) return -4;
     const float pi_f = 3.14159265358979323846f;
+    float eff_theta = s->theta;
+    if (s->rope_scale_type == 4 && s->rope_factor > 1.0f && s->head_dim > 2u) {
+        eff_theta = s->theta * powf(s->rope_factor, (float)s->head_dim / (float)(s->head_dim - 2u));
+    }
     s->rope_mscale = 1.0f;
     if (s->rope_scale_type == 3 && s->rope_factor > 1.0f) {
         s->rope_mscale = 0.1f * logf(s->rope_factor) + 1.0f;
     }
     for (uint64_t d = 0; d < half_hd; ++d) {
-        float freq = powf(s->theta, -2.0f * (float)d / (float)s->head_dim);
+        float freq = powf(eff_theta, -2.0f * (float)d / (float)s->head_dim);
         if (s->rope_scale_type == 1 && s->rope_factor > 0.0f) {
             freq /= s->rope_factor;
         } else if (s->rope_scale_type == 2 && s->rope_orig_ctx > 0u && s->rope_factor > 1.0f) {
@@ -1460,10 +1480,11 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
                 freq = (1.0f - smooth) * (freq / s->rope_factor) + smooth * freq;
             }
         } else if (s->rope_scale_type == 3 && s->rope_orig_ctx > 0u && s->rope_factor > 1.0f) {
-            float beta_fast = 32.0f, beta_slow = 1.0f;
+            float beta_slow = (s->rope_low_freq > 0.0f) ? s->rope_low_freq : 1.0f;
+            float beta_fast = (s->rope_high_freq > 0.0f) ? s->rope_high_freq : 32.0f;
             float dim_f = (float)s->head_dim;
-            float low_d = floorf(dim_f * logf((float)s->rope_orig_ctx / (beta_fast * 2.0f * pi_f)) / (2.0f * logf(s->theta)));
-            float high_d = ceilf(dim_f * logf((float)s->rope_orig_ctx / (beta_slow * 2.0f * pi_f)) / (2.0f * logf(s->theta)));
+            float low_d = floorf(dim_f * logf((float)s->rope_orig_ctx / (beta_fast * 2.0f * pi_f)) / (2.0f * logf(eff_theta)));
+            float high_d = ceilf(dim_f * logf((float)s->rope_orig_ctx / (beta_slow * 2.0f * pi_f)) / (2.0f * logf(eff_theta)));
             if (low_d < 0.0f) low_d = 0.0f;
             if (high_d > dim_f - 1.0f) high_d = dim_f - 1.0f;
             float ramp = (high_d == low_d) ? 1.0f : ((float)d - low_d) / (high_d - low_d);

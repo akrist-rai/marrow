@@ -178,6 +178,10 @@ MARROW_API int32_t marrow_run_has_packed_gguf(void) {
 MARROW_API int32_t marrow_run_has_cuda(void) { return marrow_run_gpu_init(1) == 0 ? 1 : 0; }
 MARROW_API int32_t marrow_run_has_metal(void) { return 0; }
 MARROW_API int32_t marrow_run_has_accel(void) { return 0; }
+MARROW_API int32_t marrow_run_set_device(int32_t dev_idx) {
+    if (marrow_cuda_init() != 0) return -2;
+    return marrow_cuda_set_device(dev_idx);
+}
 
 MARROW_API int32_t marrow_run_dev_alloc(uint64_t bytes, uint64_t* out_ptr) {
     return marrow_cuda_train_alloc(bytes, out_ptr);

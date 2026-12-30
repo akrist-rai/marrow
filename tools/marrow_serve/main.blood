@@ -12,6 +12,7 @@ extern service ServeGpuSys {
     fn gpu_init(kind: i32) -> i32 = "marrow_run_gpu_init"
     fn has_cuda() -> i32 = "marrow_run_has_cuda"
     fn has_metal() -> i32 = "marrow_run_has_metal"
+    fn set_device(dev_idx: i32) -> i32 = "marrow_run_set_device"
     fn kv_create(
         depth: u64, dim: u64, hidden: u64,
         heads: u64, kv_heads: u64, vocab: u64,
@@ -198,7 +199,13 @@ struct ActiveGen {
     gen_u: Vec<u32>
     stop_strs: Vec<str>
     want_logprobs: bool
+    top_logprobs: u64
     logprobs_entries: Vec<str>
+    extra_n_left: u64
+    choice_idx: u64
+    base_seed: u64
+    total_completion_tokens: u64
+    completed_choices: Vec<str>
     emitted_bytes: u64
     grammar_bytes: u64
     cached_n: u64
@@ -351,23 +358,43 @@ test "logprob labels escape partial UTF-8 and preserve literal Unicode" {
     assert(controls == "{\"token\":\"\\u0000\\\"\\\\\\\\xFF\",\"bytes\":[0,34,92,255],\"logprob\":-1.0000}")
 }
 
-fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -> str {
-    let pt = ag.prompt_ids.len()
-    let ct = ag.gen_u.len()
-    let now_ns = std.perf.now_ns()
-    let dec_ns = if ag.first_tok_ns > 0u64 && now_ns > ag.first_tok_ns { now_ns - ag.first_tok_ns } else { 0u64 }
-    let dec_steps = if ct > 1u64 { ct - 1u64 } else { 0u64 }
-    let tps = if dec_steps > 0u64 && dec_ns > 0u64 { dec_steps.to_f64() / (dec_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
-    let ttft_s = ""; std.text.push_f64(mut ttft_s, ag.ttft_ms, 2u8)
-    let tps_s = ""; std.text.push_f64(mut tps_s, tps, 2u8)
+fn compute_logprobs_lse(logits: [f32]) -> f64 {
+    let n = logits.len()
+    if n == 0u64 { return 0.0f64 }
+    let mx: f32 = -1.0e38f32
+    for i in 0u64..n { if logits[i] > mx { mx = logits[i] } }
+    let sum_exp: f64 = 0.0f64
+    for i in 0u64..n { sum_exp += std.f64.exp((logits[i] - mx).to_f64()) }
+    mx.to_f64() + std.f64.ln(if sum_exp > 1.0e-30f64 { sum_exp } else { 1.0e-30f64 })
+}
 
+fn format_top_logprobs_json(tok: view marrow_tokenizer.Tokenizer, logits: [f32], lse: f64, k: u64, is_first: bool) -> str {
+    let n = logits.len()
+    let eff_k = if k > n { n } else { k }
+    let picked = Vec.with_capacity<u64>(eff_k)
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"id\":")
-    marrow_serve.push_json_string(mut out, ag.request_id.clone())
+    out.push_str("[")
+    for ki in 0u64..eff_k {
+        let best_i: u64 = 0u64
+        let best_v: f32 = -1.0e38f32
+        for vi in 0u64..n {
+            let skip = false
+            for pi in 0u64..picked.len() { if picked[pi] == vi { skip = true; break } }
+            if !skip && logits[vi] > best_v { best_v = logits[vi]; best_i = vi }
+        }
+        picked.push(best_i)
+        if ki > 0u64 { out.push_str(",") }
+        let raw = tok.decode_token_bytes(best_i.to_u32(), is_first)
+        out.push_str(format_token_logprob(raw.view_of(), logits[best_i].to_f64() - lse))
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_choice_object_json(ag: view ActiveGen, text_out: str, index: u64) -> str {
+    let out = std.bytes.Bytes.new()
     if ag.is_text_completion {
-        out.push_str(",\"object\":\"text_completion\",\"model\":")
-        marrow_serve.push_json_string(mut out, model)
-        out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+        out.push_str("{\"index\":${index},\"text\":")
         marrow_serve.push_json_string(mut out, text_out)
         out.push_str(",\"finish_reason\":")
         marrow_serve.push_json_string(mut out, ag.finish_reason.clone())
@@ -379,16 +406,13 @@ fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -
             }
             out.push_str("]}")
         }
-        out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${ag.cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+        out.push_str("}")
         return std.bytes.Bytes.into_str_lossy(move out)
     }
-    out.push_str(",\"object\":\"chat.completion\",\"model\":")
-    marrow_serve.push_json_string(mut out, model)
-    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"")
-
+    out.push_str("{\"index\":${index},\"message\":{\"role\":\"assistant\"")
     let fin_reason = ag.finish_reason.clone()
     let tc_opt: Option<str> = if ag.has_tools {
-        marrow_serve.format_tool_calls_array(text_out.clone(), "call_${ag.request_id}")
+        marrow_serve.format_tool_calls_array(text_out.clone(), "call_${ag.request_id}_${index}")
     } else {
         .None
     }
@@ -410,7 +434,37 @@ fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -
         }
         out.push_str("]}")
     }
-    out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${ag.cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    out.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -> str {
+    let pt = ag.prompt_ids.len()
+    let ct = ag.total_completion_tokens + ag.gen_u.len()
+    let now_ns = std.perf.now_ns()
+    let dec_ns = if ag.first_tok_ns > 0u64 && now_ns > ag.first_tok_ns { now_ns - ag.first_tok_ns } else { 0u64 }
+    let dec_steps = if ct > 1u64 { ct - 1u64 } else { 0u64 }
+    let tps = if dec_steps > 0u64 && dec_ns > 0u64 { dec_steps.to_f64() / (dec_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
+    let ttft_s = ""; std.text.push_f64(mut ttft_s, ag.ttft_ms, 2u8)
+    let tps_s = ""; std.text.push_f64(mut tps_s, tps, 2u8)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    marrow_serve.push_json_string(mut out, ag.request_id.clone())
+    if ag.is_text_completion {
+        out.push_str(",\"object\":\"text_completion\",\"model\":")
+    } else {
+        out.push_str(",\"object\":\"chat.completion\",\"model\":")
+    }
+    marrow_serve.push_json_string(mut out, model)
+    out.push_str(",\"choices\":[")
+    for ci in 0u64..ag.completed_choices.len() {
+        if ci > 0u64 { out.push_str(",") }
+        out.push_str(ag.completed_choices[ci].clone())
+    }
+    if !ag.completed_choices.is_empty() { out.push_str(",") }
+    out.push_str(format_choice_object_json(ag, text_out, ag.choice_idx))
+    out.push_str("],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${ag.cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -548,6 +602,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let max_batch: u64 = 8u64
     let max_requests: u64 = 0u64
     let api_key = ""
+    let device_req = "auto"
     let kv_dt = marrow_nn.KvDType.Fp16
     let dmode = marrow_nn.DecodeMode.Fp16
 
@@ -561,6 +616,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         else if arg == "--max-batch" && idx + 1u64 < args.len() { max_batch = parse_u64_arg(args[idx + 1u64].clone()); idx += 2u64 }
         else if arg == "--max-requests" && idx + 1u64 < args.len() { max_requests = parse_u64_arg(args[idx + 1u64].clone()); idx += 2u64 }
         else if arg == "--api-key" && idx + 1u64 < args.len() { api_key = args[idx + 1u64].clone(); idx += 2u64 }
+        else if arg == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64 }
         else if arg == "--quant" && idx + 1u64 < args.len() {
             let q = args[idx + 1u64].clone()
             if q == "f32" { dmode = marrow_nn.DecodeMode.F32 }
@@ -598,8 +654,45 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     }
     let model_id = marrow_serve.served_model_id(model_path.clone())
     let model_json = marrow_serve.quoted_model_id(model_id.clone())
-    let cuda_status = ServeGpuSys.gpu_init(1i32)
+    let cuda_dev_opt: Option<i32> = if device_req == "cuda" {
+        .Some(0i32)
+    } else if std.bytes.of_str(device_req.clone()).len() > 5u64 &&
+        std.bytes.of_str(device_req.clone())[0u64] == 99u8 &&
+        std.bytes.of_str(device_req.clone())[1u64] == 117u8 &&
+        std.bytes.of_str(device_req.clone())[2u64] == 100u8 &&
+        std.bytes.of_str(device_req.clone())[3u64] == 97u8 &&
+        std.bytes.of_str(device_req.clone())[4u64] == 58u8 {
+        let bs = std.bytes.of_str(device_req.clone())
+        let dv: i32 = 0i32
+        let ok = true
+        for di in 5u64..bs.len() {
+            let db = bs[di]
+            if db < 48u8 || db > 57u8 || dv > 25i32 { ok = false; break }
+            dv = dv * 10i32 + (db - 48u8).to_i32()
+        }
+        if ok && dv >= 0i32 && dv <= 7i32 {
+            .Some(dv)
+        } else {
+            std.sys.Stdio.write_err_bytes("marrow_serve: invalid --device ${device_req}\n") catch { _ => {} }
+            return 2u8
+        }
+    } else {
+        .None
+    }
+    if cuda_dev_opt is .Some(dv) {
+        let src = ServeGpuSys.set_device(dv)
+        if src != 0i32 {
+            std.sys.Stdio.write_err_bytes("marrow_serve: CUDA device ${dv} unavailable (rc=${src})\n") catch { _ => {} }
+            return 2u8
+        }
+    }
+    let cuda_status = if device_req == "metal" { -1i32 } else { ServeGpuSys.gpu_init(1i32) }
     let has_cuda = cuda_status == 0i32
+    if device_req != "auto" && device_req != "metal" && cuda_dev_opt.is_some() && !has_cuda {
+        let message = marrow_nn.gpu_init_message(cuda_status)
+        std.sys.Stdio.write_err_bytes("marrow_serve: ${message}\n") catch { _ => {} }
+        return 4u8
+    }
     if !has_cuda && ServeGpuSys.gpu_init(2i32) != 0i32 {
         let message = marrow_nn.gpu_init_message(cuda_status)
         std.sys.Stdio.write_err_bytes("marrow_serve: ${message}\n") catch { _ => {} }
@@ -1056,6 +1149,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gcfg.temperature = creq.temperature
                                     gcfg.top_p = creq.top_p
                                     gcfg.top_k = creq.top_k
+                                    gcfg.min_p = creq.min_p
                                     gcfg.repetition_penalty = creq.repetition_penalty
                                     gcfg.presence_penalty = creq.presence_penalty
                                     gcfg.frequency_penalty = creq.frequency_penalty
@@ -1096,7 +1190,13 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gen_u: Vec.new<u32>(),
                                         stop_strs: move stops,
                                         want_logprobs: creq.logprobs,
+                                        top_logprobs: if creq.top_logprobs > 20u64 { 20u64 } else { creq.top_logprobs },
                                         logprobs_entries: Vec.new<str>(),
+                                        extra_n_left: if !creq.stream && creq.n > 1u64 { (if creq.n > 8u64 { 8u64 } else { creq.n }) - 1u64 } else { 0u64 },
+                                        choice_idx: 0u64,
+                                        base_seed: eff_seed,
+                                        total_completion_tokens: 0u64,
+                                        completed_choices: Vec.new<str>(),
                                         emitted_bytes: 0u64,
                                         grammar_bytes: 0u64,
                                         cached_n: cached_n,
@@ -1133,6 +1233,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gcfg.temperature = treq.temperature
                                     gcfg.top_p = treq.top_p
                                     gcfg.top_k = treq.top_k
+                                    gcfg.min_p = treq.min_p
                                     gcfg.repetition_penalty = treq.repetition_penalty
                                     gcfg.presence_penalty = treq.presence_penalty
                                     gcfg.frequency_penalty = treq.frequency_penalty
@@ -1173,7 +1274,13 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gen_u: Vec.new<u32>(),
                                         stop_strs: move stops,
                                         want_logprobs: treq.logprobs,
+                                        top_logprobs: if treq.top_logprobs > 20u64 { 20u64 } else { treq.top_logprobs },
                                         logprobs_entries: Vec.new<str>(),
+                                        extra_n_left: if !treq.stream && treq.n > 1u64 { (if treq.n > 8u64 { 8u64 } else { treq.n }) - 1u64 } else { 0u64 },
+                                        choice_idx: 0u64,
+                                        base_seed: eff_seed,
+                                        total_completion_tokens: 0u64,
+                                        completed_choices: Vec.new<str>(),
                                         emitted_bytes: 0u64,
                                         grammar_bytes: 0u64,
                                         cached_n: cached_n,
@@ -1315,9 +1422,21 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             marrow_nn.sample_next_token(step_logits.view_of(), gens[gi].history.view_of(), gens[gi].gcfg, mut gens[gi].rng)
                         }
                         if gens[gi].want_logprobs {
-                            let lp = compute_token_logprob(step_logits.view_of(), next_tok.to_u64())
-                            let raw = tok.decode_token_bytes(next_tok.to_u32(), gens[gi].gen_u.is_empty())
-                            gens[gi].logprobs_entries.push(format_token_logprob(raw.view_of(), lp))
+                            let lse = compute_logprobs_lse(step_logits.view_of())
+                            let lp = step_logits[next_tok.to_u64()].to_f64() - lse
+                            let is_first = gens[gi].gen_u.is_empty()
+                            let raw = tok.decode_token_bytes(next_tok.to_u32(), is_first)
+                            let entry = format_token_logprob(raw.view_of(), lp)
+                            if gens[gi].top_logprobs > 0u64 {
+                                let eb = std.bytes.of_str(entry)
+                                let trimmed = std.bytes.Bytes.new()
+                                for ei in 0u64..(eb.len() - 1u64) { trimmed.push_byte(eb[ei]) }
+                                trimmed.push_str(",\"top_logprobs\":")
+                                trimmed.push_str(format_top_logprobs_json(tok, step_logits.view_of(), lse, gens[gi].top_logprobs, is_first))
+                                trimmed.push_str("}")
+                                entry = std.bytes.Bytes.into_str_lossy(move trimmed)
+                            }
+                            gens[gi].logprobs_entries.push(move entry)
                         }
 
                         gens[gi].history.push(next_tok)
@@ -1381,8 +1500,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         }
 
                         if done {
-                            park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                             if gens[gi].stream_sse {
+                                park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                                 if gens[gi].buffer_tools && !text_out.is_empty() {
                                     if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
                                         let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
@@ -1406,6 +1525,29 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 let _ = send_raw_ok(gens[gi].raw_fd, terminal)
                                 close_raw_fd(gens[gi].raw_fd)
                             } else {
+                                if gens[gi].extra_n_left > 0u64 {
+                                    park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                    gens[gi].completed_choices.push(format_choice_object_json(gens[gi], text_out, gens[gi].choice_idx))
+                                    gens[gi].total_completion_tokens += gens[gi].gen_u.len()
+                                    gens[gi].extra_n_left -= 1u64
+                                    gens[gi].choice_idx += 1u64
+                                    let (ns, cn) = checkout_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                    gens[gi].slot = ns
+                                    gens[gi].prefill_idx = cn
+                                    gens[gi].gen_u.clear()
+                                    gens[gi].history.clear()
+                                    for hi in 0u64..gens[gi].prompt_ids.len() { gens[gi].history.push(gens[gi].prompt_ids[hi].to_i64()) }
+                                    gens[gi].logprobs_entries.clear()
+                                    gens[gi].emitted_bytes = 0u64
+                                    gens[gi].grammar_bytes = 0u64
+                                    gens[gi].finish_reason = "length"
+                                    gens[gi].rng = marrow_core.PhiloxState { seed: gens[gi].base_seed + gens[gi].choice_idx, offset: 0u64 }
+                                    if gens[gi].use_grammar {
+                                        gens[gi].gstate = marrow_grammar.GrammarState.new(gens[gi].schema)
+                                    }
+                                    continue
+                                }
+                                park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                                 let body = format_final_completion_json(model_id.clone(), gens[gi], text_out)
                                 let sent = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, gens[gi].keep_alive))
                                 if sent && gens[gi].keep_alive {

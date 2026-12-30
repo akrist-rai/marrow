@@ -5305,6 +5305,9 @@ int32_t marrow_metal_set_device(int32_t dev_idx) {
         int32_t count = devs ? (int32_t)[devs count] : 0;
         if (dev_idx < 0 || dev_idx >= count) return -19;
         if (dev_idx == g_mt_active_dev_idx) return 0;
+        if (g_device != nil) return -20;
+        g_device = devs[(NSUInteger)dev_idx];
+        g_queue = [g_device newCommandQueue];
         g_mt_active_dev_idx = dev_idx;
         return 0;
     }

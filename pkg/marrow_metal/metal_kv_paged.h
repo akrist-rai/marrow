@@ -985,6 +985,14 @@ static int32_t mp_encode_batch_body(
         [e dispatchThreads:MTLSizeMake((NSUInteger)(batch_n * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    if (s->rmsnorm_unit_offset && g_mt_kv_scale) {
+        struct { uint64_t n; float scale; uint32_t _pad; } esc = { batch_n * s->dim, sqrtf((float)s->dim), 0u };
+        [e setComputePipelineState:g_mt_kv_scale];
+        [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:0];
+        [e setBytes:&esc length:sizeof(esc) atIndex:1];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)esc.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     float scale = 1.0f / sqrtf((float)s->head_dim);
     for (uint64_t l = 0u; l < s->depth; ++l) {
         uint64_t bw = 1u + l * 9u;
@@ -1057,7 +1065,16 @@ static int32_t mp_encode_batch_body(
         [e setBuffer:mt_buf(p->d_attn_out) offset:0 atIndex:7]; [e setBytes:&sp length:sizeof(sp) atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch_n * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        mp_encode_linear(e, &s->weights[bw + 4u], p->d_attn_out, p->d_x, p->d_dummy, batch_n, s->dim, qd, 1);
+        if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
+            mp_encode_linear(e, &s->weights[bw + 4u], p->d_attn_out, p->d_q_in, p->d_dummy, batch_n, s->dim, qd, 0);
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { batch_n, s->dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mt_kv_rms_add];
+            [e setBuffer:mt_buf(p->d_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_attn_norm[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)batch_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            mp_encode_linear(e, &s->weights[bw + 4u], p->d_attn_out, p->d_x, p->d_dummy, batch_n, s->dim, qd, 1);
+        }
 
         [e setComputePipelineState:g_mp_rms];
         [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->weights[bw + 5u].d_f32) offset:0 atIndex:1];
@@ -1071,7 +1088,16 @@ static int32_t mp_encode_batch_body(
         [e setBuffer:mt_buf(p->d_gate) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->d_up) offset:0 atIndex:1];
         [e setBytes:&ap length:sizeof(ap) atIndex:2];
         [e dispatchThreads:MTLSizeMake((NSUInteger)ap.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        mp_encode_linear(e, &s->weights[bw + 8u], p->d_gate, p->d_x, p->d_dummy, batch_n, s->dim, s->hidden, 1);
+        if (s->d_post_ffn_norm && s->d_post_ffn_norm[l] && g_mt_kv_rms_add) {
+            mp_encode_linear(e, &s->weights[bw + 8u], p->d_gate, p->d_q_in, p->d_dummy, batch_n, s->dim, s->hidden, 0);
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { batch_n, s->dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mt_kv_rms_add];
+            [e setBuffer:mt_buf(p->d_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_ffn_norm[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)batch_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            mp_encode_linear(e, &s->weights[bw + 8u], p->d_gate, p->d_x, p->d_dummy, batch_n, s->dim, s->hidden, 1);
+        }
     }
     if (run_final_norm) {
         struct { uint64_t rows, cols; float eps; int32_t uoff; } rpf = { batch_n, s->dim, s->eps, s->rmsnorm_unit_offset };
@@ -1467,6 +1493,14 @@ static void mp_encode_chunk_body(
         [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    if (s->rmsnorm_unit_offset && g_mt_kv_scale) {
+        struct { uint64_t n; float scale; uint32_t _pad; } esc = { c * s->dim, sqrtf((float)s->dim), 0u };
+        [e setComputePipelineState:g_mt_kv_scale];
+        [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:0];
+        [e setBytes:&esc length:sizeof(esc) atIndex:1];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)esc.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     float scale = 1.0f / sqrtf((float)s->head_dim);
     struct { uint64_t sq, p0, h, kvh, hd; float ms; uint32_t dt; } rqp = {
         c, pos0, s->heads, s->kv_heads, s->head_dim, s->rope_mscale, (uint32_t)p->kv_dtype
@@ -1540,7 +1574,16 @@ static void mp_encode_chunk_body(
         [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x, p->d_dummy, c, s->dim, qd, 1);
+        if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
+            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_q_in, p->d_dummy, c, s->dim, qd, 0);
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { c, s->dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mt_kv_rms_add];
+            [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_attn_norm[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x, p->d_dummy, c, s->dim, qd, 1);
+        }
 
         [e setComputePipelineState:g_mp_rms];
         [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->weights[bw + 5u].d_f32) offset:0 atIndex:1];
@@ -1554,7 +1597,16 @@ static void mp_encode_chunk_body(
         [e setBuffer:mt_buf(p->c_gate) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->c_up) offset:0 atIndex:1];
         [e setBytes:&ap length:sizeof(ap) atIndex:2];
         [e dispatchThreads:MTLSizeMake((NSUInteger)ap.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x, p->d_dummy, c, s->dim, s->hidden, 1);
+        if (s->d_post_ffn_norm && s->d_post_ffn_norm[l] && g_mt_kv_rms_add) {
+            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_q_in, p->d_dummy, c, s->dim, s->hidden, 0);
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { c, s->dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mt_kv_rms_add];
+            [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_ffn_norm[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x, p->d_dummy, c, s->dim, s->hidden, 1);
+        }
     }
 }
 

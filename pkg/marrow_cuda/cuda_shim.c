@@ -20,6 +20,11 @@
 extern void* WINCALL LoadLibraryA(const char* name);
 extern void* WINCALL GetProcAddress(void* module, const char* name);
 extern int WINCALL CreateDirectoryA(const char* path, void* sec);
+extern uint32_t WINCALL GetCurrentProcessId(void);
+extern int WINCALL MoveFileExA(const char* src, const char* dst, uint32_t flags);
+#ifndef MOVEFILE_REPLACE_EXISTING
+#define MOVEFILE_REPLACE_EXISTING 0x1u
+#endif
 static void* shim_dlopen(const char* name) { return LoadLibraryA(name); }
 static void* shim_dlsym(void* mod, const char* name) { return GetProcAddress(mod, name); }
 #else
@@ -27,6 +32,7 @@ static void* shim_dlsym(void* mod, const char* name) { return GetProcAddress(mod
 #define WINCALL
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <unistd.h>
 static void* shim_dlopen(const char* name) { return dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
 static void* shim_dlsym(void* mod, const char* name) { return dlsym(mod, name); }
 #endif
@@ -652,34 +658,39 @@ MARROW_API int32_t marrow_cuda_gemm_lowp(
     int64_t m, int64_t n, int64_t k,
     const float* a_f32, const float* b_f32, float* c_f32
 ) {
+    if (m <= 0 || n <= 0 || k <= 0 || !a_f32 || !b_f32 || !c_f32) return -1;
     int32_t rc = marrow_cuda_init();
     if (rc != 0) return rc;
     int32_t cuda_dt = (dtype_code == 0) ? CUDA_R_16F : CUDA_R_16BF;
-    size_t a_elems = (size_t)(m * k);
-    size_t b_elems = (size_t)(k * n);
-    size_t c_elems = (size_t)(m * n);
-    uint16_t* a_h = (uint16_t*)malloc(a_elems * 2);
-    uint16_t* b_h = (uint16_t*)malloc(b_elems * 2);
-    uint16_t* c_h = (uint16_t*)calloc(c_elems, 2);
+    const uint64_t max_e = (uint64_t)SIZE_MAX / 2u;
+    if ((uint64_t)m > max_e / (uint64_t)k || (uint64_t)k > max_e / (uint64_t)n || (uint64_t)m > max_e / (uint64_t)n) return -1;
+    size_t a_elems = (size_t)((uint64_t)m * (uint64_t)k);
+    size_t b_elems = (size_t)((uint64_t)k * (uint64_t)n);
+    size_t c_elems = (size_t)((uint64_t)m * (uint64_t)n);
+    uint16_t* a_h = (uint16_t*)malloc(a_elems * 2u);
+    uint16_t* b_h = (uint16_t*)malloc(b_elems * 2u);
+    uint16_t* c_h = (uint16_t*)calloc(c_elems, 2u);
+    CUdeviceptr d_a = 0, d_b = 0, d_c = 0;
+    if (!a_h || !b_h || !c_h) { rc = -2; goto cleanup; }
     for (size_t i = 0; i < a_elems; i++) a_h[i] = (dtype_code == 0) ? f32_to_f16(a_f32[i]) : f32_to_bf16(a_f32[i]);
     for (size_t i = 0; i < b_elems; i++) b_h[i] = (dtype_code == 0) ? f32_to_f16(b_f32[i]) : f32_to_bf16(b_f32[i]);
-    CUdeviceptr d_a = 0, d_b = 0, d_c = 0;
-    p_cuMemAlloc_v2(&d_a, a_elems * 2);
-    p_cuMemAlloc_v2(&d_b, b_elems * 2);
-    p_cuMemAlloc_v2(&d_c, c_elems * 2);
-    p_cuMemcpyHtoD_v2(d_a, a_h, a_elems * 2);
-    p_cuMemcpyHtoD_v2(d_b, b_h, b_elems * 2);
-    p_cuMemcpyHtoD_v2(d_c, c_h, c_elems * 2);
+    if (p_cuMemAlloc_v2(&d_a, a_elems * 2u) != 0 ||
+        p_cuMemAlloc_v2(&d_b, b_elems * 2u) != 0 ||
+        p_cuMemAlloc_v2(&d_c, c_elems * 2u) != 0) { rc = -3; goto cleanup; }
+    if (p_cuMemcpyHtoD_v2(d_a, a_h, a_elems * 2u) != 0 ||
+        p_cuMemcpyHtoD_v2(d_b, b_h, b_elems * 2u) != 0 ||
+        p_cuMemcpyHtoD_v2(d_c, c_h, c_elems * 2u) != 0) { rc = -4; goto cleanup; }
     int64_t lda = trans_a ? m : k;
     int64_t ldb = trans_b ? k : n;
     rc = run_cublaslt_gemm_dev(cuda_dt, trans_a, trans_b, m, n, k, 1.0f, d_a, lda, d_b, ldb, 0.0f, d_c, n, NULL, NULL, 0);
     if (rc == 0) {
-        p_cuMemcpyDtoH_v2(c_h, d_c, c_elems * 2);
+        if (p_cuMemcpyDtoH_v2(c_h, d_c, c_elems * 2u) != 0) { rc = -5; goto cleanup; }
         for (size_t i = 0; i < c_elems; i++) c_f32[i] = (dtype_code == 0) ? f16_to_f32(c_h[i]) : bf16_to_f32(c_h[i]);
     }
-    p_cuMemFree_v2(d_c);
-    p_cuMemFree_v2(d_b);
-    p_cuMemFree_v2(d_a);
+cleanup:
+    if (d_c) p_cuMemFree_v2(d_c);
+    if (d_b) p_cuMemFree_v2(d_b);
+    if (d_a) p_cuMemFree_v2(d_a);
     free(c_h);
     free(b_h);
     free(a_h);
@@ -4042,10 +4053,18 @@ static void tr_init_disk_cache_path(void) {
     g_disk.cache_path[0] = '\0';
 }
 
+static volatile uint32_t g_disk_tmp_seq = 0u;
 static void tr_save_disk_cache(void) {
     if (!g_disk.cache_dirty || !g_disk.cache_path[0]) return;
-    char tmp_path[1050];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_disk.cache_path);
+    char tmp_path[1088];
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    uint32_t seq = __atomic_add_fetch(&g_disk_tmp_seq, 1u, __ATOMIC_SEQ_CST);
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%u", g_disk.cache_path, pid, seq);
+    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return;
     FILE* f = fopen(tmp_path, "wb");
     if (!f) return;
     TrGemmDiskHeader hdr;
@@ -4056,15 +4075,26 @@ static void tr_save_disk_cache(void) {
     hdr.algo_bytes = (uint32_t)sizeof(cublasLtMatmulAlgo_t);
     hdr.ws_mb = (uint32_t)(g_tr_ws_bytes / (1024u * 1024u));
     hdr.count = g_disk.cache_len;
-    fwrite(&hdr, sizeof(hdr), 1, f);
-    if (g_disk.cache_len > 0u) {
-        fwrite(g_disk.cache, sizeof(TrGemmDiskRecord), (size_t)g_disk.cache_len, f);
+    int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
+    if (ok && g_disk.cache_len > 0u) {
+        ok = (fwrite(g_disk.cache, sizeof(TrGemmDiskRecord), (size_t)g_disk.cache_len, f) == (size_t)g_disk.cache_len);
     }
-    fclose(f);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        remove(tmp_path);
+        return;
+    }
 #ifdef _WIN32
-    remove(g_disk.cache_path);
+    if (!MoveFileExA(tmp_path, g_disk.cache_path, MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp_path);
+        return;
+    }
+#else
+    if (rename(tmp_path, g_disk.cache_path) != 0) {
+        remove(tmp_path);
+        return;
+    }
 #endif
-    rename(tmp_path, g_disk.cache_path);
     g_disk.cache_dirty = 0;
 }
 
