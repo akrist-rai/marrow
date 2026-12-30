@@ -3078,37 +3078,44 @@ static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
             if (idx && !x) return;
             switch (op->kind) {
                 case MMG_OP_CONV2D_MPS: {
-                    NSArray *shape = @[@(u[0]), @(u[1]), @(u[2]), @(u[3])];
-                    if (!idx) x = feed(op->p0, shape);
-                    if (!x || ![x.shape isEqual:shape] || i[6] <= 0) return;
+                    NSArray *nchw = @[@(u[0]), @(u[1]), @(u[2]), @(u[3])];
+                    NSArray *nhwc = @[@(u[0]), @(u[2]), @(u[3]), @(u[1])];
+                    if (!idx) {
+                        x = feed(op->p0, nchw);
+                        if (!x) return;
+                        x = [graph transposeTensor:x permutation:@[@0, @2, @3, @1] name:nil];
+                    }
+                    if (!x || ![x.shape isEqual:nhwc] || i[6] <= 0) return;
                     MPSGraphTensor *w = feed(op->p1, @[@(u[4]), @(u[1]/i[6]), @(u[5]), @(u[6])]);
                     if (!w) return;
+                    w = [graph transposeTensor:w permutation:@[@2, @3, @1, @0] name:nil];
                     MPSGraphConvolution2DOpDescriptor *cd = [MPSGraphConvolution2DOpDescriptor
                         descriptorWithStrideInX:i[1] strideInY:i[0] dilationRateInX:i[5] dilationRateInY:i[4]
                         groups:i[6] paddingLeft:i[3] paddingRight:i[3] paddingTop:i[2] paddingBottom:i[2]
-                        paddingStyle:MPSGraphPaddingStyleExplicit dataLayout:MPSGraphTensorNamedDataLayoutNCHW
-                        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+                        paddingStyle:MPSGraphPaddingStyleExplicit dataLayout:MPSGraphTensorNamedDataLayoutNHWC
+                        weightsLayout:MPSGraphTensorNamedDataLayoutHWIO];
                     y = [graph convolution2DWithSourceTensor:x weightsTensor:w descriptor:cd name:nil];
                     if (i[7] & 1) {
                         MPSGraphTensor *bias = feed(op->p2, @[@1, @(u[4]), @1, @1]);
                         if (!bias) return;
+                        bias = [graph reshapeTensor:bias withShape:@[@1, @1, @1, @(u[4])] name:nil];
                         y = [graph additionWithPrimaryTensor:y secondaryTensor:bias name:nil];
                     }
                     if (i[7] & 2) y = [graph reLUWithTensor:y name:nil];
-                    if (![y.shape isEqual:@[@(u[0]), @(u[4]), @(u[7]), @(u[8])]]) return;
+                    if (![y.shape isEqual:@[@(u[0]), @(u[7]), @(u[8]), @(u[4])]]) return;
                     output = op->p3;
                     convolutions++;
                     break;
                 }
                 case MMG_OP_MAXPOOL2D: {
-                    if (![x.shape isEqual:@[@(u[0]), @(u[1]), @(u[2]), @(u[3])]]) return;
+                    if (![x.shape isEqual:@[@(u[0]), @(u[2]), @(u[3]), @(u[1])]]) return;
                     MPSGraphPooling2DOpDescriptor *pd = [MPSGraphPooling2DOpDescriptor
                         descriptorWithKernelWidth:u[5] kernelHeight:u[4] strideInX:i[1] strideInY:i[0]
                         dilationRateInX:1 dilationRateInY:1 paddingLeft:i[3] paddingRight:i[3]
                         paddingTop:i[2] paddingBottom:i[2] paddingStyle:MPSGraphPaddingStyleExplicit
-                        dataLayout:MPSGraphTensorNamedDataLayoutNCHW];
+                        dataLayout:MPSGraphTensorNamedDataLayoutNHWC];
                     y = [graph maxPooling2DWithSourceTensor:x descriptor:pd name:nil];
-                    if (![y.shape isEqual:@[@(u[0]), @(u[1]), @(u[6]), @(u[7])]]) return;
+                    if (![y.shape isEqual:@[@(u[0]), @(u[6]), @(u[7]), @(u[1])]]) return;
                     output = op->p1;
                     break;
                 }
@@ -3143,15 +3150,16 @@ static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
         }
         id<MTLBuffer> result = mmg_get_buf(g, output);
         if (!result || [result length] < mmg_elements(y.shape) * (g->dtype_mode ? 2 : 4)) return;
+        MPSGraphTensor *y_nchw = [graph transposeTensor:y permutation:@[@0, @3, @1, @2] name:nil];
         MPSGraphExecutable *exe = [graph compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:g_device]
-            feeds:types targetTensors:@[y] targetOperations:nil compilationDescriptor:nil];
+            feeds:types targetTensors:@[y_nchw] targetOperations:nil compilationDescriptor:nil];
         if (!exe || exe.feedTensors.count != types.count) return;
         NSMutableArray *in = [NSMutableArray array];
         for (MPSGraphTensor *t in exe.feedTensors) {
             if (!feeds[t]) return;
             [in addObject:feeds[t]];
         }
-        NSArray *out = @[[[MPSGraphTensorData alloc] initWithMTLBuffer:result shape:y.shape dataType:dt]];
+        NSArray *out = @[[[MPSGraphTensorData alloc] initWithMTLBuffer:result shape:y_nchw.shape dataType:dt]];
         mmg_keep_obj(g, constants);
         g->stack_constants = (__bridge void *)constants;
         mmg_keep_obj(g, exe);

@@ -964,22 +964,27 @@ fn pt2_locate_and_validate(
     (prefix, model_json_path, weights_cfg_path, constants_cfg_path)
 }
 
-/// Fast metadata-only `.pt2` inspection without decoding weight tensors or compiling the graph.
-pub fn Pt2Program.inspect_only(archive_bytes: [u8]) -> Pt2Summary fails { marrow_core.MarrowError } {
-    let opts = pt2_zip_options()
-    let index = parse_zip_span_index(archive_bytes, opts.max_entries)?
-    let fallback: Option<zip.Archive> = .None
-    let (prefix, model_json_path, weights_cfg_path, constants_cfg_path) =
-        pt2_locate_and_validate(archive_bytes, index, mut fallback, opts)?
-    let weight_count: u64 = 0u64
-    if !weights_cfg_path.is_empty() {
-        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, weights_cfg_path)?
+fn count_weights_config_bytes(raw_cfg: [u8]) -> u64 fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(raw_cfg) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
     }
-    if !constants_cfg_path.is_empty() {
-        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, constants_cfg_path)?
+    let count: u64 = 0u64
+    if doc.root().get("config") is .Some(cfg_obj) {
+        let fields_it = cfg_obj.fields()
+        while fields_it.next(cfg_obj) is .Some(field) {
+            let val = field.value
+            if val.get("path_name") is .Some(_pn) {
+                if val.get("tensor_meta") is .Some(_tm) {
+                    count += 1u64
+                }
+            }
+        }
     }
-    let model_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, model_json_path)?
-    let doc = std.json.Doc.parse_bytes(model_bytes.view_of()) catch {
+    count
+}
+
+fn parse_pt2_summary(prefix: str, model_bytes: [u8], weight_count: u64) -> Pt2Summary fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(model_bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model.json" }
     }
     let .Some(gm) = doc.root().get("graph_module") else {
@@ -1068,12 +1073,76 @@ pub fn Pt2Program.inspect_only(archive_bytes: [u8]) -> Pt2Summary fails { marrow
         while nit.next(nodes_arr) is .Some(_n) { node_count += 1u64 }
     }
     Pt2Summary {
-        archive_prefix: prefix,
+        archive_prefix: prefix.clone(),
         user_input_expects: user_input_expects,
         output_names: output_names,
         weight_count: weight_count,
         node_count: node_count,
     }
+}
+
+/// Fast metadata-only `.pt2` inspection without decoding weight tensors or compiling the graph.
+pub fn Pt2Program.inspect_only(archive_bytes: [u8]) -> Pt2Summary fails { marrow_core.MarrowError } {
+    let opts = pt2_zip_options()
+    let index = parse_zip_span_index(archive_bytes, opts.max_entries)?
+    let fallback: Option<zip.Archive> = .None
+    let (prefix, model_json_path, weights_cfg_path, constants_cfg_path) =
+        pt2_locate_and_validate(archive_bytes, index, mut fallback, opts)?
+    let weight_count: u64 = 0u64
+    if !weights_cfg_path.is_empty() {
+        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, weights_cfg_path)?
+    }
+    if !constants_cfg_path.is_empty() {
+        weight_count += count_weights_config_span(archive_bytes, index, mut fallback, opts, constants_cfg_path)?
+    }
+    let model_bytes = zip_span_read_bytes(archive_bytes, index, mut fallback, opts, model_json_path)?
+    parse_pt2_summary(prefix, model_bytes.view_of(), weight_count)?
+}
+
+/// Streaming metadata-only `.pt2` inspection that reads only ZIP directory + JSON entries.
+/// Falls back to full-archive `inspect_only` only when any ZIP entry is compressed.
+pub fn Pt2Program.inspect_streaming(file_path: str) -> Pt2Summary needs { ByteSource } fails { marrow_core.MarrowError } {
+    let opts = pt2_zip_options()
+    let index = parse_zip_span_index_streaming(file_path.clone(), opts.max_entries)?
+    if index.has_compressed {
+        let fsize = ByteSource.file_size(file_path.clone())
+        let whole = Vec.with_capacity<u8>(fsize)
+        for _i in 0u64..fsize { whole.push(0u8) }
+        if !ByteSource.pread_bytes(file_path, 0u64, mut whole.view_of_mut()) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "failed to read compressed pt2 archive" }
+        }
+        return Pt2Program.inspect_only(whole.view_of())?
+    }
+    let model_json_path = ""
+    let weights_cfg_path = ""
+    let constants_cfg_path = ""
+    let prefix = ""
+    for i in 0u64..index.entries.len() {
+        let ep = index.entries[i].path
+        if std.text.contains(ep, "/models/") && std.text.ends_with(ep, ".json") {
+            model_json_path = ep.clone()
+            let parts = std.text.split(ep, "/")
+            if !parts.is_empty() {
+                if parts.get_view(0u64) is .Some(first) { prefix = first.to_owned() }
+            }
+        }
+        if std.text.ends_with(ep, "_weights_config.json") { weights_cfg_path = ep.clone() }
+        if std.text.ends_with(ep, "_constants_config.json") { constants_cfg_path = ep.clone() }
+    }
+    if model_json_path.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing model json in pt2 archive" }
+    }
+    let weight_count: u64 = 0u64
+    if !weights_cfg_path.is_empty() {
+        let raw_w = stream_read_entry_bytes(file_path.clone(), index, weights_cfg_path)?
+        weight_count += count_weights_config_bytes(raw_w.view_of())?
+    }
+    if !constants_cfg_path.is_empty() {
+        let raw_c = stream_read_entry_bytes(file_path.clone(), index, constants_cfg_path)?
+        weight_count += count_weights_config_bytes(raw_c.view_of())?
+    }
+    let model_bytes = stream_read_entry_bytes(file_path, index, model_json_path)?
+    parse_pt2_summary(prefix, model_bytes.view_of(), weight_count)?
 }
 
 pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned: bool) -> Pt2Program fails { marrow_core.MarrowError } {
@@ -1350,7 +1419,7 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
 
     Pt2Program {
         axis_guards: axis_guards,
-        archive_prefix: prefix,
+        archive_prefix: prefix.clone(),
         input_specs: input_specs,
         output_names: output_names,
         weights: weights,
