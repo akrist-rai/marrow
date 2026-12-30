@@ -19,7 +19,9 @@ uv run --no-project python tests/hybrid25_consumer.py
 uv run --no-project python tests/ddp_processes.py
 ~~~
 
-- [x] Windows ran 394 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
+- [x] Windows ran 430 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
+- [x] CUDA fatbin build (`uv run --no-project python tools/cuda_build.py --all --check-spills`) passed with 0 register spills across `e4_ops`, `graph_ops`, `hybrid_ops`, and `train_ops`.
+- [x] Apple M5 Metal (`tests/gpu_general_autograd_gate.py`) passed 21/21 checks across F32, F16, and Bf16 with `LEAK STATUS=PASS BASE=0 AFTER=0`, and ARM64 NEON `SDOT` syntax check passed on `pkg/marrow_cuda/marrow_cpu_moe.h`.
 - [x] A new project built and generated tokens. The standalone [Hybrid 25M example](../examples/hybrid25/README.md) passed its small CPU fixture on Windows and Linux. The fixture checks reload, invalid input, output preservation and unchanged sources.
 - [x] [Distributed training](../examples/ddp/README.md) passed with two and three CPU processes on Windows and Linux. Include the root `workspace.blood` when packaging this test.
 

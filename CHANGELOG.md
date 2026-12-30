@@ -2,6 +2,28 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## [Unreleased]
+
+### Apple Metal and CUDA
+
+- Added Apple10 Metal 4 register-only `16x16` SDPA forward and stacked/tile-packed MPS blocked VJP backward, lazy Metal pipeline compilation, opt-in `MARROW_METAL_ARCHIVE=1` binary archive caching, and vectorized BF16/tail Cross-Entropy.
+- Added `GROUP_N=8` L2 swizzle and native GGUF prefill kernels (`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), byte-safe `Q8_0` loads, `FA256`, M-invariant split-KV decode, 0-barrier paged chunk SDPA, single `F32 -> F16` projection casting per layer, async CoW fork blit, batched `forward_raw_hidden`, and GPU argmax.
+- Added Metal `im2col`/`col2im` MPS Conv2D fast paths, simdgroup-parallel BN2D/GroupNorm, batched BF16 BMM, activation ops in `mmg_prepare_conv_stack`, and `--device metal`/`cuda` routing for `.onnx` in `marrow_run`.
+- Added `cublasLt` epilogue constants (`RELU_BIAS`, `GELU_BIAS`), raised CUDA Graph projection autotuning cap from 8 to 24, added `cuda_build.py --all --check-spills` register-spill verification (0 spills across all 4 fatbins), and added 2-tier determinism primitives (batch-invariant fixed-order GEMM/RMSNorm, Ozaki 3-pass exact INT8 dot, and polynomial `exp_det_f32`).
+
+### Training, precision, and quantization
+
+- Added `DType.F8E5M2`, `dtype_code_i64` FP8 codes, `dev_moe_topk_router`/`dev_fp8_gemv`/`dev_ssm_step` wrappers, NF4 SIMD GEMM, NF4 double-quant scales, and fake-quant STE helpers.
+- Added `ag_linear_cross_entropy_fwd_bwd` (online LSE, softcap, gradient filtering, Kahan `dW`), `ag_tiled_mlp`, `ag_affine_scan_with_state`, `ag_gated_delta_rule`, dynamic-map `AdamW8bit` (exact `0.0` midpoint, ~25% moment memory), `MultiStep4`/`CosineWarmRestarts`/`OneCycle` schedulers, `selective_log_softmax`, `grpo_loss`, `dpo_loss`, `rsLoRA`, and `UnifiedTrainer.finish_micro_step_adamw8bit`.
+- Extended GGUF decoding to `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`, repacked `Q4_0`, IQ byte-len metadata, and multiplication-free `ternary_lut15_gemv_f32`. Added safetensors adapters for GPTQ, AWQ, bitsandbytes NF4, and FP8 blockwise scaling.
+- Added native GGUF v3 quantizers (`Q8_0`, `Q4_0`, `Q4_K`, `IQ4_XS`) with `--imatrix` importance weighting in `marrow_run quantize`, asymmetric `KiviQ4KvCache` with sink preservation and learnable sink logits, `CpuMt` 2D `(M, N)` GEMM tiling with SIMD `f32x8` RMSNorm/softmax, and ARM64 NEON `SDOT` `Q8_0` plus BF16/FP16 GEMV fast paths.
+
+### Grammar, tokenizer, serving, Hub, and Python
+
+- Added pure-Blood GBNF parser/matcher, `StructuralTagMatcher`, `AdaptiveTokenMask`, `compute_fast_forward_tokens`, 2-tier Hot/Cold BPE merge queue, `O(1)` `StreamDetokenizer`, and `render_chat_with_tools_and_thinking`.
+- Added `ReasoningStreamParser` with reasoning budget auto-close, `MultiLoraRegistry`, `HiCacheTierTable` (`Gpu`/`Cpu`/`Disk`), response formatters for `/v1/messages`, `/v1/responses`, `/v1/tokenize`, and `/v1/detokenize`, EAGLE `build_tree_attention_mask`, exact `speculative_rejection_sample`, and `logit_bias`/`typical_p`/`xtc`/`dry`/`MirostatV2` samplers.
+- Added `@revision` and `HF_ENDPOINT` support plus `parse_safetensors_index_shards` in `marrow_hub`, and a zero-copy `marrow.Tensor` DLPack wrapper in `python/marrow/__init__.py`.
+
 ## [0.3.5] - 2026-12-29
 
 ### Training and inference
