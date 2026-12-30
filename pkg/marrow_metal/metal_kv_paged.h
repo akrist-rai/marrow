@@ -361,13 +361,19 @@ kernel void mp_paged_gqa_sdpa(
     device float *o = out + (b * p.heads + h) * p.head_dim;
     device const int *row_tbl = block_table + b * p.max_blocks;
 
-    threadgroup float sm[8];
-    uint64_t d0 = tid;
-    uint64_t d1 = tid + 128u;
-    float q0 = (d0 < p.head_dim) ? q[d0] : 0.0f;
-    float q1 = (d1 < p.head_dim) ? q[d1] : 0.0f;
-    float acc0 = 0.0f, acc1 = 0.0f;
+    threadgroup float _unused_sm[1];
+    (void)_unused_sm;
+    constexpr float LOG2E = 1.4426950408889634f;
+    float q_r[8];
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+        q_r[i] = (d < p.head_dim) ? q[d] : 0.0f;
+        acc[i] = 0.0f;
+    }
     float m = -1.0e30f, l = 0.0f;
+    uint n_chunks = (uint)((p.head_dim + 31u) >> 5);
+    if (n_chunks > 8u) n_chunks = 8u;
 
     for (uint64_t t = start; t < kv_len; ++t) {
         int pb = row_tbl[t / MP_PAGE_TOKENS];
@@ -376,50 +382,58 @@ kernel void mp_paged_gqa_sdpa(
         uint64_t poff = soff * p.head_dim;
         float ks = (p.kv_dtype == 2u) ? k_scale_pool[soff] : 1.0f;
         float vs = (p.kv_dtype == 2u) ? v_scale_pool[soff] : 1.0f;
-        float k0 = 0.0f, k1 = 0.0f;
-        if (d0 < p.head_dim) {
-            if (p.kv_dtype == 1u) k0 = (float)((device const half *)k_pool)[poff + d0];
-            else if (p.kv_dtype == 2u) k0 = (float)((device const char *)k_pool)[poff + d0] * ks;
-            else k0 = ((device const float *)k_pool)[poff + d0];
+        float dot = 0.0f;
+        if (p.kv_dtype == 1u) {
+            device const half *kp = (device const half *)k_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) dot += q_r[i] * (float)kp[d];
+            }
+        } else if (p.kv_dtype == 2u) {
+            device const char *kp = (device const char *)k_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) dot += q_r[i] * ((float)kp[d] * ks);
+            }
+        } else {
+            device const float *kp = (device const float *)k_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) dot += q_r[i] * kp[d];
+            }
         }
-        if (d1 < p.head_dim) {
-            if (p.kv_dtype == 1u) k1 = (float)((device const half *)k_pool)[poff + d1];
-            else if (p.kv_dtype == 2u) k1 = (float)((device const char *)k_pool)[poff + d1] * ks;
-            else k1 = ((device const float *)k_pool)[poff + d1];
-        }
-        float dot = q0 * k0 + q1 * k1;
         dot = simd_sum(dot);
-        if (lane == 0u) sm[sg] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float v = (lane < 4u) ? sm[lane] : 0.0f;
-            v = simd_sum(v);
-            if (lane == 0u) sm[0] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float score = mp_softcap(sm[0] * p.scale, p.softcap);
+        float score = mp_softcap(dot * p.scale, p.softcap);
         float m_new = max(m, score);
-        float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-        float pr = exp(score - m_new);
+        float alpha = (m > -1.0e29f) ? fast::exp2((m - m_new) * LOG2E) : 0.0f;
+        float pr = fast::exp2((score - m_new) * LOG2E);
         l = l * alpha + pr;
         m = m_new;
-        if (d0 < p.head_dim) {
-            float v0 = (p.kv_dtype == 1u) ? (float)((device const half *)v_pool)[poff + d0] :
-                       (p.kv_dtype == 2u) ? ((float)((device const char *)v_pool)[poff + d0] * vs) :
-                       ((device const float *)v_pool)[poff + d0];
-            acc0 = acc0 * alpha + pr * v0;
+        if (p.kv_dtype == 1u) {
+            device const half *vp = (device const half *)v_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) acc[i] = acc[i] * alpha + pr * (float)vp[d];
+            }
+        } else if (p.kv_dtype == 2u) {
+            device const char *vp = (device const char *)v_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) acc[i] = acc[i] * alpha + pr * ((float)vp[d] * vs);
+            }
+        } else {
+            device const float *vp = (device const float *)v_pool + poff;
+            for (uint i = 0u; i < n_chunks; ++i) {
+                uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+                if (d < p.head_dim) acc[i] = acc[i] * alpha + pr * vp[d];
+            }
         }
-        if (d1 < p.head_dim) {
-            float v1 = (p.kv_dtype == 1u) ? (float)((device const half *)v_pool)[poff + d1] :
-                       (p.kv_dtype == 2u) ? ((float)((device const char *)v_pool)[poff + d1] * vs) :
-                       ((device const float *)v_pool)[poff + d1];
-            acc1 = acc1 * alpha + pr * v1;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    if (d0 < p.head_dim) o[d0] = acc0 * inv_l;
-    if (d1 < p.head_dim) o[d1] = acc1 * inv_l;
+    for (uint i = 0u; i < n_chunks; ++i) {
+        uint64_t d = (uint64_t)lane + (uint64_t)i * 32u;
+        if (d < p.head_dim) o[d] = acc[i] * inv_l;
+    }
 }
 
 struct MpChunkRopeP {
@@ -713,6 +727,7 @@ typedef struct {
     uint64_t chunk_cap;
     uint64_t c_tokens;
     uint64_t c_x;
+    uint64_t c_x_f16;
     uint64_t c_h;
     uint64_t c_q_in;
     uint64_t c_k_in;
@@ -795,6 +810,7 @@ void marrow_metal_kv_batch_close(uint64_t pool_handle) {
     if (p->d_dummy) marrow_metal_train_free(p->d_dummy);
     if (p->c_tokens) marrow_metal_train_free(p->c_tokens);
     if (p->c_x) marrow_metal_train_free(p->c_x);
+    if (p->c_x_f16) marrow_metal_train_free(p->c_x_f16);
     if (p->c_h) marrow_metal_train_free(p->c_h);
     if (p->c_q_in) marrow_metal_train_free(p->c_q_in);
     if (p->c_k_in) marrow_metal_train_free(p->c_k_in);
@@ -1063,7 +1079,7 @@ static int32_t mp_encode_batch_body(
         [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
         [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5]; [e setBuffer:mt_buf(p->d_slot_pos) offset:0 atIndex:6];
         [e setBuffer:mt_buf(p->d_attn_out) offset:0 atIndex:7]; [e setBytes:&sp length:sizeof(sp) atIndex:8];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch_n * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch_n * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
             mp_encode_linear(e, &s->weights[bw + 4u], p->d_attn_out, p->d_q_in, p->d_dummy, batch_n, s->dim, qd, 0);
@@ -1280,9 +1296,16 @@ static int32_t mp_run_arch_single(MetalKvSession *s, const uint32_t *tokens, uin
         uint64_t slot0 = 0u;
         float *logits_tmp = (float *)malloc((size_t)s->vocab * sizeof(float));
         if (!logits_tmp) return -4;
-        for (uint64_t t = 0u; t < seq_q; ++t) {
-            rc = marrow_metal_kv_batch_decode_step(arch_pool, &tokens[t], &slot0, 1u, logits_tmp);
-            if (rc != 0) break;
+        if (seq_q >= 8u) {
+            rc = marrow_metal_kv_batch_prefill_slot(arch_pool, 0u, tokens, seq_q - 1u);
+            if (rc == 0) {
+                rc = marrow_metal_kv_batch_decode_step(arch_pool, &tokens[seq_q - 1u], &slot0, 1u, logits_tmp);
+            }
+        } else {
+            for (uint64_t t = 0u; t < seq_q; ++t) {
+                rc = marrow_metal_kv_batch_decode_step(arch_pool, &tokens[t], &slot0, 1u, logits_tmp);
+                if (rc != 0) break;
+            }
         }
         if (rc == 0) {
             memcpy([mt_buf(s->d_logits) contents], logits_tmp, (size_t)s->vocab * sizeof(float));
@@ -1428,6 +1451,7 @@ static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s
     if (need_c > cap) cap = need_c;
     if (p->c_tokens) { marrow_metal_train_free(p->c_tokens); p->c_tokens = 0u; }
     if (p->c_x) { marrow_metal_train_free(p->c_x); p->c_x = 0u; }
+    if (p->c_x_f16) { marrow_metal_train_free(p->c_x_f16); p->c_x_f16 = 0u; }
     if (p->c_h) { marrow_metal_train_free(p->c_h); p->c_h = 0u; }
     if (p->c_q_in) { marrow_metal_train_free(p->c_q_in); p->c_q_in = 0u; }
     if (p->c_k_in) { marrow_metal_train_free(p->c_k_in); p->c_k_in = 0u; }
@@ -1449,6 +1473,10 @@ static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s
     rc |= marrow_metal_train_alloc(cap * qd * sizeof(float), &p->c_attn_out);
     rc |= marrow_metal_train_alloc(cap * s->hidden * sizeof(float), &p->c_gate);
     rc |= marrow_metal_train_alloc(cap * s->hidden * sizeof(float), &p->c_up);
+    uint64_t max_in = s->dim;
+    if (qd > max_in) max_in = qd;
+    if (s->hidden > max_in) max_in = s->hidden;
+    rc |= marrow_metal_train_alloc(cap * max_in * sizeof(uint16_t), &p->c_x_f16);
     if (rc != 0) return -5;
     p->chunk_cap = cap;
     return 0;
@@ -1457,11 +1485,21 @@ static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s
 static void mp_encode_chunk_linear(
     id<MTLComputeCommandEncoder> e,
     const MetalKvWeight *w,
-    uint64_t d_x, uint64_t d_y, uint64_t dummy,
+    uint64_t d_x, uint64_t d_x_f16, uint64_t d_y, uint64_t dummy,
     uint64_t m, uint64_t n, uint64_t k, int32_t add_to_out
 ) {
     if (m >= 8u && g_mt_kv_lib != nil) {
-        mt_kv_encode_linear(e, w, d_x, 0u, d_y, m, n, k, add_to_out, 0);
+        uint64_t xf = 0u;
+        if (d_x_f16 && g_mt_kv_f32_to_f16 && (w->kind == 1 || w->kind == 2 || w->kind == 3)) {
+            uint64_t xn = m * k;
+            [e setComputePipelineState:g_mt_kv_f32_to_f16];
+            [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+            [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:1];
+            [e setBytes:&xn length:sizeof(xn) atIndex:2];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)xn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            xf = d_x_f16;
+        }
+        mt_kv_encode_linear(e, w, d_x, xf, d_y, m, n, k, add_to_out, 0);
         return;
     }
     mp_encode_linear(e, w, d_x, d_y, dummy, m, n, k, add_to_out);
@@ -1513,9 +1551,9 @@ static void mp_encode_chunk_body(
         [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:2]; [e setBytes:&rp length:sizeof(rp) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        mp_encode_chunk_linear(e, &s->weights[bw + 1u], p->c_h, p->c_q_in, p->d_dummy, c, qd, s->dim, 0);
-        mp_encode_chunk_linear(e, &s->weights[bw + 2u], p->c_h, p->c_k_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
-        mp_encode_chunk_linear(e, &s->weights[bw + 3u], p->c_h, p->c_v_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 1u], p->c_h, p->c_x_f16, p->c_q_in, p->d_dummy, c, qd, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 2u], p->c_h, p->c_x_f16, p->c_k_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 3u], p->c_h, p->c_x_f16, p->c_v_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
 
         if (s->d_q_bias[l]) {
             struct { uint64_t r, c; } bp = { c, qd };
@@ -1575,14 +1613,14 @@ static void mp_encode_chunk_body(
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
-            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_q_in, p->d_dummy, c, s->dim, qd, 0);
+            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x_f16, p->c_q_in, p->d_dummy, c, s->dim, qd, 0);
             struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { c, s->dim, s->eps, s->rmsnorm_unit_offset };
             [e setComputePipelineState:g_mt_kv_rms_add];
             [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_attn_norm[l]) offset:0 atIndex:1];
             [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x, p->d_dummy, c, s->dim, qd, 1);
+            mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x_f16, p->c_x, p->d_dummy, c, s->dim, qd, 1);
         }
 
         [e setComputePipelineState:g_mp_rms];
@@ -1590,22 +1628,22 @@ static void mp_encode_chunk_body(
         [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:2]; [e setBytes:&rp length:sizeof(rp) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        mp_encode_chunk_linear(e, &s->weights[bw + 6u], p->c_h, p->c_gate, p->d_dummy, c, s->hidden, s->dim, 0);
-        mp_encode_chunk_linear(e, &s->weights[bw + 7u], p->c_h, p->c_up, p->d_dummy, c, s->hidden, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 6u], p->c_h, p->c_x_f16, p->c_gate, p->d_dummy, c, s->hidden, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 7u], p->c_h, p->c_x_f16, p->c_up, p->d_dummy, c, s->hidden, s->dim, 0);
         struct { uint64_t n; int32_t act, pad; } ap = { c * s->hidden, s->ffn_act, 0 };
         [e setComputePipelineState:g_mp_act];
         [e setBuffer:mt_buf(p->c_gate) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->c_up) offset:0 atIndex:1];
         [e setBytes:&ap length:sizeof(ap) atIndex:2];
         [e dispatchThreads:MTLSizeMake((NSUInteger)ap.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (s->d_post_ffn_norm && s->d_post_ffn_norm[l] && g_mt_kv_rms_add) {
-            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_q_in, p->d_dummy, c, s->dim, s->hidden, 0);
+            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x_f16, p->c_q_in, p->d_dummy, c, s->dim, s->hidden, 0);
             struct { uint64_t rows, cols; float eps; int32_t uoff; } rap = { c, s->dim, s->eps, s->rmsnorm_unit_offset };
             [e setComputePipelineState:g_mt_kv_rms_add];
             [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_post_ffn_norm[l]) offset:0 atIndex:1];
             [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:2]; [e setBytes:&rap length:sizeof(rap) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x, p->d_dummy, c, s->dim, s->hidden, 1);
+            mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x_f16, p->c_x, p->d_dummy, c, s->dim, s->hidden, 1);
         }
     }
 }

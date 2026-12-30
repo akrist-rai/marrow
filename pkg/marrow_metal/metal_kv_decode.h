@@ -1672,8 +1672,11 @@ kernel void mt_kv_gguf_prefill_f32(
             if (p.ggml_type == 8) {
                 device const uchar* blk = raw + (nr * (p.k >> 5) + (kb >> 5)) * 34u;
                 half dh = (half)mt_gguf_f16(blk);
-                device const char* q = (device const char*)(blk + 2u + b_half);
-                for (uint j = 0u; j < 16u; ++j) dstB[j] = (half)q[j] * dh;
+                device const char4* q4 = (device const char4*)(blk + 2u + b_half);
+                *((threadgroup half4*)(dstB + 0u)) = half4(q4[0]) * dh;
+                *((threadgroup half4*)(dstB + 4u)) = half4(q4[1]) * dh;
+                *((threadgroup half4*)(dstB + 8u)) = half4(q4[2]) * dh;
+                *((threadgroup half4*)(dstB + 12u)) = half4(q4[3]) * dh;
             } else if (p.ggml_type == 6) {
                 device const uchar* blk = raw + (nr * (p.k >> 5) + (kb >> 5)) * 22u;
                 float d = mt_gguf_f16(blk);
@@ -1689,11 +1692,14 @@ kernel void mt_kv_gguf_prefill_f32(
                 uint grp = ((uint)kb & 255u) >> 5;
                 uchar sc, mn;
                 mt_gguf_scale_min_k4(grp, blk + 4u, sc, mn);
-                float d = mt_gguf_f16(blk) * float(sc);
-                float m = mt_gguf_f16(blk + 2u) * float(mn);
-                device const uchar* qs = blk + 16u + (grp >> 1) * 32u + b_half;
+                half dh = (half)(mt_gguf_f16(blk) * float(sc));
+                half mh = (half)(mt_gguf_f16(blk + 2u) * float(mn));
+                device const uchar4* qs4 = (device const uchar4*)(blk + 16u + (grp >> 1) * 32u + b_half);
                 uint sh = (grp & 1u) * 4u;
-                for (uint j = 0u; j < 16u; ++j) dstB[j] = (half)(d * float((qs[j] >> sh) & 15u) - m);
+                for (uint q = 0u; q < 4u; ++q) {
+                    uchar4 v = qs4[q];
+                    *((threadgroup half4*)(dstB + q * 4u)) = half4((half)((v.x >> sh) & 15u), (half)((v.y >> sh) & 15u), (half)((v.z >> sh) & 15u), (half)((v.w >> sh) & 15u)) * dh - mh;
+                }
             } else if (p.ggml_type == 13) {
                 device const uchar* blk = raw + (nr * (p.k >> 8) + (kb >> 8)) * 176u;
                 uint grp = ((uint)kb & 255u) >> 5;

@@ -67,12 +67,12 @@ int32_t marrow_fs_pread_f32(const uint8_t* path_ptr, uint64_t path_len, uint64_t
 int32_t marrow_run_gpu_init(int32_t kind) {
     /* kind: 1 = cuda, 2 = metal */
     if (kind != 2) return -1;
-    return marrow_metal_train_init();
+    return marrow_metal_init();
 }
 
 int32_t marrow_run_has_packed_gguf(void) { return 1; }
 int32_t marrow_run_has_cuda(void) { return 0; }
-int32_t marrow_run_has_metal(void) { return marrow_metal_train_init() == 0 ? 1 : 0; }
+int32_t marrow_run_has_metal(void) { return marrow_metal_init() == 0 ? 1 : 0; }
 int32_t marrow_run_has_accel(void) { return 1; }
 int32_t marrow_run_set_device(int32_t dev_idx) { return marrow_metal_set_device(dev_idx); }
 

@@ -3119,6 +3119,37 @@ static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
                     output = op->p1;
                     break;
                 }
+                case MMG_OP_AVGPOOL2D: {
+                    if (![x.shape isEqual:@[@(u[0]), @(u[2]), @(u[3]), @(u[1])]]) return;
+                    MPSGraphPooling2DOpDescriptor *pd = [MPSGraphPooling2DOpDescriptor
+                        descriptorWithKernelWidth:u[5] kernelHeight:u[4] strideInX:i[1] strideInY:i[0]
+                        dilationRateInX:1 dilationRateInY:1 paddingLeft:i[3] paddingRight:i[3]
+                        paddingTop:i[2] paddingBottom:i[2] paddingStyle:MPSGraphPaddingStyleExplicit
+                        dataLayout:MPSGraphTensorNamedDataLayoutNHWC];
+                    y = [graph avgPooling2DWithSourceTensor:x descriptor:pd name:nil];
+                    if (![y.shape isEqual:@[@(u[0]), @(u[6]), @(u[7]), @(u[1])]]) return;
+                    output = op->p1;
+                    break;
+                }
+                case MMG_OP_ADAPTIVE_AVGPOOL2D: {
+                    if (![x.shape isEqual:@[@(u[0]), @(u[2]), @(u[3]), @(u[1])]]) return;
+                    if (u[4] == 1 && u[5] == 1) {
+                        y = [graph meanOfTensor:x axes:@[@1, @2] name:nil];
+                    } else if (u[2] % u[4] == 0 && u[3] % u[5] == 0) {
+                        NSUInteger kh = u[2] / u[4], kw = u[3] / u[5];
+                        MPSGraphPooling2DOpDescriptor *pd = [MPSGraphPooling2DOpDescriptor
+                            descriptorWithKernelWidth:kw kernelHeight:kh strideInX:kw strideInY:kh
+                            dilationRateInX:1 dilationRateInY:1 paddingLeft:0 paddingRight:0
+                            paddingTop:0 paddingBottom:0 paddingStyle:MPSGraphPaddingStyleExplicit
+                            dataLayout:MPSGraphTensorNamedDataLayoutNHWC];
+                        y = [graph avgPooling2DWithSourceTensor:x descriptor:pd name:nil];
+                    } else {
+                        return;
+                    }
+                    if (![y.shape isEqual:@[@(u[0]), @(u[4]), @(u[5]), @(u[1])]]) return;
+                    output = op->p1;
+                    break;
+                }
                 case MMG_OP_BIN: {
                     MPSGraphTensor *rhs = values[@(op->p1)];
                     if (u[2] || !rhs || ![x.shape isEqual:rhs.shape] || u[0] != u[1] || mmg_elements(x.shape) != u[0]) return;
@@ -3151,8 +3182,10 @@ static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
         id<MTLBuffer> result = mmg_get_buf(g, output);
         if (!result || [result length] < mmg_elements(y.shape) * (g->dtype_mode ? 2 : 4)) return;
         MPSGraphTensor *y_nchw = [graph transposeTensor:y permutation:@[@0, @3, @1, @2] name:nil];
+        MPSGraphCompilationDescriptor *cdesc = [MPSGraphCompilationDescriptor new];
+        cdesc.optimizationLevel = MPSGraphOptimizationLevel1;
         MPSGraphExecutable *exe = [graph compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:g_device]
-            feeds:types targetTensors:@[y_nchw] targetOperations:nil compilationDescriptor:nil];
+            feeds:types targetTensors:@[y_nchw] targetOperations:nil compilationDescriptor:cdesc];
         if (!exe || exe.feedTensors.count != types.count) return;
         NSMutableArray *in = [NSMutableArray array];
         for (MPSGraphTensor *t in exe.feedTensors) {
