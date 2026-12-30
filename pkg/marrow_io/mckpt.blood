@@ -308,15 +308,15 @@ pub fn read_mckpt_v2_bundle(
     let weights = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..bundle.weight_shards.len() {
         let shard = read_safetensors(mut ctx, bundle.weight_shards[i].1.view_of(), pinned)?
-        for (k, v) in shard {
-            weights.insert(k, v)
+        for (k, v) in shard.entries() {
+            weights.insert(k.clone(), v.clone())
         }
     }
     let optim_state = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..bundle.optim_shards.len() {
         let shard = read_safetensors(mut ctx, bundle.optim_shards[i].1.view_of(), pinned)?
-        for (k, v) in shard {
-            optim_state.insert(k, v)
+        for (k, v) in shard.entries() {
+            optim_state.insert(k.clone(), v.clone())
         }
     }
     MckptBundle {

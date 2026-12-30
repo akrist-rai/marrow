@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">An AI-agent-native ML and inference runtime in Blood (<code>v0.0.25</code>): <code>caps: []</code>, <code>0 unsafe</code>, zero-CPython native binaries.</h3>
+<h3 align="center">An AI-agent-native ML and inference runtime in Blood (<code>v0.0.28</code>): <code>caps: []</code>, <code>0 unsafe</code>, zero-CPython native binaries.</h3>
 
 <div align="center">
 
@@ -36,7 +36,7 @@ Download [v0.3.5](https://github.com/codepawl/marrow/releases/tag/v0.3.5) for Wi
 
 The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
-For CUDA and the full CLI, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
+For CUDA and the full CLI, build from source with [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
 
 ### Clone and build
 
@@ -90,7 +90,7 @@ The sample model memorizes three sentences. Check that the prompt completes with
 
 ### Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
+Use Blood `0.0.28` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

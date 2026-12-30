@@ -536,7 +536,7 @@ pub fn compute_fast_forward_tokens(
     let out = Vec.new<u32>()
     let cur = st.clone_state()
     for _step in 0u64..max_ff {
-        if cur.failed || cur.is_done() { break }
+        if cur.failed || cur.is_complete(schema) { break }
         for w in 0u64..vm.n_words { vm.scratch_bits[w] = 0u64 }
         let allowed: u64 = 0u64
         if vm.node_edge_len[0u64] > 0u16 {

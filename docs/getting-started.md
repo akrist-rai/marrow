@@ -6,20 +6,20 @@ This guide covers installation, minimal Blood setup, running the five examples, 
 
 Install these tools before building `marrow`:
 
-- [Blood `v0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on `PATH`.
+- [Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
 - Python 3.10+ to run `marrow`. Install uv on Windows.
 - Optional: **CUDA toolkit** for `marrow_cuda` on Windows or Linux.
 - Optional: **Xcode Command Line Tools** for `marrow_metal` on Apple Silicon macOS.
 - Optional: **uv** and Python with `torch` and `numpy` to export `.pt2` models.
 
-## Upgrade from Blood 0.0.24
+## Upgrade from Blood 0.0.25
 
-1. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.25/docs/windows-bootstrap.md) for `0.0.25` and open a new terminal. On macOS or Linux, install the pinned release or run `blood update`.
-2. Check that `blood --version` reports `0.0.25`.
+1. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md) for `0.0.28` and open a new terminal. On macOS or Linux, install the pinned release or run `blood update`.
+2. Check that `blood --version` reports `0.0.28`.
 3. Rerun the setup script below to fetch the locked dependencies and rebuild the executables and CUDA kernels.
 
-No source rewrite is needed.
+Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct dependencies for `0.0.28`.
 
 ## Run a prebuilt executable
 
@@ -81,7 +81,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
+Use Blood `0.0.28` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

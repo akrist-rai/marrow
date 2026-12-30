@@ -1,6 +1,6 @@
-# Troubleshooting and Blood v0.0.25 Idioms
+# Troubleshooting and Blood v0.0.28 Idioms
 
-## 1. Blood v0.0.25 Language Rules
+## 1. Blood v0.0.28 Language Rules
 
 - Pass `mut ctx` explicitly. `let mut` is not Blood syntax.
 - Do not escape quotes inside `${...}` interpolation. Write inner string literals unescaped: `"${helper("arg")}"`.
@@ -18,7 +18,7 @@
 Put Blood and LLVM on `PATH` and set `BLOOD_CC`:
 
 ```powershell
-$env:PATH = "D:\tools\blood-0.0.25\bin;D:\tools\llvm-21.1.8\bin;$env:PATH"
+$env:PATH = "D:\tools\blood-0.0.28\bin;D:\tools\llvm-21.1.8\bin;$env:PATH"
 $env:BLOOD_CC = "D:\tools\llvm-21.1.8\bin\clang.exe"
 ```
 
