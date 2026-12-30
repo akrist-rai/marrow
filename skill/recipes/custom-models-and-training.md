@@ -42,10 +42,26 @@ Remember to call `opt.release_device_state(mut m.ctx)` and `ema.release(mut ctx)
 
 - **RAII no-grad guard**: `let guard = m.tape.no_grad()` followed by `defer m.tape.restore_grad(move guard)` (enforced linear struct).
 - **Gradient checkpointing**: implement `layer MyCkpt: marrow_autograd.CheckpointRunner needs { marrow_core.Backend }`, call `ag_checkpoint_service`, and run `tape.backward_with_runners`.
-- **Optimizers**: `SGD`, `AdamW`, `Adam`, `Muon`, `RMSprop`, `Adagrad`, `Adafactor`. All support `.from_param_groups`, `.set_lr`, `.backward_step`, `.release_device_state`, `.export_state_dict_backend`, and `.load_state_dict_backend`.
+- **Optimizers**: `SGD`, `AdamW`, `Adam`, `AdamW8bit`, `Muon`, `RMSprop`, `Adagrad`, `Adafactor`. All support `.from_param_groups`, `.set_lr`, `.set_group_lrs`, `.backward_step`, `.release_device_state`, `.export_state_dict_backend`, and `.load_state_dict_backend`. Direct `opt.lr = ...` edits auto-sync on the next `.step()` across all optimizers while preserving group ratios.
+- **GPU pool flush**: Call `ctx.empty_device_cache(dev)` between stages or eval passes to release idle slab memory on CUDA and Metal without tearing down active weights.
 - **Initializers & helpers**: 15 `init` functions, `clip_grad_norm_`, `clip_grad_norm_p_`, `clip_grad_value_`, device-native `EMA`, and `fuse_conv_bn_eval`.
 - **Losses**: `cross_entropy_loss`, `token_cross_entropy`, `mse_loss`, `l1_loss`, `bce_with_logits_loss`, `nll_loss`, `smooth_l1_loss`, `huber_loss`, `bce_loss`, `kl_div_loss`, `cosine_embedding_loss`.
 - **Differentiable distributions** (`marrow_distributions`): `Normal`, `Uniform`, `Bernoulli`, `Categorical`, `Gumbel` with `.log_prob_ag` and `.entropy_ag`.
+
+### Fused GPU Ops First
+
+Avoid writing host-side `for t in 0..seq` or `for c in 0..n_chunks` autograd loops on GPU tensors. Every step inside a host loop records separate tape nodes, pins CPU at 100%, and multiplies activation VRAM. Route sequence and memory-heavy blocks to the native fused ops instead:
+
+| Pattern | Use This Native Op |
+| --- | --- |
+| Sliding-window causal attention (0-byte mask) | `ag_sdpa_window(..., window_size, scale)` |
+| Short depthwise causal conv1d (optional bias + SiLU) | `ag_causal_conv1d(mut ctx, mut tape, x, weight, bias, silu)` |
+| Gated DeltaNet / Falcon-1 recurrence (`shift_key`, bounded decay) | `ag_gated_delta_rule_ext(...)` |
+| 2-state momentum delta-rule recurrence (`S`, `M`, optional `r_norm`) | `ag_momentum_delta_rule_ext(...)` |
+| Linear affine recurrence with optional initial state | `ag_affine_scan_with_state(...)` |
+| Large-vocab LM head + cross-entropy | `ag_linear_cross_entropy_fwd_bwd(...)` |
+| Low-VRAM SwiGLU FFN over long sequences | `ag_tiled_mlp(...)` |
+| Static CUDA training step replay | `CudaTrainGraph.{new, begin_capture, end_capture, replay, destroy}` |
 
 ## 4. QLoRA Fine-Tuning and Merge CLI
 

@@ -87,10 +87,56 @@ def run_cli(arguments: list[str], binary_name: str = "marrow_run") -> dict:
         [str(binary), *arguments],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     last_line = completed.stdout.strip().splitlines()[-1]
     return json.loads(last_line)
+
+
+def doctor(binary_name: str = "marrow_run") -> dict:
+    return run_cli(["doctor", "--json"], binary_name=binary_name)
+
+
+def models(binary_name: str = "marrow_run") -> dict:
+    return run_cli(["models", "--json"], binary_name=binary_name)
+
+
+def inspect(model_path: str | Path, binary_name: str = "marrow_run") -> dict:
+    return run_cli(["inspect", str(model_path), "--json"], binary_name=binary_name)
+
+
+def fit(model_path: str | Path, max_seq: int | None = None, binary_name: str = "marrow_run") -> dict:
+    args = ["fit", str(model_path)]
+    if max_seq is not None:
+        args.extend(["--max-seq", str(max_seq)])
+    args.append("--json")
+    return run_cli(args, binary_name=binary_name)
+
+
+def train(
+    steps: int = 1,
+    data: str | Path | None = None,
+    device: str = "cpu",
+    save_ckpt: str | Path | None = None,
+    resume: str | Path | None = None,
+    extra_args: list[str] | None = None,
+    binary_name: str = "marrow_run",
+) -> dict:
+    args = ["train", "--device", device, "--steps", str(steps)]
+    if data is not None:
+        args.extend(["--data", str(data)])
+    else:
+        args.append("--demo")
+    if save_ckpt is not None:
+        args.extend(["--save-ckpt", str(save_ckpt)])
+    if resume is not None:
+        args.extend(["--resume", str(resume)])
+    if extra_args:
+        args.extend(extra_args)
+    args.append("--json")
+    return run_cli(args, binary_name=binary_name)
 
 
 class Tensor:

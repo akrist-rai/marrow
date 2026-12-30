@@ -5,6 +5,7 @@ extern service McpDiskFs {
     fn file_size(@ptr path_ptr: [u8], path_len: u64) -> u64 = "marrow_fs_file_size"
     fn pread_bytes(@ptr path_ptr: [u8], path_len: u64, offset: u64, @ptr mut dst: [u8], count: u64) -> i32 = "marrow_fs_pread_bytes"
     fn pread_f32(@ptr path_ptr: [u8], path_len: u64, offset: u64, @ptr mut dst: [f32], numel: u64) -> i32 = "marrow_fs_pread_f32"
+    fn scan_models(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_fs_scan_models"
 }
 
 extern service McpGpuSys {
@@ -13,6 +14,7 @@ extern service McpGpuSys {
     fn has_cuda() -> i32 = "marrow_run_has_cuda"
     fn has_metal() -> i32 = "marrow_run_has_metal"
     fn has_accel() -> i32 = "marrow_run_has_accel"
+    fn gpu_sm() -> i32 = "marrow_run_gpu_sm"
     fn gpu_mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "marrow_run_gpu_mem_info"
     fn kv_create(
         depth: u64, dim: u64, hidden: u64,
@@ -186,14 +188,56 @@ fn mcp_reply_text(id_raw: str, text: str, is_error: bool) needs { std.sys.Stdio 
     std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
 }
 
+fn mcp_scan_local_models() -> Vec<marrow_io.LocalModel> needs { McpDiskFs } {
+    let cap = marrow_io.MODEL_LIST_CAPACITY
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let raw_len = 0u64
+    let _rc = McpDiskFs.scan_models(mut buf, cap, mut raw_len)
+    let safe_len = if raw_len < cap { raw_len } else { cap }
+    marrow_io.parse_model_listing(buf.view_of()[0u64..safe_len])
+}
+
 fn tool_marrow_info() -> str needs { McpGpuSys } {
     let hc = McpGpuSys.has_cuda() != 0i32
     let hm = McpGpuSys.has_metal() != 0i32
     let ha = McpGpuSys.has_accel() != 0i32
+    let sm = McpGpuSys.gpu_sm()
+    let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
     let free_b: u64 = 0u64
     let tot_b: u64 = 0u64
     let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
-    "{\"version\":\"0.3.6\",\"blood\":\"0.0.28\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+    "{\"version\":\"0.3.6\",\"blood\":\"0.0.28\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+}
+
+fn tool_marrow_doctor() -> str needs { McpGpuSys, McpDiskFs } {
+    let hc = McpGpuSys.has_cuda() != 0i32
+    let hm = McpGpuSys.has_metal() != 0i32
+    let ha = McpGpuSys.has_accel() != 0i32
+    let sm = McpGpuSys.gpu_sm()
+    let free_b: u64 = 0u64
+    let tot_b: u64 = 0u64
+    let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
+    let models = mcp_scan_local_models()
+    let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
+    "{\"status\":\"ok\",\"version\":\"0.3.6\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"cached_models\":${models.len()},\"pure_core_packages\":7,\"core_caps\":\"[]\",\"core_unsafe\":0}"
+}
+
+fn tool_marrow_models() -> str needs { McpDiskFs } {
+    let models = mcp_scan_local_models()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"count\":${models.len()},\"models\":[")
+    for i in 0u64..models.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"name\":\"")
+        marrow_core.push_json_escaped(mut out, models[i].name.clone())
+        out.push_str("\",\"format\":\"")
+        marrow_core.push_json_escaped(mut out, models[i].fmt.clone())
+        out.push_str("\",\"bytes\":${models[i].bytes},\"path\":\"")
+        marrow_core.push_json_escaped(mut out, models[i].path.clone())
+        out.push_str("\"}")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 fn mcp_file_size(path: str) -> u64 needs { McpDiskFs } {
@@ -265,6 +309,24 @@ fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, 
         let ob = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading ONNX") }
         let prog = marrow_io.load_onnx_bytes(ob.view_of()) catch { _ => return .Err("failed parsing ONNX") }
         return .Ok("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"nodes\":${prog.nodes.len()}}")
+    }
+    let meta_bytes = std.sys.Fs.read("${model_path}/meta.json") catch { _ => Vec.new<u8>() }
+    if meta_bytes.len() > 0u64 {
+        let doc = std.json.Doc.parse_bytes(meta_bytes.view_of()) catch { _ => return .Err("invalid checkpoint meta.json") }
+        let root = doc.root()
+        let arch = if root.get("arch") is .Some(an) { an.as_str() ?? "" } else { "" }
+        let step = if root.get("step") is .Some(sn) { sn.as_u64() ?? 0u64 } else { 0u64 }
+        let seq_len = if root.get("seq_len") is .Some(qn) { qn.as_u64() ?? 0u64 } else { 0u64 }
+        let demo = if root.get("demo") is .Some(dn) { dn.as_bool() ?? false } else { false }
+        let ver = if root.get("version") is .Some(vn) { vn.as_u64() ?? 2u64 } else { 2u64 }
+        let can_gen = !demo
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"ok\",\"format\":\"mckpt_v2\",\"version\":${ver},\"path\":\"")
+        marrow_core.push_json_escaped(mut out, model_path)
+        out.push_str("\",\"arch\":\"")
+        marrow_core.push_json_escaped(mut out, arch)
+        out.push_str("\",\"step\":${step},\"seq_len\":${seq_len},\"can_generate\":${can_gen}}")
+        return .Ok(std.bytes.Bytes.into_str_lossy(move out))
     }
     let pb = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading file") }
     .Ok("{\"status\":\"ok\",\"bytes\":${pb.len()}}")
@@ -612,6 +674,8 @@ fn text_arg(args: std.json.DocNode, key: str, fallback: str) -> Option<str> {
 fn call_tool(mut cache: McpModelCache, name: str, args: std.json.DocNode) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
     if args.kind() != std.json.Kind.Object { return .Err("arguments must be an object") }
     if name == "marrow_info" { return .Ok(tool_marrow_info()) }
+    if name == "marrow_doctor" { return .Ok(tool_marrow_doctor()) }
+    if name == "marrow_models" { return .Ok(tool_marrow_models()) }
     if name != "marrow_fit" && name != "marrow_inspect" && name != "marrow_generate" && name != "marrow_quantize" {
         return .Err("unknown tool ${name}")
     }
@@ -684,7 +748,7 @@ fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio,
         let .Some(params) = root.get("params") else { return reply_tool_error(id_raw, "missing params") }
         let .Some(tname) = text_arg(params, "name", "") else { return reply_tool_error(id_raw, "name must be a string") }
         if tname.is_empty() { return reply_tool_error(id_raw, "missing tool name") }
-        if params.get("arguments").is_none() && tname != "marrow_info" {
+        if params.get("arguments").is_none() && tname != "marrow_info" && tname != "marrow_doctor" && tname != "marrow_models" {
             return reply_tool_error(id_raw, "missing arguments")
         }
         let args = params.get("arguments") ?? params
@@ -698,7 +762,7 @@ fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio,
 }
 
 fn tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"marrow_info\",\"description\":\"Report marrow version, GPU backends, VRAM, and sandbox caps\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_fit\",\"description\":\"Recommend weight quant, KV dtype, and max_seq for a model\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"max_seq\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_inspect\",\"description\":\"Inspect GGUF, ONNX, or binary model metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_generate\",\"description\":\"Generate text or schema-constrained JSON natively on GPU with resident model caching\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"tokenizer_path\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32767},\"max_seq\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":32768},\"json_schema\":{\"type\":\"string\"}},\"required\":[\"model_path\",\"tokenizer_path\",\"prompt\"]}},{\"name\":\"marrow_quantize\",\"description\":\"Quantize a GGUF or safetensors model to INT8 or INT4 safetensors\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"out_path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"i4\",\"int4\",\"i8\",\"int8\"]},\"group_size\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\",\"out_path\"]}}]}"
+    "{\"tools\":[{\"name\":\"marrow_info\",\"description\":\"Report marrow version, recommended backend, CUDA SM, GPU VRAM, and sandbox caps\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_doctor\",\"description\":\"Report full runtime health diagnostics matching marrow_run doctor --json\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_models\",\"description\":\"List locally cached GGUF and safetensors models\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_fit\",\"description\":\"Recommend weight quant, KV dtype, and max_seq for a model\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"max_seq\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_inspect\",\"description\":\"Inspect GGUF, ONNX, .mckpt checkpoint directory, or binary model metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_generate\",\"description\":\"Generate text or schema-constrained JSON natively on GPU with resident model caching\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"tokenizer_path\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32767},\"max_seq\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":32768},\"json_schema\":{\"type\":\"string\"}},\"required\":[\"model_path\",\"tokenizer_path\",\"prompt\"]}},{\"name\":\"marrow_quantize\",\"description\":\"Quantize a GGUF or safetensors model to INT8 or INT4 safetensors\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"out_path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"i4\",\"int4\",\"i8\",\"int8\"]},\"group_size\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\",\"out_path\"]}}]}"
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {

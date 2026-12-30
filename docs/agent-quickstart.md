@@ -20,8 +20,10 @@ Agents working in a different directory can start with the absolute path to `ski
 
 | Tool | Input |
 | --- | --- |
-| `marrow_info` | No arguments |
-| `marrow_inspect` | `model_path` |
+| `marrow_info` | No arguments (returns version, `recommended_backend`, `cuda_sm`, VRAM, sandbox caps) |
+| `marrow_doctor` | No arguments (full runtime health report matching `marrow_run doctor --json`) |
+| `marrow_models` | No arguments (lists locally cached GGUF and safetensors models) |
+| `marrow_inspect` | `model_path` (supports GGUF, ONNX, `.mckpt` v2 checkpoint directory with `meta.json`, or raw file) |
 | `marrow_fit` | `model_path`, optional `max_seq` |
 | `marrow_generate` | `model_path`, `tokenizer_path`, `prompt`. Pass `json_schema` as a JSON string. |
 | `marrow_quantize` | `model_path`, `out_path`, optional `mode` and `group_size` |

@@ -357,9 +357,35 @@ def check_recipe_signatures() -> list[str]:
     return errors
 
 
+def check_marrow_sig_coverage() -> list[str]:
+    """Ensure skill/marrow.sig documents every public ag_* op and key runtime entrypoints."""
+    sig_text = (REPO_ROOT / "skill/marrow.sig").read_text(encoding="utf-8")
+    errors: list[str] = []
+    ag_ops: set[str] = set()
+    for bfile in sorted((REPO_ROOT / "pkg/marrow_autograd").glob("*.blood")):
+        ag_ops.update(re.findall(r"^pub fn (ag_[a-z0-9_]+)\(", bfile.read_text(encoding="utf-8"), re.M))
+    missing_ops = sorted(op for op in ag_ops if not re.search(rf"\b{re.escape(op)}\b", sig_text))
+    if missing_ops:
+        errors.append(f"skill/marrow.sig missing {len(missing_ops)} ag_* ops: {', '.join(missing_ops)}")
+    required_symbols = (
+        "empty_device_cache",
+        "AdamW8bit",
+        "CudaTrainGraph",
+        "ag_sdpa_window",
+        "ag_causal_conv1d",
+        "ag_gated_delta_rule_ext",
+        "ag_momentum_delta_rule_ext",
+    )
+    for sym in required_symbols:
+        if sym not in sig_text:
+            errors.append(f"skill/marrow.sig missing required symbol: {sym}")
+    return errors
+
+
 def main() -> int:
     checks = [
         ("recipe_signatures", check_recipe_signatures),
+        ("marrow_sig_coverage", check_marrow_sig_coverage),
         ("core_sandbox", check_core_sandbox),
         ("opt_in_ffi_isolation", check_opt_in_isolation),
         ("manifest_versions", check_manifest_versions),
