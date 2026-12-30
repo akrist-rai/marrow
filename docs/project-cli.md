@@ -1,8 +1,8 @@
 # Train and compare local models
 
-Use the [current source installer](getting-started.md#build-from-source). Keep the checkout in place and add its `build` directory to your PATH. Check `marrow --help` before starting. The launcher uses Python 3.10+ and, on Windows, uv. Blood runs the model, optimizer and generation. The standalone `marrow_run` binary still works without Python.
+Install the [full bundle](getting-started.md#run-a-prebuilt-executable) and keep its `build` directory first on PATH. Check `marrow --version` and `marrow --help` before starting. The launcher uses Python 3.10+ and can also use uv on Windows. The native `marrow_run` binary works without Python.
 
-The standalone `marrow_run` v0.3.5 supports Hybrid 25M inference on CPU. Upgrade older runners before using Hybrid weights. Version 0.3.4 can silently treat SSD layers as attention.
+The standalone `marrow_run` v0.3.5 and later support Hybrid 25M inference on CPU. Upgrade older runners before using Hybrid weights. Version 0.3.4 can silently treat SSD layers as attention.
 
 ## Try a byte model
 
@@ -61,7 +61,7 @@ marrow inspect
 marrow generate "Once upon a time" --device cpu --max-tokens 24
 ```
 
-For NVIDIA training use `--device cuda` with the CUDA build. The installer builds the trainer once. Rerun the installer after changing the native code. The [standalone example](../examples/hybrid25/README.md) can also build from a separate checkout.
+For Hybrid training on macOS use `--device cpu`. For NVIDIA training use `--device cuda` with the Windows or Linux bundle. Each archive includes a compiled trainer. Rerun the installer after changing the native code. The [standalone example](../examples/hybrid25/README.md) can also build from a separate checkout.
 
 Each run stores training state in `state.mckpt` and prepares a model directory containing `config.json`, `tokenizer.json` and `model.safetensors`. Keep all three for inference. The CPU FP32 decoder uses SSD in layers 1, 3, 5 and 7. Keep the architecture set to `marrow_ssd`. With raw prompts the decoder adds BOS if absent. Keep the prompt and output within 128 positions. The project supports CPU generation for Hybrid. Explicit CUDA generation and chat return an error for this model.
 
