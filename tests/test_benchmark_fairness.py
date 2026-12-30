@@ -989,6 +989,24 @@ class PublishedRowsTests(unittest.TestCase):
             if path != "README.md":
                 self.assertIn(f"**{diagnostic}**", page)
 
+    def test_readme_chart_matches_t4_medians(self):
+        from xml.etree import ElementTree
+
+        root = Path(__file__).resolve().parents[1]
+        source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
+        totals = {k: v["4096"]["total_ms"] for k, v in source["default_clock"].items()
+                  if k != "marrow_before"}
+        self.assertIn("(assets/t4-latency.svg)", (root / "README.md").read_text(encoding="utf-8"))
+        svg = ElementTree.parse(root / "assets/t4-latency.svg")
+        groups = svg.findall("{*}g")
+        self.assertEqual([g.get("id") for g in groups], sorted(totals, key=totals.get))
+        for group in groups:
+            ms = totals[group.get("id")]
+            self.assertEqual(group.find("{*}text[@class='time']").text, f"{ms:.1f}")
+            width = float(group.find("{*}rect[@class='bar']").get("width"))
+            track = float(group.find("{*}rect[@class='track']").get("width"))
+            self.assertAlmostEqual(width, track * ms / max(totals.values()), places=2)
+
     def test_t4_total_latency_per_prompt_and_clock(self):
         root = Path(__file__).resolve().parents[1]
         data = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))

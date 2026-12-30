@@ -13,12 +13,7 @@
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/marrow-hero-dark.png">
-    <img alt="marrow code sample and verified benchmark highlights" src="assets/marrow-hero-light.png" width="880">
-  </picture>
-</p>
+[![Median time to generate 16 tokens on Qwen3-0.6B with a 4,096-token prompt on one NVIDIA T4. Marrow took 427.8 ms and torch.compile GQA took 630.2 ms.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
 
 ## Install
 

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 336" width="880" height="336" role="img" aria-labelledby="title description">
+  <title id="title">Qwen3-0.6B on one NVIDIA T4</title>
+  <desc id="description">Median time to generate 16 tokens from a 4,096-token prompt. Shorter bars indicate lower latency. Each engine ran eight timed passes at default clocks.</desc>
+  <style>
+    text { fill: #252830; font-family: -apple-system, "Segoe UI", Arial, sans-serif; font-size: 18px }
+    .frame { fill: #ffffff; stroke: #d1d5db }
+    .title { font-size: 24px; font-weight: 650 }
+    .note { font-size: 16px; fill: #565f6a }
+    .track { fill: #f2f3f5 }
+    .bar { fill: #8792a1 }
+    .time { font-variant-numeric: tabular-nums; text-anchor: end }
+    #marrow_f2f2 .bar, #marrow_f2f2 text { fill: #b30e19; font-weight: 700 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ebedf0 }
+      .frame { fill: #11151b; stroke: #3b424c }
+      .note { fill: #b9c0cb }
+      .track { fill: #222934 }
+      .bar { fill: #949fae }
+      #marrow_f2f2 .bar, #marrow_f2f2 text { fill: #ff7379 }
+    }
+  </style>
+  <rect class="frame" x="0.5" y="0.5" width="879" height="335" rx="12"/>
+  <text class="title" x="28" y="40">Qwen3-0.6B on one NVIDIA T4</text>
+  <text class="note" x="852" y="39" text-anchor="end">Median latency in ms</text>
+  <text class="note" x="28" y="70">4,096 input tokens, 16 generated tokens, FP16, batch size 1</text>
+  <g id="marrow_f2f2" transform="translate(0 104)">
+    <text x="28" y="6">Marrow</text>
+    <rect class="track" x="222" y="-9" width="524" height="18" rx="3"/>
+    <rect class="bar" x="222" y="-9" width="68.37" height="18" rx="3"/>
+    <text class="time" x="852" y="6">427.8</text>
+  </g>
+  <g id="torch_gqa" transform="translate(0 144)">
+    <text x="28" y="6">torch.compile GQA</text>
+    <rect class="track" x="222" y="-9" width="524" height="18" rx="3"/>
+    <rect class="bar" x="222" y="-9" width="100.73" height="18" rx="3"/>
+    <text class="time" x="852" y="6">630.2</text>
+  </g>
+  <g id="torch_sdpa" transform="translate(0 184)">
+    <text x="28" y="6">torch.compile SDPA</text>
+    <rect class="track" x="222" y="-9" width="524" height="18" rx="3"/>
+    <rect class="bar" x="222" y="-9" width="109.08" height="18" rx="3"/>
+    <text class="time" x="852" y="6">682.4</text>
+  </g>
+  <g id="llama_cpp" transform="translate(0 224)">
+    <text x="28" y="6">llama.cpp</text>
+    <rect class="track" x="222" y="-9" width="524" height="18" rx="3"/>
+    <rect class="bar" x="222" y="-9" width="127.10" height="18" rx="3"/>
+    <text class="time" x="852" y="6">795.2</text>
+  </g>
+  <g id="vllm" transform="translate(0 264)">
+    <text x="28" y="6">vLLM</text>
+    <rect class="track" x="222" y="-9" width="524" height="18" rx="3"/>
+    <rect class="bar" x="222" y="-9" width="524.00" height="18" rx="3"/>
+    <text class="time" x="852" y="6">3278.3</text>
+  </g>
+  <text class="note" x="28" y="310">Development build, default clocks, 8 measured passes after 3 warmups. Lower is faster.</text>
+</svg>
