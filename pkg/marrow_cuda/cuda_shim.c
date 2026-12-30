@@ -1274,7 +1274,7 @@ MARROW_API int32_t marrow_cg_create(
 
     g->arena_bytes = arena_bytes > 256u ? (size_t)arena_bytes : 256u;
     g->scratch_bytes = scratch_bytes > 256u ? (size_t)scratch_bytes : 256u;
-    g->ws_bytes = 4u * 1024u * 1024u;
+    g->ws_bytes = 32u * 1024u * 1024u;
     CUresult alloc_cr = p_cuMemAlloc_v2(&g->d_arena, g->arena_bytes);
     if (alloc_cr != 0) {
         log_cu_err("cuMemAlloc_v2(arena)", alloc_cr);
@@ -2267,7 +2267,7 @@ static int mg_norm_cast(const MarrowCudaGraph *g, size_t idx) {
     uint64_t bytes = rows * cols * 4;
     // A norm may replace exactly one residual input after reading it.
     // Partial overlaps or shared normalization parameters are unsafe.
-    return ((g->fn_float_value && ((g->dtype_mode == 0 && !rms) || (g->dtype_mode == 1 && rms))) || mg_cast_for_next(g, idx + 1, dst, rows*cols)) &&
+    return ((g->fn_float_value && (g->dtype_mode == 0 || g->dtype_mode == 1)) || mg_cast_for_next(g, idx + 1, dst, rows*cols)) &&
            mg_disjoint(add->p2, bytes, add->p0, bytes) &&
            mg_disjoint(add->p2, bytes, add->p1, bytes) &&
            mg_disjoint(add->p2, bytes, dst, bytes) &&
@@ -2339,7 +2339,7 @@ static void mg_tune_projection(MarrowCudaGraph *g, MgOp *op) {
 
     int choices = 0;
     for (int i = 1; i < count; ++i)
-        if (!candidates[i].state && (!op->i[0] || candidates[i].workspaceSize == candidates[0].workspaceSize)) ++choices;
+        if (!candidates[i].state && candidates[i].workspaceSize <= op->ws_size) ++choices;
     if (!choices) return;
 
     CUevent start = NULL, end = NULL;
@@ -2356,7 +2356,7 @@ static void mg_tune_projection(MarrowCudaGraph *g, MgOp *op) {
     for (int round = 0; round < 3; ++round) {
         for (int j = 0; j < count; ++j) {
             int i = (j + round) % count;
-            if (candidates[i].state || (op->i[0] && candidates[i].workspaceSize != candidates[0].workspaceSize)) continue;
+            if (candidates[i].state || candidates[i].workspaceSize > op->ws_size) continue;
             for (int step = 0; step <= (op->i[0] ? 16 : 6); ++step) {
                 if (step == 1 && p_cuEventRecord(start, g->stream)) goto cleanup;
                 status = p_cublasLtMatmul(g_lt, op->lt_desc, &one,
