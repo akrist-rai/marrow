@@ -1529,7 +1529,7 @@ pub fn run_onnx_device(
                 let td = dev_env.get(in0.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev Conv X" } }
                 let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
                 env.insert(in0.clone(), onnx_tensor_from_ctx(ctx, in0.clone(), hc)?)
-                on_dev.insert(in0, false)
+                on_dev.insert(in0.clone(), false)
             }
             let x_in = env.get(in0) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv X" } }
             let w_in = env.get(node.inputs[1u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv W" } }

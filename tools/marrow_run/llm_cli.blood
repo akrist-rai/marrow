@@ -844,9 +844,11 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     }
     if is_gguf_mode {
         let arch = if is_gguf {
-            match marrow_io.read_gguf_metadata(in_bytes.view_of()) {
-                .Ok(meta) => meta.architecture.clone()
-                .Err(_) => "llama"
+            try {
+                let meta = marrow_io.read_gguf_metadata(in_bytes.view_of())?
+                meta.arch.clone()
+            } catch {
+                _ => "llama"
             }
         } else {
             model_arch(metadata_dir.clone())
@@ -859,16 +861,18 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         let im_weights = Vec.new<f32>()
         if has_im {
             let im_txt = std.sys.Fs.read_text(imatrix_path.clone()) catch {
-                err => { emit_error(json_mode, 5u8, "failed reading --imatrix file: ${std.text.show(err)}"); return 5u8 }
+                _ => { emit_error(json_mode, 5u8, "failed reading --imatrix file: ${imatrix_path}"); return 5u8 }
             }
             // Parse whitespace-separated calibration token importance scalars as a lightweight baseline.
             let lines = std.text.split(im_txt, "\n")
             for li in 0u64..lines.len() {
                 let s = std.text.trim(lines[li])
                 if !s.is_empty() {
-                    match std.num.parse_f64(s) {
-                        .Ok(fv) => im_weights.push(fv.to_f32())
-                        .Err(_) => {}
+                    try {
+                        let fv = std.num.parse_f64(s)?
+                        im_weights.push(fv.to_f32())
+                    } catch {
+                        _ => {}
                     }
                 }
             }

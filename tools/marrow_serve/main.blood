@@ -207,7 +207,7 @@ fn default_extra_sampling() -> ExtraSampling {
     }
 }
 
-fn json_num_f32(obj: view std.json.Value, key: str, fallback: f32) -> f32 {
+fn json_num_f32(obj: std.json.DocNode, key: str, fallback: f32) -> f32 {
     if obj.get(key) is .Some(v) {
         if v.as_f64() is .Some(f) { return f.to_f32() }
         if v.as_i64() is .Some(i) { return i.to_f32() }
@@ -236,16 +236,15 @@ fn parse_extra_sampling(body: str) -> ExtraSampling {
         if v.as_str() is .Some(s) { es.lora_adapter = s.clone() }
     }
     if root.get("logit_bias") is .Some(bobj) {
-        if bobj.fields() is .Some(fl) {
-            for fi in 0u64..fl.len() {
-                let k = fl[fi].0.clone()
-                let tid = std.num.parse_u64(k) catch { _ => continue }
-                let bv = if fl[fi].1.as_f64() is .Some(f) { f.to_f32() }
-                    else if fl[fi].1.as_i64() is .Some(iv) { iv.to_f32() }
-                    else { continue }
-                es.bias_ids.push(tid.to_u32())
-                es.bias_vals.push(bv)
-            }
+        let fields_it = bobj.fields()
+        while fields_it.next(bobj) is .Some(field) {
+            let k = field.key_str()
+            let tid = std.num.parse_u64(k) catch { _ => continue }
+            let bv = if field.value.as_f64() is .Some(f) { f.to_f32() }
+                else if field.value.as_i64() is .Some(iv) { iv.to_f32() }
+                else { continue }
+            es.bias_ids.push(tid.to_u32())
+            es.bias_vals.push(bv)
         }
     }
     es
@@ -1290,11 +1289,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             let dr = ddoc.root()
                             let ids = Vec.new<u32>()
                             if dr.get("tokens") is .Some(arr) {
-                                if arr.as_array() is .Some(items) {
-                                    for ti in 0u64..items.len() {
-                                        if items[ti].as_i64() is .Some(iv) {
-                                            if iv >= 0i64 { ids.push(iv.to_u32()) }
-                                        }
+                                let it = arr.elems()
+                                while it.next(arr) is .Some(item) {
+                                    if item.as_i64() is .Some(iv) {
+                                        if iv >= 0i64 { ids.push(iv.to_u32()) }
                                     }
                                 }
                             }
@@ -1328,14 +1326,13 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         }
                                     }
                                     if xr.get("messages") is .Some(mv) {
-                                        if mv.as_array() is .Some(marr) {
-                                            for mi in 0u64..marr.len() {
-                                                let role = if marr[mi].get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
-                                                let content = if marr[mi].get("content") is .Some(cv) {
-                                                    if cv.as_str() is .Some(cs) { cs.clone() } else { "" }
-                                                } else { "" }
-                                                msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role.clone(), content: content, tool_call_id: "", tool_calls_json: "" })
-                                            }
+                                        let mit = mv.elems()
+                                        while mit.next(mv) is .Some(mitem) {
+                                            let role = if mitem.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
+                                            let content = if mitem.get("content") is .Some(cv) {
+                                                if cv.as_str() is .Some(cs) { cs.clone() } else { "" }
+                                            } else { "" }
+                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role.clone(), content: content, tool_call_id: "", tool_calls_json: "" })
                                         }
                                     }
                                 } else {
@@ -1814,9 +1811,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             marrow_nn.apply_xtc(mut step_logits.view_of_mut(), gens[gi].extra_samp.xtc_threshold, gens[gi].extra_samp.xtc_prob, u_xtc)
                         }
                         let next_tok: i64 = if gens[gi].mirostat_state is .Some(mst) {
+                            let mst_mut = mst
                             let u_m = marrow_core.philox_u32_to_uniform_f32(marrow_core.philox_next_4(mut gens[gi].rng).c0)
-                            let picked = mst.sample(step_logits.view_of(), u_m)
-                            gens[gi].mirostat_state = .Some(mst)
+                            let picked = mst_mut.sample(step_logits.view_of(), u_m)
+                            gens[gi].mirostat_state = .Some(mst_mut)
                             picked.to_i64()
                         } else if gens[gi].gcfg.temperature <= 0.0f32 && gens[gi].gcfg.repetition_penalty == 1.0f32 && gens[gi].gcfg.presence_penalty == 0.0f32 && gens[gi].gcfg.frequency_penalty == 0.0f32 {
                             let best_i: u64 = 0u64
