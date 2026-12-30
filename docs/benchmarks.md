@@ -19,6 +19,8 @@ Each pass rotated through four prompt lengths. After three warmup passes the ben
 
 At 512 tokens, prefill took 22.715 ms in marrow, 22.385 ms with compiled GQA and 22.486 ms with expanded SDPA. Faster decode gave marrow the lowest total median at all four lengths. At 4,096 tokens, marrow decoded 130.31 tokens/s after the first token.
 
+![With a 4,096-token prompt, marrow took 312.2 ms for prefill and decoded 130.31 tokens per second. Lower prefill time and higher decode rate are better.](../assets/t4-decode.svg)
+
 ### Fixed clock at 900 MHz
 
 | Input tokens | Precision | marrow | torch.compile GQA | torch.compile SDPA | llama.cpp |
@@ -29,6 +31,8 @@ At 512 tokens, prefill took 22.715 ms in marrow, 22.385 ms with compiled GQA and
 | 4096 | FP16 | 494.304 | 695.754 | 739.819 | 808.438 |
 
 The fixed-clock run did not include vLLM. At 512 tokens, prefill was effectively tied with GQA (28.265 vs 28.266 ms). In a separate uninterrupted test at default clocks, marrow lost all 24 prefill pairs against each PyTorch variant immediately after a 4,096-token prompt. marrow started the short prompt at lower GPU clocks. See [timing boundaries and reproduction steps](benchmark-methodology.md#comparing-resident-cuda-engines).
+
+![Compared with torch.compile GQA, marrow took less total time at all four prompt lengths at both clock settings. With default clocks it took 1.5% longer to return the first token at 512 input tokens.](../assets/t4-compiled.svg)
 
 ## Apple M5 operation timings
 

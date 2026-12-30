@@ -13,7 +13,12 @@
 
 </div>
 
-[![Qwen3-0.6B on one NVIDIA T4. Compared with torch.compile GQA, marrow took 32.1% less time to generate 16 tokens from a 4,096-token prompt. At 512 input tokens, the first token took 1.5% longer.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
+<a href="#qwen3-06b-on-one-nvidia-t4">
+  <picture>
+    <source media="(max-width: 640px)" srcset="assets/t4-latency-mobile.svg">
+    <img src="assets/t4-latency.svg" alt="Qwen3-0.6B on one T4, FP16, batch 1. For 4,096 input tokens and 16 output tokens, marrow took 427.8 ms. vLLM took 3,278.3 ms, or 7.66 times as long.">
+  </picture>
+</a>
 
 ## Install
 
@@ -62,13 +67,29 @@ in its build directory. Check marrow_run --info and marrow_run doctor --json.
 Pick the recipe for my task and verify a small example before scaling up.
 ```
 
+<details>
+<summary>Five MCP tools and a Qwen3 quantization example</summary>
+
+![A single marrow_quantize call converted 197 Qwen3-0.6B tensors to INT4. The file shrank from 1.50 GB to 995 MB.](assets/mcp-tools.svg)
+
+[Connect your agent](docs/agent-quickstart.md#connect-an-mcp-client) or [check the file sizes and tool list](results/mcp-qwen3-i4.json).
+
+</details>
+
 ## Benchmarks
 
 ### Qwen3-0.6B on one NVIDIA T4
 
-In the [development benchmark](results/t4-prefill-900mhz.json), marrow had the lowest median time to generate 16 tokens at all four prompt lengths. At 4,096 input tokens, marrow took **427.8 ms** versus **630.2 ms** for the fastest alternative tested, `torch.compile` with GQA. That reduced total time by **32.1%**.
+In the [development benchmark](results/t4-prefill-900mhz.json), marrow had the lowest median time to generate 16 tokens at all four prompt lengths. With 4,096 input tokens, marrow took **427.8 ms** and vLLM took **3,278.3 ms**, or **7.66x** as long. Compared with the fastest alternative, `torch.compile` with GQA at **630.2 ms**, marrow took **32.1%** less time.
 
-The table shows milliseconds at default clocks, batch size one, with weights already on the GPU. Each median covers eight passes after three warmups.
+![Median latency by input length. Both axes double at each tick. At 512 tokens the medians range from 112 to 215 ms. At 4,096 tokens they range from 428 to 3,278 ms.](assets/t4-prompt-lengths.svg)
+
+Each runtime handled one request at a time with weights on the GPU. vLLM includes scheduling. llama.cpp excludes HTTP.
+
+<details>
+<summary>Exact medians in milliseconds at default GPU clocks</summary>
+
+Each median covers eight passes after three warmups. Timing starts after tokenization and includes prefill and 15 decode steps.
 
 | Input tokens | Precision | marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +98,9 @@ The table shows milliseconds at default clocks, batch size one, with weights alr
 | 2048 | FP16 | 224.052 | 333.883 | 358.725 | 416.454 | 1017.946 |
 | 4096 | FP16 | 427.771 | 630.212 | 682.442 | 795.206 | 3278.326 |
 
-At 512 tokens, both PyTorch variants returned the first token sooner. At a fixed 900 MHz, marrow led on total time against both PyTorch variants and llama.cpp. [Timing boundaries and clock controls](docs/benchmarks.md#qwen3-06b-on-tesla-t4) explain the difference. These runs measure one request at a time. The [v0.3.5 CUDA run](results/t4-035.json) used the earlier release code and separate CUDA kernels.
+</details>
+
+At 512 input tokens, both PyTorch variants returned the first token sooner. [Compare prefill and decode](docs/benchmarks.md#default-clocks) or [see the 900 MHz control](docs/benchmarks.md#fixed-clock-at-900-mhz). The [v0.3.5 CUDA run](results/t4-035.json) used an earlier release and separate CUDA kernels.
 
 ### Apple M5
 

@@ -995,22 +995,38 @@ class PublishedRowsTests(unittest.TestCase):
         source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
         totals = {k: v["4096"]["total_ms"] for k, v in source["default_clock"].items()
                   if k != "marrow_before"}
-        self.assertIn("(assets/t4-latency.svg)", (root / "README.md").read_text(encoding="utf-8"))
-        svg = ElementTree.parse(root / "assets/t4-latency.svg")
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn('src="assets/t4-latency.svg"', readme)
+        self.assertIn('media="(max-width: 640px)" srcset="assets/t4-latency-mobile.svg"', readme)
+        ratio = totals["vllm"] / totals["marrow_f2f2"]
+        self.assertIn(f"**{ratio:.2f}x**", readme)
+        for name in ("t4-latency.svg", "t4-latency-mobile.svg"):
+            with self.subTest(name=name):
+                svg = ElementTree.parse(root / "assets" / name)
+                self.assertNotIn("Marrow", "".join(svg.getroot().itertext()))
+                self.check_latency_chart(svg, totals)
+
+    def check_latency_chart(self, svg, totals):
         groups = svg.findall("{*}g[@class='engine']")
         self.assertEqual([g.get("id") for g in groups], sorted(totals, key=totals.get))
         self.assertEqual(groups[0].find("{*}text[@class='label']").text, "marrow")
+        ratio = totals["vllm"] / totals["marrow_f2f2"]
+        self.assertEqual(svg.find("{*}g[@id='lead']").get("aria-label"), f"{ratio:.2f}x")
         for group in groups:
             ms = totals[group.get("id")]
             self.assertEqual(group.find("{*}text[@class='time']").text, f"{ms:.1f}")
+            relative_time = ms / totals["marrow_f2f2"]
+            self.assertEqual(group.find("{*}text[@class='ratio']").text, f"{relative_time:.2f}x")
             width = float(group.find("{*}rect[@class='bar']").get("width"))
             track = float(group.find("{*}rect[@class='track']").get("width"))
             self.assertAlmostEqual(width, track * ms / max(totals.values()), places=2)
 
-    def test_readme_chart_changes_vs_compiled_gqa(self):
+    def test_chart_changes_vs_compiled_gqa(self):
         root = Path(__file__).resolve().parents[1]
         source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
-        svg = ElementTree.parse(root / "assets/t4-latency.svg")
+        page = (root / "docs/benchmarks.md").read_text(encoding="utf-8")
+        self.assertIn("(../assets/t4-compiled.svg)", page)
+        svg = ElementTree.parse(root / "assets/t4-compiled.svg")
         panels = [
             ("default_clock", "total_ms"),
             ("default_clock", "prefill_ms"),
@@ -1039,6 +1055,8 @@ class PublishedRowsTests(unittest.TestCase):
             change = changes[clock, metric, length]
             ms = source[clock]["marrow_f2f2"][length][metric]
             self.assertEqual(group.find("{*}text[@class='muted']").text, f"{ms:.1f} ms")
+            baseline = source[clock]["torch_gqa"][length][metric]
+            self.assertEqual(group.find("{*}text[@class='baseline']").text, f"{baseline:.1f} ms")
             self.assertEqual(group.find("{*}text[@class='label']").text, f"{int(length):,}")
             self.assertEqual(group.get("class"), "gain" if change < 0 else "loss")
             label = f"{change:+.1f}%".replace("-", "−")
@@ -1048,6 +1066,57 @@ class PublishedRowsTests(unittest.TestCase):
             width = abs(change) * 225 / 30
             self.assertAlmostEqual(float(bar.get("width")), width, places=2)
             self.assertAlmostEqual(float(bar.get("x")), 1223 - width if change < 0 else 1223, places=2)
+
+    def test_prompt_curves_and_decode_chart(self):
+        root = Path(__file__).resolve().parents[1]
+        source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
+        runs = source["default_clock"]
+        lengths = ("512", "1024", "2048", "4096")
+        engines = set(runs) - {"marrow_before"}
+        curves = ElementTree.parse(root / "assets/t4-prompt-lengths.svg")
+        decode = ElementTree.parse(root / "assets/t4-decode.svg")
+        self.assertIn("(assets/t4-prompt-lengths.svg)", (root / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("(../assets/t4-decode.svg)", (root / "docs/benchmarks.md").read_text(encoding="utf-8"))
+        for svg in (curves, decode):
+            self.assertCountEqual([g.get("data-runtime") for g in svg.findall("{*}g[@data-runtime]")], engines)
+        for key in engines:
+            curve = curves.find(f"{{*}}polyline[@id='{key}']")
+            points = curve.get("points").split()
+            self.assertEqual(len(points), len(lengths))
+            row = curves.find(f"{{*}}g[@data-runtime='{key}']")
+            for i, length in enumerate(lengths):
+                ms = runs[key][length]["total_ms"]
+                self.assertEqual(row.find(f"{{*}}text[@data-length='{length}']").text, f"{ms:.1f}")
+                x, y = map(float, points[i].split(","))
+                self.assertEqual(x, 218 + 286 * i)
+                self.assertAlmostEqual(y, 763 - 72 * math.log2(ms / 100), places=2)
+            sample = runs[key]["4096"]
+            row = decode.find(f"{{*}}g[@data-runtime='{key}']")
+            values = [v.text for v in row.findall("{*}text[@class='mono']")]
+            self.assertEqual(values, [f"{sample['prefill_ms']:.1f}", f"{sample['decode_tok_s']:.2f}"])
+            for bar, metric in zip(row.findall("{*}rect"), ("prefill_ms", "decode_tok_s"), strict=True):
+                maximum = max(runs[k]["4096"][metric] for k in engines)
+                scale = 217 if metric == "prefill_ms" else 209
+                self.assertAlmostEqual(float(bar.get("width")), scale * sample[metric] / maximum, places=2)
+
+    def test_mcp_chart_matches_quantization_result(self):
+        root = Path(__file__).resolve().parents[1]
+        data = json.loads((root / "results/mcp-qwen3-i4.json").read_text(encoding="utf-8"))
+        chart = ElementTree.parse(root / "assets/mcp-tools.svg")
+        self.assertIn("(assets/mcp-tools.svg)", (root / "README.md").read_text(encoding="utf-8"))
+        self.assertEqual([g.find("{*}text").text for g in chart.findall("{*}g[@data-tool]")], data["tools"])
+        result = data["result"]
+        self.assertEqual((result["status"], result["mode"]), ("ok", "i4"))
+        before, after = result["input_bytes"], result["output_bytes"]
+        text = "".join(chart.getroot().itertext())
+        self.assertIn(f"{100 * (1 - after / before):.1f}% smaller", text)
+        self.assertIn(f"{result['quantized_tensors']} Qwen3-0.6B tensors", text)
+        bars = chart.findall("{*}g[@data-bytes]")
+        self.assertEqual([int(g.get("data-bytes")) for g in bars], [before, after])
+        self.assertEqual([g.find("{*}text[@class='mono']").text for g in bars],
+                         [f"{before / 1e9:.2f} GB", f"{after / 1e6:.0f} MB"])
+        widths = [float(g.find("{*}rect").get("width")) for g in bars]
+        self.assertAlmostEqual(widths[1] / widths[0], after / before, places=5)
 
     def test_t4_total_latency_per_prompt_and_clock(self):
         root = Path(__file__).resolve().parents[1]

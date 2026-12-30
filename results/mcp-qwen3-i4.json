@@ -1,0 +1,32 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "file": "model.safetensors",
+  "input_sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+  "server": {
+    "name": "marrow-mcp",
+    "version": "0.3.6"
+  },
+  "platform": "windows-x86_64",
+  "server_sha256": "01bda2b062f172ca45f4e422386a70b470c50237789dd7cb512b489b870cd233",
+  "tools": [
+    "marrow_info",
+    "marrow_fit",
+    "marrow_inspect",
+    "marrow_generate",
+    "marrow_quantize"
+  ],
+  "tool": "marrow_quantize",
+  "group_size": 64,
+  "input_tensors": 311,
+  "output_tensors": 705,
+  "output_sha256": "bd1b072a4476fca1bef7be5a911e98dca4d542e908d944ef155cdc4041b7f6ca",
+  "result": {
+    "status": "ok",
+    "mode": "i4",
+    "out_path": "qwen3-i4.safetensors",
+    "quantized_tensors": 197,
+    "input_bytes": 1503300328,
+    "output_bytes": 995164619
+  }
+}
