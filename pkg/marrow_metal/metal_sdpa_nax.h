@@ -16,6 +16,12 @@ static id<MTLComputePipelineState> g_nax_sdpa_hd64_f32 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd128_f32 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd64_bf16 = nil;
 static id<MTLComputePipelineState> g_nax_sdpa_hd128_bf16 = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_f16_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_f16_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_f32_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_f32_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd64_bf16_a = nil;
+static id<MTLComputePipelineState> g_nax_sdpa_hd128_bf16_a = nil;
 
 static NSString *const kMarrowSdpaNaxMsl = @R"MSL(
 #include <metal_stdlib>
@@ -162,7 +168,7 @@ struct MarrowNaxFrag {
     }
 };
 
-template <typename T, int HD, int BQ = 64, int BK = 32, bool HOIST_Q = false>
+template <typename T, int HD, int BQ = 64, int BK = 32, bool HOIST_Q = false, bool ALIGNED = false, bool PRE_Q = false, bool V_BAR = true>
 inline void md_nax_sdpa_fwd_impl(
     device const T* Q,
     device const T* K,
@@ -192,10 +198,10 @@ inline void md_nax_sdpa_fwd_impl(
 
     const int tm = int(sg) * 16;
     const int q_base_row = int(q_start) + tm;
-    if (q_base_row >= int(p.sq)) return;
+    if (!ALIGNED && q_base_row >= int(p.sq)) return;
 
     const int lim_rows_q = int(p.sq) - q_base_row;
-    const bool partial_q = (lim_rows_q < 16);
+    const bool partial_q = !ALIGNED && (lim_rows_q < 16);
 
     device const T* q_ptr = Q + q_hb + ulong(q_base_row) * HD;
     device const T* k_ptr = K + kv_hb;
@@ -203,22 +209,26 @@ inline void md_nax_sdpa_fwd_impl(
     device T* o_ptr = O + q_hb + ulong(q_base_row) * HD;
 
     const short2 sc = MarrowNaxFrag::coord();
-    const float scale2 = p.scale * LOG2E;
+    const metal::uniform<float> scale2 = make_uniform(p.scale) * make_uniform(LOG2E);
 
-    const int q_max = int(min(q_start + ulong(BQ), p.sq));
-    const int q_min = int(q_start);
     const int nk = (int(p.sk) + BK - 1) / BK;
-    const int kb_lim = p.causal ? min(nk, (q_max + BK - 1) / BK) : nk;
-    const int kb_causal_start = p.causal ? (q_min / BK) : nk;
+    const int kb_lim = p.causal ? min(nk, (q_base_row + 16 + BK - 1) / BK) : nk;
+    const int kb_full_end = p.causal ? min(nk, q_base_row / BK) : nk;
 
     vec<T, 8> q_reg[HOIST_Q ? TD : 1];
     if constexpr (HOIST_Q) {
         #pragma clang loop unroll(full)
         for (int id = 0; id < TD; ++id) {
-            if (partial_q) {
+            if constexpr (ALIGNED) {
+                MarrowNaxFrag::load(q_reg[id], q_ptr + id * 16, HD);
+            } else if (partial_q) {
                 MarrowNaxFrag::load_rows(q_reg[id], q_ptr + id * 16, HD, lim_rows_q);
             } else {
                 MarrowNaxFrag::load(q_reg[id], q_ptr + id * 16, HD);
+            }
+            if constexpr (PRE_Q) {
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 8; ++i) q_reg[id][i] = static_cast<T>(float(q_reg[id][i]) * float(scale2));
             }
         }
     }
@@ -230,10 +240,10 @@ inline void md_nax_sdpa_fwd_impl(
     float max_score[2] = { NEG_INF, NEG_INF };
     float sum_score[2] = { 0.0f, 0.0f };
 
-    for (int kb = 0; kb < kb_lim; ++kb) {
+    auto step_kb = [&](int kb, bool do_causal, bool skip_hi) {
         const int k_base = kb * BK;
         const int lim_rows_k = int(p.sk) - k_base;
-        const bool partial_k = (lim_rows_k < BK);
+        const bool partial_k = !ALIGNED && (lim_rows_k < BK);
 
         vec<float, 8> s0(0.0f);
         vec<float, 8> s1(0.0f);
@@ -242,7 +252,9 @@ inline void md_nax_sdpa_fwd_impl(
         for (int id = 0; id < TD; ++id) {
             vec<T, 8> qf_loc;
             if constexpr (!HOIST_Q) {
-                if (partial_q) {
+                if constexpr (ALIGNED) {
+                    MarrowNaxFrag::load(qf_loc, q_ptr + id * 16, HD);
+                } else if (partial_q) {
                     MarrowNaxFrag::load_rows(qf_loc, q_ptr + id * 16, HD, lim_rows_q);
                 } else {
                     MarrowNaxFrag::load(qf_loc, q_ptr + id * 16, HD);
@@ -250,7 +262,10 @@ inline void md_nax_sdpa_fwd_impl(
             }
             const thread vec<T, 8>& qf = HOIST_Q ? q_reg[id] : qf_loc;
             vec<T, 8> k0, k1;
-            if (partial_k) {
+            if constexpr (ALIGNED) {
+                MarrowNaxFrag::load(k0, k_ptr + id * 16, HD);
+                MarrowNaxFrag::load(k1, k_ptr + 16 * HD + id * 16, HD);
+            } else if (partial_k) {
                 MarrowNaxFrag::load_rows(k0, k_ptr + id * 16, HD, lim_rows_k);
                 MarrowNaxFrag::load_rows(k1, k_ptr + 16 * HD + id * 16, HD, lim_rows_k - 16);
             } else {
@@ -260,34 +275,36 @@ inline void md_nax_sdpa_fwd_impl(
             MarrowNaxFrag::mma_16x32x16<T, T, false, true>(s0, s1, qf, k0, k1);
         }
 
-        s0 *= scale2;
-        if constexpr (BK > 16) s1 *= scale2;
+        if constexpr (!PRE_Q) {
+            s0 *= float(scale2);
+            if constexpr (BK > 16) s1 *= float(scale2);
+        }
 
-        if (partial_k) {
-            #pragma clang loop unroll(full)
-            for (short ii = 0; ii < 2; ++ii) {
+        if constexpr (!ALIGNED) {
+            if (partial_k) {
                 #pragma clang loop unroll(full)
-                for (short jj = 0; jj < 4; ++jj) {
-                    const short loc = ii * 4 + jj;
-                    if (int(sc.x) + jj >= lim_rows_k) s0[loc] = NEG_INF;
-                    if constexpr (BK > 16) {
-                        if (16 + int(sc.x) + jj >= lim_rows_k) s1[loc] = NEG_INF;
+                for (short ii = 0; ii < 2; ++ii) {
+                    #pragma clang loop unroll(full)
+                    for (short jj = 0; jj < 4; ++jj) {
+                        const short loc = ii * 4 + jj;
+                        if (int(sc.x) + jj >= lim_rows_k) s0[loc] = NEG_INF;
+                        if constexpr (BK > 16) {
+                            if (16 + int(sc.x) + jj >= lim_rows_k) s1[loc] = NEG_INF;
+                        }
                     }
                 }
             }
         }
-        if (p.causal && kb >= kb_causal_start) {
+        if (do_causal) {
             #pragma clang loop unroll(full)
             for (short ii = 0; ii < 2; ++ii) {
                 const int r = q_base_row + ii * 8 + sc.y;
                 #pragma clang loop unroll(full)
                 for (short jj = 0; jj < 4; ++jj) {
                     const short loc = ii * 4 + jj;
-                    const int c0 = k_base + sc.x + jj;
-                    if (c0 > r) s0[loc] = NEG_INF;
+                    if (k_base + sc.x + jj > r) s0[loc] = NEG_INF;
                     if constexpr (BK > 16) {
-                        const int c1 = k_base + 16 + sc.x + jj;
-                        if (c1 > r) s1[loc] = NEG_INF;
+                        if (!skip_hi && (k_base + 16 + sc.x + jj > r)) s1[loc] = NEG_INF;
                     }
                 }
             }
@@ -295,35 +312,32 @@ inline void md_nax_sdpa_fwd_impl(
 
         float new_max[2] = { max_score[0], max_score[1] };
         MarrowNaxFrag::row_max_acc(s0, new_max);
-        if constexpr (BK > 16) MarrowNaxFrag::row_max_acc(s1, new_max);
+        if constexpr (BK > 16) {
+            if (!skip_hi) MarrowNaxFrag::row_max_acc(s1, new_max);
+        }
 
         float factor[2];
         #pragma clang loop unroll(full)
         for (short ii = 0; ii < 2; ++ii) {
-            if (new_max[ii] > -3.0e38f && max_score[ii] > -3.0e38f) {
-                factor[ii] = fast::exp2(max_score[ii] - new_max[ii]);
-            } else {
-                factor[ii] = 0.0f;
-            }
-            max_score[ii] = new_max[ii];
-            sum_score[ii] *= factor[ii];
-        }
-
-        #pragma clang loop unroll(full)
-        for (short ii = 0; ii < 2; ++ii) {
             const float nm = new_max[ii];
+            const float nm_safe = (nm > -3.0e38f) ? nm : 0.0f;
+            factor[ii] = (nm > -3.0e38f && max_score[ii] > -3.0e38f) ? fast::exp2(max_score[ii] - nm) : 0.0f;
+            max_score[ii] = nm;
+            sum_score[ii] *= factor[ii];
             #pragma clang loop unroll(full)
             for (short jj = 0; jj < 4; ++jj) {
                 const short loc = ii * 4 + jj;
-                s0[loc] = (nm > -3.0e38f && s0[loc] > -3.0e38f) ? fast::exp2(s0[loc] - nm) : 0.0f;
+                s0[loc] = fast::exp2(s0[loc] - nm_safe);
                 if constexpr (BK > 16) {
-                    s1[loc] = (nm > -3.0e38f && s1[loc] > -3.0e38f) ? fast::exp2(s1[loc] - nm) : 0.0f;
+                    s1[loc] = skip_hi ? 0.0f : fast::exp2(s1[loc] - nm_safe);
                 }
             }
         }
 
         MarrowNaxFrag::row_sum_acc(s0, sum_score);
-        if constexpr (BK > 16) MarrowNaxFrag::row_sum_acc(s1, sum_score);
+        if constexpr (BK > 16) {
+            if (!skip_hi) MarrowNaxFrag::row_sum_acc(s1, sum_score);
+        }
 
         #pragma clang loop unroll(full)
         for (int id = 0; id < TD; ++id) {
@@ -342,11 +356,20 @@ inline void md_nax_sdpa_fwd_impl(
         if constexpr (is_same_v<T, float>) {
             #pragma clang loop unroll(full)
             for (int id = 0; id < TD; id += 2) {
+                if constexpr (V_BAR && HD == 128) {
+                    if (id == 4) {
+                        threadgroup_barrier(mem_flags::mem_none);
+                    }
+                }
                 #pragma clang loop unroll(full)
                 for (int ik = 0; ik < TK; ++ik) {
+                    if (skip_hi && ik == TK - 1) continue;
                     vec<float, 8> v0, v1;
                     device const float* vp = v_ptr + ik * 16 * HD + id * 16;
-                    if (partial_k) {
+                    if constexpr (ALIGNED) {
+                        MarrowNaxFrag::load(v0, vp, HD);
+                        MarrowNaxFrag::load(v1, vp + 16, HD);
+                    } else if (partial_k) {
                         const int vlim = lim_rows_k - ik * 16;
                         MarrowNaxFrag::load_rows(v0, vp, HD, vlim);
                         MarrowNaxFrag::load_rows(v1, vp + 16, HD, vlim);
@@ -367,11 +390,20 @@ inline void md_nax_sdpa_fwd_impl(
             }
             #pragma clang loop unroll(full)
             for (int id = 0; id < TD; id += 2) {
+                if constexpr (V_BAR && HD == 128) {
+                    if (id == 4) {
+                        threadgroup_barrier(mem_flags::mem_none);
+                    }
+                }
                 #pragma clang loop unroll(full)
                 for (int ik = 0; ik < TK; ++ik) {
+                    if (skip_hi && ik == TK - 1) continue;
                     vec<T, 8> v0, v1;
                     device const T* vp = v_ptr + ik * 16 * HD + id * 16;
-                    if (partial_k) {
+                    if constexpr (ALIGNED) {
+                        MarrowNaxFrag::load(v0, vp, HD);
+                        MarrowNaxFrag::load(v1, vp + 16, HD);
+                    } else if (partial_k) {
                         const int vlim = lim_rows_k - ik * 16;
                         MarrowNaxFrag::load_rows(v0, vp, HD, vlim);
                         MarrowNaxFrag::load_rows(v1, vp + 16, HD, vlim);
@@ -387,6 +419,26 @@ inline void md_nax_sdpa_fwd_impl(
 
         k_ptr += BK * HD;
         v_ptr += BK * HD;
+    };
+
+    if constexpr (ALIGNED) {
+        if (p.causal != 0) {
+            for (int kb = 0; kb < kb_full_end; ++kb) step_kb(kb, false, false);
+            for (int kb = kb_full_end; kb < kb_lim; ++kb) {
+                const bool skip_hi = (BK == 32) && ((q_base_row & 31) == 0);
+                step_kb(kb, true, skip_hi);
+            }
+        } else {
+            for (int kb = 0; kb < nk; ++kb) step_kb(kb, false, false);
+        }
+    } else {
+        for (int kb = 0; kb < kb_lim; ++kb) {
+            step_kb(kb, (p.causal != 0 && kb >= kb_full_end), false);
+        }
+    }
+
+    if constexpr (!ALIGNED) {
+        threadgroup_barrier(mem_flags::mem_none);
     }
 
     float inv[2];
@@ -411,13 +463,18 @@ inline void md_nax_sdpa_fwd_impl(
         #pragma clang loop unroll(full)
         for (short ii = 0; ii < 2; ++ii) {
             const int r = q_base_row + ii * 8 + sc.y;
-            if (r < int(p.sq)) {
+            if (ALIGNED || r < int(p.sq)) {
                 lrow[r] = (sum_score[ii] > 0.0f) ? (max_score[ii] * LN2 + metal::log(sum_score[ii])) : NEG_INF;
             }
         }
     }
 
-    if (partial_q) {
+    if constexpr (ALIGNED) {
+        #pragma clang loop unroll(full)
+        for (int id = 0; id < TD; ++id) {
+            MarrowNaxFrag::store(o_acc[id], o_ptr + id * 16, HD);
+        }
+    } else if (partial_q) {
         #pragma clang loop unroll(full)
         for (int id = 0; id < TD; ++id) {
             MarrowNaxFrag::store_rows(o_acc[id], o_ptr + id * 16, HD, lim_rows_q);
@@ -430,7 +487,7 @@ inline void md_nax_sdpa_fwd_impl(
     }
 }
 
-#define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q) \
+#define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR) \
 [[kernel, max_total_threads_per_threadgroup((BQ / 16) * 32)]] void NAME( \
     device const T* Q [[buffer(0)]], \
     device const T* K [[buffer(1)]], \
@@ -441,17 +498,23 @@ inline void md_nax_sdpa_fwd_impl(
     uint2 bid [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]] \
 ) { \
-    md_nax_sdpa_fwd_impl<T, HD, BQ, BK, HOIST_Q>(Q, K, V, O, lse, p, bid, sg); \
+    md_nax_sdpa_fwd_impl<T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR>(Q, K, V, O, lse, p, bid, sg); \
 }
 
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128, 64, 32, false)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64, 64, 32, true)
-DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128, 64, 32, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd32_f16, half, 32, 64, 32, true, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16, half, 64, 64, 32, true, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd96_f16, half, 96, 64, 32, true, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16, half, 128, 64, 32, true, false, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32, float, 64, 64, 32, true, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32, float, 128, 64, 32, false, false, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16, bfloat, 64, 64, 32, true, false, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16, bfloat, 128, 64, 32, true, false, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f16_a, half, 64, 32, 32, false, true, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f16_a, half, 128, 32, 32, false, true, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_f32_a, float, 64, 32, 32, true, true, true, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_f32_a, float, 128, 32, 32, false, true, false, true)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd64_bf16_a, bfloat, 64, 32, 32, false, true, false, false)
+DEFINE_NAX_SDPA_FWD(md_nax_sdpa_fwd_hd128_bf16_a, bfloat, 128, 32, 32, false, true, false, false)
 )MSL";
 
 static void mdev_ensure_nax_sdpa(void) {
@@ -486,20 +549,40 @@ static inline id<MTLComputePipelineState> mdev_nax_lazy(__strong id<MTLComputePi
     return *slot;
 }
 
-static id<MTLComputePipelineState> mdev_pick_nax_sdpa_fwd(int32_t dt, uint64_t hd) {
+static id<MTLComputePipelineState> mdev_pick_nax_sdpa_fwd(int32_t dt, uint64_t hd, uint64_t sq, uint64_t sk, uint64_t *out_bq) {
     mdev_ensure_nax_sdpa();
     if (!g_mdev_nax_sdpa_lib) return nil;
+    int aligned = ((sq & 31u) == 0u && (sk & 31u) == 0u);
+    if (out_bq) *out_bq = 64u;
     if (dt == 1) {
         if (hd == 32u) return mdev_nax_lazy(&g_nax_sdpa_hd32_f16, @"md_nax_sdpa_fwd_hd32_f16");
-        if (hd == 64u) return mdev_nax_lazy(&g_nax_sdpa_hd64_f16, @"md_nax_sdpa_fwd_hd64_f16");
+        if (hd == 64u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_f16_a, @"md_nax_sdpa_fwd_hd64_f16_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd64_f16, @"md_nax_sdpa_fwd_hd64_f16");
+        }
         if (hd == 96u) return mdev_nax_lazy(&g_nax_sdpa_hd96_f16, @"md_nax_sdpa_fwd_hd96_f16");
-        if (hd == 128u) return mdev_nax_lazy(&g_nax_sdpa_hd128_f16, @"md_nax_sdpa_fwd_hd128_f16");
+        if (hd == 128u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_f16_a, @"md_nax_sdpa_fwd_hd128_f16_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd128_f16, @"md_nax_sdpa_fwd_hd128_f16");
+        }
     } else if (dt == 0) {
-        if (hd == 64u) return mdev_nax_lazy(&g_nax_sdpa_hd64_f32, @"md_nax_sdpa_fwd_hd64_f32");
-        if (hd == 128u) return mdev_nax_lazy(&g_nax_sdpa_hd128_f32, @"md_nax_sdpa_fwd_hd128_f32");
+        if (hd == 64u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_f32_a, @"md_nax_sdpa_fwd_hd64_f32_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd64_f32, @"md_nax_sdpa_fwd_hd64_f32");
+        }
+        if (hd == 128u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_f32_a, @"md_nax_sdpa_fwd_hd128_f32_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd128_f32, @"md_nax_sdpa_fwd_hd128_f32");
+        }
     } else if (dt == 2) {
-        if (hd == 64u) return mdev_nax_lazy(&g_nax_sdpa_hd64_bf16, @"md_nax_sdpa_fwd_hd64_bf16");
-        if (hd == 128u) return mdev_nax_lazy(&g_nax_sdpa_hd128_bf16, @"md_nax_sdpa_fwd_hd128_bf16");
+        if (hd == 64u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd64_bf16_a, @"md_nax_sdpa_fwd_hd64_bf16_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd64_bf16, @"md_nax_sdpa_fwd_hd64_bf16");
+        }
+        if (hd == 128u) {
+            if (aligned) { if (out_bq) *out_bq = 32u; return mdev_nax_lazy(&g_nax_sdpa_hd128_bf16_a, @"md_nax_sdpa_fwd_hd128_bf16_a"); }
+            return mdev_nax_lazy(&g_nax_sdpa_hd128_bf16, @"md_nax_sdpa_fwd_hd128_bf16");
+        }
     }
     return nil;
 }
