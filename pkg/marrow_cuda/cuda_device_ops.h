@@ -56,6 +56,7 @@ typedef struct {
     CUfunction dfn_scatter_add;
     CUfunction dfn_topk;
     CUfunction dfn_adamw_typed;
+    CUfunction dfn_adamw8bit;
     CUfunction dfn_sgd_typed;
     CUfunction dfn_norm_sq;
     CUfunction dfn_scale_inv_sqrt;
@@ -1168,6 +1169,19 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             dev_launch_1d(g_ops.dfn_topk, outer * inner, params);
             if (dtype_code != 0) dev_downcast_f32(ov, ptrs[1], out_n, dtype_code);
             return 0;
+        }
+        case 64: { /* ADAMW8BIT_STEP */
+            if (n_ptrs < 7 || n_ints < 2 || n_floats < 7) return -1;
+            if (!g_ops.dfn_adamw8bit && dev_load_fn(&g_ops.dfn_adamw8bit, "d_adamw8bit")) return -11;
+            uint64_t n = (uint64_t)ints[0];
+            uint64_t bs = (uint64_t)ints[1];
+            if (bs == 0u || bs > 256u) bs = 256u;
+            if (n == 0u) return 0;
+            uint64_t nb = (n + bs - 1u) / bs;
+            uint64_t p = ptrs[0], g = ptrs[1], mq = ptrs[2], vq = ptrs[3], ms = ptrs[4], vs = ptrs[5], qmaps = ptrs[6];
+            float lr = floats[0], b1 = floats[1], b2 = floats[2], eps = floats[3], wd = floats[4], bc1 = floats[5], bc2_sqrt = floats[6];
+            void* params[17] = { &p, &g, &mq, &vq, &ms, &vs, &qmaps, &n, &bs, &dtype_code, &lr, &b1, &b2, &eps, &wd, &bc1, &bc2_sqrt };
+            return p_cuLaunchKernel(g_ops.dfn_adamw8bit, (unsigned int)nb, 1, 1, 256, 1, 1, 0, g_train.stream, params, NULL);
         }
         case 45: { /* ADAMW_STEP */
             uint64_t p = ptrs[0], g = ptrs[1], m = ptrs[2], v = ptrs[3];

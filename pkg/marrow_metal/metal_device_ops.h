@@ -79,6 +79,7 @@ static id<MTLComputePipelineState> g_mpso_index_select_slot = nil;
 static id<MTLComputePipelineState> g_mpso_scatter_add_slot = nil;
 static id<MTLComputePipelineState> g_mpso_topk_slot = nil;
 static id<MTLComputePipelineState> g_mpso_adamw_slot = nil;
+static id<MTLComputePipelineState> g_mpso_adamw8bit_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sgd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_linear_comb_slot = nil;
 static id<MTLComputePipelineState> g_mpso_norm_sq_slot = nil;
@@ -1395,6 +1396,49 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (op.f1) master[i] = pv;\n"
 "    d_store_f(p, ulong(i), pv, op.dt);\n"
 "}\n"
+"inline uchar md_q8_nearest(float x, threadgroup const float* qmap) {\n"
+"    int lo = 0, hi = 255;\n"
+"    while (lo < hi) { int mid = (lo + hi) >> 1; if (qmap[mid] < x) lo = mid + 1; else hi = mid; }\n"
+"    if (lo > 0 && fabs(x - qmap[lo - 1]) <= fabs(qmap[lo] - x)) return uchar(lo - 1);\n"
+"    return uchar(lo);\n"
+"}\n"
+"kernel void md_adamw8bit(device void* p [[buffer(0)]], device const void* g [[buffer(1)]], device uchar* mq [[buffer(2)]], device uchar* vq [[buffer(3)]], device float* ms [[buffer(4)]], device float* vs [[buffer(5)]], device const float* qmaps [[buffer(6)]], constant OptP& op [[buffer(7)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+"    threadgroup float sm_qms[256]; threadgroup float sm_qmu[256];\n"
+"    threadgroup float sm_am[8]; threadgroup float sm_av[8];\n"
+"    sm_qms[tid] = qmaps[tid]; sm_qmu[tid] = qmaps[256u + tid];\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    ulong bs = ulong(op.f0); ulong idx = ulong(bid) * bs + ulong(tid);\n"
+"    bool valid = (ulong(tid) < bs && idx < op.n);\n"
+"    float msc = ms[bid]; float vsc = vs[bid];\n"
+"    float mj = 0.0f, vj = 0.0f, am_m = 0.0f, am_v = 0.0f;\n"
+"    if (valid) {\n"
+"        float pv = d_load_f(p, idx, op.dt); float gv = d_load_f(g, idx, op.dt);\n"
+"        float om = sm_qms[mq[idx]] * msc; float ov = sm_qmu[vq[idx]] * vsc;\n"
+"        mj = op.b * om + (1.0f - op.b) * gv; vj = op.c * ov + (1.0f - op.c) * gv * gv;\n"
+"        float decay = 1.0f - op.a * op.e;\n"
+"        float step_sz = op.a * op.g / op.f;\n"
+"        float eps_s = op.d * op.g;\n"
+"        pv = pv * decay - step_sz * (mj / (sqrt(vj) + eps_s));\n"
+"        d_store_f(p, idx, pv, op.dt);\n"
+"        am_m = fabs(mj); am_v = vj;\n"
+"    }\n"
+"    am_m = simd_max(am_m); am_v = simd_max(am_v);\n"
+"    if (lane == 0u) { sm_am[sg] = am_m; sm_av[sg] = am_v; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sg == 0u) {\n"
+"        float bm = (lane < 8u) ? sm_am[lane] : 0.0f; float bv = (lane < 8u) ? sm_av[lane] : 0.0f;\n"
+"        bm = simd_max(bm); bv = simd_max(bv);\n"
+"        if (lane == 0u) { sm_am[0] = bm; sm_av[0] = bv; }\n"
+"    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float nmsc = (sm_am[0] > 0.0f) ? sm_am[0] : 1.0f;\n"
+"    float nvsc = (sm_av[0] > 0.0f) ? sm_av[0] : 1.0f;\n"
+"    if (tid == 0u) { ms[bid] = nmsc; vs[bid] = nvsc; }\n"
+"    if (valid) {\n"
+"        mq[idx] = md_q8_nearest(mj / nmsc, sm_qms);\n"
+"        vq[idx] = md_q8_nearest(vj / nvsc, sm_qmu);\n"
+"    }\n"
+"}\n"
 "kernel void md_sgd(device void* p [[buffer(0)]], device const void* g [[buffer(1)]], device float* vel [[buffer(2)]], constant OptP& op [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= op.n) return;\n"
 "    float pv = d_load_f(p, ulong(i), op.dt); float gv = d_load_f(g, ulong(i), op.dt);\n"
@@ -1689,6 +1733,7 @@ static int32_t mdev_ensure_init(void) {
 #define g_mpso_scatter_add mdev_lazy(&g_mpso_scatter_add_slot, "md_scatter_add")
 #define g_mpso_topk mdev_lazy(&g_mpso_topk_slot, "md_topk")
 #define g_mpso_adamw mdev_lazy(&g_mpso_adamw_slot, "md_adamw")
+#define g_mpso_adamw8bit mdev_lazy(&g_mpso_adamw8bit_slot, "md_adamw8bit")
 #define g_mpso_sgd mdev_lazy(&g_mpso_sgd_slot, "md_sgd")
 #define g_mpso_linear_comb mdev_lazy(&g_mpso_linear_comb_slot, "md_linear_comb")
 #define g_mpso_norm_sq mdev_lazy(&g_mpso_norm_sq_slot, "md_norm_sq")
@@ -3073,6 +3118,27 @@ int32_t marrow_metal_dev_exec(
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBytes:&fp length:sizeof(fp) atIndex:2];
                 mt_disp_1d(e, g_mpso_flag_nonfinite, n);
+                return 0;
+            }
+            case 64: { /* ADAMW8BIT_STEP */
+                if (!g_mpso_adamw8bit || n_ptrs < 7 || n_ints < 2 || n_floats < 7) return -1;
+                uint64_t n = (uint64_t)ints[0];
+                uint64_t bs = (uint64_t)ints[1];
+                if (bs == 0u || bs > 256u) bs = 256u;
+                if (n == 0u) return 0;
+                uint64_t nb = (n + bs - 1u) / bs;
+                MDevOptP op = { n, dtype_code, (int32_t)bs, 0, floats[0], floats[1], floats[2], floats[3], floats[4], floats[5], floats[6] };
+                id<MTLComputeCommandEncoder> e = mt_enc();
+                [e setComputePipelineState:g_mpso_adamw8bit];
+                [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(ptrs[2]) offset:0 atIndex:2];
+                [e setBuffer:mt_buf(ptrs[3]) offset:0 atIndex:3];
+                [e setBuffer:mt_buf(ptrs[4]) offset:0 atIndex:4];
+                [e setBuffer:mt_buf(ptrs[5]) offset:0 atIndex:5];
+                [e setBuffer:mt_buf(ptrs[6]) offset:0 atIndex:6];
+                [e setBytes:&op length:sizeof(op) atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 return 0;
             }
             default:

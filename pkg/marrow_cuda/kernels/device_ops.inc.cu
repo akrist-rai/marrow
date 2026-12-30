@@ -1353,3 +1353,76 @@ __global__ void d_col2im_f32(
     }
     dx[idx] = acc;
 }
+
+__device__ __forceinline__ uint8_t d_q8_nearest(float x, const float* qmap) {
+    int lo = 0, hi = 255;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (qmap[mid] < x) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0 && fabsf(x - qmap[lo - 1]) <= fabsf(qmap[lo] - x)) return (uint8_t)(lo - 1);
+    return (uint8_t)lo;
+}
+
+__global__ void d_adamw8bit(
+    void* p, const void* g, uint8_t* mq, uint8_t* vq,
+    float* ms, float* vs, const float* qmaps,
+    uint64_t n, uint64_t bs, int32_t dt,
+    float lr, float beta1, float beta2, float eps, float wd, float bc1, float bc2_sqrt
+) {
+    __shared__ float sm_qms[256];
+    __shared__ float sm_qmu[256];
+    __shared__ float sm_am[8];
+    __shared__ float sm_av[8];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    uint64_t bid = (uint64_t)blockIdx.x;
+    sm_qms[tid] = qmaps[tid];
+    sm_qmu[tid] = qmaps[256u + tid];
+    __syncthreads();
+    uint64_t idx = bid * bs + (uint64_t)tid;
+    int valid = ((uint64_t)tid < bs && idx < n);
+    float msc = ms[bid];
+    float vsc = vs[bid];
+    float mj = 0.0f, vj = 0.0f, am_m = 0.0f, am_v = 0.0f;
+    if (valid) {
+        float pv = dev_load_f(p, idx, dt);
+        float gv = dev_load_f(g, idx, dt);
+        float om = sm_qms[mq[idx]] * msc;
+        float ov = sm_qmu[vq[idx]] * vsc;
+        mj = beta1 * om + (1.0f - beta1) * gv;
+        vj = beta2 * ov + (1.0f - beta2) * gv * gv;
+        float decay = 1.0f - lr * wd;
+        float step_sz = lr * bc2_sqrt / bc1;
+        float eps_s = eps * bc2_sqrt;
+        pv = pv * decay - step_sz * (mj / (sqrtf(vj) + eps_s));
+        dev_store_f(p, idx, pv, dt);
+        am_m = fabsf(mj);
+        am_v = vj;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        am_m = fmaxf(am_m, __shfl_xor_sync(0xFFFFFFFFu, am_m, off));
+        am_v = fmaxf(am_v, __shfl_xor_sync(0xFFFFFFFFu, am_v, off));
+    }
+    if (lane == 0u) { sm_am[warp] = am_m; sm_av[warp] = am_v; }
+    __syncthreads();
+    if (warp == 0u) {
+        float bm = (lane < 8u) ? sm_am[lane] : 0.0f;
+        float bv = (lane < 8u) ? sm_av[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, off));
+            bv = fmaxf(bv, __shfl_xor_sync(0xFFFFFFFFu, bv, off));
+        }
+        if (lane == 0u) { sm_am[0] = bm; sm_av[0] = bv; }
+    }
+    __syncthreads();
+    float nmsc = (sm_am[0] > 0.0f) ? sm_am[0] : 1.0f;
+    float nvsc = (sm_av[0] > 0.0f) ? sm_av[0] : 1.0f;
+    if (tid == 0u) { ms[bid] = nmsc; vs[bid] = nvsc; }
+    if (valid) {
+        mq[idx] = d_q8_nearest(mj / nmsc, sm_qms);
+        vq[idx] = d_q8_nearest(vj / nvsc, sm_qmu);
+    }
+}

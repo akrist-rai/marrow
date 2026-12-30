@@ -1882,6 +1882,11 @@ pub struct AdamW8bit {
     pub m_scales: Vec<Vec<f32>>
     pub v_q: Vec<Vec<u8>>
     pub v_scales: Vec<Vec<f32>>
+    pub dev_mq: Vec<Option<marrow_core.Tensor>>
+    pub dev_vq: Vec<Option<marrow_core.Tensor>>
+    pub dev_ms: Vec<Option<marrow_core.Tensor>>
+    pub dev_vs: Vec<Option<marrow_core.Tensor>>
+    pub dev_qmaps: Option<marrow_core.Tensor>
     pub qmap_signed: Vec<f32>
     pub qmap_unsigned: Vec<f32>
     pub block_size: u64
@@ -1918,6 +1923,10 @@ pub fn AdamW8bit.new(
     let ms_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let vq_vec = Vec.with_capacity<Vec<u8>>(params.len())
     let vs_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let dmq_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dvq_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dms_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
+    let dvs_vec = Vec.with_capacity<Option<marrow_core.Tensor>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
         let numel = marrow_core.compute_numel(meta.shape, meta.rank)
@@ -1935,6 +1944,10 @@ pub fn AdamW8bit.new(
         ms_vec.push(move ms)
         vq_vec.push(move vq)
         vs_vec.push(move vs)
+        dmq_vec.push(.None)
+        dvq_vec.push(.None)
+        dms_vec.push(.None)
+        dvs_vec.push(.None)
     }
     AdamW8bit {
         params: p_vec,
@@ -1944,6 +1957,11 @@ pub fn AdamW8bit.new(
         m_scales: ms_vec,
         v_q: vq_vec,
         v_scales: vs_vec,
+        dev_mq: dmq_vec,
+        dev_vq: dvq_vec,
+        dev_ms: dms_vec,
+        dev_vs: dvs_vec,
+        dev_qmaps: .None,
         qmap_signed: qms,
         qmap_unsigned: qmu,
         block_size: bs,
@@ -1969,6 +1987,26 @@ pub fn AdamW8bit.set_lr(mut opt: AdamW8bit, lr: f32) {
     for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
 }
 
+pub fn AdamW8bit.release_device_state(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.dev_mq.len() {
+        if opt.dev_mq[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_mq[i] = .None }
+    }
+    for i in 0u64..opt.dev_vq.len() {
+        if opt.dev_vq[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_vq[i] = .None }
+    }
+    for i in 0u64..opt.dev_ms.len() {
+        if opt.dev_ms[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_ms[i] = .None }
+    }
+    for i in 0u64..opt.dev_vs.len() {
+        if opt.dev_vs[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_vs[i] = .None }
+    }
+    if opt.dev_qmaps is .Some(qt) {
+        ctx.unpin_and_release(qt)?
+        opt.dev_qmaps = .None
+    }
+    ctx.drain_external_frees_backend()
+}
+
 pub fn AdamW8bit.zero_grad(opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
 }
@@ -1984,6 +2022,50 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
         if ctx.get_grad(p)? is .Some(g) {
             let meta = ctx.resolve_meta(p)?
             let is_gpu = marrow_core.dev_is_gpu(meta.device)
+            let lr = opt.param_lrs[i]
+            let wd = opt.param_wds[i]
+            if is_gpu && bs <= 256u64 {
+                if opt.dev_qmaps.is_none() {
+                    let qbuf = Vec.with_capacity<f32>(512u64)
+                    for qi in 0u64..256u64 { qbuf.push(opt.qmap_signed[qi]) }
+                    for qi in 0u64..256u64 { qbuf.push(opt.qmap_unsigned[qi]) }
+                    let qc = ctx.from_f32_slice(qbuf.view_of(), [512u64], false)?
+                    let qg = ctx.to_device_backend(qc, meta.device)?
+                    ctx.pin(qg)?
+                    opt.dev_qmaps = .Some(qg)
+                }
+                if opt.dev_mq[i].is_none() {
+                    let mc = ctx.from_raw_bytes(opt.m_q[i].view_of(), [opt.m_q[i].len()], marrow_core.DType.U8, false)?
+                    let mg = ctx.to_device_backend(mc, meta.device)?
+                    ctx.pin(mg)?
+                    opt.dev_mq[i] = .Some(mg)
+                }
+                if opt.dev_vq[i].is_none() {
+                    let vc = ctx.from_raw_bytes(opt.v_q[i].view_of(), [opt.v_q[i].len()], marrow_core.DType.U8, false)?
+                    let vg = ctx.to_device_backend(vc, meta.device)?
+                    ctx.pin(vg)?
+                    opt.dev_vq[i] = .Some(vg)
+                }
+                if opt.dev_ms[i].is_none() {
+                    let msc = ctx.from_f32_slice(opt.m_scales[i].view_of(), [opt.m_scales[i].len()], false)?
+                    let msg = ctx.to_device_backend(msc, meta.device)?
+                    ctx.pin(msg)?
+                    opt.dev_ms[i] = .Some(msg)
+                }
+                if opt.dev_vs[i].is_none() {
+                    let vsc = ctx.from_f32_slice(opt.v_scales[i].view_of(), [opt.v_scales[i].len()], false)?
+                    let vsg = ctx.to_device_backend(vsc, meta.device)?
+                    ctx.pin(vsg)?
+                    opt.dev_vs[i] = .Some(vsg)
+                }
+                let .Some(mq_t) = opt.dev_mq[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_mq" } }
+                let .Some(vq_t) = opt.dev_vq[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_vq" } }
+                let .Some(ms_t) = opt.dev_ms[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_ms" } }
+                let .Some(vs_t) = opt.dev_vs[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_vs" } }
+                let .Some(qm_t) = opt.dev_qmaps else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_qmaps" } }
+                ctx.dev_adamw8bit_step(p, g, mq_t, vq_t, ms_t, vs_t, qm_t, bs, lr, opt.beta1, opt.beta2, opt.eps, wd, bc1, bc2_sqrt)?
+                continue
+            }
             let scope = ctx.begin_scope()
             let p_cpu = if is_gpu { ctx.to_device_backend(p, marrow_core.Device.Cpu)? } else { p }
             let g_cpu = if is_gpu { ctx.to_device_backend(g, marrow_core.Device.Cpu)? } else { g }
@@ -1991,8 +2073,6 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
             let gv = ctx.to_f32_vec(g_cpu)?
             ctx.end_scope_backend(scope)
             let n = pv.len()
-            let lr = opt.param_lrs[i]
-            let wd = opt.param_wds[i]
             let decay_mul = 1.0f32 - lr * wd
             let step_size = lr * bc2_sqrt / bc1
             let eps_s = opt.eps * bc2_sqrt
