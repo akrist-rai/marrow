@@ -1,4 +1,4 @@
-# Watch training in Marrow
+# Watch training in marrow
 
 Use the [source installer](getting-started.md#build-from-source) and open two terminals in the same project directory. The dashboard needs the project launcher and Python 3.10 or later. The charts work offline and use the standard library server.
 
@@ -32,7 +32,7 @@ Throughput for Hybrid 25M is the cumulative training token count for this invoca
 
 ## Optional integrations
 
-Use `--track` on project training or resume. The first use needs uv and access to the package index unless the selected packages are already cached. Marrow starts an isolated worker, so the base installation needs no tracking SDKs. Omit the option on a fresh run to keep only the local dashboard. A resume inherits the previous selection. Use `--track none` to clear it.
+Use `--track` on project training or resume. The first use needs uv and access to the package index unless the selected packages are already cached. marrow starts an isolated worker, so the base installation needs no tracking SDKs. Omit the option on a fresh run to keep only the local dashboard. A resume inherits the previous selection. Use `--track none` to clear it.
 
 ```sh
 marrow train --track tensorboard,wandb,mlflow
@@ -44,8 +44,8 @@ marrow resume --steps 10 --track none
 | Tool | Where to find metrics |
 | --- | --- |
 | TensorBoard | Event files in `runs/tracking/tensorboard/<run>` |
-| Weights & Biases | Offline history under `runs/tracking/wandb/<run>`. Marrow never syncs it to a hosted account. |
-| MLflow | The Marrow experiment in `runs/tracking/mlflow.db` |
+| Weights & Biases | Offline history under `runs/tracking/wandb/<run>`. marrow never syncs it to a hosted account. |
+| MLflow | Local experiment history in `runs/tracking/mlflow.db` |
 
 ```sh
 uv run --no-project --with tensorboard==2.22.0 tensorboard --logdir runs/tracking/tensorboard --host 127.0.0.1

@@ -13,7 +13,7 @@
 
 </div>
 
-[![Qwen3-0.6B on one NVIDIA T4. Compared with torch.compile GQA, Marrow took 32.1% less time to generate 16 tokens from a 4,096-token prompt. At 512 input tokens, the first token took 1.5% longer.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
+[![Qwen3-0.6B on one NVIDIA T4. Compared with torch.compile GQA, marrow took 32.1% less time to generate 16 tokens from a 4,096-token prompt. At 512 input tokens, the first token took 1.5% longer.](assets/t4-latency.svg)](#qwen3-06b-on-one-nvidia-t4)
 
 ## Install
 
@@ -52,7 +52,7 @@ To generate text, use the [text project below](#train-a-text-model) or [load you
 
 ## For AI coding agents
 
-Start with [the Marrow skill](skill/SKILL.md) in the source checkout. It maps tasks to commands, [Blood signatures](skill/marrow.sig) and runnable examples. The [agent guide](docs/agent-quickstart.md) covers JSON output, MCP and error handling.
+Start with [the marrow skill](skill/SKILL.md) in the source checkout. It maps tasks to commands, [Blood signatures](skill/marrow.sig) and runnable examples. The [agent guide](docs/agent-quickstart.md) covers JSON output, MCP and error handling.
 
 ```text
 Read skill/SKILL.md in the codepawl/marrow checkout. Check the installed tools
@@ -64,24 +64,24 @@ task, run a small example and verify its output before scaling up.
 
 ### Qwen3-0.6B on one NVIDIA T4
 
-Marrow had the lowest median time to generate 16 tokens at all four prompt lengths in this [development build](results/t4-prefill-900mhz.json). At 4,096 input tokens, Marrow took **427.8 ms** versus **630.2 ms** for the fastest alternative tested, `torch.compile` with GQA. That reduced total time by **32.1%**.
+In the [development benchmark](results/t4-prefill-900mhz.json), marrow had the lowest median time to generate 16 tokens at all four prompt lengths. At 4,096 input tokens, marrow took **427.8 ms** versus **630.2 ms** for the fastest alternative tested, `torch.compile` with GQA. That reduced total time by **32.1%**.
 
 The table shows milliseconds at default clocks, batch size one, with weights already on the GPU. Each median covers eight passes after three warmups.
 
-| Input tokens | Precision | Marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
+| Input tokens | Precision | marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
 | 512 | FP16 | 111.818 | 154.162 | 166.935 | 209.228 | 214.896 |
 | 1024 | FP16 | 141.877 | 209.558 | 226.325 | 269.983 | 399.376 |
 | 2048 | FP16 | 224.052 | 333.883 | 358.725 | 416.454 | 1017.946 |
 | 4096 | FP16 | 427.771 | 630.212 | 682.442 | 795.206 | 3278.326 |
 
-At 512 tokens, both PyTorch variants returned the first token sooner. At a fixed 900 MHz, Marrow led on total time against both PyTorch variants and llama.cpp. [Timing boundaries and clock controls](docs/benchmarks.md#qwen3-06b-on-tesla-t4) explain the difference. These runs measure one request at a time. The [v0.3.5 CUDA run](results/t4-035.json) used the earlier release code and separate CUDA kernels.
+At 512 tokens, both PyTorch variants returned the first token sooner. At a fixed 900 MHz, marrow led on total time against both PyTorch variants and llama.cpp. [Timing boundaries and clock controls](docs/benchmarks.md#qwen3-06b-on-tesla-t4) explain the difference. These runs measure one request at a time. The [v0.3.5 CUDA run](results/t4-035.json) used the earlier release code and separate CUDA kernels.
 
 ### Apple M5
 
-In [16 operation benchmarks](results/frontier-ops-macos.json), Marrow recorded a lower median than PyTorch MPS in **16/16** cases and MLX in **13/16**. MLX led three attention forward passes. [See the exact shapes and timing limits](docs/benchmarks.md#apple-m5-operation-timings).
+In [16 operation benchmarks](results/frontier-ops-macos.json), marrow recorded a lower median than PyTorch MPS in **16/16** cases and MLX in **13/16**. MLX led three attention forward passes. [See the exact shapes and timing limits](docs/benchmarks.md#apple-m5-operation-timings).
 
-In a separate [training run](results/metal4-final-training-macos.json), Marrow led PyTorch MPS eager and compiled MLX in all six launch orders for each row. Times are milliseconds per step including backward and AdamW. MLX timing varied by over 10% in one or more FP16 Llama processes.
+In a separate [training run](results/metal4-final-training-macos.json), marrow led PyTorch MPS eager and compiled MLX in all six launch orders for each row. Times are milliseconds per step including backward and AdamW. MLX timing varied by over 10% in one or more FP16 Llama processes.
 
 | Device | Model | Precision | marrow | PyTorch eager | MLX compiled |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -106,7 +106,7 @@ Synchronized host medians in milliseconds. CUDA uses graph replay. Apple uses ea
 
 ### GPU-resident KV-cache and quantized decode
 
-Synthetic decoders generate 128 tokens after a 64-token prompt. The four-layer measurements and PyTorch values come from the [CUDA](results/gpu-kv-decode-pc.json) and [Metal](results/gpu-kv-decode-macos.json) eager comparisons. Larger Marrow results come from separate [CUDA](results/quant-decode-pc.json) and [Metal](results/quant-decode-macos.json) quantization runs.
+Synthetic decoders generate 128 tokens after a 64-token prompt. The four-layer measurements and PyTorch values come from the [CUDA](results/gpu-kv-decode-pc.json) and [Metal](results/gpu-kv-decode-macos.json) eager comparisons. Larger marrow results come from separate [CUDA](results/quant-decode-pc.json) and [Metal](results/quant-decode-macos.json) quantization runs.
 
 | Device | Model | Precision | marrow (tok/s) | PyTorch eager (tok/s) | Weight memory (MB) |
 | --- | --- | --- | ---: | ---: | ---: |

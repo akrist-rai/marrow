@@ -180,7 +180,7 @@ For partial runs, use a fresh `--out` path or append a track with matching envir
 
 ## 9. Autoregressive prefill and decode
 
-Use `tools/bench_prefill.py` to compare two local Marrow builds with Hugging Face Transformers on eager PyTorch using SDPA. This is a separate batch-one generation test. It does not rank compiled runtimes.
+Use `tools/bench_prefill.py` to compare two local marrow builds with Hugging Face Transformers on eager PyTorch using SDPA. This is a separate batch-one generation test. It does not rank compiled runtimes.
 Keep each executable beside its own CUDA kernels. Use a local checkpoint that both engines support and a JSON array of single-line raw prompts. Include any BOS token explicitly. Choose prompts that fit the context and generate the requested number of tokens before EOS.
 
 ```sh
@@ -190,18 +190,18 @@ uv run --no-project --with torch --with transformers python tools/bench_prefill.
   --context 128 --tokens 48 --rounds 3 --passes 2 --output cpu.json
 ```
 
-For CUDA, use a CUDA-enabled PyTorch build and set `--device cuda --dtype f16` or `--device cuda --dtype f32`. The runner checks model placement, records weight and KV cache sizes and rejects partial offload. FP16 selects half weights and KV storage. Marrow retains FP32 normalization and accumulation where needed.
+For CUDA, use a CUDA-enabled PyTorch build and set `--device cuda --dtype f16` or `--device cuda --dtype f32`. The runner checks model placement, records weight and KV cache sizes and rejects partial offload. FP16 selects half weights and KV storage. marrow retains FP32 normalization and accumulation where needed.
 
-Each round rotates the process order. Each process loads the model once, runs every prompt once to warm up and then repeats the prompt set for the requested passes. Marrow resets the chat cache between prompts. PyTorch starts each prompt with an empty cache. A difference in prompt length or greedy output IDs fails the comparison. Inspect the saved samples for variance and check that every engine completed all rounds.
+Each round rotates the process order. Each process loads the model once, runs every prompt once to warm up and then repeats the prompt set for the requested passes. marrow resets the chat cache between prompts. PyTorch starts each prompt with an empty cache. A difference in prompt length or greedy output IDs fails the comparison. Inspect the saved samples for variance and check that every engine completed all rounds.
 
 * `first_ms` measures the first prompt in a process after loading. It includes lazy initialization.
 * `prefill_ms` measures the model step through the first greedy token. It excludes tokenization and model loading.
 * `decode_tok_s` counts only subsequent tokens. `generation_ms` adds their compute time to prefill per sample. Both engines omit text rendering. CUDA timings wait for results on the host.
-* `--native-only` compares the Marrow builds alone. Add `--single` for a fresh `generate` process per prompt, including a separate `wall_ms` for startup through exit. After the initial pass, every measured prompt still starts a new process. Use even round counts for two builds.
+* `--native-only` compares the marrow builds alone. Add `--single` for a fresh `generate` process per prompt, including a separate `wall_ms` for startup through exit. After the initial pass, every measured prompt still starts a new process. Use even round counts for two builds.
 
 ### Comparing resident CUDA engines
 
-For a batch of one, match the checkpoint, raw input IDs, context limit, KV precision and number of greedy tokens. Verify the weights and KV cache are on the GPU. Disable prefix caching and compare every output ID. Run prompts of equal length with different content to check for accidental reuse. Record first use separately. Marrow can capture up to eight CUDA graphs in a resident session with an empty FP16 KV cache at the start of each request. Replay uses the current input tokens. The first occurrence of a length runs without capture.
+For a batch of one, match the checkpoint, raw input IDs, context limit, KV precision and number of greedy tokens. Verify the weights and KV cache are on the GPU. Disable prefix caching and compare every output ID. Run prompts of equal length with different content to check for accidental reuse. Record first use separately. marrow can capture up to eight CUDA graphs in a resident session with an empty FP16 KV cache at the start of each request. Replay uses the current input tokens. The first occurrence of a length runs without capture.
 
 When using separate engine harnesses, report the timing boundary for each engine. A compiled PyTorch loop can preallocate inputs and replay CUDA graphs. A vLLM engine step includes scheduling. For llama.cpp, verify complete layer offload, including the embedding table, and inspect the model and KV buffer locations. Use server timings without HTTP latency, check the prompt count and count only the tokens after the first for decode. Report results by prompt length. A single stream does not measure concurrent serving capacity.
 
@@ -219,7 +219,7 @@ The Turing FP16 path processes aligned tiles of 128 rows at a time. At 256, 384 
 
 Run [the prefill tests](../tests/cuda_kv_prefill.py) on a T4. Compare gate/up with an FP32 reference. Use exactly representable products and sums to compare rotated Q, K and cached V bit for bit with the packed kernel. Check the prefix and unused cache slots too. Run the replay test with its default settings and with `--head-dim 128`. The second run exercises both projections at 512 tokens and falls back when there is too little space for the angle table at 1024. Repeat with the previous CUDA module.
 
-For the four-length comparison, rotate the order of lengths on each pass. Warm up each engine for three passes, then measure eight. Repeat Marrow and both compiled PyTorch variants in reverse order. In a separate run, interleave ten pairs per length and alternate the first engine. For the fixed-length comparison of two Marrow versions, swap the binary load order and repeat the 20 pairs. Run two copies of the same binary to measure variation. Compare fresh 512-token prompts separately so the repeated prompt cannot determine the result by itself.
+For the four-length comparison, rotate the order of lengths on each pass. Warm up each engine for three passes, then measure eight. Repeat marrow and both compiled PyTorch variants in reverse order. In a separate run, interleave ten pairs per length and alternate the first engine. For the fixed-length comparison of two marrow versions, swap the binary load order and repeat the 20 pairs. Run two copies of the same binary to measure variation. Compare fresh 512-token prompts separately so the repeated prompt cannot determine the result by itself.
 
 To isolate a switch from 4096 to 512 tokens, keep both runners resident and serve one request at a time. Include all four lengths once per pass and put 512 immediately after 4096. After three warm-up passes, run 24 more. For each length in the transition, independently choose which engine goes first. Use each of the four order combinations six times. Record the GPU clock before each request and compare paired prefill times, decode rates and winning counts. Keep these results separate from the rotating and fixed-length runs.
 

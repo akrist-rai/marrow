@@ -2,7 +2,7 @@
 
 For an installed source build, use the [project command](../../docs/project-cli.md#train-hybrid-25m) to reuse the compiled trainer and generate from a checkpoint. The steps below build a standalone trainer.
 
-Copy this directory outside a Marrow source checkout and pass that checkout with `--marrow`. The launcher stages six packages in a temporary Blood workspace. It fetches the pinned dependencies, compiles the app and builds the CUDA kernels there. Training, gradients and checkpoint serialization run in Blood. Python moves the finished checkpoint into place after the executable succeeds.
+Copy this directory outside a marrow source checkout and pass that checkout with `--marrow`. The launcher stages six packages in a temporary Blood workspace. It fetches the pinned dependencies, compiles the app and builds the CUDA kernels there. Training, gradients and checkpoint serialization run in Blood. Python moves the finished checkpoint into place after the executable succeeds.
 
 Use Blood 0.0.28, Clang and a C toolchain on Windows or Linux. For CUDA, install nvcc and the NVIDIA driver. Set `MARROW_GPU_ARCH` if the compiler cannot detect your target.
 

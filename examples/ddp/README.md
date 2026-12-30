@@ -1,4 +1,4 @@
-# Train with two Marrow processes
+# Train with two marrow processes
 
 This example splits four samples between two workers. The replicated model averages gradients before each SGD update. The sharded model uses a local AdamW optimizer on each rank.
 

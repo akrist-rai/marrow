@@ -999,6 +999,7 @@ class PublishedRowsTests(unittest.TestCase):
         svg = ElementTree.parse(root / "assets/t4-latency.svg")
         groups = svg.findall("{*}g[@class='engine']")
         self.assertEqual([g.get("id") for g in groups], sorted(totals, key=totals.get))
+        self.assertEqual(groups[0].find("{*}text[@class='label']").text, "marrow")
         for group in groups:
             ms = totals[group.get("id")]
             self.assertEqual(group.find("{*}text[@class='time']").text, f"{ms:.1f}")
@@ -1009,30 +1010,44 @@ class PublishedRowsTests(unittest.TestCase):
     def test_readme_chart_changes_vs_compiled_gqa(self):
         root = Path(__file__).resolve().parents[1]
         source = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
-        runs = source["default_clock"]
         svg = ElementTree.parse(root / "assets/t4-latency.svg")
-        changes = {
-            (metric, length): 100 * (row[metric] / runs["torch_gqa"][length][metric] - 1)
-            for metric in ("total_ms", "prefill_ms")
-            for length, row in runs["marrow_f2f2"].items()
-        }
-        headline = f'{-changes["total_ms", "4096"]:.1f}%'
+        panels = [
+            ("default_clock", "total_ms"),
+            ("default_clock", "prefill_ms"),
+            ("locked_900mhz", "total_ms"),
+        ]
+        changes = {}
+        for clock, metric in panels:
+            runs = source[clock]
+            for length, row in runs["marrow_f2f2"].items():
+                baseline = runs["torch_gqa"][length][metric]
+                changes[clock, metric, length] = 100 * (row[metric] / baseline - 1)
+        headline = f'{-changes["default_clock", "total_ms", "4096"]:.1f}%'
         self.assertEqual(svg.find("{*}g[@id='lead']").get("aria-label"), headline)
-        self.assertIn(f"**{headline}**", (root / "README.md").read_text(encoding="utf-8"))
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"**{headline}**", readme)
+        self.assertNotIn("Marrow", readme)
+        self.assertNotIn("Marrow", "".join(svg.getroot().itertext()))
+        counts = [g.get("aria-label") for g in svg.findall("{*}g[@aria-label]") if g.get("id") != "lead"]
+        for index, panel in enumerate(panels[:2]):
+            values = [v for key, v in changes.items() if key[:2] == panel]
+            self.assertEqual(counts[index], f"{sum(v < 0 for v in values)}/{len(values)}")
         rows = svg.findall("{*}g[@data-metric]")
-        self.assertCountEqual([(g.get("data-metric"), g.get("data-tokens")) for g in rows], changes.keys())
-        for group in rows:
-            length = group.get("data-tokens")
-            change = changes[group.get("data-metric"), length]
+        keys = [(g.get("data-clock"), g.get("data-metric"), g.get("data-tokens")) for g in rows]
+        self.assertCountEqual(keys, changes.keys())
+        for group, (clock, metric, length) in zip(rows, keys):
+            change = changes[clock, metric, length]
+            ms = source[clock]["marrow_f2f2"][length][metric]
+            self.assertEqual(group.find("{*}text[@class='muted']").text, f"{ms:.1f} ms")
             self.assertEqual(group.find("{*}text[@class='label']").text, f"{int(length):,}")
             self.assertEqual(group.get("class"), "gain" if change < 0 else "loss")
             label = f"{change:+.1f}%".replace("-", "−")
             self.assertEqual(group.find("{*}text[@class='num']").text, label)
-            # The chart spans 225 SVG units from -30% to the zero line at x=1216.
+            # The chart spans 225 SVG units from -30% to the zero line at x=1223.
             bar = group.find("{*}rect[@class='delta']")
             width = abs(change) * 225 / 30
             self.assertAlmostEqual(float(bar.get("width")), width, places=2)
-            self.assertAlmostEqual(float(bar.get("x")), 1216 - width if change < 0 else 1216, places=2)
+            self.assertAlmostEqual(float(bar.get("x")), 1223 - width if change < 0 else 1223, places=2)
 
     def test_t4_total_latency_per_prompt_and_clock(self):
         root = Path(__file__).resolve().parents[1]

@@ -78,7 +78,7 @@ The [language model example](../examples/transformer_lm/main.blood) uses the CPU
 Use the [export workflow](#export-and-migration-workflow) for inference with an existing PyTorch model.
 The dedicated Llama and MiniResNet GPU runners have separate model definitions.
 
-| Task in PyTorch | Marrow equivalent |
+| Task in PyTorch | marrow equivalent |
 | --- | --- |
 | Stack layers with `nn.Sequential` | Pass the seed, input width and layer specs to `Model.sequential`. Use `Sequential.build` with your own registry. |
 | Use embeddings with grouped query attention | Set `.Embedding` and `.CausalBlock` with `heads` and `kv_heads`. |

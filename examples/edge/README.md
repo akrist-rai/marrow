@@ -1,4 +1,4 @@
-# Run a Marrow classifier on a phone or microcontroller
+# Run a marrow classifier on a phone or microcontroller
 
 The export embeds the model weights and inference code in one C99 header. Each prediction uses caller-owned buffers. The generated function needs no heap, file access or model runtime.
 
@@ -72,7 +72,7 @@ The exporter rejects other operators. `marrow_nn.edge_plan(m, g, input)` reports
 
 ## Verify
 
-From the repository root, run `uv run --no-project python tests/edge_deploy.py` with Blood, Clang and uv on PATH. It trains the classifier, exports it and compares logits against native Marrow. It also checks residual branches and invalid buffer sizes.
+From the repository root, run `uv run --no-project python tests/edge_deploy.py` with Blood, Clang and uv on PATH. It trains the classifier, exports it and compares logits against native marrow. It also checks residual branches and invalid buffer sizes.
 
 For the ARM and JNI checks, use LLVM with LLD and set `JAVA_HOME` to a JDK 17 or newer.
 

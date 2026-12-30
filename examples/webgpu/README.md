@@ -1,4 +1,4 @@
-# Run a Marrow classifier in a browser
+# Run a marrow classifier in a browser
 
 After [training the digits example](../digits/README.md), run the following inside the generated project.
 
@@ -31,7 +31,7 @@ For another graph, put the model in evaluation mode and call `marrow_nn.export_w
 
 ## Check the exported model
 
-From the repository root, run `uv run --no-project python tests/webgpu_parity.py path/to/project/data` with the data directory that contains the training outputs and WebGPU files. Open the printed loopback URL within two minutes. The check compares all 3,570 logits with the saved Marrow reference, counts matching classes separately from correct labels and rejects invalid inputs or a closed model.
+From the repository root, run `uv run --no-project python tests/webgpu_parity.py path/to/project/data` with the data directory that contains the training outputs and WebGPU files. Open the printed loopback URL within two minutes. The check compares all 3,570 logits with the saved marrow reference, counts matching classes separately from correct labels and rejects invalid inputs or a closed model.
 
 To include residual branches, padded pooling and a case where large products cancel, use the [edge test](../edge/README.md#verify). Choose a new output directory and run both commands from the repository root.
 

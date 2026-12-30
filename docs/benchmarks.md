@@ -10,33 +10,33 @@ Each pass rotated through four prompt lengths. After three warmup passes the ben
 
 ### Default clocks
 
-| Input tokens | Precision | Marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
+| Input tokens | Precision | marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
 | 512 | FP16 | 111.818 | 154.162 | 166.935 | 209.228 | 214.896 |
 | 1024 | FP16 | 141.877 | 209.558 | 226.325 | 269.983 | 399.376 |
 | 2048 | FP16 | 224.052 | 333.883 | 358.725 | 416.454 | 1017.946 |
 | 4096 | FP16 | 427.771 | 630.212 | 682.442 | 795.206 | 3278.326 |
 
-At 512 tokens, prefill took 22.715 ms in Marrow, 22.385 ms with compiled GQA and 22.486 ms with expanded SDPA. Faster decode gave Marrow the lowest total median at all four lengths. At 4,096 tokens, Marrow decoded 130.31 tokens/s after the first token.
+At 512 tokens, prefill took 22.715 ms in marrow, 22.385 ms with compiled GQA and 22.486 ms with expanded SDPA. Faster decode gave marrow the lowest total median at all four lengths. At 4,096 tokens, marrow decoded 130.31 tokens/s after the first token.
 
 ### Fixed clock at 900 MHz
 
-| Input tokens | Precision | Marrow | torch.compile GQA | torch.compile SDPA | llama.cpp |
+| Input tokens | Precision | marrow | torch.compile GQA | torch.compile SDPA | llama.cpp |
 | ---: | --- | ---: | ---: | ---: | ---: |
 | 512 | FP16 | 121.770 | 163.347 | 171.690 | 220.255 |
 | 1024 | FP16 | 157.227 | 223.328 | 236.064 | 281.022 |
 | 2048 | FP16 | 255.469 | 365.080 | 384.509 | 431.467 |
 | 4096 | FP16 | 494.304 | 695.754 | 739.819 | 808.438 |
 
-The fixed-clock run did not include vLLM. At 512 tokens, prefill was effectively tied with GQA (28.265 vs 28.266 ms). In a separate uninterrupted test at default clocks, Marrow lost all 24 prefill pairs against each PyTorch variant immediately after a 4,096-token prompt. Marrow started the short prompt at lower GPU clocks. See [timing boundaries and reproduction steps](benchmark-methodology.md#comparing-resident-cuda-engines).
+The fixed-clock run did not include vLLM. At 512 tokens, prefill was effectively tied with GQA (28.265 vs 28.266 ms). In a separate uninterrupted test at default clocks, marrow lost all 24 prefill pairs against each PyTorch variant immediately after a 4,096-token prompt. marrow started the short prompt at lower GPU clocks. See [timing boundaries and reproduction steps](benchmark-methodology.md#comparing-resident-cuda-engines).
 
 ## Apple M5 operation timings
 
-The [Metal results](../results/frontier-ops-macos.json) cover eight operations at two precisions. Each warm median uses seven trials with multiple operations per synchronization. Through `marrow_metal_dev_exec`, Marrow recorded lower medians than PyTorch 2.16.0 MPS in **16/16** cases and MLX 0.33.0 in **13/16**. The count describes this run. The file contains no trial distribution or exact build revision.
+The [Metal results](../results/frontier-ops-macos.json) cover eight operations at two precisions. Each warm median uses seven trials with multiple operations per synchronization. Through `marrow_metal_dev_exec`, marrow recorded lower medians than PyTorch 2.16.0 MPS in **16/16** cases and MLX 0.33.0 in **13/16**. The count describes this run. The file contains no trial distribution or exact build revision.
 
-MLX led three of the four attention forward cases. These times are milliseconds per operation. The last column excludes Marrow dispatch and serves only as a kernel diagnostic.
+MLX led three of the four attention forward cases. These times are milliseconds per operation. The last column excludes marrow dispatch and serves only as a kernel diagnostic.
 
-| Head width | Precision | Marrow operation | MLX operation | PyTorch MPS operation | Marrow kernel only |
+| Head width | Precision | marrow operation | MLX operation | PyTorch MPS operation | marrow kernel only |
 | ---: | --- | ---: | ---: | ---: | ---: |
 | 64 | F32 | 0.0946 | 0.0869 | 0.3204 | 0.0904 |
 | 128 | F32 | 0.2563 | 0.2921 | 0.7019 | 0.2559 |
@@ -89,7 +89,7 @@ Standalone quantized GEMM matched pure-Blood CPU SIMD within `0.0000019` on CUDA
 
 ### Rival decode comparison (PyTorch CUDAGraph and MLX)
 
-`tools/bench_decode_rivals.py` recorded PyTorch CUDA Graph on the [RTX 3060](../results/decode-rivals-pc.json) and MPS plus MLX on the [M5](../results/decode-rivals-macos.json). The Marrow column uses the four-layer KV run and the larger quantization runs above. These are separate sessions. MLX uses group size 64 for INT8 while Marrow uses per-channel scales.
+`tools/bench_decode_rivals.py` recorded PyTorch CUDA Graph on the [RTX 3060](../results/decode-rivals-pc.json) and MPS plus MLX on the [M5](../results/decode-rivals-macos.json). The marrow column uses the four-layer KV run and the larger quantization runs above. These are separate sessions. MLX uses group size 64 for INT8 while marrow uses per-channel scales.
 
 | Host | Model | Mode | marrow (tok/s) | PyTorch Graph/MPS (tok/s) | MLX (tok/s) |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -178,7 +178,7 @@ The [FP16 BGE repeat](../results/metal-encoder-six-macos.json) measures the new 
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | BGE | FP16 | 1.16675 | 2.11135 | 2.5977 | 3.64645 | 8.497 | 1.17905 |
 
-Marrow had a lower median than CoreML in five orders. The first order favored CoreML at 1.1804 ms against 1.5525 ms. Three marrow processes exceeded 10% CV. Treat those two implementations as close. CoreML could use any compute unit. PyTorch ran in eager mode.
+marrow had a lower median than CoreML in five orders. The first order favored CoreML at 1.1804 ms against 1.5525 ms. Three marrow processes exceeded 10% CV. Treat those two implementations as close. CoreML could use any compute unit. PyTorch ran in eager mode.
 
 [Alternate token tests](../results/metal-encoder-tiled-parity-macos.json) check BGE and Llama against the CPU reference. [Additional encoder tests](../tests/encoder_variants.py) cover different batch sizes, partial tiles and the fallback attention path.
 
@@ -191,7 +191,7 @@ The [prefill repeat](../results/metal-fused-prefill-macos.json) tests a 12-layer
 | F32 | 10.4635 | 11.3612 | 12.88885 | 12.99185 | 28.07345 | 11.4198 |
 | FP16 | 3.701 | 5.02885 | 5.86045 | 10.63145 | 35.14145 | 3.7885 |
 
-Marrow had a lower median than PyTorch MPS in all six orders at both precisions. It beat the previous binary in four orders at each precision. Both marrow builds exceeded 10% CV in at least one F32 process. Candle exceeded that threshold in FP16.
+marrow had a lower median than PyTorch MPS in all six orders at both precisions. It beat the previous binary in four orders at each precision. Both marrow builds exceeded 10% CV in at least one F32 process. Candle exceeded that threshold in FP16.
 
 The [alternate inputs](../results/metal-fused-prefill-parity-macos.json) also passed. [Prefix checks](../tests/prefill_variants.py) replace later tokens and require every earlier logit to remain identical. ONNX Runtime appears in the earlier comparison above.
 
@@ -209,7 +209,7 @@ CoreML chooses its own device placement. Its median was close to marrow's and it
 | --- | ---: | ---: |
 | prefill | 9.54505 | 10.781 |
 
-Marrow finished ahead of MPS in all six orders on both tasks. To reproduce, add `--long` to the `--encoder-six` and `--prefill-pair` commands.
+marrow finished ahead of MPS in all six orders on both tasks. To reproduce, add `--long` to the `--encoder-six` and `--prefill-pair` commands.
 
 ### Sustained Metal repeats
 
@@ -276,7 +276,7 @@ The [device conversion run](../results/cuda-encoder-lazy-pc.json) uses the isola
 | BGE | 0.78475 | 0.80065 | 1.19415 | 1.02965 |
 | Llama prefill | 2.4765 | 2.58255 | 3.29205 | 2.38685 |
 
-Marrow recorded a lower BGE median than its previous binary in all four orders. Its narrow lead over PyTorch also held across all four orders, but each marrow BGE process exceeded 10% CV. PyTorch and marrow also had noisy Llama processes. Compared with the previous binary, the new Llama median was higher. The [first packing experiment](../results/cuda-encoder-pc.json) shows a similar tradeoff.
+marrow recorded a lower BGE median than its previous binary in all four orders. Its narrow lead over PyTorch also held across all four orders, but each marrow BGE process exceeded 10% CV. PyTorch and marrow also had noisy Llama processes. Compared with the previous binary, the new Llama median was higher. The [first packing experiment](../results/cuda-encoder-pc.json) shows a similar tradeoff.
 
 The separate startup test includes process launch, model loading, compilation, graph capture, one replay, writing the output and exit. The test keeps driver and file caches intact. On BGE the median rose from about 572 to 615 ms. On Llama it fell from about 1505 to 1414 ms. The test covers marrow only. Warm medians exclude this cost.
 
@@ -301,7 +301,7 @@ The [six-way ResNet18 run](../results/cuda-conv-pc.json) uses fresh processes in
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | ResNet18 | 0.6573 | 1.02325 | 1.0236 | 1.35415 | 0.6909 | 1.8419 |
 
-Marrow ran faster than the previous binary in every order with the same relative L2 error. The error was higher than PyTorch's. All implementations passed the output checks. Every runner exceeded 10% CV in at least one process, so the small gap to compiled PyTorch is inconclusive.
+marrow ran faster than the previous binary in every order with the same relative L2 error. The error was higher than PyTorch's. All implementations passed the output checks. Every runner exceeded 10% CV in at least one process, so the small gap to compiled PyTorch is inconclusive.
 
 ONNX Runtime reported that some cuDNN frontend plans were unavailable. The CUDA provider completed all six graph runs and passed validation. These timings describe the installed configuration.
 
@@ -329,7 +329,7 @@ The [six-way prefill comparison](../results/cuda-prefill-pc.json) repeats Llama 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Llama prefill | 1.9791 | 2.59545 | 3.30545 | 2.49275 | 2.2963 | 5.5394 |
 
-Marrow recorded a lower median than each alternative in all six orders. Every runner had at least one noisy process. All six marrow processes exceeded 10% CV. These results describe warm replay on this RTX 3060.
+marrow recorded a lower median than each alternative in all six orders. Every runner had at least one noisy process. All six marrow processes exceeded 10% CV. These results describe warm replay on this RTX 3060.
 
 The current binary took longer to start in the separate one-replay test. Both builds used 200146944 bytes for FP16 weights. The new layout accounts for 99090432 of those bytes.
 

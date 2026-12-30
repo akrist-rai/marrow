@@ -1,10 +1,10 @@
 ---
 name: marrow
-description: "Use Marrow to install tools, train or fine-tune models, run LLMs and graphs, serve APIs, debug Blood or compare benchmarks. Dùng khi cài Marrow, huấn luyện, lượng tử hóa hoặc chạy mô hình."
+description: "Use marrow to install tools, train or fine-tune models, run LLMs and graphs, serve APIs, debug Blood or compare benchmarks. Dùng khi cài marrow, huấn luyện, lượng tử hóa hoặc chạy mô hình."
 license: MIT
 ---
 
-# Marrow
+# marrow
 
 ## Choose the installation
 
