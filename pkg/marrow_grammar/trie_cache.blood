@@ -454,3 +454,112 @@ pub fn mask_logits_fast(
     }
     allowed
 }
+
+@derive(Copy, Eq, Show)
+pub enum MaskMode {
+    AllAccepted
+    AcceptedList
+    RejectedList
+    Bitset
+}
+
+/// Compact adaptive token mask choosing the lowest-overhead representation for any allowed set.
+pub struct AdaptiveTokenMask {
+    pub mode: MaskMode
+    pub vocab_size: u64
+    pub allowed_count: u64
+    pub ids: Vec<u32>
+    pub bits: Vec<u64>
+}
+
+pub fn adaptive_mask_from_bits(bits: [u64], vocab_size: u64) -> AdaptiveTokenMask {
+    let allowed: u64 = 0u64
+    for tid in 0u64..vocab_size {
+        if bit_get(bits, tid) { allowed += 1u64 }
+    }
+    if allowed == vocab_size {
+        return AdaptiveTokenMask {
+            mode: MaskMode.AllAccepted,
+            vocab_size: vocab_size,
+            allowed_count: allowed,
+            ids: Vec.new<u32>(),
+            bits: Vec.new<u64>(),
+        }
+    }
+    if allowed < 1000u64 && allowed * 4u64 <= vocab_size {
+        let ids = Vec.with_capacity<u32>(allowed)
+        for tid in 0u64..vocab_size {
+            if bit_get(bits, tid) { ids.push(tid.to_u32()) }
+        }
+        return AdaptiveTokenMask {
+            mode: MaskMode.AcceptedList,
+            vocab_size: vocab_size,
+            allowed_count: allowed,
+            ids: move ids,
+            bits: Vec.new<u64>(),
+        }
+    }
+    let rejected = vocab_size - allowed
+    if rejected < 1000u64 && rejected * 4u64 <= vocab_size {
+        let ids = Vec.with_capacity<u32>(rejected)
+        for tid in 0u64..vocab_size {
+            if !bit_get(bits, tid) { ids.push(tid.to_u32()) }
+        }
+        return AdaptiveTokenMask {
+            mode: MaskMode.RejectedList,
+            vocab_size: vocab_size,
+            allowed_count: allowed,
+            ids: move ids,
+            bits: Vec.new<u64>(),
+        }
+    }
+    let saved = Vec.with_capacity<u64>(bits.len())
+    for i in 0u64..bits.len() { saved.push(bits[i]) }
+    AdaptiveTokenMask {
+        mode: MaskMode.Bitset,
+        vocab_size: vocab_size,
+        allowed_count: allowed,
+        ids: Vec.new<u32>(),
+        bits: move saved,
+    }
+}
+
+/// Computes deterministic fast-forward token IDs when exactly 1 token is allowed at each step
+/// (lets serving skip GPU forward passes for forced JSON punctuation and literal keys).
+pub fn compute_fast_forward_tokens(
+    mut vm: CompiledVocabMask,
+    schema: view GrammarSchema,
+    st: view GrammarState,
+    pieces: [str],
+    max_ff: u64,
+) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let cur = st.clone_state()
+    for _step in 0u64..max_ff {
+        if cur.failed || cur.is_done() { break }
+        for w in 0u64..vm.n_words { vm.scratch_bits[w] = 0u64 }
+        let allowed: u64 = 0u64
+        if vm.node_edge_len[0u64] > 0u16 {
+            trie_dfs_fill(mut vm, schema, cur, 0u64, 0u64, mut allowed)
+        }
+        if allowed != 1u64 { break }
+        let only_tid: u32 = 0u32
+        let found = false
+        for tid in 0u64..vm.vocab_size {
+            if bit_get(vm.scratch_bits.view_of(), tid) {
+                only_tid = tid.to_u32()
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        let pb = std.bytes.of_str(pieces[only_tid.to_u64()])
+        let ok = true
+        for j in 0u64..pb.len() {
+            if !step_byte_internal(schema, mut cur, pb[j]) { ok = false; break }
+        }
+        if !ok { break }
+        out.push(only_tid)
+    }
+    out
+}

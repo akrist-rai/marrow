@@ -2251,3 +2251,209 @@ priv fn decode_bytes(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool
     for k in 0u64..tokens.len() { out.push_str(tokens[k]) }
     out
 }
+
+/// Reusable scratch buffers for 2-tier Hot/Cold BPE merge queue (0 per-pair string heap allocs).
+pub struct BpeQueueScratch {
+    pub heap_keys: Vec<u64> // packed `(rank << 32) | left_pos`
+    pub cold_keys: Vec<u64>
+    pub cold_cursor: u64
+    pub prev_idx: Vec<i64>
+    pub next_idx: Vec<i64>
+    pub alive: Vec<bool>
+}
+
+pub fn BpeQueueScratch.new() -> BpeQueueScratch {
+    BpeQueueScratch {
+        heap_keys: Vec.new<u64>(),
+        cold_keys: Vec.new<u64>(),
+        cold_cursor: 0u64,
+        prev_idx: Vec.new<i64>(),
+        next_idx: Vec.new<i64>(),
+        alive: Vec.new<bool>(),
+    }
+}
+
+priv fn heap_push_u64(mut heap: Vec<u64>, val: u64) {
+    let idx = heap.len()
+    heap.push(val)
+    while idx > 0u64 {
+        let p = (idx - 1u64) / 2u64
+        if heap[p] <= heap[idx] { break }
+        let tmp = heap[p]
+        heap[p] = heap[idx]
+        heap[idx] = tmp
+        idx = p
+    }
+}
+
+priv fn heap_pop_u64(mut heap: Vec<u64>) -> u64 {
+    let n = heap.len()
+    let top = heap[0u64]
+    let last = heap.pop() catch { _ => top }
+    if n > 1u64 {
+        heap[0u64] = last
+        let idx: u64 = 0u64
+        let sz = heap.len()
+        while true {
+            let l = idx * 2u64 + 1u64
+            let r = l + 1u64
+            let sm = idx
+            if l < sz && heap[l] < heap[sm] { sm = l }
+            if r < sz && heap[r] < heap[sm] { sm = r }
+            if sm == idx { break }
+            let tmp = heap[idx]
+            heap[idx] = heap[sm]
+            heap[sm] = tmp
+            idx = sm
+        }
+    }
+    top
+}
+
+priv fn sort_u64_insertion(mut arr: Vec<u64>) {
+    let n = arr.len()
+    for i in 1u64..n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > key {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+    }
+}
+
+/// 2-tier Hot/Cold BPE merge queue over integer symbol IDs and a packed `(a << 32 | b) -> rank` map.
+/// Cold entries are sorted once; newly formed pairs go into a small binary min-heap (`hot`).
+/// Returns the merged symbol ID sequence.
+pub fn bpe_merge_hot_cold(
+    symbols: [u32],
+    pair_ranks: view Map<u64, u32>,
+    pair_to_merged: view Map<u64, u32>,
+    mut scratch: BpeQueueScratch,
+) -> Vec<u32> {
+    let n = symbols.len()
+    if n <= 1u64 {
+        let out = Vec.with_capacity<u32>(n)
+        for i in 0u64..n { out.push(symbols[i]) }
+        return out
+    }
+    let work = Vec.with_capacity<u32>(n)
+    scratch.prev_idx.clear()
+    scratch.next_idx.clear()
+    scratch.alive.clear()
+    scratch.cold_keys.clear()
+    scratch.heap_keys.clear()
+    scratch.cold_cursor = 0u64
+    for i in 0u64..n {
+        work.push(symbols[i])
+        scratch.prev_idx.push(i.to_i64() - 1i64)
+        scratch.next_idx.push(if i + 1u64 < n { (i + 1u64).to_i64() } else { -1i64 })
+        scratch.alive.push(true)
+    }
+    for i in 0u64..(n - 1u64) {
+        let pk = (work[i].to_u64() << 32u64) | work[i + 1u64].to_u64()
+        if pair_ranks.lookup(pk) is .Some(rk) {
+            scratch.cold_keys.push((rk.to_u64() << 32u64) | i)
+        }
+    }
+    sort_u64_insertion(mut scratch.cold_keys)
+    while true {
+        let has_cold = scratch.cold_cursor < scratch.cold_keys.len()
+        let has_hot = !scratch.heap_keys.is_empty()
+        if !has_cold && !has_hot { break }
+        let key: u64 = 0u64
+        if has_hot && (!has_cold || scratch.heap_keys[0u64] <= scratch.cold_keys[scratch.cold_cursor]) {
+            key = heap_pop_u64(mut scratch.heap_keys)
+        } else {
+            key = scratch.cold_keys[scratch.cold_cursor]
+            scratch.cold_cursor += 1u64
+        }
+        let rank = (key >> 32u64).to_u32()
+        let pos = (key & 0xFFFF_FFFFu64)
+        if !scratch.alive[pos] { continue }
+        let r_i = scratch.next_idx[pos]
+        if r_i < 0i64 { continue }
+        let rpos = r_i.to_u64()
+        if !scratch.alive[rpos] { continue }
+        let pk = (work[pos].to_u64() << 32u64) | work[rpos].to_u64()
+        let .Some(cur_rk) = pair_ranks.lookup(pk) else { continue }
+        if cur_rk != rank { continue }
+        let .Some(merged_id) = pair_to_merged.lookup(pk) else { continue }
+        // Apply merge in linked list.
+        work[pos] = merged_id
+        scratch.alive[rpos] = false
+        let rr = scratch.next_idx[rpos]
+        scratch.next_idx[pos] = rr
+        if rr >= 0i64 { scratch.prev_idx[rr.to_u64()] = pos.to_i64() }
+        // Push newly formed neighbor pairs onto the hot heap.
+        let lp = scratch.prev_idx[pos]
+        if lp >= 0i64 {
+            let lpk = (work[lp.to_u64()].to_u64() << 32u64) | work[pos].to_u64()
+            if pair_ranks.lookup(lpk) is .Some(lrk) {
+                heap_push_u64(mut scratch.heap_keys, (lrk.to_u64() << 32u64) | lp.to_u64())
+            }
+        }
+        if rr >= 0i64 {
+            let rpk = (work[pos].to_u64() << 32u64) | work[rr.to_u64()].to_u64()
+            if pair_ranks.lookup(rpk) is .Some(rrk) {
+                heap_push_u64(mut scratch.heap_keys, (rrk.to_u64() << 32u64) | pos)
+            }
+        }
+    }
+    let out = Vec.new<u32>()
+    let cur: i64 = 0i64
+    while cur >= 0i64 {
+        if scratch.alive[cur.to_u64()] { out.push(work[cur.to_u64()]) }
+        cur = scratch.next_idx[cur.to_u64()]
+    }
+    out
+}
+
+/// Incremental `O(1)` amortized UTF-8 streaming detokenizer avoiding `O(T^2)` prefix re-decoding.
+pub struct StreamDetokenizer {
+    pending: Vec<u8>
+    pub total_tokens: u64
+}
+
+pub fn StreamDetokenizer.new() -> StreamDetokenizer {
+    StreamDetokenizer { pending: Vec.new<u8>(), total_tokens: 0u64 }
+}
+
+priv fn complete_utf8_prefix_len(bs: [u8]) -> u64 {
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let need: u64 = if b < 0x80u8 { 1u64 }
+            else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        if i + need > n { break }
+        i += need
+    }
+    i
+}
+
+/// Appends one decoded token piece bytes and emits any newly complete UTF-8 characters.
+pub fn StreamDetokenizer.push_bytes(mut d: StreamDetokenizer, chunk: [u8]) -> str {
+    d.total_tokens += 1u64
+    for i in 0u64..chunk.len() { d.pending.push(chunk[i]) }
+    let ready = complete_utf8_prefix_len(d.pending.view_of())
+    if ready == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(ready)
+    for i in 0u64..ready { out.push_byte(d.pending[i]) }
+    let rest = Vec.with_capacity<u8>(d.pending.len() - ready)
+    for i in ready..d.pending.len() { rest.push(d.pending[i]) }
+    d.pending = move rest
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn StreamDetokenizer.flush(mut d: StreamDetokenizer) -> str {
+    if d.pending.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(d.pending.len())
+    for i in 0u64..d.pending.len() { out.push_byte(d.pending[i]) }
+    d.pending.clear()
+    std.bytes.Bytes.into_str_lossy(move out)
+}

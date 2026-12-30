@@ -16,7 +16,7 @@ test "hub_parse_uri_and_url" {
     let r2 = parse_hf_uri("hf://meta-llama/Llama-3.2-1B") catch { _ => { assert(false); return } }
     assert(r2.org == "meta-llama" && r2.repo == "Llama-3.2-1B" && r2.filename == "model.safetensors")
 
-    let bad = parse_hf_uri("https://example.com/a.bin") catch { _ => HfRef { org: "ERR", repo: "", filename: "" } }
+    let bad = parse_hf_uri("https://example.com/a.bin") catch { _ => HfRef { org: "ERR", repo: "", revision: "main", filename: "" } }
     assert(bad.org == "ERR")
 }
 

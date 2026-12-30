@@ -357,3 +357,57 @@ test "chat_template_extended" {
     ], true)
     assert(str_contains(plain, "assistant: "))
 }
+
+/// Extended chat message carrying optional tool-response correlation ID.
+pub struct ToolChatMessage {
+    pub role: str // "system" | "user" | "assistant" | "tool"
+    pub content: str
+    pub tool_call_id: str
+}
+
+/// Renders a prompt with optional tool schemas (`tools_json`) and `enable_thinking` toggle
+/// for modern reasoning and tool-calling chat models.
+pub fn render_chat_with_tools_and_thinking(
+    format: ChatFormat,
+    messages: [ToolChatMessage],
+    tools_json: str,
+    enable_thinking: bool,
+    add_generation_prompt: bool,
+) -> str {
+    let conv = Vec.with_capacity<ChatMessage>(messages.len() + 1u64)
+    let has_tools = !std.text.trim(tools_json.clone()).is_empty()
+    let injected_tools = false
+    for i in 0u64..messages.len() {
+        let m = messages[i]
+        let r_str = to_lower_ascii(m.role.clone())
+        if r_str == "system" {
+            let sys_txt = if has_tools && !injected_tools {
+                injected_tools = true
+                "${m.content}\n\n# Tools\nYou may call tools using <tool_call>{...}</tool_call>:\n${tools_json}"
+            } else {
+                m.content.clone()
+            }
+            conv.push(ChatMessage { role: ChatRole.System, content: sys_txt })
+        } else if r_str == "tool" {
+            let id_hdr = if !m.tool_call_id.is_empty() { " id=\"${m.tool_call_id}\"" } else { "" }
+            conv.push(ChatMessage { role: ChatRole.User, content: "<tool_response${id_hdr}>${m.content}</tool_response>" })
+        } else if r_str == "assistant" {
+            conv.push(ChatMessage { role: ChatRole.Assistant, content: m.content.clone() })
+        } else {
+            if has_tools && !injected_tools {
+                injected_tools = true
+                conv.push(ChatMessage {
+                    role: ChatRole.System,
+                    content: "# Tools\nYou may call tools using <tool_call>{...}</tool_call>:\n${tools_json}",
+                })
+            }
+            conv.push(ChatMessage { role: ChatRole.User, content: m.content.clone() })
+        }
+    }
+    let base = format_chat(format, conv.view_of(), add_generation_prompt)
+    if !add_generation_prompt { return base }
+    if enable_thinking {
+        return "${base}<think>\n"
+    }
+    "${base}<think>\n\n</think>\n"
+}

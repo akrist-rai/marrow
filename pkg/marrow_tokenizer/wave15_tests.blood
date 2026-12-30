@@ -1,0 +1,42 @@
+/// Wave 15 tests for Hot/Cold BPE queue, O(1) StreamDetokenizer, and tool+thinking chat template.
+namespace marrow_tokenizer
+
+test "wave15 bpe_merge_hot_cold merges by lowest rank cleanly" {
+    let pair_ranks = Map.new<u64, u32>()
+    let pair_merged = Map.new<u64, u32>()
+    // Merge (1, 2) -> 10 first (rank 0), then (10, 3) -> 11 (rank 1), then (11, 4) -> 12 (rank 2).
+    pair_ranks.insert((1u64 << 32u64) | 2u64, 0u32)
+    pair_merged.insert((1u64 << 32u64) | 2u64, 10u32)
+    pair_ranks.insert((10u64 << 32u64) | 3u64, 1u32)
+    pair_merged.insert((10u64 << 32u64) | 3u64, 11u32)
+    pair_ranks.insert((11u64 << 32u64) | 4u64, 2u32)
+    pair_merged.insert((11u64 << 32u64) | 4u64, 12u32)
+    let scratch = BpeQueueScratch.new()
+    let out = bpe_merge_hot_cold([1u32, 2u32, 3u32, 4u32, 5u32], pair_ranks, pair_merged, mut scratch)
+    assert(out.len() == 2u64 && out[0] == 12u32 && out[1] == 5u32)
+}
+
+test "wave15 StreamDetokenizer handles split multi-byte UTF-8" {
+    let sd = StreamDetokenizer.new()
+    // UTF-8 for "é" is [0xC3, 0xA9]
+    let e1 = sd.push_bytes([0x61u8, 0xC3u8])
+    assert(e1 == "a")
+    let e2 = sd.push_bytes([0xA9u8, 0x62u8])
+    assert(e2 == "éb")
+    assert(sd.flush().is_empty())
+    assert(sd.total_tokens == 2u64)
+}
+
+test "wave15 render_chat_with_tools_and_thinking" {
+    let msgs = [
+        ToolChatMessage { role: "system", content: "Helper", tool_call_id: "" },
+        ToolChatMessage { role: "user", content: "Weather?", tool_call_id: "" },
+        ToolChatMessage { role: "tool", content: "{\"temp\":28}", tool_call_id: "call_1" },
+    ]
+    let p_think = render_chat_with_tools_and_thinking(ChatFormat.ChatML, msgs, "[{\"name\":\"weather\"}]", true, true)
+    assert(str_contains(p_think, "# Tools"))
+    assert(str_contains(p_think, "call_1"))
+    assert(std.text.ends_with(p_think, "<think>\n"))
+    let p_nothink = render_chat_with_tools_and_thinking(ChatFormat.ChatML, msgs, "", false, true)
+    assert(std.text.ends_with(p_nothink, "<think>\n\n</think>\n"))
+}

@@ -91,3 +91,84 @@ def run_cli(arguments: list[str], binary_name: str = "marrow_run") -> dict:
     )
     last_line = completed.stdout.strip().splitlines()[-1]
     return json.loads(last_line)
+
+
+class Tensor:
+    """Zero-copy Python Tensor wrapper exposing `__dlpack__` and `__dlpack_device__`."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL | None = None) -> None:
+        self._lib = lib if lib is not None else load_dlpack_bridge()
+        self._handle = int(handle)
+
+    @classmethod
+    def from_f32(cls, data: list[float], shape: list[int] | tuple[int, ...], lib: ctypes.CDLL | None = None) -> "Tensor":
+        bridge = lib if lib is not None else load_dlpack_bridge()
+        c_data = (ctypes.c_float * len(data))(*data)
+        c_shape = (ctypes.c_int64 * len(shape))(*shape)
+        h = int(bridge.marrow_py_tensor_create_f32(c_data, c_shape, len(shape)))
+        if h == 0:
+            raise RuntimeError("marrow_py_tensor_create_f32 returned null handle")
+        return cls(h, bridge)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        ndim = int(self._lib.marrow_py_tensor_ndim(self._handle))
+        if ndim <= 0:
+            return ()
+        buf = (ctypes.c_int64 * ndim)()
+        rc = int(self._lib.marrow_py_tensor_shape(self._handle, buf, ndim))
+        if rc != 0:
+            raise RuntimeError(f"marrow_py_tensor_shape failed: {rc}")
+        return tuple(int(buf[i]) for i in range(ndim))
+
+    def to_list(self) -> list[float]:
+        n = 1
+        for d in self.shape:
+            n *= d
+        out = (ctypes.c_float * n)()
+        rc = int(self._lib.marrow_py_tensor_copy_f32(self._handle, out, n))
+        if rc != 0:
+            raise RuntimeError(f"marrow_py_tensor_copy_f32 failed: {rc}")
+        return [float(out[i]) for i in range(n)]
+
+    def __add__(self, other: "Tensor") -> "Tensor":
+        h = int(self._lib.marrow_py_tensor_add(self._handle, other._handle))
+        if h == 0:
+            raise RuntimeError("marrow_py_tensor_add failed")
+        return Tensor(h, self._lib)
+
+    def __matmul__(self, other: "Tensor") -> "Tensor":
+        h = int(self._lib.marrow_py_tensor_matmul(self._handle, other._handle))
+        if h == 0:
+            raise RuntimeError("marrow_py_tensor_matmul failed")
+        return Tensor(h, self._lib)
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return (1, 0)  # kDLCPU, device 0
+
+    def __dlpack__(self, stream: int | None = None):
+        _ = stream
+        cap = self._lib.marrow_py_to_dlpack(self._handle)
+        if not cap:
+            raise RuntimeError("marrow_py_to_dlpack returned null")
+        return cap
+
+    @classmethod
+    def from_dlpack(cls, external, lib: ctypes.CDLL | None = None) -> "Tensor":
+        bridge = lib if lib is not None else load_dlpack_bridge()
+        cap = external.__dlpack__() if hasattr(external, "__dlpack__") else external
+        h = int(bridge.marrow_py_from_dlpack(cap))
+        if h == 0:
+            raise RuntimeError("marrow_py_from_dlpack failed")
+        return cls(h, bridge)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", 0):
+            self._lib.marrow_py_tensor_free(self._handle)
+            self._handle = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

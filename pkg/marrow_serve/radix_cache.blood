@@ -223,3 +223,65 @@ pub fn RadixPrefixCache.clear_slot(mut rc: RadixPrefixCache, kv_slot: u64) {
         cur = parent
     }
 }
+
+/// 3-tier HiCache storage tier (`Gpu` -> `Cpu` -> `Disk`) tracked per KV slot.
+@derive(Copy, Eq, Show)
+pub enum HiCacheTier {
+    Gpu
+    Cpu
+    Disk
+}
+
+pub struct HiCacheTierTable {
+    slots: Vec<u64>
+    tiers: Vec<HiCacheTier>
+}
+
+pub fn HiCacheTierTable.new() -> HiCacheTierTable {
+    HiCacheTierTable { slots: Vec.new<u64>(), tiers: Vec.new<HiCacheTier>() }
+}
+
+pub fn HiCacheTierTable.set_tier(mut ht: HiCacheTierTable, slot: u64, tier: HiCacheTier) {
+    for i in 0u64..ht.slots.len() {
+        if ht.slots[i] == slot {
+            ht.tiers[i] = tier
+            return ()
+        }
+    }
+    ht.slots.push(slot)
+    ht.tiers.push(tier)
+}
+
+pub fn HiCacheTierTable.get_tier(ht: view HiCacheTierTable, slot: u64) -> Option<HiCacheTier> {
+    for i in 0u64..ht.slots.len() {
+        if ht.slots[i] == slot { return .Some(ht.tiers[i]) }
+    }
+    .None
+}
+
+pub fn HiCacheTierTable.demote_to_cpu(mut ht: HiCacheTierTable, slot: u64) {
+    ht.set_tier(slot, HiCacheTier.Cpu)
+}
+
+pub fn HiCacheTierTable.demote_to_disk(mut ht: HiCacheTierTable, slot: u64) {
+    ht.set_tier(slot, HiCacheTier.Disk)
+}
+
+pub fn HiCacheTierTable.promote_to_gpu(mut ht: HiCacheTierTable, slot: u64) {
+    ht.set_tier(slot, HiCacheTier.Gpu)
+}
+
+/// Returns `(gpu_count, cpu_count, disk_count)`.
+pub fn HiCacheTierTable.tier_counts(ht: view HiCacheTierTable) -> (u64, u64, u64) {
+    let g: u64 = 0u64
+    let c: u64 = 0u64
+    let d: u64 = 0u64
+    for i in 0u64..ht.tiers.len() {
+        match ht.tiers[i] {
+            HiCacheTier.Gpu => g += 1u64
+            HiCacheTier.Cpu => c += 1u64
+            HiCacheTier.Disk => d += 1u64
+        }
+    }
+    (g, c, d)
+}

@@ -4,6 +4,7 @@ namespace marrow_hub
 pub struct HfRef {
     pub org: str
     pub repo: str
+    pub revision: str
     pub filename: str
 }
 
@@ -22,7 +23,7 @@ fn slice_str(bs: [u8], start: u64, end: u64) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Parse `hf://org/repo:filename` or `hf://org/repo` (default filename `model.safetensors`).
+/// Parse `hf://org/repo[@rev][:filename]` (default revision `main`, default filename `model.safetensors`).
 pub fn parse_hf_uri(uri: str) -> HfRef fails { marrow_core.MarrowError } {
     if !std.text.starts_with(uri.clone(), "hf://") {
         fail marrow_core.MarrowError.InvalidArchive { detail: "URI must start with hf://" }
@@ -31,23 +32,27 @@ pub fn parse_hf_uri(uri: str) -> HfRef fails { marrow_core.MarrowError } {
     let rest_start: u64 = 5u64
     let slash = find_byte(bs, 47u8, rest_start)
     if slash <= rest_start.to_i64() {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[:file]" }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[@rev][:file]" }
     }
     let org = slice_str(bs, rest_start, slash.to_u64())
     let after_org = slash.to_u64() + 1u64
     let colon = find_byte(bs, 58u8, after_org)
-    let repo: str = ""
+    let repo_raw: str = ""
     let filename: str = "model.safetensors"
     if colon >= 0i64 {
-        repo = slice_str(bs, after_org, colon.to_u64())
+        repo_raw = slice_str(bs, after_org, colon.to_u64())
         filename = slice_str(bs, colon.to_u64() + 1u64, bs.len())
     } else {
-        repo = slice_str(bs, after_org, bs.len())
+        repo_raw = slice_str(bs, after_org, bs.len())
     }
-    if !valid_id(org) || !valid_id(repo) || repo.ends_with(".git") || !valid_file(filename) {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[:relative/file] with portable path components" }
+    let rbs = std.bytes.of_str(repo_raw)
+    let at_pos = find_byte(rbs, 64u8, 0u64) // '@'
+    let repo = if at_pos >= 0i64 { slice_str(rbs, 0u64, at_pos.to_u64()) } else { repo_raw.clone() }
+    let rev = if at_pos >= 0i64 { slice_str(rbs, at_pos.to_u64() + 1u64, rbs.len()) } else { "main" }
+    if !valid_id(org) || !valid_id(repo) || repo.ends_with(".git") || !valid_file(filename) || rev.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[@rev][:relative/file] with portable path components" }
     }
-    HfRef { org: org, repo: repo, filename: filename }
+    HfRef { org: org, repo: repo, revision: rev, filename: filename }
 }
 
 fn cache_base(marrow: str, hf: str, home: str, temp: str) -> str {
@@ -140,12 +145,46 @@ pub fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env } {
     snapshot_path(hub_base(), h, "main")
 }
 
+pub fn hf_download_url_with_endpoint(h: view HfRef, endpoint: str, revision: str) -> str {
+    let base = if endpoint.is_empty() { "https://huggingface.co" } else { endpoint }
+    let trimmed = if base.ends_with("/") {
+        let bs = std.bytes.of_str(base)
+        slice_str(bs, 0u64, bs.len() - 1u64)
+    } else {
+        base
+    }
+    let rev = if revision.is_empty() { h.revision.clone() } else { revision }
+    "${trimmed}/${h.org}/${h.repo}/resolve/${rev}/${h.filename}"
+}
+
 fn file_url(h: view HfRef, revision: str) -> str {
-    "https://huggingface.co/${h.org}/${h.repo}/resolve/${revision}/${h.filename}"
+    let rev = if revision.is_empty() { h.revision.clone() } else { revision }
+    "https://huggingface.co/${h.org}/${h.repo}/resolve/${rev}/${h.filename}"
 }
 
 pub fn hf_download_url(h: view HfRef) -> str {
-    file_url(h, "main")
+    file_url(h, h.revision.clone())
+}
+
+/// Parses unique shard filenames referenced by `weight_map` inside `model.safetensors.index.json`.
+pub fn parse_safetensors_index_shards(index_json_bytes: [u8]) -> Vec<str> fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(index_json_bytes) catch {
+        err => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors index json: ${std.text.show(err)}" }
+    }
+    let out = Vec.new<str>()
+    let .Some(wm) = doc.root().get("weight_map") else { return out }
+    if wm.kind() != std.json.Kind.Object { return out }
+    let it = wm.fields()
+    while it.next(wm) is .Some(field) {
+        if field.value.as_str() is .Some(fname) {
+            let dup = false
+            for j in 0u64..out.len() {
+                if out[j] == fname { dup = true; break }
+            }
+            if !dup { out.push(fname.clone()) }
+        }
+    }
+    out
 }
 
 pub struct HubLocation {

@@ -1,0 +1,40 @@
+/// Wave 15 tests for ReasoningStreamParser, MultiLoraRegistry, HiCacheTierTable, and Anthropic/Responses/tokenize JSON helpers.
+namespace marrow_serve
+
+test "wave15 ReasoningStreamParser budget and MultiLoraRegistry" {
+    let p = ReasoningStreamParser.new(2u64, false)
+    let (r0, c0) = p.push_delta("Hi <think>plan")
+    assert(r0 == "plan" && c0 == "Hi ")
+    let (r1, c1) = p.push_delta(" more")
+    assert(r1 == " more" && c1.is_empty() && p.saw_close)
+    let (r2, c2) = p.push_delta("final answer")
+    assert(r2.is_empty() && c2 == "final answer")
+
+    let reg = MultiLoraRegistry.new()
+    reg.register("coder", "/adapters/coder")
+    reg.register("math", "/adapters/math")
+    assert(reg.count() == 2u64)
+    assert(reg.resolve("coder") == .Some("/adapters/coder"))
+    assert(reg.resolve("missing").is_none())
+}
+
+test "wave15 HiCacheTierTable and new API response formatters" {
+    let ht = HiCacheTierTable.new()
+    ht.promote_to_gpu(1u64)
+    ht.demote_to_cpu(2u64)
+    ht.demote_to_disk(3u64)
+    let (g, c, d) = ht.tier_counts()
+    assert(g == 1u64 && c == 1u64 && d == 1u64)
+    ht.promote_to_gpu(2u64)
+    let (g2, c2, d2) = ht.tier_counts()
+    assert(g2 == 2u64 && c2 == 0u64 && d2 == 1u64)
+
+    let anth = format_anthropic_message_json("msg_1", "marrow", "ok", 5u64, 2u64, "end_turn")
+    assert(std.text.contains(anth, "\"type\":\"message\"") && std.text.contains(anth, "\"output_tokens\":2"))
+    let resp = format_openai_response_json("resp_1", "marrow", "hi", 4u64, 3u64)
+    assert(std.text.contains(resp, "\"object\":\"response\"") && std.text.contains(resp, "\"total_tokens\":7"))
+    let tok_j = format_tokenize_json([1u32, 42u32, 99u32])
+    assert(tok_j == "{\"tokens\":[1,42,99],\"count\":3}")
+    let detok_j = format_detokenize_json("hello")
+    assert(detok_j == "{\"text\":\"hello\"}")
+}

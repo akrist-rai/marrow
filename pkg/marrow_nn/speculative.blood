@@ -240,3 +240,245 @@ pub fn MtpAdaptiveGate.stats(g: MtpAdaptiveGate) -> MtpSpecStats {
         auto_disabled: g.disabled && g.cfg.enabled && g.cfg.draft_k > 0u64,
     }
 }
+
+/// EAGLE-style speculative tree attention mask derived from parent indices (`-1` = root).
+pub struct TreeMaskPlan {
+    pub num_nodes: u64
+    pub mask: Vec<u8> // row-major `[N, N]`, 1 = attends, 0 = masked
+    pub depths: Vec<u64>
+    pub parents: Vec<i64>
+}
+
+/// Builds a causal ancestor attention mask for parallel tree verification in one forward pass.
+pub fn build_tree_attention_mask(parents: [i64]) -> TreeMaskPlan {
+    let n = parents.len()
+    let mask = Vec.with_capacity<u8>(n * n)
+    for _z in 0u64..(n * n) { mask.push(0u8) }
+    let depths = Vec.with_capacity<u64>(n)
+    let p_out = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        p_out.push(parents[i])
+        let cur: i64 = i.to_i64()
+        let d: u64 = 0u64
+        let guard: u64 = 0u64
+        while cur >= 0i64 && cur.to_u64() < n && guard <= n {
+            mask[i * n + cur.to_u64()] = 1u8
+            let par = parents[cur.to_u64()]
+            if par >= 0i64 { d += 1u64 }
+            cur = par
+            guard += 1u64
+        }
+        depths.push(d)
+    }
+    TreeMaskPlan { num_nodes: n, mask: move mask, depths: move depths, parents: move p_out }
+}
+
+/// Exact distribution-preserving speculative rejection sampling for a draft sequence.
+/// `draft_probs`, `target_probs`: flattened `[draft_k, vocab]` probability rows (`target_probs` has `draft_k + 1` rows optional).
+/// Returns `(accepted_tokens, num_accepted)`.
+pub fn speculative_rejection_sample(
+    draft_tokens: [u32],
+    draft_probs: [f32],
+    target_probs: [f32],
+    vocab: u64,
+    rand_u01: [f32],
+    bonus_u01: f32,
+) -> (Vec<u32>, u64) {
+    let dk = draft_tokens.len()
+    let out = Vec.with_capacity<u32>(dk + 1u64)
+    let accepted: u64 = 0u64
+    for i in 0u64..dk {
+        let tid = draft_tokens[i].to_u64()
+        let off = i * vocab
+        let p_d = draft_probs[off + tid]
+        let p_t = target_probs[off + tid]
+        let ratio = if p_d > 0.0f32 { p_t / p_d } else { if p_t > 0.0f32 { 1.0f32 } else { 0.0f32 } }
+        let u = if i < rand_u01.len() { rand_u01[i] } else { 0.5f32 }
+        if u < ratio {
+            out.push(draft_tokens[i])
+            accepted += 1u64
+        } else {
+            // Resample from normalized residual `max(0, target - draft)`.
+            let sum_res: f32 = 0.0f32
+            for v in 0u64..vocab {
+                let d = target_probs[off + v] - draft_probs[off + v]
+                if d > 0.0f32 { sum_res += d }
+            }
+            let picked: u32 = 0u32
+            if sum_res > 0.0f32 {
+                let target_cdf = bonus_u01 * sum_res
+                let acc: f32 = 0.0f32
+                for v in 0u64..vocab {
+                    let d = target_probs[off + v] - draft_probs[off + v]
+                    if d > 0.0f32 {
+                        acc += d
+                        if acc >= target_cdf { picked = v.to_u32(); break }
+                    }
+                }
+            }
+            out.push(picked)
+            return (out, accepted)
+        }
+    }
+    (out, accepted)
+}
+
+/// Applies additive logit biases `bias_ids[i] -> bias_vals[i]`.
+pub fn apply_logit_bias(mut logits: [f32], bias_ids: [u32], bias_vals: [f32]) {
+    let n = if bias_ids.len() < bias_vals.len() { bias_ids.len() } else { bias_vals.len() }
+    for i in 0u64..n {
+        let tid = bias_ids[i].to_u64()
+        if tid < logits.len() { logits[tid] += bias_vals[i] }
+    }
+}
+
+/// Locally typical sampling filter: keeps tokens closest to conditional entropy until cumulative prob >= `typical_p`.
+pub fn apply_typical_p(mut logits: [f32], typical_p: f32) {
+    let n = logits.len()
+    if n == 0u64 || typical_p <= 0.0f32 || typical_p >= 1.0f32 { return () }
+    let mx = logits[0u64]
+    for i in 1u64..n { if logits[i] > mx { mx = logits[i] } }
+    let probs = Vec.with_capacity<f32>(n)
+    let sm: f32 = 0.0f32
+    for i in 0u64..n {
+        let e = std.f32.exp(logits[i] - mx)
+        probs.push(e)
+        sm += e
+    }
+    if sm <= 0.0f32 { return () }
+    let inv = 1.0f32 / sm
+    let entropy: f32 = 0.0f32
+    for i in 0u64..n {
+        probs[i] *= inv
+        if probs[i] > 1e-12f32 { entropy -= probs[i] * std.f32.ln(probs[i]) }
+    }
+    let keep = Vec.with_capacity<bool>(n)
+    let used = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n { keep.push(false); used.push(false) }
+    let cum: f32 = 0.0f32
+    for _step in 0u64..n {
+        let best_i: u64 = 0u64
+        let best_d: f32 = 1.0e30f32
+        let found = false
+        for i in 0u64..n {
+            if used[i] || probs[i] <= 1e-12f32 { continue }
+            let d = std.f32.abs(-std.f32.ln(probs[i]) - entropy)
+            if d < best_d { best_d = d; best_i = i; found = true }
+        }
+        if !found { break }
+        used[best_i] = true
+        keep[best_i] = true
+        cum += probs[best_i]
+        if cum >= typical_p { break }
+    }
+    for i in 0u64..n {
+        if !keep[i] { logits[i] = -1.0e30f32 }
+    }
+}
+
+/// Exclude-Top-Choices (XTC): drops tokens with prob >= `threshold` (keeping at least the lowest above-threshold token).
+pub fn apply_xtc(mut logits: [f32], threshold: f32, probability: f32, rand_u01: f32) {
+    if probability <= 0.0f32 || rand_u01 >= probability || logits.is_empty() { return () }
+    let n = logits.len()
+    let mx = logits[0u64]
+    for i in 1u64..n { if logits[i] > mx { mx = logits[i] } }
+    let probs = Vec.with_capacity<f32>(n)
+    let sm: f32 = 0.0f32
+    for i in 0u64..n {
+        let e = std.f32.exp(logits[i] - mx)
+        probs.push(e)
+        sm += e
+    }
+    if sm <= 0.0f32 { return () }
+    let inv = 1.0f32 / sm
+    let min_above_i: i64 = -1i64
+    let min_above_p: f32 = 2.0f32
+    let count_above: u64 = 0u64
+    for i in 0u64..n {
+        let p = probs[i] * inv
+        probs[i] = p
+        if p >= threshold {
+            count_above += 1u64
+            if p < min_above_p { min_above_p = p; min_above_i = i.to_i64() }
+        }
+    }
+    if count_above < 2u64 { return () }
+    for i in 0u64..n {
+        if probs[i] >= threshold && i.to_i64() != min_above_i {
+            logits[i] = -1.0e30f32
+        }
+    }
+}
+
+/// Don't-Repeat-Yourself (DRY) sequence repetition penalty for matching trailing n-grams.
+pub fn apply_dry_penalty(mut logits: [f32], history: [u32], multiplier: f32, base: f32, allowed_len: u64) {
+    let hlen = history.len()
+    if multiplier <= 0.0f32 || hlen < 2u64 { return () }
+    let last_tok = history[hlen - 1u64]
+    for pos in 0u64..(hlen - 1u64) {
+        if history[pos] != last_tok { continue }
+        let match_len: u64 = 1u64
+        while match_len <= pos && (hlen - 1u64 - match_len) < hlen {
+            if history[pos - match_len] != history[hlen - 1u64 - match_len] { break }
+            match_len += 1u64
+        }
+        if match_len >= allowed_len {
+            let nxt = history[pos + 1u64].to_u64()
+            if nxt < logits.len() {
+                let pen = multiplier * std.f32.pow(base, (match_len - allowed_len).to_f32())
+                logits[nxt] -= pen
+            }
+        }
+    }
+}
+
+/// Mirostat v2 adaptive entropy-targeting sampler state.
+@derive(Copy)
+pub struct MirostatV2State {
+    pub tau: f32
+    pub eta: f32
+    pub mu: f32
+}
+
+pub fn MirostatV2State.new(tau: f32, eta: f32) -> MirostatV2State {
+    MirostatV2State { tau: tau, eta: eta, mu: 2.0f32 * tau }
+}
+
+/// Selects a token targeting surprisal `tau` and updates `mu`.
+pub fn MirostatV2State.sample(mut st: MirostatV2State, logits: [f32], rand_u01: f32) -> u32 {
+    let n = logits.len()
+    if n == 0u64 { return 0u32 }
+    let mx = logits[0u64]
+    for i in 1u64..n { if logits[i] > mx { mx = logits[i] } }
+    let log_z: f32 = 0.0f32
+    let se: f32 = 0.0f32
+    for i in 0u64..n { se += std.f32.exp(logits[i] - mx) }
+    log_z = mx + std.f32.ln(se)
+    let keep_ids = Vec.new<u32>()
+    let keep_p = Vec.new<f32>()
+    let sum_p: f32 = 0.0f32
+    let best_i: u32 = 0u32
+    for i in 0u64..n {
+        if logits[i] > logits[best_i.to_u64()] { best_i = i.to_u32() }
+        let surprisal = log_z - logits[i]
+        if surprisal <= st.mu {
+            let p = std.f32.exp(logits[i] - log_z)
+            keep_ids.push(i.to_u32())
+            keep_p.push(p)
+            sum_p += p
+        }
+    }
+    let picked = best_i
+    if !keep_ids.is_empty() && sum_p > 0.0f32 {
+        let tgt = rand_u01 * sum_p
+        let acc: f32 = 0.0f32
+        picked = keep_ids[keep_ids.len() - 1u64]
+        for j in 0u64..keep_ids.len() {
+            acc += keep_p[j]
+            if acc >= tgt { picked = keep_ids[j]; break }
+        }
+    }
+    let obs_surprisal = log_z - logits[picked.to_u64()]
+    st.mu = st.mu - st.eta * (obs_surprisal - st.tau)
+    picked
+}

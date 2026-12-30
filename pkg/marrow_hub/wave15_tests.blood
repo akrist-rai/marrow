@@ -1,0 +1,19 @@
+/// Wave 15 tests for HF @revision URIs, HF_ENDPOINT builder, and sharded index.json parsing.
+namespace marrow_hub
+
+test "wave15 parse_hf_uri revision endpoint and sharded index" {
+    let h = parse_hf_uri("hf://Qwen/Qwen2.5-3B@main:config.json") catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(h.org == "Qwen" && h.repo == "Qwen2.5-3B" && h.revision == "main" && h.filename == "config.json")
+    let u = hf_download_url_with_endpoint(h, "https://mirror.example.com/", "")
+    assert(u == "https://mirror.example.com/Qwen/Qwen2.5-3B/resolve/main/config.json")
+
+    let idx = "{\"weight_map\":{\"a\":\"model-00001-of-00002.safetensors\",\"b\":\"model-00001-of-00002.safetensors\",\"c\":\"model-00002-of-00002.safetensors\"}}"
+    let shards = parse_safetensors_index_shards(std.bytes.of_str(idx).view_of()) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(shards.len() == 2u64)
+    assert(shards[0] == "model-00001-of-00002.safetensors")
+    assert(shards[1] == "model-00002-of-00002.safetensors")
+}

@@ -1,0 +1,44 @@
+/// Wave 15 tests for AdaptiveTokenMask, fast-forward tokens, GBNF parser/matcher, and StructuralTagMatcher.
+namespace marrow_grammar
+
+test "wave15 GBNF parser matcher and allowed first bytes" {
+    let g = parse_gbnf("root ::= greeting \" \" [a-z]+\ngreeting ::= \"hi\" | \"yo\"") catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(gbnf_accepts_text(g, "hi world"))
+    assert(gbnf_accepts_text(g, "yo marrow"))
+    assert(!gbnf_accepts_text(g, "hey world"))
+    assert(!gbnf_accepts_text(g, "hi 123"))
+    let fb = gbnf_allowed_first_bytes(g)
+    let has_h = false
+    let has_y = false
+    for i in 0u64..fb.len() {
+        if fb[i] == 104u8 { has_h = true }
+        if fb[i] == 121u8 { has_y = true }
+    }
+    assert(has_h && has_y)
+}
+
+test "wave15 AdaptiveTokenMask modes and StructuralTagMatcher" {
+    let bits_all = [0xFFu64]
+    let m_all = adaptive_mask_from_bits(bits_all, 8u64)
+    assert(m_all.mode == MaskMode.AllAccepted && m_all.allowed_count == 8u64)
+
+    let bits_few = [0b101u64]
+    let m_few = adaptive_mask_from_bits(bits_few, 16u64)
+    assert(m_few.mode == MaskMode.AcceptedList && m_few.ids.len() == 2u64)
+    assert(m_few.ids[0] == 0u32 && m_few.ids[1] == 2u32)
+
+    let bits_rej = [0xFFFDu64]
+    let m_rej = adaptive_mask_from_bits(bits_rej, 16u64)
+    assert(m_rej.mode == MaskMode.RejectedList && m_rej.ids.len() == 1u64 && m_rej.ids[0] == 1u32)
+
+    let st = StructuralTagMatcher.new("<think>", "</think>")
+    assert(st.phase == StructuralPhase.Reasoning)
+    assert(st.feed("step 1 ").is_empty())
+    assert(st.phase == StructuralPhase.Reasoning)
+    let p1 = st.feed("done</think>{\"ok\":")
+    assert(st.phase == StructuralPhase.Payload && p1 == "{\"ok\":")
+    let p2 = st.feed("true}")
+    assert(p2 == "{\"ok\":true}")
+}

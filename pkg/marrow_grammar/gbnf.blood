@@ -1,0 +1,428 @@
+/// Pure-Blood GBNF grammar parser/matcher and StructuralTagMatcher (`caps: []`, zero `unsafe`).
+namespace marrow_grammar
+
+@derive(Copy, Eq, Show)
+pub enum GbnfAtomKind {
+    Literal
+    CharClass
+    RuleRef
+    Group
+}
+
+pub struct GbnfAtom {
+    pub kind: GbnfAtomKind
+    pub literal: str
+    pub negated: bool
+    pub class_ranges: Vec<(u8, u8)>
+    pub rule_name: str
+    pub sub_alts: Vec<Vec<GbnfAtom>>
+    pub min_rep: u64
+    pub max_rep: i64 // -1 = unbounded
+}
+
+pub struct GbnfRule {
+    pub name: str
+    pub alts: Vec<Vec<GbnfAtom>>
+}
+
+pub struct GbnfGrammar {
+    pub rules: Vec<GbnfRule>
+    pub root_idx: i64
+}
+
+pub fn GbnfGrammar.find_rule(g: view GbnfGrammar, name: str) -> i64 {
+    for i in 0u64..g.rules.len() {
+        if g.rules[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn gbnf_skip_ws(bs: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < bs.len() && (bs[p] == 32u8 || bs[p] == 9u8) { p += 1u64 }
+    p
+}
+
+priv fn slice_ascii(bs: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end { out.push_byte(bs[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+}
+
+priv fn parse_gbnf_escape(bs: [u8], mut pos: u64) -> u8 {
+    if pos >= bs.len() { return 0u8 }
+    let c = bs[pos]
+    pos += 1u64
+    match c {
+        110u8 => 10u8 // \n
+        114u8 => 13u8 // \r
+        116u8 => 9u8  // \t
+        34u8 => 34u8  // \"
+        92u8 => 92u8  // \\
+        93u8 => 93u8  // \]
+        _ => c
+    }
+}
+
+priv fn parse_gbnf_alts(bs: [u8], mut pos: u64, stop_paren: bool) -> Vec<Vec<GbnfAtom>> {
+    let alts = Vec.new<Vec<GbnfAtom>>()
+    let cur = Vec.new<GbnfAtom>()
+    while pos < bs.len() {
+        pos = gbnf_skip_ws(bs, pos)
+        if pos >= bs.len() { break }
+        let b = bs[pos]
+        if stop_paren && b == 41u8 { // ')'
+            pos += 1u64
+            break
+        }
+        if b == 124u8 { // '|'
+            alts.push(move cur)
+            cur = Vec.new<GbnfAtom>()
+            pos += 1u64
+            continue
+        }
+        let atom_opt: Option<GbnfAtom> = .None
+        if b == 34u8 { // "..."
+            pos += 1u64
+            let lit = std.bytes.Bytes.new()
+            while pos < bs.len() && bs[pos] != 34u8 {
+                if bs[pos] == 92u8 {
+                    pos += 1u64
+                    lit.push_byte(parse_gbnf_escape(bs, mut pos))
+                } else {
+                    lit.push_byte(bs[pos])
+                    pos += 1u64
+                }
+            }
+            if pos < bs.len() && bs[pos] == 34u8 { pos += 1u64 }
+            atom_opt = .Some(GbnfAtom {
+                kind: GbnfAtomKind.Literal,
+                literal: std.bytes.Bytes.into_str_lossy(move lit),
+                negated: false,
+                class_ranges: Vec.new<(u8, u8)>(),
+                rule_name: "",
+                sub_alts: Vec.new<Vec<GbnfAtom>>(),
+                min_rep: 1u64,
+                max_rep: 1i64,
+            })
+        } else if b == 91u8 { // [...]
+            pos += 1u64
+            let neg = false
+            if pos < bs.len() && bs[pos] == 94u8 { // '^'
+                neg = true
+                pos += 1u64
+            }
+            let ranges = Vec.new<(u8, u8)>()
+            while pos < bs.len() && bs[pos] != 93u8 {
+                let lo = if bs[pos] == 92u8 {
+                    pos += 1u64
+                    parse_gbnf_escape(bs, mut pos)
+                } else {
+                    let c0 = bs[pos]; pos += 1u64; c0
+                }
+                if pos + 1u64 < bs.len() && bs[pos] == 45u8 && bs[pos + 1u64] != 93u8 {
+                    pos += 1u64
+                    let hi = if bs[pos] == 92u8 {
+                        pos += 1u64
+                        parse_gbnf_escape(bs, mut pos)
+                    } else {
+                        let c1 = bs[pos]; pos += 1u64; c1
+                    }
+                    ranges.push((lo, hi))
+                } else {
+                    ranges.push((lo, lo))
+                }
+            }
+            if pos < bs.len() && bs[pos] == 93u8 { pos += 1u64 }
+            atom_opt = .Some(GbnfAtom {
+                kind: GbnfAtomKind.CharClass,
+                literal: "",
+                negated: neg,
+                class_ranges: move ranges,
+                rule_name: "",
+                sub_alts: Vec.new<Vec<GbnfAtom>>(),
+                min_rep: 1u64,
+                max_rep: 1i64,
+            })
+        } else if b == 40u8 { // '('
+            pos += 1u64
+            let sub = parse_gbnf_alts(bs, mut pos, true)
+            atom_opt = .Some(GbnfAtom {
+                kind: GbnfAtomKind.Group,
+                literal: "",
+                negated: false,
+                class_ranges: Vec.new<(u8, u8)>(),
+                rule_name: "",
+                sub_alts: move sub,
+                min_rep: 1u64,
+                max_rep: 1i64,
+            })
+        } else if is_ident_byte(b) {
+            let s0 = pos
+            while pos < bs.len() && is_ident_byte(bs[pos]) { pos += 1u64 }
+            let rname = slice_ascii(bs, s0, pos)
+            atom_opt = .Some(GbnfAtom {
+                kind: GbnfAtomKind.RuleRef,
+                literal: "",
+                negated: false,
+                class_ranges: Vec.new<(u8, u8)>(),
+                rule_name: rname,
+                sub_alts: Vec.new<Vec<GbnfAtom>>(),
+                min_rep: 1u64,
+                max_rep: 1i64,
+            })
+        } else {
+            pos += 1u64
+        }
+        if atom_opt is .Some(at) {
+            if pos < bs.len() {
+                if bs[pos] == 42u8 { // '*'
+                    at.min_rep = 0u64; at.max_rep = -1i64; pos += 1u64
+                } else if bs[pos] == 43u8 { // '+'
+                    at.min_rep = 1u64; at.max_rep = -1i64; pos += 1u64
+                } else if bs[pos] == 63u8 { // '?'
+                    at.min_rep = 0u64; at.max_rep = 1i64; pos += 1u64
+                }
+            }
+            cur.push(move at)
+        }
+    }
+    alts.push(move cur)
+    alts
+}
+
+/// Parses a GBNF grammar string (e.g. `root ::= "hello" " " [a-z]+`).
+pub fn parse_gbnf(src: str) -> GbnfGrammar fails { marrow_core.MarrowError } {
+    let lines = std.text.split(src, "\n")
+    let rules = Vec.new<GbnfRule>()
+    for li in 0u64..lines.len() {
+        let trimmed = std.text.trim(lines[li])
+        if trimmed.is_empty() || std.text.starts_with(trimmed.clone(), "#") { continue }
+        let pair = std.text.split_once(trimmed, "::=") catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "GBNF rule missing '::='" }
+        }
+        let name = std.text.trim(pair.before)
+        let rhs = std.text.trim(pair.after)
+        if name.is_empty() || rhs.is_empty() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "GBNF rule name or body is empty" }
+        }
+        let rbs = std.bytes.of_str(rhs)
+        let p: u64 = 0u64
+        let alts = parse_gbnf_alts(rbs, mut p, false)
+        rules.push(GbnfRule { name: name, alts: move alts })
+    }
+    let root_idx: i64 = -1i64
+    for i in 0u64..rules.len() {
+        if rules[i].name == "root" { root_idx = i.to_i64(); break }
+    }
+    if root_idx < 0i64 && !rules.is_empty() { root_idx = 0i64 }
+    GbnfGrammar { rules: move rules, root_idx: root_idx }
+}
+
+priv fn char_class_matches(at: view GbnfAtom, ch: u8) -> bool {
+    let hit = false
+    for i in 0u64..at.class_ranges.len() {
+        let (lo, hi) = at.class_ranges[i]
+        if ch >= lo && ch <= hi { hit = true; break }
+    }
+    if at.negated { !hit } else { hit }
+}
+
+priv fn match_atom_once(g: view GbnfGrammar, at: view GbnfAtom, text: [u8], pos: u64, depth: u64) -> Vec<u64> {
+    let ends = Vec.new<u64>()
+    if depth > 64u64 { return ends }
+    match at.kind {
+        GbnfAtomKind.Literal => {
+            let lb = std.bytes.of_str(at.literal)
+            if pos + lb.len() <= text.len() {
+                let ok = true
+                for i in 0u64..lb.len() {
+                    if text[pos + i] != lb[i] { ok = false; break }
+                }
+                if ok { ends.push(pos + lb.len()) }
+            }
+        }
+        GbnfAtomKind.CharClass => {
+            if pos < text.len() && char_class_matches(at, text[pos]) {
+                ends.push(pos + 1u64)
+            }
+        }
+        GbnfAtomKind.RuleRef => {
+            let ri = g.find_rule(at.rule_name)
+            if ri >= 0i64 {
+                return match_alts(g, g.rules[ri.to_u64()].alts.view_of(), text, pos, depth + 1u64)
+            }
+        }
+        GbnfAtomKind.Group => {
+            return match_alts(g, at.sub_alts.view_of(), text, pos, depth + 1u64)
+        }
+    }
+    ends
+}
+
+priv fn match_seq(g: view GbnfGrammar, seq: [GbnfAtom], idx: u64, text: [u8], pos: u64, depth: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if depth > 64u64 { return out }
+    if idx >= seq.len() {
+        out.push(pos)
+        return out
+    }
+    let at = seq[idx]
+    let min_r = at.min_rep
+    let max_r = at.max_rep
+    // Collect reachable positions after `min_r .. max_r` repetitions.
+    let frontier = Vec.new<u64>()
+    frontier.push(pos)
+    let matched_after = Vec.new<u64>()
+    if min_r == 0u64 { matched_after.push(pos) }
+    let rep: u64 = 1u64
+    let limit = if max_r < 0i64 { text.len() - pos + 1u64 } else { max_r.to_u64() }
+    while rep <= limit && !frontier.is_empty() {
+        let next_f = Vec.new<u64>()
+        for fi in 0u64..frontier.len() {
+            let fp = frontier[fi]
+            let step_ends = match_atom_once(g, at, text, fp, depth + 1u64)
+            for ei in 0u64..step_ends.len() {
+                let ep = step_ends[ei]
+                // Avoid infinite empty-match loops on unbounded quantifiers.
+                if max_r < 0i64 && ep == fp { continue }
+                let dup = false
+                for ni in 0u64..next_f.len() { if next_f[ni] == ep { dup = true; break } }
+                if !dup { next_f.push(ep) }
+            }
+        }
+        if rep >= min_r {
+            for ni in 0u64..next_f.len() { matched_after.push(next_f[ni]) }
+        }
+        frontier = move next_f
+        rep += 1u64
+    }
+    for mi in 0u64..matched_after.len() {
+        let tail = match_seq(g, seq, idx + 1u64, text, matched_after[mi], depth + 1u64)
+        for ti in 0u64..tail.len() {
+            let ep = tail[ti]
+            let dup = false
+            for oi in 0u64..out.len() { if out[oi] == ep { dup = true; break } }
+            if !dup { out.push(ep) }
+        }
+    }
+    out
+}
+
+priv fn match_alts(g: view GbnfGrammar, alts: [Vec<GbnfAtom>], text: [u8], pos: u64, depth: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if depth > 64u64 { return out }
+    for ai in 0u64..alts.len() {
+        let res = match_seq(g, alts[ai].view_of(), 0u64, text, pos, depth + 1u64)
+        for ri in 0u64..res.len() {
+            let ep = res[ri]
+            let dup = false
+            for oi in 0u64..out.len() { if out[oi] == ep { dup = true; break } }
+            if !dup { out.push(ep) }
+        }
+    }
+    out
+}
+
+/// Returns true if the full `text` matches the GBNF root rule.
+pub fn gbnf_accepts_text(g: view GbnfGrammar, text: str) -> bool {
+    if g.root_idx < 0i64 { return false }
+    let tb = std.bytes.of_str(text)
+    let ends = match_alts(g, g.rules[g.root_idx.to_u64()].alts.view_of(), tb.view_of(), 0u64, 0u64)
+    for i in 0u64..ends.len() {
+        if ends[i] == tb.len() { return true }
+    }
+    false
+}
+
+/// Returns the sorted set of allowed initial ASCII bytes for the GBNF root rule.
+pub fn gbnf_allowed_first_bytes(g: view GbnfGrammar) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if g.root_idx < 0i64 { return out }
+    collect_first_bytes(g, g.rules[g.root_idx.to_u64()].alts.view_of(), mut out, 0u64)
+    out
+}
+
+priv fn push_unique_byte(mut out: Vec<u8>, b: u8) {
+    for i in 0u64..out.len() { if out[i] == b { return () } }
+    out.push(b)
+}
+
+priv fn collect_first_bytes(g: view GbnfGrammar, alts: [Vec<GbnfAtom>], mut out: Vec<u8>, depth: u64) {
+    if depth > 16u64 { return () }
+    for ai in 0u64..alts.len() {
+        let seq = alts[ai].view_of()
+        for si in 0u64..seq.len() {
+            let at = seq[si]
+            match at.kind {
+                GbnfAtomKind.Literal => {
+                    let lb = std.bytes.of_str(at.literal)
+                    if !lb.is_empty() { push_unique_byte(mut out, lb[0u64]) }
+                }
+                GbnfAtomKind.CharClass => {
+                    for ch in 0u64..128u64 {
+                        if char_class_matches(at, ch.to_u8()) { push_unique_byte(mut out, ch.to_u8()) }
+                    }
+                }
+                GbnfAtomKind.RuleRef => {
+                    let ri = g.find_rule(at.rule_name)
+                    if ri >= 0i64 {
+                        collect_first_bytes(g, g.rules[ri.to_u64()].alts.view_of(), mut out, depth + 1u64)
+                    }
+                }
+                GbnfAtomKind.Group => {
+                    collect_first_bytes(g, at.sub_alts.view_of(), mut out, depth + 1u64)
+                }
+            }
+            if at.min_rep > 0u64 { break }
+        }
+    }
+}
+
+/// Structural tag matcher allowing unconstrained `<think>...</think>` reasoning text
+/// before triggering a JSON schema constraint on the structured payload.
+@derive(Copy, Eq, Show)
+pub enum StructuralPhase {
+    Reasoning
+    Payload
+    Done
+}
+
+pub struct StructuralTagMatcher {
+    pub open_tag: str
+    pub close_tag: str
+    pub phase: StructuralPhase
+    pub buf: str
+}
+
+pub fn StructuralTagMatcher.new(open_tag: str, close_tag: str) -> StructuralTagMatcher {
+    StructuralTagMatcher {
+        open_tag: open_tag.clone(),
+        close_tag: close_tag.clone(),
+        phase: StructuralPhase.Reasoning,
+        buf: "",
+    }
+}
+
+/// Feeds generated text delta; transitions from `Reasoning` to `Payload` once `close_tag` is emitted.
+/// Returns the structured payload slice seen so far once in `Payload` phase.
+pub fn StructuralTagMatcher.feed(mut m: StructuralTagMatcher, chunk: str) -> str {
+    m.buf = "${m.buf}${chunk}"
+    if m.phase == StructuralPhase.Reasoning {
+        let pair_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(m.buf.clone(), m.close_tag.clone())?) } catch { _ => .None }
+        match pair_opt {
+            .Some(pair) => {
+                m.phase = StructuralPhase.Payload
+                m.buf = pair.after.clone()
+                return pair.after
+            }
+            .None => return ""
+        }
+    }
+    m.buf.clone()
+}
