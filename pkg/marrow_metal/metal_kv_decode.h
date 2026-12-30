@@ -154,6 +154,47 @@ kernel void mt_kv_rmsnorm_f32(
     }
 }
 
+kernel void mt_kv_rmsnorm_f32_and_f16(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* y_f32 [[buffer(2)]],
+    device half* y_f16 [[buffer(3)]],
+    constant KvRmsParams& p [[buffer(4)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint64_t r = (uint64_t)bid;
+    if (r >= p.rows || p.cols == 0) return;
+    uint64_t c4 = p.cols >> 2;
+    device const float4* x4 = (device const float4*)(x + p.x_offset + r * p.cols);
+    device const float4* w4 = (device const float4*)w;
+    device float4* yf4 = (device float4*)(y_f32 + r * p.cols);
+    device half4* yh4 = (device half4*)(y_f16 + r * p.cols);
+    threadgroup float smem[8];
+    float s = 0.0f;
+    for (uint64_t c = tid; c < c4; c += 256u) {
+        float4 v = x4[c];
+        s += dot(v, v);
+    }
+    s = simd_sum(s);
+    if (lane == 0u) smem[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) smem[0] = rsqrt(total / (float)p.cols + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    for (uint64_t c = tid; c < c4; c += 256u) {
+        float4 o = x4[c] * inv * w4[c];
+        yf4[c] = o;
+        yh4[c] = half4(o);
+    }
+}
+
 kernel void mt_kv_rmsnorm_unit_f32(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -4969,14 +5010,196 @@ kernel void mt_kv_nax_prefill_gguf_64x64(
     }
     cT.store(mC);
 }
+
+kernel void mt_kv_nax_prefill_f16_32x64(
+    device half* x [[buffer(0)]],
+    device half* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KvNaxPrefillParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> A(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> B(w, dextents<int32_t, 2>(int(p.k), int(p.n)));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<2>> op;
+    auto mA = A.slice(0, int(tgid.y * 32u));
+    auto mB = B.slice(0, int(tgid.x * 64u));
+    auto mC = C.slice(int(tgid.x * 64u), int(tgid.y * 32u));
+    op.run(mA, mB, mC);
+}
+
+kernel void mt_kv_nax_prefill_f16_32x64_acc(
+    device half* x [[buffer(0)]],
+    device half* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KvNaxPrefillParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> A(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> B(w, dextents<int32_t, 2>(int(p.k), int(p.n)));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<2>> op;
+    auto mA = A.slice(0, int(tgid.y * 32u));
+    auto mB = B.slice(0, int(tgid.x * 64u));
+    auto mC = C.slice(int(tgid.x * 64u), int(tgid.y * 32u));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    cT.load(mC);
+    op.run(mA, mB, cT);
+    cT.store(mC);
+}
+
+kernel void mt_kv_nax_prefill_q8_m32(
+    device half* x [[buffer(0)]],
+    device const char* qdata [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant KvNaxPrefillParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half smB[2][64u * 64u];
+    uint64_t n0 = (uint64_t)tgid.x * 64u;
+    uint64_t t0 = (uint64_t)tgid.y * 32u;
+    uint lr = tid >> 2;
+    uint lc = (tid & 3u) << 4;
+    bool k_vec = ((p.k & 7u) == 0u);
+    half sc0 = (n0 + lr < p.n) ? (half)scales[n0 + lr] : 0.0h;
+    half sc1 = (n0 + 32u + lr < p.n) ? (half)scales[n0 + 32u + lr] : 0.0h;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> gA(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB0(smB[0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB1(smB[1], dextents<int32_t, 2>(64, 64));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(gA), decltype(tB0), float>();
+    auto mC = C.slice(int(n0), int(t0));
+    if (p.add_to_out != 0) cT.load(mC);
+    else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    if (p.k > 0u) {
+        mt_nax_load_q8_tile(smB[0], qdata, sc0, sc1, n0, p.n, p.k, 0u, lr, lc, k_vec);
+        for (uint64_t kb = 0u; kb < p.k; kb += 64u) {
+            uint cur = (uint)((kb >> 6) & 1u);
+            uint nxt = cur ^ 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kb + 64u < p.k) mt_nax_load_q8_tile(smB[nxt], qdata, sc0, sc1, n0, p.n, p.k, kb + 64u, lr, lc, k_vec);
+            auto mA = gA.slice(int(kb), int(t0));
+            if (cur == 0u) op.run(mA, tB0, cT);
+            else op.run(mA, tB1, cT);
+        }
+    }
+    cT.store(mC);
+}
+
+kernel void mt_kv_nax_prefill_q4_m32(
+    device half* x [[buffer(0)]],
+    device const uchar* packed [[buffer(1)]],
+    device const half* scales [[buffer(2)]],
+    device const half* zeros [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant KvNaxPrefillParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half smB[2][64u * 64u];
+    uint64_t n0 = (uint64_t)tgid.x * 64u;
+    uint64_t t0 = (uint64_t)tgid.y * 32u;
+    uint lr = tid >> 2;
+    uint lc = (tid & 3u) << 4;
+    uint64_t packed_cols = p.k >> 1;
+    uint gs32 = (uint)p.group_size;
+    bool pow2 = ((gs32 & (gs32 - 1u)) == 0u);
+    uint g_shift = 0u;
+    if (pow2) { uint tmp = gs32; while (tmp > 1u) { tmp >>= 1; g_shift += 1u; } }
+    uint64_t groups_per_row = pow2 ? (p.k >> g_shift) : (p.k / p.group_size);
+    bool k_vec = ((p.k & 7u) == 0u);
+    bool fast_q4 = k_vec && ((gs32 & 7u) == 0u);
+    bool gs_wide = fast_q4 && (gs32 >= 64u) && ((gs32 & 63u) == 0u);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> gA(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB0(smB[0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB1(smB[1], dextents<int32_t, 2>(64, 64));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(gA), decltype(tB0), float>();
+    auto mC = C.slice(int(n0), int(t0));
+    if (p.add_to_out != 0) cT.load(mC);
+    else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    if (p.k > 0u) {
+        mt_nax_load_q4_tile(smB[0], packed, scales, zeros, n0, p.n, p.k, 0u, lr, lc, packed_cols, groups_per_row, p.group_size, pow2, g_shift, fast_q4, gs_wide);
+        for (uint64_t kb = 0u; kb < p.k; kb += 64u) {
+            uint cur = (uint)((kb >> 6) & 1u);
+            uint nxt = cur ^ 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kb + 64u < p.k) mt_nax_load_q4_tile(smB[nxt], packed, scales, zeros, n0, p.n, p.k, kb + 64u, lr, lc, packed_cols, groups_per_row, p.group_size, pow2, g_shift, fast_q4, gs_wide);
+            auto mA = gA.slice(int(kb), int(t0));
+            if (cur == 0u) op.run(mA, tB0, cT);
+            else op.run(mA, tB1, cT);
+        }
+    }
+    cT.store(mC);
+}
+
+kernel void mt_kv_nax_prefill_gguf_m32(
+    device half* x [[buffer(0)]],
+    device const uchar* raw [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KvNaxPrefillParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half smB[2][64u * 64u];
+    uint64_t n0 = (uint64_t)tgid.x * 64u;
+    uint64_t t0 = (uint64_t)tgid.y * 32u;
+    uint lr = tid >> 2;
+    uint lc = (tid & 3u) << 4;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> gA(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB0(smB[0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB1(smB[1], dextents<int32_t, 2>(64, 64));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(gA), decltype(tB0), float>();
+    auto mC = C.slice(int(n0), int(t0));
+    if (p.add_to_out != 0) cT.load(mC);
+    else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    if (p.k > 0u) {
+        mt_nax_load_gguf_tile(smB[0], raw, n0, p.n, p.k, p.ggml_type, 0u, lr, lc);
+        for (uint64_t kb = 0u; kb < p.k; kb += 64u) {
+            uint cur = (uint)((kb >> 6) & 1u);
+            uint nxt = cur ^ 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kb + 64u < p.k) mt_nax_load_gguf_tile(smB[nxt], raw, n0, p.n, p.k, p.ggml_type, kb + 64u, lr, lc);
+            auto mA = gA.slice(int(kb), int(t0));
+            if (cur == 0u) op.run(mA, tB0, cT);
+            else op.run(mA, tB1, cT);
+        }
+    }
+    cT.store(mC);
+}
 )MSL";
 
 static id<MTLLibrary> g_mt_kv_nax_lib = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16_acc = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16_m32 = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16_m32_acc = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q8 = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q8_m32 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q4 = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q4_m32 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_gguf = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_gguf_m32 = nil;
 
 static id<MTLLibrary> g_mt_kv_lib = nil;
 static id<MTLComputePipelineState> g_mt_kv_emb_slot = nil;
@@ -4993,6 +5216,7 @@ static id<MTLComputePipelineState> g_mt_kv_rms_add_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_scale_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_swi_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_swi_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_rmsnorm_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_f32_to_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_rope_append_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_rope_append_freq_slot = nil;
@@ -5078,9 +5302,14 @@ static void mt_kv_ensure_nax_psos(void) {
                 mm_archive_open(&g_mm_kv_nax_archive, @"kv_nax", kMarrowMetalKvNaxMslSource, @"msl4");
                 g_mt_kv_nax_prefill_f16 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_64x64");
                 g_mt_kv_nax_prefill_f16_acc = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_64x64_acc");
+                g_mt_kv_nax_prefill_f16_m32 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_32x64");
+                g_mt_kv_nax_prefill_f16_m32_acc = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_32x64_acc");
                 g_mt_kv_nax_prefill_q8 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q8_32x64");
+                g_mt_kv_nax_prefill_q8_m32 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q8_m32");
                 g_mt_kv_nax_prefill_q4 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q4_32x64");
+                g_mt_kv_nax_prefill_q4_m32 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q4_m32");
                 g_mt_kv_nax_prefill_gguf = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_gguf_64x64");
+                g_mt_kv_nax_prefill_gguf_m32 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_gguf_m32");
                 mm_archive_flush_one(&g_mm_kv_nax_archive);
             } else if (nerr) {
                 fprintf(stderr, "marrow_mt_kv: Metal 4 NAX prefill unavailable: %s\n", [[nerr localizedDescription] UTF8String]);
@@ -5124,6 +5353,7 @@ static int32_t mt_kv_init_pipelines(void) {
 #define g_mt_kv_scale mt_kv_lazy(&g_mt_kv_scale_slot, @"mt_kv_scale_f32")
 #define g_mt_kv_swi mt_kv_lazy(&g_mt_kv_swi_slot, @"mt_kv_swiglu_f32")
 #define g_mt_kv_swi_f16 mt_kv_lazy(&g_mt_kv_swi_f16_slot, @"mt_kv_swiglu_f32_and_f16")
+#define g_mt_kv_rmsnorm_f16 mt_kv_lazy(&g_mt_kv_rmsnorm_f16_slot, @"mt_kv_rmsnorm_f32_and_f16")
 #define g_mt_kv_f32_to_f16 mt_kv_lazy(&g_mt_kv_f32_to_f16_slot, @"mt_kv_f32_to_f16")
 #define g_mt_kv_rope_append mt_kv_lazy(&g_mt_kv_rope_append_slot, @"mt_kv_rope_append_f32")
 #define g_mt_kv_rope_append_freq mt_kv_lazy(&g_mt_kv_rope_append_freq_slot, @"mt_kv_rope_append_freq_f32")
@@ -5991,12 +6221,13 @@ static void mt_kv_encode_linear(
                     [e dispatchThreads:MTLSizeMake((NSUInteger)((x_n + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 struct { uint64_t seq_q, n, k, group_size; int32_t add_to_out, ggml_type; } npp = { seq_q, n, k, 0u, add_to_out, w->ggml_type };
-                [e setComputePipelineState:g_mt_kv_nax_prefill_gguf];
+                int use_m32 = (seq_q <= 32u && g_mt_kv_nax_prefill_gguf_m32);
+                [e setComputePipelineState:(use_m32 ? g_mt_kv_nax_prefill_gguf_m32 : g_mt_kv_nax_prefill_gguf)];
                 [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
                 [e setBytes:&npp length:sizeof(npp) atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 63u) / 64u), (NSUInteger)((seq_q + 63u) / 64u), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 63u) / 64u), (NSUInteger)(use_m32 ? ((seq_q + 31u) / 32u) : ((seq_q + 63u) / 64u)), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
         }
@@ -6036,13 +6267,14 @@ static void mt_kv_encode_linear(
                     [e setBytes:&x_n length:8 atIndex:2];
                     [e dispatchThreads:MTLSizeMake((NSUInteger)((x_n + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-                [e setComputePipelineState:g_mt_kv_nax_prefill_q8];
+                int use_m32 = (seq_q <= 32u && g_mt_kv_nax_prefill_q8_m32);
+                [e setComputePipelineState:(use_m32 ? g_mt_kv_nax_prefill_q8_m32 : g_mt_kv_nax_prefill_q8)];
                 [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
                 [e setBuffer:mt_buf(d_y) offset:0 atIndex:3];
                 [e setBytes:&pp length:sizeof(pp) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, use_m32 ? gy_p : gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
             if (g_mt_kv_prefill_q8) {
@@ -6066,14 +6298,15 @@ static void mt_kv_encode_linear(
                     [e setBytes:&x_n length:8 atIndex:2];
                     [e dispatchThreads:MTLSizeMake((NSUInteger)((x_n + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-                [e setComputePipelineState:g_mt_kv_nax_prefill_q4];
+                int use_m32 = (seq_q <= 32u && g_mt_kv_nax_prefill_q4_m32);
+                [e setComputePipelineState:(use_m32 ? g_mt_kv_nax_prefill_q4_m32 : g_mt_kv_nax_prefill_q4)];
                 [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(w->d_scales) offset:0 atIndex:2];
                 [e setBuffer:mt_buf(w->d_zeros) offset:0 atIndex:3];
                 [e setBuffer:mt_buf(d_y) offset:0 atIndex:4];
                 [e setBytes:&pp length:sizeof(pp) atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, use_m32 ? gy_p : gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
             if (g_mt_kv_prefill_q4) {
@@ -6089,7 +6322,10 @@ static void mt_kv_encode_linear(
             }
         }
         if (w->kind == 1 && w->d_f16 != 0u) {
-            id<MTLComputePipelineState> nax_pso = add_to_out ? g_mt_kv_nax_prefill_f16_acc : g_mt_kv_nax_prefill_f16;
+            int use_m32 = (seq_q <= 32u && (add_to_out ? g_mt_kv_nax_prefill_f16_m32_acc : g_mt_kv_nax_prefill_f16_m32));
+            id<MTLComputePipelineState> nax_pso = use_m32
+                ? (add_to_out ? g_mt_kv_nax_prefill_f16_m32_acc : g_mt_kv_nax_prefill_f16_m32)
+                : (add_to_out ? g_mt_kv_nax_prefill_f16_acc : g_mt_kv_nax_prefill_f16);
             if (nax_pso && d_x_f16 != 0u && seq_q >= 16u) {
                 if (!x_f16_ready) {
                     uint64_t x_n = seq_q * k;
@@ -6104,7 +6340,7 @@ static void mt_kv_encode_linear(
                 [e setBuffer:mt_buf(w->d_f16) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
                 [e setBytes:&pp length:sizeof(pp) atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake(gx_p64, gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(gx_p64, use_m32 ? gy_p : gy_p64, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 g_mt_f16_hits += 1u;
                 return;
             }
@@ -6181,13 +6417,14 @@ static void mt_kv_encode_qkv(
     id<MTLComputeCommandEncoder> e,
     const MetalKvSession *s,
     const MetalKvWeight *wq, const MetalKvWeight *wk, const MetalKvWeight *wv,
-    uint64_t seq_q
+    uint64_t seq_q,
+    int32_t x_f16_ready_in
 ) {
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     if (seq_q >= 8u || s->has_qkv_bias) {
         if (seq_q >= 16u) mt_kv_ensure_nax_psos();
-        int32_t x_f16_ready = 0;
-        if (seq_q >= 16u && s->d_x_f16 != 0u &&
+        int32_t x_f16_ready = x_f16_ready_in;
+        if (!x_f16_ready && seq_q >= 16u && s->d_x_f16 != 0u &&
             (((wq->kind == 1 && wq->d_f16 != 0u) || (wk->kind == 1 && wk->d_f16 != 0u) || (wv->kind == 1 && wv->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16 ||
              ((wq->kind == 2 || wk->kind == 2 || wv->kind == 2) && g_mt_kv_nax_prefill_q8) ||
              ((wq->kind == 3 || wk->kind == 3 || wv->kind == 3) && g_mt_kv_nax_prefill_q4) ||
@@ -6290,12 +6527,13 @@ static void mt_kv_encode_swiglu(
     id<MTLComputeCommandEncoder> e,
     const MetalKvSession *s,
     const MetalKvWeight *wg, const MetalKvWeight *wu,
-    uint64_t seq_q
+    uint64_t seq_q,
+    int32_t x_f16_ready_in
 ) {
     if (seq_q >= 8u) {
         if (seq_q >= 16u) mt_kv_ensure_nax_psos();
-        int32_t x_f16_ready = 0;
-        if (seq_q >= 16u && s->d_x_f16 != 0u &&
+        int32_t x_f16_ready = x_f16_ready_in;
+        if (!x_f16_ready && seq_q >= 16u && s->d_x_f16 != 0u &&
             ((((wg->kind == 1 && wg->d_f16 != 0u) || (wu->kind == 1 && wu->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16) ||
              ((wg->kind == 2 || wu->kind == 2) && g_mt_kv_nax_prefill_q8) ||
              ((wg->kind == 3 || wu->kind == 3) && g_mt_kv_nax_prefill_q4) ||
@@ -6550,14 +6788,26 @@ static void mt_kv_encode_forward_step(
                 [e setBytes:&qrp length:sizeof(qrp) atIndex:14];
                 [e dispatchThreadgroups:MTLSizeMake(gx16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [e setComputePipelineState:rms_pso];
-                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
-                [e setBuffer:mt_buf(s->weights[b].d_f32) offset:0 atIndex:1];
-                [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
-                [e setBytes:&rp1 length:sizeof(rp1) atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                int32_t qkv_f16_ready = 0;
+                if (!s->rmsnorm_unit_offset && seq_q >= 16u && s->d_x_f16 != 0u && (s->dim & 3u) == 0u && g_mt_kv_rmsnorm_f16) {
+                    [e setComputePipelineState:g_mt_kv_rmsnorm_f16];
+                    [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->weights[b].d_f32) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
+                    [e setBuffer:mt_buf(s->d_x_f16) offset:0 atIndex:3];
+                    [e setBytes:&rp1 length:sizeof(rp1) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    qkv_f16_ready = 1;
+                } else {
+                    [e setComputePipelineState:rms_pso];
+                    [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->weights[b].d_f32) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
+                    [e setBytes:&rp1 length:sizeof(rp1) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                }
 
-                mt_kv_encode_qkv(e, s, wq, wk, wv, seq_q);
+                mt_kv_encode_qkv(e, s, wq, wk, wv, seq_q, qkv_f16_ready);
             }
 
             if (s->d_q_bias && s->d_q_bias[l] && g_mt_kv_add_row_bias) {
@@ -6993,14 +7243,26 @@ static void mt_kv_encode_forward_step(
                 [e setBytes:&srp length:sizeof(srp) atIndex:9];
                 [e dispatchThreadgroups:MTLSizeMake(gx8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [e setComputePipelineState:rms_pso];
-                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
-                [e setBuffer:mt_buf(s->weights[b + 5u].d_f32) offset:0 atIndex:1];
-                [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
-                [e setBytes:&rp1 length:sizeof(rp1) atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                int32_t ffn_f16_ready = 0;
+                if (!s->rmsnorm_unit_offset && seq_q >= 16u && s->d_x_f16 != 0u && (s->dim & 3u) == 0u && g_mt_kv_rmsnorm_f16) {
+                    [e setComputePipelineState:g_mt_kv_rmsnorm_f16];
+                    [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->weights[b + 5u].d_f32) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
+                    [e setBuffer:mt_buf(s->d_x_f16) offset:0 atIndex:3];
+                    [e setBytes:&rp1 length:sizeof(rp1) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ffn_f16_ready = 1;
+                } else {
+                    [e setComputePipelineState:rms_pso];
+                    [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->weights[b + 5u].d_f32) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:2];
+                    [e setBytes:&rp1 length:sizeof(rp1) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)seq_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                }
 
-                mt_kv_encode_swiglu(e, s, wg, wu, seq_q);
+                mt_kv_encode_swiglu(e, s, wg, wu, seq_q, ffn_f16_ready);
             }
 
             int32_t wd_f16_ready = (!can_fuse_rms && !can_fuse_q4_rms && seq_q >= 16u && s->d_x_f16 != 0u && g_mt_kv_swi_f16) ? 1 : 0;
