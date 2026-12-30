@@ -80,6 +80,8 @@ typedef struct {
 #define CUBLASLT_MATMUL_DESC_BIAS_POINTER 8
 #define CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE 26
 #define CUBLASLT_EPILOGUE_BIAS 4
+#define CUBLASLT_EPILOGUE_RELU_BIAS 6
+#define CUBLASLT_EPILOGUE_GELU_BIAS 36
 #define CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES 1
 #define CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT 5
 #define CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET 6
@@ -2316,7 +2318,7 @@ static void mg_tune_projection(MarrowCudaGraph *g, MgOp *op) {
         if (other < op) return;
         ++repeats;
     }
-    if ((repeats < 4 && !(large && op->u[1] >= 8192)) || g->tuned_shapes >= 8) return;
+    if ((repeats < 4 && !(large && op->u[1] >= 8192)) || g->tuned_shapes >= 24) return;
     cublasLtMatmulPreference_t pref = NULL;
     if (p_cublasLtMatmulPreferenceCreate(&pref)) return;
     cublasLtMatmulHeuristicResult_t candidates[8];

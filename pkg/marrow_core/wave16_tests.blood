@@ -1,0 +1,55 @@
+/// Wave 16 tests for 2-Tier Determinism (batch-invariant fixed-order ops, Ozaki 3-pass INT8 dot, exp_det_f32).
+namespace marrow_core
+
+test "wave16 Tier-1 bitwise batch invariance GEMM and RMSNorm" {
+    let k = 64u64
+    let n = 32u64
+    let a16 = Vec.with_capacity<f32>(16u64 * k)
+    let b = Vec.with_capacity<f32>(n * k)
+    let w = Vec.with_capacity<f32>(k)
+    for i in 0u64..(16u64 * k) { a16.push(((i * 13u64 + 7u64) % 97u64).to_f32() / 48.5f32 - 1.0f32) }
+    for i in 0u64..(n * k) { b.push(((i * 17u64 + 3u64) % 89u64).to_f32() / 44.5f32 - 1.0f32) }
+    for i in 0u64..k { w.push(0.5f32 + (i % 11u64).to_f32() * 0.05f32) }
+
+    // Compare row 0 of batch=1 vs row 0 of batch=16 strictly bit-for-bit.
+    let g1 = fixed_order_gemm_nt_f32(a16.view_of()[0u64..k], b.view_of(), 1u64, n, k) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let g16 = fixed_order_gemm_nt_f32(a16.view_of(), b.view_of(), 16u64, n, k) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    for c in 0u64..n {
+        assert(std.f32.to_bits(g1[c]) == std.f32.to_bits(g16[c]))
+    }
+
+    let r1 = fixed_order_rmsnorm_f32(a16.view_of()[0u64..k], w.view_of(), 1u64, k, 1e-5f32) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let r16 = fixed_order_rmsnorm_f32(a16.view_of(), w.view_of(), 16u64, k, 1e-5f32) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    for c in 0u64..k {
+        assert(std.f32.to_bits(r1[c]) == std.f32.to_bits(r16[c]))
+    }
+}
+
+test "wave16 Tier-2 Ozaki 3-pass INT8 dot and exp_det_f32" {
+    let n = 64u64
+    let a = Vec.with_capacity<f32>(n)
+    let b = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        a.push(((i * 23u64 + 5u64) % 71u64).to_f32() / 35.5f32 - 1.0f32)
+        b.push(((i * 19u64 + 11u64) % 67u64).to_f32() / 33.5f32 - 1.0f32)
+    }
+    let ref_dot = fixed_order_dot_f32(a.view_of(), b.view_of())
+    let oz_dot = ozaki_dot_3pass_f32(a.view_of(), b.view_of())
+    assert(std.f32.abs(oz_dot - ref_dot) < 5e-4f32)
+
+    let xs = [-10.0f32, -3.5, -1.0, -0.25, 0.0, 0.25, 1.0, 3.5, 10.0]
+    for i in 0u64..xs.len() {
+        let got = exp_det_f32(xs[i])
+        let want = std.f32.exp(xs[i])
+        let rel = std.f32.abs(got - want) / (std.f32.abs(want) + 1e-6f32)
+        assert(rel < 1e-5f32)
+    }
+}

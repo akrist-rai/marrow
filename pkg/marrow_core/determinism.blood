@@ -1,0 +1,137 @@
+/// 2-Tier Determinism helpers (`caps: []`, zero `unsafe`).
+/// Tier 1: Batch-invariant fixed-order reductions and RMSNorm (`batch=1` == `batch=16` bitwise).
+/// Tier 2: Ozaki 3-pass exact INT8 split GEMM + deterministic polynomial `exp_det_f32`.
+namespace marrow_core
+
+/// Fixed-order sequential dot product (independent of batch size or thread tiling).
+pub fn fixed_order_dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc: f64 = 0.0f64
+    for i in 0u64..n {
+        acc += a[i].to_f64() * b[i].to_f64()
+    }
+    acc.to_f32()
+}
+
+/// Batch-invariant fixed-order GEMM `[M, K] @ [N, K]^T -> [M, N]` (`batch=1` row bitwise == `batch=M` row).
+pub fn fixed_order_gemm_nt_f32(a: [f32], b: [f32], m: u64, n: u64, k: u64) -> Vec<f32> fails { MarrowError } {
+    if a.len() < m * k || b.len() < n * k {
+        fail MarrowError.ShapeMismatch { detail: "fixed_order_gemm_nt_f32 buffer too small" }
+    }
+    let out = Vec.with_capacity<f32>(m * n)
+    for r in 0u64..m {
+        let ab = r * k
+        for c in 0u64..n {
+            let bb = c * k
+            out.push(fixed_order_dot_f32(a[ab..(ab + k)], b[bb..(bb + k)]))
+        }
+    }
+    out
+}
+
+/// Batch-invariant fixed-order RMSNorm `[M, D]` (`batch=1` row bitwise == `batch=M` row).
+pub fn fixed_order_rmsnorm_f32(x: [f32], w: [f32], rows: u64, cols: u64, eps: f32) -> Vec<f32> fails { MarrowError } {
+    if x.len() < rows * cols || w.len() < cols {
+        fail MarrowError.ShapeMismatch { detail: "fixed_order_rmsnorm_f32 buffer too small" }
+    }
+    let out = Vec.with_capacity<f32>(rows * cols)
+    for r in 0u64..rows {
+        let base = r * cols
+        let sq: f64 = 0.0f64
+        for c in 0u64..cols {
+            let v = x[base + c].to_f64()
+            sq += v * v
+        }
+        let inv = (1.0f64 / std.f64.sqrt(sq / cols.to_f64() + eps.to_f64())).to_f32()
+        for c in 0u64..cols {
+            out.push(x[base + c] * inv * w[c])
+        }
+    }
+    out
+}
+
+/// Tier 2 Ozaki 3-pass exact INT8 split representation: `q = hi * 128 + lo`, `lo in [-64, 63]`.
+@derive(Copy)
+pub struct OzakiI8Pair {
+    pub hi: i8
+    pub lo: i8
+}
+
+/// Splits a row of `n` F32 values into `(hi: Vec<i8>, lo: Vec<i8>, scale: f32)` such that
+/// `x_i ~= scale * (hi_i * 128 + lo_i)` with ~14 bits of exact mantissa precision per slice.
+pub fn ozaki_split_row_i8(x: [f32]) -> (Vec<i8>, Vec<i8>, f32) {
+    let n = x.len()
+    let amax: f32 = 0.0f32
+    for i in 0u64..n {
+        let a = std.f32.abs(x[i])
+        if a > amax { amax = a }
+    }
+    if amax == 0.0f32 {
+        let hi0 = Vec.with_capacity<i8>(n)
+        let lo0 = Vec.with_capacity<i8>(n)
+        for _i in 0u64..n { hi0.push(0i8); lo0.push(0i8) }
+        return (move hi0, move lo0, 0.0f32)
+    }
+    // Scale so values fit inside `[-127 * 128, 127 * 128] = [-16256, 16256]`.
+    let scale = amax / 16256.0f32
+    let inv = 1.0f32 / scale
+    let hi = Vec.with_capacity<i8>(n)
+    let lo = Vec.with_capacity<i8>(n)
+    for i in 0u64..n {
+        let q = std.f32.round(x[i] * inv).to_i32()
+        if q < -16256i32 { q = -16256i32 } else if q > 16256i32 { q = 16256i32 }
+        // Choose `hi` such that residual `lo = q - hi * 128` sits in `[-64, 63]`.
+        let h = if q >= 0i32 { (q + 64i32) / 128i32 } else { (q - 63i32) / 128i32 }
+        if h < -127i32 { h = -127i32 } else if h > 127i32 { h = 127i32 }
+        let l = q - h * 128i32
+        hi.push(h.to_i8())
+        lo.push(l.to_i8())
+    }
+    (move hi, move lo, scale)
+}
+
+/// Ozaki 3-pass exact INT8 dot product: `(hi_a*hi_b)*16384 + (hi_a*lo_b + lo_a*hi_b)*128 + (lo_a*lo_b)`.
+/// Integer accumulation guarantees bit-identical results across CPU/GPU architectures.
+pub fn ozaki_dot_3pass_f32(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let (ah, al, sa) = ozaki_split_row_i8(a[0u64..n])
+    let (bh, bl, sb) = ozaki_split_row_i8(b[0u64..n])
+    if sa == 0.0f32 || sb == 0.0f32 { return 0.0f32 }
+    let acc_hh: i64 = 0i64
+    let acc_hl: i64 = 0i64
+    let acc_ll: i64 = 0i64
+    for i in 0u64..n {
+        let ahi = ah[i].to_i64()
+        let alo = al[i].to_i64()
+        let bhi = bh[i].to_i64()
+        let blo = bl[i].to_i64()
+        acc_hh += ahi * bhi
+        acc_hl += ahi * blo + alo * bhi
+        acc_ll += alo * blo
+    }
+    let total_i = acc_hh * 16384i64 + acc_hl * 128i64 + acc_ll
+    (total_i.to_f64() * sa.to_f64() * sb.to_f64()).to_f32()
+}
+
+/// Deterministic range-reduced polynomial `exp(x)` avoiding libm/SFU fast-math drift across devices.
+pub fn exp_det_f32(x: f32) -> f32 {
+    if x < -88.0f32 { return 0.0f32 }
+    if x > 88.0f32 { return 3.4028235e38f32 }
+    let log2e = 1.4426950408889634f64
+    let ln2 = 0.6931471805599453f64
+    let xf = x.to_f64()
+    let k = std.f64.floor(xf * log2e + 0.5f64)
+    let r = xf - k * ln2
+    // Degree-7 Horner polynomial on `r in [-ln2/2, ln2/2]`.
+    let p = 1.0f64 / 5040.0f64
+    p = p * r + 1.0f64 / 720.0f64
+    p = p * r + 1.0f64 / 120.0f64
+    p = p * r + 1.0f64 / 24.0f64
+    p = p * r + 1.0f64 / 6.0f64
+    p = p * r + 0.5f64
+    p = p * r + 1.0f64
+    p = p * r + 1.0f64
+    let ki = k.to_i32()
+    let scale = std.f64.from_bits(((ki.to_i64() + 1023i64) << 52i64).to_u64())
+    (p * scale).to_f32()
+}
