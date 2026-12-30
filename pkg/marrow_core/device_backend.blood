@@ -136,6 +136,8 @@ pub fn dtype_code_i64(dt: DType) -> i64 {
         DType.U8 => 6i64
         DType.Bool => 7i64
         DType.F64 => 8i64
+        DType.F8E4M3 => 10i64
+        DType.F8E5M2 => 11i64
         _ => 99i64
     }
 }
@@ -1494,4 +1496,188 @@ pub fn Context.dev_dequant_4bit(
         .Err(err) => fail err
     }
     out
+}
+
+/// Top-K MoE router over `logits: [rows, num_experts]` returning `(indices: I32 [rows, top_k], weights: F32 [rows, top_k])`.
+/// Dispatches `DEV_OP_MOE_TOPK_ROUTER` on GPU and runs an exact reference implementation on CPU.
+pub fn Context.dev_moe_topk_router(
+    mut ctx: Context,
+    logits: Tensor,
+    top_k: u64,
+    renorm: bool,
+) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let lm = ctx.resolve_meta(logits)?
+    if lm.rank != 2u8 || lm.dtype != DType.F32 {
+        fail MarrowError.ShapeMismatch { detail: "dev_moe_topk_router expects rank-2 F32 logits [rows, num_experts]" }
+    }
+    let rows = lm.shape[0u64]
+    let ne = lm.shape[1u64]
+    if top_k == 0u64 || top_k > ne {
+        fail MarrowError.ShapeMismatch { detail: "dev_moe_topk_router requires 1 <= top_k <= num_experts" }
+    }
+    if dev_is_gpu(lm.device) {
+        let out_shape = [rows, top_k, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let idx = ctx.alloc_device_tensor(out_shape, 2u8, DType.I32, lm.device, false)?
+        let wt = ctx.alloc_device_tensor(out_shape, 2u8, DType.F32, lm.device, false)?
+        let (lptr, _ld, _lm) = ctx.dev_ptr_contig(logits)?
+        let (iptr, _id, _im) = ctx.dev_tensor_ptr(idx)?
+        let (wptr, _wd, _wm) = ctx.dev_tensor_ptr(wt)?
+        let ren_i = if renorm { 1i64 } else { 0i64 }
+        match Backend.dev_exec(lm.device, DEV_OP_MOE_TOPK_ROUTER, DType.F32, [lptr, iptr, wptr], [rows.to_i64(), ne.to_i64(), top_k.to_i64(), ren_i], []) {
+            .Ok(_) => return (idx, wt)
+            .Err(err) => fail err
+        }
+    }
+    let lv = ctx.to_f32_vec(logits)?
+    let out_i = Vec.with_capacity<i64>(rows * top_k)
+    let out_w = Vec.with_capacity<f32>(rows * top_k)
+    for r in 0u64..rows {
+        let base = r * ne
+        let mx: f32 = -1.0e30f32
+        for e in 0u64..ne { if lv[base + e] > mx { mx = lv[base + e] } }
+        let den: f32 = 0.0f32
+        for e in 0u64..ne { den += std.f32.exp(lv[base + e] - mx) }
+        let inv_d = if den > 0.0f32 { 1.0f32 / den } else { 0.0f32 }
+        let row_used = Vec.with_capacity<bool>(ne)
+        for _e in 0u64..ne { row_used.push(false) }
+        let psum: f32 = 0.0f32
+        let rw = Vec.with_capacity<f32>(top_k)
+        for _k in 0u64..top_k {
+            let bv: f32 = -1.0e30f32
+            let be: u64 = 0u64
+            for e in 0u64..ne {
+                if !row_used[e] && lv[base + e] > bv {
+                    bv = lv[base + e]
+                    be = e
+                }
+            }
+            row_used[be] = true
+            let w = std.f32.exp(bv - mx) * inv_d
+            out_i.push(be.to_i64())
+            rw.push(w)
+            psum += w
+        }
+        let inv_p = if renorm && psum > 1.0e-12f32 { 1.0f32 / psum } else { 1.0f32 }
+        for k in 0u64..top_k { out_w.push(rw[k] * inv_p) }
+    }
+    let idx_t = ctx.from_i64_slice(out_i.view_of(), [rows, top_k], false)?
+    let wt_t = ctx.from_f32_slice(out_w.view_of(), [rows, top_k], false)?
+    (idx_t, wt_t)
+}
+
+/// FP8 E4M3 matrix-vector product `y = scale * (w @ x)` (+ `y` when `add_to_out`).
+/// Dispatches `DEV_OP_FP8_GEMV` on GPU and runs an exact reference implementation on CPU.
+pub fn Context.dev_fp8_gemv(
+    mut ctx: Context,
+    x: Tensor,
+    w_fp8: Tensor,
+    scale: f32,
+    add_to_out: bool,
+    out_opt: Option<Tensor>,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let wm = ctx.resolve_meta(w_fp8)?
+    if wm.rank != 2u8 || wm.dtype != DType.F8E4M3 || xm.dtype != DType.F32 {
+        fail MarrowError.ShapeMismatch { detail: "dev_fp8_gemv expects F32 x [k] and F8E4M3 w [n, k]" }
+    }
+    let n = wm.shape[0u64]
+    let k = wm.shape[1u64]
+    if compute_numel(xm.shape, xm.rank) != k {
+        fail MarrowError.ShapeMismatch { detail: "dev_fp8_gemv x length must match w columns" }
+    }
+    if dev_is_gpu(xm.device) {
+        let y = match out_opt {
+            .Some(t) => t
+            .None => ctx.alloc_device_tensor([n, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u8, DType.F32, xm.device, false)?
+        }
+        let (xptr, _xd, _xm) = ctx.dev_ptr_contig(x)?
+        let (wptr, _wd, _wm) = ctx.dev_ptr_contig(w_fp8)?
+        let (yptr, _yd, _ym) = ctx.dev_tensor_ptr(y)?
+        let add_i = if add_to_out { 1i64 } else { 0i64 }
+        match Backend.dev_exec(xm.device, DEV_OP_FP8_GEMV, DType.F32, [xptr, wptr, yptr], [n.to_i64(), k.to_i64(), add_i], [scale]) {
+            .Ok(_) => return y
+            .Err(err) => fail err
+        }
+    }
+    let xv = ctx.to_f32_vec(x)?
+    let wbytes = ctx.to_raw_bytes(w_fp8)?
+    let yv = Vec.with_capacity<f32>(n)
+    let prev = if add_to_out {
+        match out_opt {
+            .Some(t) => ctx.to_f32_vec(t)?
+            .None => Vec.new<f32>()
+        }
+    } else {
+        Vec.new<f32>()
+    }
+    for r in 0u64..n {
+        let acc: f32 = 0.0f32
+        let rb = r * k
+        for j in 0u64..k { acc += f8e4m3_to_f32(wbytes[rb + j]) * xv[j] }
+        let val = acc * scale + if add_to_out && r < prev.len() { prev[r] } else { 0.0f32 }
+        yv.push(val)
+    }
+    ctx.from_f32_slice(yv.view_of(), [n], false)?
+}
+
+/// Single recurrent DeltaNet step updating `state: [B, H, Dk, Dv]` in place and returning `out: [B, H, Dv]`.
+/// Dispatches `DEV_OP_SSM_STEP` on GPU and runs an exact reference implementation on CPU.
+pub fn Context.dev_ssm_step(
+    mut ctx: Context,
+    state: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    decay: f32,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    let sm = ctx.resolve_meta(state)?
+    if sm.rank != 4u8 || sm.dtype != DType.F32 {
+        fail MarrowError.ShapeMismatch { detail: "dev_ssm_step expects rank-4 F32 state [B,H,Dk,Dv]" }
+    }
+    let b = sm.shape[0u64]
+    let h = sm.shape[1u64]
+    let dk = sm.shape[2u64]
+    let dv = sm.shape[3u64]
+    let out_shape = [b, h, dv, 0u64, 0u64, 0u64, 0u64, 0u64]
+    if dev_is_gpu(sm.device) {
+        let out = ctx.alloc_device_tensor(out_shape, 3u8, DType.F32, sm.device, false)?
+        let (sptr, _sd, _sm) = ctx.dev_tensor_ptr(state)?
+        let (qptr, _qd, _qm) = ctx.dev_ptr_contig(q)?
+        let (kptr, _kd, _km) = ctx.dev_ptr_contig(k)?
+        let (vptr, _vd, _vm) = ctx.dev_ptr_contig(v)?
+        let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
+        match Backend.dev_exec(sm.device, DEV_OP_SSM_STEP, DType.F32, [sptr, qptr, kptr, vptr, optr], [b.to_i64(), h.to_i64(), dk.to_i64(), dv.to_i64()], [decay]) {
+            .Ok(_) => {
+                ctx.bump_version(state)?
+                return out
+            }
+            .Err(err) => fail err
+        }
+    }
+    let sv = ctx.to_f32_vec(state)?
+    let qv = ctx.to_f32_vec(q)?
+    let kv = ctx.to_f32_vec(k)?
+    let vv = ctx.to_f32_vec(v)?
+    let ov = Vec.with_capacity<f32>(b * h * dv)
+    for _i in 0u64..(b * h * dv) { ov.push(0.0f32) }
+    for bh in 0u64..(b * h) {
+        let sb = bh * dk * dv
+        let qb = bh * dk
+        let vb = bh * dv
+        for j in 0u64..dv {
+            let sk: f32 = 0.0f32
+            for i in 0u64..dk { sk += (decay * sv[sb + i * dv + j]) * kv[qb + i] }
+            let err = vv[vb + j] - sk
+            let o: f32 = 0.0f32
+            for i in 0u64..dk {
+                let idx = sb + i * dv + j
+                let ns = decay * sv[idx] + kv[qb + i] * err
+                sv[idx] = ns
+                o += ns * qv[qb + i]
+            }
+            ov[vb + j] = o
+        }
+    }
+    ctx.write_f32_inplace(state, sv)?
+    ctx.from_f32_slice(ov.view_of(), [b, h, dv], false)?
 }

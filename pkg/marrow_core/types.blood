@@ -18,6 +18,7 @@ pub enum DType {
     Bool
     C64
     F8E4M3
+    F8E5M2
 }
 
 pub fn DType.byte_size(dt: DType) -> u64 {
@@ -37,6 +38,7 @@ pub fn DType.byte_size(dt: DType) -> u64 {
         DType.Bool => 1u64
         DType.C64 => 8u64
         DType.F8E4M3 => 1u64
+        DType.F8E5M2 => 1u64
     }
 }
 
@@ -47,6 +49,7 @@ pub fn DType.is_float(dt: DType) -> bool {
         DType.F16 => true
         DType.Bf16 => true
         DType.F8E4M3 => true
+        DType.F8E5M2 => true
         _ => false
     }
 }
@@ -82,6 +85,7 @@ pub fn DType.to_pt2_enum(dt: DType) -> u64 {
         DType.U32 => 34u64
         DType.U64 => 35u64
         DType.F8E4M3 => 24u64
+        DType.F8E5M2 => 23u64
     }
 }
 
@@ -102,6 +106,7 @@ pub fn DType.from_pt2_enum(code: u64) -> Option<DType> {
         34u64 => .Some(DType.U32)
         35u64 => .Some(DType.U64)
         24u64 => .Some(DType.F8E4M3)
+        23u64 => .Some(DType.F8E5M2)
         _ => .None
     }
 }
@@ -122,6 +127,7 @@ pub fn DType.from_safetensors_name(name: str) -> Option<DType> {
     if name == "BOOL" { return .Some(DType.Bool) }
     if name == "C64" { return .Some(DType.C64) }
     if name == "F8_E4M3" { return .Some(DType.F8E4M3) }
+    if name == "F8_E5M2" { return .Some(DType.F8E5M2) }
     .None
 }
 
@@ -142,6 +148,7 @@ pub fn DType.to_safetensors_name(dt: DType) -> str {
         DType.Bool => "BOOL"
         DType.C64 => "C64"
         DType.F8E4M3 => "F8_E4M3"
+        DType.F8E5M2 => "F8_E5M2"
     }
 }
 
@@ -157,6 +164,7 @@ fn dtype_rank(dt: DType) -> u8 {
         DType.U64 => 7u8
         DType.I64 => 8u8
         DType.F8E4M3 => 9u8
+        DType.F8E5M2 => 9u8
         DType.Bf16 => 10u8
         DType.F16 => 11u8
         DType.F32 => 12u8
@@ -336,4 +344,55 @@ pub fn f32_to_f8e4m3(x: f32) -> u8 {
         return (sign << 7u8) | 0x7Eu8
     }
     (sign << 7u8) | (final_e.to_u8() << 3u8) | final_m.to_u8()
+}
+
+/// Convert IEEE-style OCP FP8 E5M2 byte to `f32` (bias = 15, max = 57344, exp=31 & man!=0 = NaN, exp=31 & man=0 = Inf).
+pub fn f8e5m2_to_f32(raw: u8) -> f32 {
+    let sign = (raw >> 7u8) & 1u8
+    let exp = (raw >> 2u8) & 0x1Fu8
+    let man = raw & 0x03u8
+    let sign_f: f32 = if sign != 0u8 { -1.0f32 } else { 1.0f32 }
+    if exp == 0x1Fu8 {
+        if man == 0u8 {
+            return std.f32.from_bits((sign.to_u32() << 31u32) | 0x7F800000u32)
+        }
+        return std.f32.from_bits(0x7FC00000u32)
+    }
+    if exp == 0u8 {
+        return sign_f * (man.to_f32() / 65536.0f32)
+    }
+    let f32_exp = (exp.to_u32() + 112u32) << 23u32
+    let f32_man = man.to_u32() << 21u32
+    std.f32.from_bits((sign.to_u32() << 31u32) | f32_exp | f32_man)
+}
+
+/// Convert `f32` to OCP FP8 E5M2 byte with clamping to `[-57344, 57344]`.
+pub fn f32_to_f8e5m2(x: f32) -> u8 {
+    let bits = std.f32.to_bits(x)
+    let sign = ((bits >> 31u32) & 1u32).to_u8()
+    let ax = if x < 0.0f32 { -x } else { x }
+    if !(ax == ax) { return (sign << 7u8) | 0x7Eu8 }
+    if ax >= 57344.0f32 { return (sign << 7u8) | 0x7Bu8 }
+    if ax == 0.0f32 { return sign << 7u8 }
+    let abits = std.f32.to_bits(ax)
+    let exp_i = ((abits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    let man = abits & 0x7FFFFFu32
+    if exp_i < -14i32 {
+        let sub = (ax * 65536.0f32 + 0.5f32).to_i32()
+        if sub <= 0i32 { return sign << 7u8 }
+        if sub >= 3i32 { return (sign << 7u8) | 0x03u8 }
+        return (sign << 7u8) | sub.to_u8()
+    }
+    let e5 = (exp_i + 15i32).to_u32()
+    let m2 = (man + 0x00100000u32) >> 21u32
+    let final_e = e5
+    let final_m = m2
+    if final_m >= 4u32 {
+        final_m = 0u32
+        final_e += 1u32
+    }
+    if final_e >= 31u32 {
+        return (sign << 7u8) | 0x7Bu8
+    }
+    (sign << 7u8) | (final_e.to_u8() << 2u8) | final_m.to_u8()
 }

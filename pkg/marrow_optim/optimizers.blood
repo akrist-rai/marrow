@@ -1800,3 +1800,248 @@ pub fn Adafactor.load_state_dict_backend(mut opt: Adafactor, mut ctx: marrow_cor
     }
     ctx.drain_external_frees_backend()
 }
+
+/// 256-entry dynamic quantization maps for 8-bit AdamW (blockwise absmax scaling, block_size = 256).
+/// Signed dynamic map spans `[-1, 1]` with dense spacing near zero; unsigned map spans `[0, 1]`.
+pub fn build_dynamic_qmap_signed() -> Vec<f32> {
+    let qm = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 {
+        if i == 128u64 {
+            qm.push(0.0f32)
+        } else {
+            let u = (i.to_f32() - 127.5f32) / 127.5f32
+            let s: f32 = if u < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            let a = std.f32.abs(u)
+            // Power-law dynamic curve preserves high precision for small gradients/moments near 0.
+            qm.push(s * std.f32.pow(a, 2.5f32))
+        }
+    }
+    qm
+}
+
+pub fn build_dynamic_qmap_unsigned() -> Vec<f32> {
+    let qm = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 {
+        let u = i.to_f32() / 255.0f32
+        qm.push(std.f32.pow(u, 2.5f32))
+    }
+    qm
+}
+
+/// Branchless 8-step binary search quantization against a sorted 256-entry `qmap`.
+pub fn quantize_dynamic_8bit_code(norm_x: f32, qmap: [f32]) -> u8 {
+    let code: u64 = 0u64
+    let step: u64 = 128u64
+    while step > 0u64 {
+        let mid = code + step
+        if mid < 256u64 && norm_x >= qmap[mid] {
+            code = mid
+        }
+        step = step >> 1u64
+    }
+    if code < 255u64 {
+        let d0 = std.f32.abs(norm_x - qmap[code])
+        let d1 = std.f32.abs(norm_x - qmap[code + 1u64])
+        if d1 < d0 { code += 1u64 }
+    }
+    code.to_u8()
+}
+
+/// Quantizes `src` into 8-bit codes (`Vec<u8>`) + per-block `absmax` scales (`Vec<f32>`).
+pub fn quantize_blockwise_8bit(src: [f32], qmap: [f32], block_size: u64) -> (Vec<u8>, Vec<f32>) {
+    let bs = if block_size == 0u64 { 256u64 } else { block_size }
+    let n = src.len()
+    let nb = (n + bs - 1u64) / bs
+    let codes = Vec.with_capacity<u8>(n)
+    let scales = Vec.with_capacity<f32>(nb)
+    for b in 0u64..nb {
+        let start = b * bs
+        let stop = if start + bs <= n { start + bs } else { n }
+        let amax: f32 = 0.0f32
+        for i in start..stop {
+            let a = std.f32.abs(src[i])
+            if a > amax { amax = a }
+        }
+        let sc = if amax > 0.0f32 { amax } else { 1.0f32 }
+        scales.push(sc)
+        let inv = 1.0f32 / sc
+        for i in start..stop {
+            codes.push(quantize_dynamic_8bit_code(src[i] * inv, qmap))
+        }
+    }
+    (codes, scales)
+}
+
+/// Memory-efficient 8-bit AdamW optimizer (`m`/`v` stored as `Vec<u8>` + blockwise `absmax` scales).
+/// Uses ~25% of F32 AdamW moment memory (~50% total including weights/grads).
+pub struct AdamW8bit {
+    pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
+    pub m_q: Vec<Vec<u8>>
+    pub m_scales: Vec<Vec<f32>>
+    pub v_q: Vec<Vec<u8>>
+    pub v_scales: Vec<Vec<f32>>
+    pub qmap_signed: Vec<f32>
+    pub qmap_unsigned: Vec<f32>
+    pub block_size: u64
+    pub step_count: u64
+    pub lr: f32
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    pub weight_decay: f32
+}
+
+pub fn AdamW8bit.with_lr(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32) -> AdamW8bit fails { marrow_core.MarrowError } {
+    AdamW8bit.new(ctx, params, lr, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, 256u64)?
+}
+
+pub fn AdamW8bit.new(
+    ctx: marrow_core.Context,
+    params: [marrow_core.Tensor],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    block_size: u64,
+) -> AdamW8bit fails { marrow_core.MarrowError } {
+    let bs = if block_size == 0u64 { 256u64 } else { block_size }
+    let qms = build_dynamic_qmap_signed()
+    let qmu = build_dynamic_qmap_unsigned()
+    let zero_m = quantize_dynamic_8bit_code(0.0f32, qms.view_of())
+    let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
+    let mq_vec = Vec.with_capacity<Vec<u8>>(params.len())
+    let ms_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let vq_vec = Vec.with_capacity<Vec<u8>>(params.len())
+    let vs_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    for i in 0u64..params.len() {
+        let meta = ctx.resolve_meta(params[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let nb = (numel + bs - 1u64) / bs
+        let mq = Vec.with_capacity<u8>(numel)
+        let vq = Vec.with_capacity<u8>(numel)
+        let ms = Vec.with_capacity<f32>(nb)
+        let vs = Vec.with_capacity<f32>(nb)
+        for _j in 0u64..numel { mq.push(zero_m); vq.push(0u8) }
+        for _b in 0u64..nb { ms.push(1.0f32); vs.push(1.0f32) }
+        p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(weight_decay)
+        mq_vec.push(move mq)
+        ms_vec.push(move ms)
+        vq_vec.push(move vq)
+        vs_vec.push(move vs)
+    }
+    AdamW8bit {
+        params: p_vec,
+        param_lrs: lr_vec,
+        param_wds: wd_vec,
+        m_q: mq_vec,
+        m_scales: ms_vec,
+        v_q: vq_vec,
+        v_scales: vs_vec,
+        qmap_signed: qms,
+        qmap_unsigned: qmu,
+        block_size: bs,
+        step_count: 0u64,
+        lr: lr,
+        beta1: beta1,
+        beta2: beta2,
+        eps: eps,
+        weight_decay: weight_decay,
+    }
+}
+
+pub fn AdamW8bit.state_bytes(opt: AdamW8bit) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..opt.m_q.len() {
+        total += opt.m_q[i].len() + opt.v_q[i].len() + (opt.m_scales[i].len() + opt.v_scales[i].len()) * 4u64
+    }
+    total
+}
+
+pub fn AdamW8bit.set_lr(mut opt: AdamW8bit, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+pub fn AdamW8bit.zero_grad(opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad_backend(opt.params[i])? }
+}
+
+pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let next_step = opt.step_count + 1u64
+    let bc1 = 1.0f32 - std.f32.pow(opt.beta1, next_step.to_f32())
+    let bc2 = 1.0f32 - std.f32.pow(opt.beta2, next_step.to_f32())
+    let bc2_sqrt = std.f32.sqrt(bc2)
+    let bs = opt.block_size
+    for i in 0u64..opt.params.len() {
+        let p = opt.params[i]
+        if ctx.get_grad(p)? is .Some(g) {
+            let meta = ctx.resolve_meta(p)?
+            let is_gpu = marrow_core.dev_is_gpu(meta.device)
+            let scope = ctx.begin_scope()
+            let p_cpu = if is_gpu { ctx.to_device_backend(p, marrow_core.Device.Cpu)? } else { p }
+            let g_cpu = if is_gpu { ctx.to_device_backend(g, marrow_core.Device.Cpu)? } else { g }
+            let pv = ctx.to_f32_vec(p_cpu)?
+            let gv = ctx.to_f32_vec(g_cpu)?
+            ctx.end_scope_backend(scope)
+            let n = pv.len()
+            let lr = opt.param_lrs[i]
+            let wd = opt.param_wds[i]
+            let decay_mul = 1.0f32 - lr * wd
+            let step_size = lr * bc2_sqrt / bc1
+            let eps_s = opt.eps * bc2_sqrt
+            let nb = (n + bs - 1u64) / bs
+            for b in 0u64..nb {
+                let start = b * bs
+                let stop = if start + bs <= n { start + bs } else { n }
+                let m_sc = opt.m_scales[i][b]
+                let v_sc = opt.v_scales[i][b]
+                let new_m = Vec.with_capacity<f32>(stop - start)
+                let new_v = Vec.with_capacity<f32>(stop - start)
+                let am_m: f32 = 0.0f32
+                let am_v: f32 = 0.0f32
+                for j in start..stop {
+                    let grad_j = gv[j]
+                    let old_m = opt.qmap_signed[opt.m_q[i][j].to_u64()] * m_sc
+                    let old_v = opt.qmap_unsigned[opt.v_q[i][j].to_u64()] * v_sc
+                    let mj = opt.beta1 * old_m + (1.0f32 - opt.beta1) * grad_j
+                    let vj = opt.beta2 * old_v + (1.0f32 - opt.beta2) * grad_j * grad_j
+                    let upd = mj / (std.f32.sqrt(vj) + eps_s)
+                    pv[j] = pv[j] * decay_mul - step_size * upd
+                    new_m.push(mj)
+                    new_v.push(vj)
+                    let am = std.f32.abs(mj)
+                    if am > am_m { am_m = am }
+                    if vj > am_v { am_v = vj }
+                }
+                let next_msc = if am_m > 0.0f32 { am_m } else { 1.0f32 }
+                let next_vsc = if am_v > 0.0f32 { am_v } else { 1.0f32 }
+                opt.m_scales[i][b] = next_msc
+                opt.v_scales[i][b] = next_vsc
+                let im = 1.0f32 / next_msc
+                let iv = 1.0f32 / next_vsc
+                for off in 0u64..(stop - start) {
+                    opt.m_q[i][start + off] = quantize_dynamic_8bit_code(new_m[off] * im, opt.qmap_signed.view_of())
+                    opt.v_q[i][start + off] = quantize_dynamic_8bit_code(new_v[off] * iv, opt.qmap_unsigned.view_of())
+                }
+            }
+            if is_gpu {
+                let up_scope = ctx.begin_scope()
+                let p_up_cpu = ctx.from_f32_slice(pv.view_of(), meta.shape[0u64..meta.rank.to_u64()], false)?
+                let p_up_gpu = ctx.to_device_backend(p_up_cpu, meta.device)?
+                ctx.dev_copy_into_inplace(p, p_up_gpu)?
+                ctx.end_scope_backend(up_scope)
+            } else {
+                ctx.write_f32_inplace(p, pv)?
+            }
+        }
+    }
+    opt.step_count = next_step
+    ctx.drain_external_frees_backend()
+}

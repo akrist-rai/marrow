@@ -154,6 +154,9 @@ pub enum SchedulerKind {
     Exponential { base_lr: f32, gamma: f32 }
     WarmupCosine { max_lr: f32, min_lr: f32, warmup_steps: u64, total_steps: u64 }
     Wsd { max_lr: f32, min_lr: f32, warmup_steps: u64, stable_steps: u64, decay_steps: u64 }
+    MultiStep4 { base_lr: f32, gamma: f32, m0: u64, m1: u64, m2: u64, m3: u64, count: u64 }
+    CosineWarmRestarts { base_lr: f32, min_lr: f32, t_0: u64, t_mult: u64 }
+    OneCycle { max_lr: f32, total_steps: u64, pct_start: f32, div_factor: f32, final_div_factor: f32 }
 }
 
 pub fn SchedulerKind.eval(kind: SchedulerKind, step: u64) -> f32 {
@@ -165,10 +168,23 @@ pub fn SchedulerKind.eval(kind: SchedulerKind, step: u64) -> f32 {
         SchedulerKind.Exponential { base_lr, gamma } => exponential_lr(base_lr, gamma, step)
         SchedulerKind.WarmupCosine { max_lr, min_lr, warmup_steps, total_steps } => warmup_cosine_lr(max_lr, min_lr, step, warmup_steps, total_steps)
         SchedulerKind.Wsd { max_lr, min_lr, warmup_steps, stable_steps, decay_steps } => wsd_lr(max_lr, min_lr, step, warmup_steps, stable_steps, decay_steps)
+        SchedulerKind.MultiStep4 { base_lr, gamma, m0, m1, m2, m3, count } => {
+            let n = if count > 4u64 { 4u64 } else { count }
+            let ms = [m0, m1, m2, m3]
+            multi_step_lr(base_lr, gamma, step, ms[0u64..n])
+        }
+        SchedulerKind.CosineWarmRestarts { base_lr, min_lr, t_0, t_mult } => cosine_annealing_warm_restarts_lr(base_lr, min_lr, step, t_0, t_mult)
+        SchedulerKind.OneCycle { max_lr, total_steps, pct_start, div_factor, final_div_factor } => one_cycle_lr(max_lr, step, total_steps, pct_start, div_factor, final_div_factor)
     }
 }
 
 pub fn SchedulerKind.step_adamw(kind: SchedulerKind, mut opt: AdamW, step: u64) -> f32 {
+    let lr = kind.eval(step)
+    opt.set_lr(lr)
+    lr
+}
+
+pub fn SchedulerKind.step_adamw8bit(kind: SchedulerKind, mut opt: AdamW8bit, step: u64) -> f32 {
     let lr = kind.eval(step)
     opt.set_lr(lr)
     lr

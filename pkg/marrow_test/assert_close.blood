@@ -27,6 +27,7 @@ pub fn default_tolerances(dt: marrow_core.DType) -> (f64, f64) {
         marrow_core.DType.F64 => (1e-7f64, 1e-7f64)
         marrow_core.DType.C64 => (1.3e-6f64, 1e-5f64)
         marrow_core.DType.F8E4M3 => (0.125f64, 0.01f64)
+        marrow_core.DType.F8E5M2 => (0.25f64, 0.01f64)
         _ => (0.0f64, 0.0f64)
     }
 }

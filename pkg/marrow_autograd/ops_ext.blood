@@ -1073,3 +1073,208 @@ pub fn ag_chunked_cross_entropy(
         chunk_size: cs,
     })?
 }
+
+/// Cut Cross-Entropy with online LSE, optional bias, softcap, gradient filtering (`filter_eps`),
+/// and Kahan-compensated `dW` accumulation across chunks. Never materializes `[N, V]` logits.
+/// `reduction`: `0` = mean, `1` = sum.
+/// Returns `(loss, d_hidden, d_weight, d_bias_opt)` when `compute_grads` is true.
+pub fn ag_linear_cross_entropy_fwd_bwd(
+    mut ctx: marrow_core.Context,
+    hidden: marrow_core.Tensor,
+    weight: marrow_core.Tensor,
+    bias_opt: Option<marrow_core.Tensor>,
+    targets: marrow_core.Tensor,
+    ignore_index: i64,
+    label_smoothing: f32,
+    softcap: f32,
+    chunk_size: u64,
+    filter_eps: f32,
+    reduction: u8,
+    compute_grads: bool,
+) -> (marrow_core.Tensor, Option<marrow_core.Tensor>, Option<marrow_core.Tensor>, Option<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let hm = ctx.resolve_meta(hidden)?
+    let wm = ctx.resolve_meta(weight)?
+    let tm = ctx.resolve_meta(targets)?
+    if hm.rank != 2u8 && hm.rank != 3u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_linear_cross_entropy expects hidden [B,S,D] or [N,D]" }
+    }
+    if wm.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_linear_cross_entropy expects weight [V,D]" }
+    }
+    let vocab = wm.shape[0u64]
+    let dim = wm.shape[1u64]
+    let rows = if hm.rank == 3u8 { hm.shape[0u64] * hm.shape[1u64] } else { hm.shape[0u64] }
+    if hm.shape[hm.rank.to_u64() - 1u64] != dim || marrow_core.compute_numel(tm.shape, tm.rank) != rows {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_linear_cross_entropy shape mismatch" }
+    }
+    let has_bias = bias_opt is .Some(_)
+    let on_gpu = marrow_core.dev_is_gpu(hm.device)
+    let scope = ctx.begin_scope()
+    let h_cpu = if on_gpu { ctx.to_device_backend(hidden, marrow_core.Device.Cpu)? } else { hidden }
+    let w_cpu = if marrow_core.dev_is_gpu(wm.device) { ctx.to_device_backend(weight, marrow_core.Device.Cpu)? } else { weight }
+    let t_cpu = if marrow_core.dev_is_gpu(tm.device) { ctx.to_device_backend(targets, marrow_core.Device.Cpu)? } else { targets }
+    let hv = ctx.to_f32_vec(h_cpu)?
+    let wv = ctx.to_f32_vec(w_cpu)?
+    let bv = match bias_opt {
+        .Some(bt) => {
+            let bm = ctx.resolve_meta(bt)?
+            let b_cpu = if marrow_core.dev_is_gpu(bm.device) { ctx.to_device_backend(bt, marrow_core.Device.Cpu)? } else { bt }
+            ctx.to_f32_vec(b_cpu)?
+        }
+        .None => Vec.new<f32>()
+    }
+    let tv = ctx.to_i64_vec(t_cpu)?
+    ctx.end_scope_backend(scope)
+    let valid_cnt: u64 = 0u64
+    for r in 0u64..rows {
+        let t = tv[r]
+        if t != ignore_index {
+            if t < 0i64 || t.to_u64() >= vocab {
+                fail marrow_core.MarrowError.OutOfBounds { index: t, size: vocab }
+            }
+            valid_cnt += 1u64
+        }
+    }
+    if valid_cnt == 0u64 {
+        let z_cpu = ctx.from_f32_slice([0.0f32], [], false)?
+        let z = if on_gpu { ctx.to_device_backend(z_cpu, hm.device)? } else { z_cpu }
+        if !compute_grads { return (z, .None, .None, .None) }
+        let dh0_cpu = ctx.zeros(hm.shape[0u64..hm.rank.to_u64()], marrow_core.DType.F32, false)?
+        let dw0_cpu = ctx.zeros([vocab, dim], marrow_core.DType.F32, false)?
+        let dh0 = if on_gpu { ctx.to_device_backend(dh0_cpu, hm.device)? } else { dh0_cpu }
+        let dw0 = if on_gpu { ctx.to_device_backend(dw0_cpu, hm.device)? } else { dw0_cpu }
+        let db0: Option<marrow_core.Tensor> = if has_bias {
+            let d0c = ctx.zeros([vocab], marrow_core.DType.F32, false)?
+            .Some(if on_gpu { ctx.to_device_backend(d0c, hm.device)? } else { d0c })
+        } else { .None }
+        return (z, .Some(dh0), .Some(dw0), db0)
+    }
+    let scale_loss: f64 = if reduction == 1u8 { 1.0f64 } else { 1.0f64 / valid_cnt.to_f64() }
+    let ls = label_smoothing.to_f64()
+    let inv_v = 1.0f64 / vocab.to_f64()
+    let use_cap = softcap > 0.0f32
+    let cap_d = softcap.to_f64()
+    let cs = if chunk_size == 0u64 { 32u64 } else { chunk_size }
+    let acc_loss: f64 = 0.0f64
+    let dh = if compute_grads { Vec.with_capacity<f32>(rows * dim) } else { Vec.new<f32>() }
+    let dw = if compute_grads { Vec.with_capacity<f32>(vocab * dim) } else { Vec.new<f32>() }
+    let dw_c = if compute_grads { Vec.with_capacity<f32>(vocab * dim) } else { Vec.new<f32>() }
+    let db = if compute_grads && has_bias { Vec.with_capacity<f32>(vocab) } else { Vec.new<f32>() }
+    if compute_grads {
+        for _i in 0u64..(rows * dim) { dh.push(0.0f32) }
+        for _i in 0u64..(vocab * dim) { dw.push(0.0f32); dw_c.push(0.0f32) }
+        if has_bias { for _i in 0u64..vocab { db.push(0.0f32) } }
+    }
+    let feps = filter_eps.to_f64()
+    let start: u64 = 0u64
+    while start < rows {
+        let stop = if start + cs <= rows { start + cs } else { rows }
+        for r in start..stop {
+            let t = tv[r]
+            if t == ignore_index { continue }
+            let tgt = t.to_u64()
+            let row_raw = Vec.with_capacity<f64>(vocab)
+            let row_z = Vec.with_capacity<f64>(vocab)
+            let mx: f64 = -1.0e38f64
+            let hb = r * dim
+            for v in 0u64..vocab {
+                let s: f64 = if has_bias { bv[v].to_f64() } else { 0.0f64 }
+                let wb = v * dim
+                for d in 0u64..dim { s += hv[hb + d].to_f64() * wv[wb + d].to_f64() }
+                row_raw.push(s)
+                let z = if use_cap { cap_d * std.f64.tanh(s / cap_d) } else { s }
+                row_z.push(z)
+                if z > mx { mx = z }
+            }
+            let sum_e: f64 = 0.0f64
+            let sum_z: f64 = 0.0f64
+            for v in 0u64..vocab {
+                sum_e += std.f64.exp(row_z[v] - mx)
+                sum_z += row_z[v]
+            }
+            let lse = mx + std.f64.ln(sum_e)
+            let nll = -(row_z[tgt] - lse)
+            let smooth = -(sum_z * inv_v - lse)
+            acc_loss += (1.0f64 - ls) * nll + ls * smooth
+            if compute_grads {
+                let inv_e = 1.0f64 / sum_e
+                for v in 0u64..vocab {
+                    let p = std.f64.exp(row_z[v] - mx) * inv_e
+                    let target_p = ls * inv_v + if v == tgt { 1.0f64 - ls } else { 0.0f64 }
+                    let g_z = (p - target_p) * scale_loss
+                    if feps > 0.0f64 && std.f64.abs(g_z) < feps { continue }
+                    let g_s = if use_cap {
+                        let th = std.f64.tanh(row_raw[v] / cap_d)
+                        g_z * (1.0f64 - th * th)
+                    } else {
+                        g_z
+                    }
+                    let gs_f = g_s.to_f32()
+                    if has_bias { db[v] += gs_f }
+                    let wb = v * dim
+                    for d in 0u64..dim {
+                        dh[hb + d] += gs_f * wv[wb + d]
+                        // Kahan compensated accumulation for dW across chunks.
+                        let inc = gs_f * hv[hb + d]
+                        let y = inc - dw_c[wb + d]
+                        let tmp = dw[wb + d] + y
+                        dw_c[wb + d] = (tmp - dw[wb + d]) - y
+                        dw[wb + d] = tmp
+                    }
+                }
+            }
+        }
+        start = stop
+    }
+    let loss_val = (acc_loss * scale_loss).to_f32()
+    let loss_cpu = ctx.from_f32_slice([loss_val], [], false)?
+    let loss_t = if on_gpu { ctx.to_device_backend(loss_cpu, hm.device)? } else { loss_cpu }
+    if !compute_grads { return (loss_t, .None, .None, .None) }
+    let dh_cpu = ctx.from_f32_slice(dh.view_of(), hm.shape[0u64..hm.rank.to_u64()], false)?
+    let dw_cpu = ctx.from_f32_slice(dw.view_of(), [vocab, dim], false)?
+    let dh_t = if on_gpu { ctx.to_device_backend(dh_cpu, hm.device)? } else { dh_cpu }
+    let dw_t = if on_gpu { ctx.to_device_backend(dw_cpu, hm.device)? } else { dw_cpu }
+    let db_t: Option<marrow_core.Tensor> = if has_bias {
+        let db_cpu = ctx.from_f32_slice(db.view_of(), [vocab], false)?
+        .Some(if on_gpu { ctx.to_device_backend(db_cpu, hm.device)? } else { db_cpu })
+    } else { .None }
+    (loss_t, .Some(dh_t), .Some(dw_t), db_t)
+}
+
+/// Chunked sequence SwiGLU MLP `down(silu(gate(x)) * up(x))` keeping peak intermediate memory `O(chunk * hidden)`.
+pub fn ag_tiled_mlp(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    x: marrow_core.Tensor,
+    w_gate: marrow_core.Tensor,
+    w_up: marrow_core.Tensor,
+    w_down: marrow_core.Tensor,
+    chunk_rows: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    if xm.rank != 2u8 && xm.rank != 3u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_tiled_mlp expects x [N,D] or [B,S,D]" }
+    }
+    let dim = xm.shape[xm.rank.to_u64() - 1u64]
+    let rows = if xm.rank == 3u8 { xm.shape[0u64] * xm.shape[1u64] } else { xm.shape[0u64] }
+    let cr = if chunk_rows == 0u64 { 64u64 } else { chunk_rows }
+    let x_flat = ag_reshape(mut ctx, mut tape, x, [rows, dim])?
+    let parts = Vec.new<marrow_core.Tensor>()
+    let start: u64 = 0u64
+    while start < rows {
+        let stop = if start + cr <= rows { start + cr } else { rows }
+        let xc = ag_slice_dim_step(mut ctx, mut tape, x_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+        let g = ag_linear(mut ctx, mut tape, xc, w_gate, .None)?
+        let u = ag_linear(mut ctx, mut tape, xc, w_up, .None)?
+        let sg = ag_silu(mut ctx, mut tape, g)?
+        let h = ag_mul(mut ctx, mut tape, sg, u)?
+        let yc = ag_linear(mut ctx, mut tape, h, w_down, .None)?
+        parts.push(yc)
+        start = stop
+    }
+    let cat = ag_cat(mut ctx, mut tape, parts.view_of(), 0i64)?
+    if xm.rank == 3u8 {
+        return ag_reshape(mut ctx, mut tape, cat, [xm.shape[0u64], xm.shape[1u64], dim])?
+    }
+    cat
+}

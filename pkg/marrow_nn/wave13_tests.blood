@@ -1,0 +1,114 @@
+/// Wave 13 tests for selective_log_softmax, grpo_loss, dpo_loss, rsLoRA, and UnifiedTrainer 8-bit AdamW.
+namespace marrow_nn
+
+test "wave13 selective_log_softmax parity ignore_index and gradcheck" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1331u64)
+        let tape = marrow_autograd.Tape.new()
+        let l_d = [0.2f32, 1.5, -0.4, 0.8, -0.3, 0.7, 2.1, -0.9, 1.0, -0.2, 0.4, 0.6]
+        let t_d = [1i64, -100i64, 3i64]
+        let logits = ctx.from_f32_slice(l_d, [3u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let targets = ctx.from_i64_slice(t_d, [3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(logits, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let sel = selective_log_softmax(mut ctx, mut tape, logits, targets, -100i64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let sv = ctx.to_f32_vec(sel) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        assert(std.f32.abs(sv[1]) < 1e-6f32)
+        // Compare against reference log_softmax on rows 0 and 2.
+        let ref_lsm = marrow_autograd.ag_log_softmax(mut ctx, mut tape, logits, 1i64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let rv = ctx.to_f32_vec(ref_lsm) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        assert(std.f32.abs(sv[0] - rv[1]) < 1e-5f32)
+        assert(std.f32.abs(sv[2] - rv[11]) < 1e-5f32)
+        let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, sel) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        tape.backward(mut ctx, loss, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gv = match ctx.get_grad(logits) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        // Ignored row 1 must have strictly zero gradients.
+        for c in 0u64..4u64 { assert(std.f32.abs(gv[4u64 + c]) < 1e-6f32) }
+        // Row 0 sum of grads of log_softmax is 0.
+        let rs0 = gv[0] + gv[1] + gv[2] + gv[3]
+        assert(std.f32.abs(rs0) < 1e-5f32)
+    }
+}
+
+test "wave13 grpo_loss and dpo_loss formulas and gradients" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1332u64)
+        let tape = marrow_autograd.Tape.new()
+        let pi = ctx.from_f32_slice([-1.0f32, -2.0], [2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let old = ctx.from_f32_slice([-1.0f32, -2.0], [2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let r_lp = ctx.from_f32_slice([-1.2f32, -1.8], [2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let adv = ctx.from_f32_slice([1.0f32, -0.5], [2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(pi, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gl = grpo_loss(mut ctx, mut tape, pi, old, r_lp, adv, 0.2f32, 0.1f32) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let glv = ctx.to_f32_vec(gl) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let kl0 = std.f32.exp(-0.2f32) - (-0.2f32) - 1.0f32
+        let kl1 = std.f32.exp(0.2f32) - 0.2f32 - 1.0f32
+        let expected_grpo = 0.5f32 * ((0.1f32 * kl0 - 1.0f32) + (0.1f32 * kl1 - (-0.5f32)))
+        assert(std.f32.abs(glv[0] - expected_grpo) < 1e-5f32)
+        tape.backward(mut ctx, gl, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gpi = match ctx.get_grad(pi) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        assert(gpi[0] < 0.0f32 && gpi[1] > 0.0f32)
+
+        // DPO loss check.
+        let pi_w = ctx.from_f32_slice([-1.0f32], [1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let pi_l = ctx.from_f32_slice([-2.0f32], [1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ref_w = ctx.from_f32_slice([-1.0f32], [1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ref_l = ctx.from_f32_slice([-2.0f32], [1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(pi_w, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let dl = dpo_loss(mut ctx, mut tape, pi_w, pi_l, ref_w, ref_l, 0.1f32) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let dlv = ctx.to_f32_vec(dl) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        // At zero margin, -log(sigmoid(0)) = ln(2) ~= 0.693147.
+        assert(std.f32.abs(dlv[0] - 0.6931472f32) < 1e-5f32)
+        tape.backward(mut ctx, dl, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gw = match ctx.get_grad(pi_w) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        assert(std.f32.abs(gw[0] - (-0.05f32)) < 1e-5f32)
+    }
+}
+
+test "wave13 LoraConfig.rslora scale and UnifiedTrainer finish_micro_step_adamw8bit" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1333u64)
+        let reg = ModuleRegistry.new()
+        let w = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+        let cfg = LoraConfig.rslora(4u64, 8.0f32)
+        let layer = LoraLinear.from_f32_weight(mut ctx, mut reg, "proj", w, 2u64, 4u64, .None, cfg, true, marrow_core.Device.Cpu) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        // alpha / sqrt(4) = 8 / 2 = 4.0 (not 8 / 4 = 2.0).
+        assert(std.f32.abs(layer.scale - 4.0f32) < 1e-5f32)
+
+        let p = ctx.from_f32_slice([1.0f32, -1.0, 2.0, -2.0], [4u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        ctx.set_requires_grad(p, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let opt = marrow_optim.AdamW8bit.new(ctx, [p], 0.1f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, 16u64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let tcfg = TrainConfig.default(10u64, 0.1f32)
+        tcfg.grad_accum_steps = 2u64
+        let sched = marrow_optim.SchedulerKind.Constant { base_lr: 0.1f32, factor: 1.0f32, total_iters: 10u64 }
+        let tr = UnifiedTrainer.new(tcfg, AmpContext.disabled(), sched)
+        let g = ctx.from_f32_slice([2.0f32, -2.0, 4.0, -4.0], [4u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        ctx.set_grad(p, g) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let m0 = tr.finish_micro_step_adamw8bit(mut ctx, mut opt, 1.0f32, 100.0f64, 0u64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        assert(!m0.is_some())
+        let m = tr.finish_micro_step_adamw8bit(mut ctx, mut opt, 0.5f32, 120.0f64, 0u64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        assert(m.is_some())
+        assert(tr.step == 1u64)
+    }
+}

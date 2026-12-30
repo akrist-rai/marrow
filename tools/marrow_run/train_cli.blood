@@ -585,7 +585,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
         rank: rank, alpha: alpha, dropout: 0.0f32,
         target_qkv: true, target_o: target_all, target_ffn: target_all,
         use_qlora: use_qlora, qlora_nf4: true, qlora_group_size: group_size,
-        compute_dtype: compute_dt,
+        use_rslora: false, compute_dtype: compute_dt,
     }
     let tok_bytes = std.sys.Fs.read("${model_dir}/tokenizer.json") catch {
         _ => { emit_error(json_mode, 5u8, "failed reading $model_dir/tokenizer.json"); return 5u8 }
@@ -1157,7 +1157,7 @@ fn run_eval_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         rank: 8u64, alpha: 16.0f32, dropout: 0.0f32,
         target_qkv: has_adapter, target_o: has_adapter, target_ffn: has_adapter,
         use_qlora: false, qlora_nf4: true, qlora_group_size: 64u64,
-        compute_dtype: if use_gpu { marrow_core.DType.Bf16 } else { marrow_core.DType.F32 },
+        use_rslora: false, compute_dtype: if use_gpu { marrow_core.DType.Bf16 } else { marrow_core.DType.F32 },
     }
     if has_adapter {
         let ab = std.sys.Fs.read("${adapter_dir}/adapter_config.json") catch {

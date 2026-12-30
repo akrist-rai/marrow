@@ -1643,6 +1643,7 @@ pub fn Context.read_elem_as_f64_from_storage(storage: Storage, dtype: DType, ele
                 DType.Bool => if data[elem_off] != 0u8 { 1.0f64 } else { 0.0f64 }
                 DType.C64 => fail MarrowError.UnsupportedOp { name: "read_elem_as_f64 on C64" }
                 DType.F8E4M3 => f8e4m3_to_f32(data[elem_off]).to_f64()
+                DType.F8E5M2 => f8e5m2_to_f32(data[elem_off]).to_f64()
             }
         }
         StorageBuf.External { .. } => fail MarrowError.DeviceMismatch { expected: Device.Cpu, got: storage.device }

@@ -377,3 +377,103 @@ pub fn dequantize_nf4_groupwise(q: QuantNf4Weight) -> Vec<f32> {
     }
     out
 }
+
+/// Computes `out[m, n] = sum_k x[m, k] * w[n, k]` directly from packed group-wise NF4 weights.
+pub fn quant_gemm_nf4_simd_f32(
+    x: [f32],
+    m: u64,
+    w: QuantNf4Weight,
+) -> Vec<f32> fails { MarrowError } {
+    if x.len() != m * w.cols {
+        fail MarrowError.ShapeMismatch { detail: "quant_gemm_nf4_simd_f32 expects x [m, w.cols]" }
+    }
+    let groups_per_row = w.cols / w.group_size
+    let packed_cols = w.cols / 2u64
+    let half_g = w.group_size / 2u64
+    let out = Vec.with_capacity<f32>(m * w.rows)
+    for _i in 0u64..(m * w.rows) { out.push(0.0f32) }
+    for mi in 0u64..m {
+        let xb = mi * w.cols
+        let ob = mi * w.rows
+        for r in 0u64..w.rows {
+            let p_row = r * packed_cols
+            let s_row = r * groups_per_row
+            let acc: f32 = 0.0f32
+            for g in 0u64..groups_per_row {
+                let scale = w.scales[s_row + g]
+                let p_base = p_row + g * half_g
+                let x_base = xb + g * w.group_size
+                let g_acc: f32 = 0.0f32
+                for j in 0u64..half_g {
+                    let bv = w.packed[p_base + j]
+                    let q0 = (bv & 0x0Fu8).to_u64()
+                    let q1 = (bv >> 4u8).to_u64()
+                    g_acc += x[x_base + j * 2u64] * NF4_LUT[q0] + x[x_base + j * 2u64 + 1u64] * NF4_LUT[q1]
+                }
+                acc += g_acc * scale
+            }
+            out[ob + r] = acc
+        }
+    }
+    out
+}
+
+/// Double-quantized QLoRA scale block (8-bit quantized per-group scales with F32 second-level scales).
+pub struct QuantNf4DoubleScales {
+    pub orig_len: u64
+    pub block_size: u64
+    pub q_scales: Vec<u8>
+    pub s2: Vec<f32>
+}
+
+pub fn quantize_nf4_double_scales(scales: [f32], block_size: u64) -> QuantNf4DoubleScales {
+    let bs = if block_size == 0u64 { 256u64 } else { block_size }
+    let n = scales.len()
+    let nb = (n + bs - 1u64) / bs
+    let qs = Vec.with_capacity<u8>(n)
+    let s2 = Vec.with_capacity<f32>(nb)
+    for b in 0u64..nb {
+        let start = b * bs
+        let stop = if start + bs <= n { start + bs } else { n }
+        let mx: f32 = 0.0f32
+        for i in start..stop {
+            let a = std.f32.abs(scales[i])
+            if a > mx { mx = a }
+        }
+        let sc = if mx > 0.0f32 { mx / 255.0f32 } else { 1.0f32 }
+        s2.push(sc)
+        let inv = 1.0f32 / sc
+        for i in start..stop {
+            let v = (std.f32.abs(scales[i]) * inv + 0.5f32).to_i32()
+            let c = if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+            qs.push(c)
+        }
+    }
+    QuantNf4DoubleScales { orig_len: n, block_size: bs, q_scales: move qs, s2: move s2 }
+}
+
+pub fn dequantize_nf4_double_scales(ds: QuantNf4DoubleScales) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(ds.orig_len)
+    for i in 0u64..ds.orig_len {
+        let b = i / ds.block_size
+        out.push(ds.q_scales[i].to_f32() * ds.s2[b])
+    }
+    out
+}
+
+/// Fake-quantization helper for QAT (mode 0 = symmetric INT8, mode 1 = symmetric INT4, mode 2 = FP8 E4M3, mode 3 = FP8 E5M2).
+pub fn fake_quant_f32_elem(x: f32, scale: f32, mode: u8) -> f32 {
+    if scale <= 0.0f32 { return x }
+    let inv = 1.0f32 / scale
+    if mode == 2u8 {
+        return f8e4m3_to_f32(f32_to_f8e4m3(x * inv)) * scale
+    }
+    if mode == 3u8 {
+        return f8e5m2_to_f32(f32_to_f8e5m2(x * inv)) * scale
+    }
+    let qmax: f32 = if mode == 1u8 { 7.0f32 } else { 127.0f32 }
+    let scaled = x * inv
+    let clamped = if scaled < -qmax { -qmax } else if scaled > qmax { qmax } else { scaled }
+    let rounded = if clamped >= 0.0f32 { (clamped + 0.5f32).to_i32().to_f32() } else { (clamped - 0.5f32).to_i32().to_f32() }
+    rounded * scale
+}

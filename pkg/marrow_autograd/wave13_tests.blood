@@ -1,0 +1,185 @@
+/// Wave 13 tests for Cut CE, tiled MLP, affine scan with state, and Gated Delta Rule.
+namespace marrow_autograd
+
+test "wave13 ag_linear_cross_entropy_fwd_bwd parity softcap and filter_eps" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1311u64)
+        let tape = Tape.new()
+        let h_data = [0.3f32, -0.5, 0.8, -0.2, 0.4, 0.6, -0.7, 0.1, 0.5, -0.3, 0.2, 0.9]
+        let w_data = [
+            0.2f32, -0.1, 0.4, 0.3,
+            -0.5f32, 0.3, -0.2, 0.1,
+            0.1f32, 0.6, -0.3, -0.4,
+            -0.2f32, -0.4, 0.5, 0.2,
+            0.3f32, 0.2, -0.1, 0.5,
+        ]
+        let b_data = [0.1f32, -0.2, 0.05, 0.3, -0.15]
+        let t_data = [1i64, -100i64, 3i64]
+        let h = ctx.from_f32_slice(h_data, [3u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let w = ctx.from_f32_slice(w_data, [5u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let b = ctx.from_f32_slice(b_data, [5u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let tgt = ctx.from_i64_slice(t_data, [3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(h, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(w, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(b, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let logits = ag_linear(mut ctx, mut tape, h, w, .Some(b)) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ref_loss = ag_cross_entropy(mut ctx, mut tape, logits, tgt, -100i64, 0.0f32) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape.backward(mut ctx, ref_loss, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ref_lv = ctx.to_f32_vec(ref_loss) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ref_dh = match ctx.get_grad(h) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let ref_dw = match ctx.get_grad(w) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let ref_db = match ctx.get_grad(b) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+
+        let (ce_loss, dh_opt, dw_opt, db_opt) = ag_linear_cross_entropy_fwd_bwd(
+            mut ctx, h, w, .Some(b), tgt, -100i64, 0.0f32, 0.0f32, 2u64, 0.0f32, 0u8, true
+        ) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ce_lv = ctx.to_f32_vec(ce_loss) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ce_dh = match dh_opt { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let ce_dw = match dw_opt { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let ce_db = match db_opt { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        assert(std.f32.abs(ce_lv[0] - ref_lv[0]) < 1e-5f32)
+        for i in 0u64..ref_dh.len() { assert(std.f32.abs(ce_dh[i] - ref_dh[i]) < 1e-5f32) }
+        for i in 0u64..ref_dw.len() { assert(std.f32.abs(ce_dw[i] - ref_dw[i]) < 1e-5f32) }
+        for i in 0u64..ref_db.len() { assert(std.f32.abs(ce_db[i] - ref_db[i]) < 1e-5f32) }
+
+        // Softcap + filter_eps finite check and reduction=sum.
+        let (cap_loss, _cdh, _cdw, _cdb) = ag_linear_cross_entropy_fwd_bwd(
+            mut ctx, h, w, .Some(b), tgt, -100i64, 0.1f32, 2.0f32, 1u64, 1e-6f32, 1u8, true
+        ) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let cap_lv = ctx.to_f32_vec(cap_loss) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        assert(cap_lv[0] > 0.0f32 && cap_lv[0] < 100.0f32)
+    }
+}
+
+test "wave13 ag_tiled_mlp parity and gradcheck" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1312u64)
+        let tape = Tape.new()
+        let x_d = [0.2f32, -0.3, 0.5, 0.1, -0.4, 0.6, 0.3, -0.2, 0.7, 0.1, -0.5, 0.2]
+        let wg_d = [0.1f32, -0.2, 0.3, 0.4, -0.1, 0.2, 0.2, 0.5, -0.3]
+        let wu_d = [-0.2f32, 0.3, 0.1, 0.2, -0.4, 0.5, 0.3, -0.1, 0.2]
+        let wd_d = [0.3f32, -0.1, 0.2, -0.3, 0.4, 0.1, 0.2, 0.2, -0.4]
+        let x = ctx.from_f32_slice(x_d, [4u64, 3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let wg = ctx.from_f32_slice(wg_d, [3u64, 3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let wu = ctx.from_f32_slice(wu_d, [3u64, 3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let wd = ctx.from_f32_slice(wd_d, [3u64, 3u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(x, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let g = ag_linear(mut ctx, mut tape, x, wg, .None) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let u = ag_linear(mut ctx, mut tape, x, wu, .None) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let sg = ag_silu(mut ctx, mut tape, g) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let h_mlp = ag_mul(mut ctx, mut tape, sg, u) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let y_ref = ag_linear(mut ctx, mut tape, h_mlp, wd, .None) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let y_tiled = ag_tiled_mlp(mut ctx, mut tape, x, wg, wu, wd, 2u64) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let rv = ctx.to_f32_vec(y_ref) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let tv = ctx.to_f32_vec(y_tiled) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        for i in 0u64..rv.len() { assert(std.f32.abs(rv[i] - tv[i]) < 1e-5f32) }
+        let loss_ref = ag_sum_all(mut ctx, mut tape, y_ref) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape.backward(mut ctx, loss_ref, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gx_ref = match ctx.get_grad(x) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        ctx.zero_grad(x) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let loss_t = ag_sum_all(mut ctx, mut tape, y_tiled) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape.backward(mut ctx, loss_t, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gx_t = match ctx.get_grad(x) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        for i in 0u64..gx_ref.len() { assert(std.f32.abs(gx_ref[i] - gx_t[i]) < 1e-5f32) }
+    }
+}
+
+test "wave13 ag_affine_scan_with_state and ag_gated_delta_rule" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1313u64)
+        let tape = Tape.new()
+        let a = ctx.from_f32_slice([0.5f32, 0.2, 0.8, 0.4], [1u64, 2u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let b = ctx.from_f32_slice([1.0f32, -1.0, 0.5, 2.0], [1u64, 2u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let h0 = ctx.from_f32_slice([2.0f32, 5.0], [1u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let (st, fin) = ag_affine_scan_with_state(mut ctx, mut tape, a, b, .Some(h0)) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let stv = ctx.to_f32_vec(st) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let finv = ctx.to_f32_vec(fin) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        // t=0: [0.5*2+1=2.0, 0.2*5-1=0.0]; t=1: [0.8*2+0.5=2.1, 0.4*0+2=2.0]
+        assert(std.f32.abs(stv[0] - 2.0f32) < 1e-5f32 && std.f32.abs(stv[1] - 0.0f32) < 1e-5f32)
+        assert(std.f32.abs(finv[0] - 2.1f32) < 1e-5f32 && std.f32.abs(finv[1] - 2.0f32) < 1e-5f32)
+
+        // Gated Delta Rule gradcheck vs central finite differences.
+        let qd = [0.4f32, -0.3, 0.2, 0.5]
+        let kd = [0.6f32, 0.2, -0.4, 0.3]
+        let vd = [0.5f32, -0.6, 0.7, 0.1]
+        let gd = [-0.2f32, -0.3]
+        let bd = [0.7f32, 0.5]
+        let q = ctx.from_f32_slice(qd, [1u64, 2u64, 1u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let k = ctx.from_f32_slice(kd, [1u64, 2u64, 1u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let v = ctx.from_f32_slice(vd, [1u64, 2u64, 1u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let lg = ctx.from_f32_slice(gd, [1u64, 2u64, 1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let bt = ctx.from_f32_slice(bd, [1u64, 2u64, 1u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(q, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(k, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(v, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(lg, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(bt, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let (out, _fstate) = ag_gated_delta_rule(mut ctx, mut tape, q, k, v, lg, bt, .None, 1e-6f32) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let weights = ctx.from_f32_slice([0.3f32, -0.7, 0.5, 0.2], [1u64, 2u64, 1u64, 2u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let weighted = ag_mul(mut ctx, mut tape, out, weights) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, weighted) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape.backward(mut ctx, loss, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let gqv = match ctx.get_grad(q) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let gkv = match ctx.get_grad(k) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let gvv = match ctx.get_grad(v) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let ggv = match ctx.get_grad(lg) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let gbv = match ctx.get_grad(bt) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } } { .Some(t) => ctx.to_f32_vec(t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }, .None => { assert(false); return } }
+        let eps = 1e-3f32
+        let wv = [0.3f32, -0.7, 0.5, 0.2]
+        // Finite-diff helper inline for each input element.
+        for i in 0u64..4u64 {
+            let qp = [qd[0], qd[1], qd[2], qd[3]]
+            let qm = [qd[0], qd[1], qd[2], qd[3]]
+            qp[i] += eps; qm[i] -= eps
+            let lp = gdr_obj(qp, kd, vd, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let lm = gdr_obj(qm, kd, vd, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let fd = (lp - lm) / (2.0f32 * eps)
+            assert(std.f32.abs(gqv[i] - fd) < 2e-3f32)
+
+            let kp = [kd[0], kd[1], kd[2], kd[3]]
+            let km = [kd[0], kd[1], kd[2], kd[3]]
+            kp[i] += eps; km[i] -= eps
+            let klp = gdr_obj(qd, kp, vd, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let klm = gdr_obj(qd, km, vd, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            assert(std.f32.abs(gkv[i] - (klp - klm) / (2.0f32 * eps)) < 2e-3f32)
+
+            let vp = [vd[0], vd[1], vd[2], vd[3]]
+            let vm = [vd[0], vd[1], vd[2], vd[3]]
+            vp[i] += eps; vm[i] -= eps
+            let vlp = gdr_obj(qd, kd, vp, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let vlm = gdr_obj(qd, kd, vm, gd, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            assert(std.f32.abs(gvv[i] - (vlp - vlm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+        for i in 0u64..2u64 {
+            let gp = [gd[0], gd[1]]; let gm = [gd[0], gd[1]]
+            gp[i] += eps; gm[i] -= eps
+            let glp = gdr_obj(qd, kd, vd, gp, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let glm = gdr_obj(qd, kd, vd, gm, bd, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            assert(std.f32.abs(ggv[i] - (glp - glm) / (2.0f32 * eps)) < 2e-3f32)
+
+            let bp = [bd[0], bd[1]]; let bm = [bd[0], bd[1]]
+            bp[i] += eps; bm[i] -= eps
+            let blp = gdr_obj(qd, kd, vd, gd, bp, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let blm = gdr_obj(qd, kd, vd, gd, bm, wv) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            assert(std.f32.abs(gbv[i] - (blp - blm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+    }
+}
+
+fn gdr_obj(
+    qd: [f32], kd: [f32], vd: [f32], gd: [f32], bd: [f32], wv: [f32]
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(1314u64)
+    let tape = Tape.new()
+    tape.set_grad_enabled(false)
+    let q = ctx.from_f32_slice(qd, [1u64, 2u64, 1u64, 2u64], false)?
+    let k = ctx.from_f32_slice(kd, [1u64, 2u64, 1u64, 2u64], false)?
+    let v = ctx.from_f32_slice(vd, [1u64, 2u64, 1u64, 2u64], false)?
+    let lg = ctx.from_f32_slice(gd, [1u64, 2u64, 1u64], false)?
+    let bt = ctx.from_f32_slice(bd, [1u64, 2u64, 1u64], false)?
+    let (out, _s) = ag_gated_delta_rule(mut ctx, mut tape, q, k, v, lg, bt, .None, 1e-6f32)?
+    let ov = ctx.to_f32_vec(out)?
+    let s: f32 = 0.0f32
+    for i in 0u64..ov.len() { s += ov[i] * wv[i] }
+    s
+}

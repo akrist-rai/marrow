@@ -238,3 +238,138 @@ pub fn pad_sequence(mut ctx: marrow_core.Context, sequences: [marrow_core.Tensor
     }
     ctx.from_f32_slice(out.view_of(), [batch, max_seq, dim], false)?
 }
+
+/// Computes selected token log-probabilities `[rows]` from `logits: [rows, vocab]` and `targets: [rows]`
+/// via max-shifted log-sum-exp and differentiable gather without materializing a full `[rows, vocab]` log_softmax tensor.
+pub fn selective_log_softmax(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    logits: marrow_core.Tensor,
+    targets: marrow_core.Tensor,
+    ignore_index: i64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(logits)?
+    let tm = ctx.resolve_meta(targets)?
+    if lm.rank != 2u8 || marrow_core.compute_numel(tm.shape, tm.rank) != lm.shape[0u64] {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "selective_log_softmax expects logits [N, V] and targets [N]" }
+    }
+    let rows = lm.shape[0u64]
+    let vocab = lm.shape[1u64]
+    let on_gpu = marrow_core.dev_is_gpu(lm.device)
+    let scope = ctx.begin_scope()
+    let l_cpu = if on_gpu { ctx.to_device_backend(logits, marrow_core.Device.Cpu)? } else { logits }
+    let t_cpu = if marrow_core.dev_is_gpu(tm.device) { ctx.to_device_backend(targets, marrow_core.Device.Cpu)? } else { targets }
+    let lv = ctx.to_f32_vec(l_cpu)?
+    let tv = ctx.to_i64_vec(t_cpu)?
+    ctx.end_scope_backend(scope)
+    let row_max = Vec.with_capacity<f32>(rows)
+    let safe_idx = Vec.with_capacity<i64>(rows)
+    let valid_mask = Vec.with_capacity<f32>(rows)
+    for r in 0u64..rows {
+        let base = r * vocab
+        let mx = lv[base]
+        for c in 1u64..vocab {
+            let v = lv[base + c]
+            if v > mx { mx = v }
+        }
+        row_max.push(mx)
+        let t = tv[r]
+        if t == ignore_index || t < 0i64 || t.to_u64() >= vocab {
+            safe_idx.push(0i64)
+            valid_mask.push(0.0f32)
+        } else {
+            safe_idx.push(t)
+            valid_mask.push(1.0f32)
+        }
+    }
+    let max_2d_cpu = ctx.from_f32_slice(row_max.view_of(), [rows, 1u64], false)?
+    let max_1d_cpu = ctx.from_f32_slice(row_max.view_of(), [rows], false)?
+    let idx_2d_cpu = ctx.from_i64_slice(safe_idx.view_of(), [rows, 1u64], false)?
+    let mask_1d_cpu = ctx.from_f32_slice(valid_mask.view_of(), [rows], false)?
+    let max_2d = if on_gpu { ctx.to_device_backend(max_2d_cpu, lm.device)? } else { max_2d_cpu }
+    let max_1d = if on_gpu { ctx.to_device_backend(max_1d_cpu, lm.device)? } else { max_1d_cpu }
+    let idx_2d = if on_gpu { ctx.to_device_backend(idx_2d_cpu, lm.device)? } else { idx_2d_cpu }
+    let mask_1d = if on_gpu { ctx.to_device_backend(mask_1d_cpu, lm.device)? } else { mask_1d_cpu }
+    let shifted = marrow_autograd.ag_sub(mut ctx, mut tape, logits, max_2d)?
+    let ex = marrow_autograd.ag_exp(mut ctx, mut tape, shifted)?
+    let s = marrow_autograd.ag_sum_dim(mut ctx, mut tape, ex, 1i64, false)?
+    let log_s = marrow_autograd.ag_log(mut ctx, mut tape, s)?
+    let lse = marrow_autograd.ag_add(mut ctx, mut tape, log_s, max_1d)?
+    let g_2d = marrow_autograd.ag_gather(mut ctx, mut tape, logits, 1i64, idx_2d)?
+    let g_1d = marrow_autograd.ag_squeeze(mut ctx, mut tape, g_2d, 1i64)?
+    let logp = marrow_autograd.ag_sub(mut ctx, mut tape, g_1d, lse)?
+    marrow_autograd.ag_mul(mut ctx, mut tape, logp, mask_1d)?
+}
+
+/// Group Relative Policy Optimization (GRPO) clipped surrogate loss with KL penalty against `ref_logp`.
+/// All inputs are 1D `[N]` token/sequence log-probs and advantages.
+pub fn grpo_loss(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    policy_logp: marrow_core.Tensor,
+    old_logp: marrow_core.Tensor,
+    ref_logp: marrow_core.Tensor,
+    advantages: marrow_core.Tensor,
+    clip_eps: f32,
+    beta_kl: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(policy_logp)?
+    let am = ctx.resolve_meta(advantages)?
+    let n = marrow_core.compute_numel(pm.shape, pm.rank)
+    if n == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "grpo_loss requires non-empty tensors" }
+    }
+    let on_gpu = marrow_core.dev_is_gpu(pm.device)
+    let log_ratio = marrow_autograd.ag_sub(mut ctx, mut tape, policy_logp, old_logp)?
+    let ratio = marrow_autograd.ag_exp(mut ctx, mut tape, log_ratio)?
+    let scope = ctx.begin_scope()
+    let r_cpu = if on_gpu { ctx.to_device_backend(ratio, marrow_core.Device.Cpu)? } else { ratio }
+    let a_cpu = if marrow_core.dev_is_gpu(am.device) { ctx.to_device_backend(advantages, marrow_core.Device.Cpu)? } else { advantages }
+    let r_v = ctx.to_f32_vec(r_cpu)?
+    let a_v = ctx.to_f32_vec(a_cpu)?
+    ctx.end_scope_backend(scope)
+    let lo = 1.0f32 - clip_eps
+    let hi = 1.0f32 + clip_eps
+    // Use straight-through min mask so autograd propagates strictly through the active surrogate branch.
+    let adv_w = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let s1 = r_v[i] * a_v[i]
+        let rc = if r_v[i] < lo { lo } else if r_v[i] > hi { hi } else { r_v[i] }
+        let s2 = rc * a_v[i]
+        let clipped_wins = s2 < s1
+        let clamped_active = r_v[i] < lo || r_v[i] > hi
+        adv_w.push(if clipped_wins && clamped_active { 0.0f32 } else { a_v[i] })
+    }
+    let aw_cpu = ctx.from_f32_slice(adv_w.view_of(), [n], false)?
+    let aw_t = if on_gpu { ctx.to_device_backend(aw_cpu, pm.device)? } else { aw_cpu }
+    let pg = marrow_autograd.ag_mul(mut ctx, mut tape, ratio, aw_t)?
+    // Schulman unbiased KL approximation: exp(ref - policy) - (ref - policy) - 1
+    let kl_diff = marrow_autograd.ag_sub(mut ctx, mut tape, ref_logp, policy_logp)?
+    let kl_exp = marrow_autograd.ag_exp(mut ctx, mut tape, kl_diff)?
+    let kl_raw = marrow_autograd.ag_sub(mut ctx, mut tape, kl_exp, kl_diff)?
+    let kl_beta = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, kl_raw, beta_kl)?
+    let obj = marrow_autograd.ag_sub(mut ctx, mut tape, kl_beta, pg)?
+    let loss = marrow_autograd.ag_mean_all(mut ctx, mut tape, obj)?
+    let one_cpu = ctx.from_f32_slice([-beta_kl], [], false)?
+    let one_t = if on_gpu { ctx.to_device_backend(one_cpu, pm.device)? } else { one_cpu }
+    marrow_autograd.ag_add(mut ctx, mut tape, loss, one_t)?
+}
+
+/// Direct Preference Optimization (DPO) loss: `-mean(log(sigmoid(beta * ((pi_w - ref_w) - (pi_l - ref_l)))))`.
+pub fn dpo_loss(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    pi_chosen_logp: marrow_core.Tensor,
+    pi_rejected_logp: marrow_core.Tensor,
+    ref_chosen_logp: marrow_core.Tensor,
+    ref_rejected_logp: marrow_core.Tensor,
+    beta: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let pi_diff = marrow_autograd.ag_sub(mut ctx, mut tape, pi_chosen_logp, pi_rejected_logp)?
+    let ref_diff = marrow_autograd.ag_sub(mut ctx, mut tape, ref_chosen_logp, ref_rejected_logp)?
+    let margin = marrow_autograd.ag_sub(mut ctx, mut tape, pi_diff, ref_diff)?
+    let scaled = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, margin, beta)?
+    let neg_scaled = marrow_autograd.ag_neg(mut ctx, mut tape, scaled)?
+    let neg = marrow_autograd.ag_softplus(mut ctx, mut tape, neg_scaled, 1.0f32, 20.0f32)?
+    marrow_autograd.ag_mean_all(mut ctx, mut tape, neg)?
+}

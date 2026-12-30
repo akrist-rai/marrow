@@ -1,0 +1,71 @@
+/// Wave 13 tests for AdamW8bit dynamic-map quantization and new LR schedulers.
+namespace marrow_optim
+
+test "wave13 dynamic qmap monotonicity and 8bit quantization" {
+    let qms = build_dynamic_qmap_signed()
+    let qmu = build_dynamic_qmap_unsigned()
+    assert(qms.len() == 256u64 && qmu.len() == 256u64)
+    for i in 1u64..256u64 {
+        assert(qms[i] >= qms[i - 1u64])
+        assert(qmu[i] >= qmu[i - 1u64])
+    }
+    let test_vals = [-1.0f32, -0.5, -0.05, 0.0, 0.05, 0.5, 1.0]
+    for i in 0u64..test_vals.len() {
+        let code = quantize_dynamic_8bit_code(test_vals[i], qms.view_of())
+        let rec = qms[code.to_u64()]
+        assert(std.f32.abs(rec - test_vals[i]) < 0.04f32)
+    }
+}
+
+test "wave13 AdamW8bit convergence and state memory reduction" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1321u64)
+        let n = 512u64
+        let init_v = Vec.with_capacity<f32>(n)
+        for i in 0u64..n {
+            init_v.push(((i % 17u64).to_f32() - 8.0f32) * 0.25f32)
+        }
+        let p = ctx.from_f32_slice(init_v.view_of(), [n], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(p, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let opt = AdamW8bit.new(ctx, [p], 0.1f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, 256u64) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        // F32 AdamW state = 8 * n = 4096 bytes. AdamW8bit should be < 30% (1024 + 16 = 1040 bytes).
+        assert(opt.state_bytes() * 10u64 < n * 8u64 * 3u64)
+        let sched = SchedulerKind.OneCycle { max_lr: 0.15f32, total_steps: 40u64, pct_start: 0.25f32, div_factor: 5.0f32, final_div_factor: 10.0f32 }
+        for step in 0u64..40u64 {
+            let _lr = sched.step_adamw8bit(mut opt, step)
+            let pv = ctx.to_f32_vec(p) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            let gv = Vec.with_capacity<f32>(n)
+            for j in 0u64..n { gv.push(2.0f32 * pv[j]) }
+            let gt = ctx.from_f32_slice(gv.view_of(), [n], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            ctx.set_grad(p, gt) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            opt.step(mut ctx) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+            opt.zero_grad(mut ctx) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        }
+        let final_p = ctx.to_f32_vec(p) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let sq: f32 = 0.0f32
+        for j in 0u64..n { sq += final_p[j] * final_p[j] }
+        // 40-step OneCycle F32 AdamW reaches ~19.55 from init ~772.06.
+        assert(sq < 25.0f32)
+    }
+}
+
+test "wave13 SchedulerKind MultiStep4 CosineWarmRestarts and OneCycle" {
+    let ms = SchedulerKind.MultiStep4 { base_lr: 1.0f32, gamma: 0.1f32, m0: 5u64, m1: 10u64, m2: 20u64, m3: 0u64, count: 3u64 }
+    assert(std.f32.abs(ms.eval(0u64) - 1.0f32) < 1e-5f32)
+    assert(std.f32.abs(ms.eval(5u64) - 0.1f32) < 1e-5f32)
+    assert(std.f32.abs(ms.eval(12u64) - 0.01f32) < 1e-5f32)
+    assert(std.f32.abs(ms.eval(25u64) - 0.001f32) < 1e-5f32)
+
+    let cwr = SchedulerKind.CosineWarmRestarts { base_lr: 1.0f32, min_lr: 0.0f32, t_0: 4u64, t_mult: 2u64 }
+    assert(std.f32.abs(cwr.eval(0u64) - 1.0f32) < 1e-5f32)
+    assert(std.f32.abs(cwr.eval(4u64) - 1.0f32) < 1e-5f32)
+    assert(cwr.eval(2u64) < 0.6f32)
+    assert(cwr.eval(12u64) > 0.99f32)
+
+    let oc = SchedulerKind.OneCycle { max_lr: 1.0f32, total_steps: 20u64, pct_start: 0.25f32, div_factor: 10.0f32, final_div_factor: 10.0f32 }
+    assert(std.f32.abs(oc.eval(0u64) - 0.1f32) < 1e-4f32)
+    assert(oc.eval(5u64) > 0.95f32)
+    assert(oc.eval(20u64) < 0.02f32)
+}

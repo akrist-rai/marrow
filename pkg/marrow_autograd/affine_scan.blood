@@ -166,3 +166,182 @@ fn scan_device_backward(
         .Err(err) => fail err
     }
 }
+
+/// Affine recurrence with optional initial state `h0` returning `(all_states, final_state)`.
+/// Shapes: `decay: [B, T, 1|H]`, `inp: [B, T, H]`, `h0: Option<[B, H]>`.
+pub fn ag_affine_scan_with_state(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    decay: marrow_core.Tensor,
+    inp: marrow_core.Tensor,
+    h0: Option<marrow_core.Tensor>,
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let dm = ctx.resolve_meta(decay)?
+    let im = ctx.resolve_meta(inp)?
+    if dm.rank != 3u8 || im.rank != 3u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_affine_scan_with_state expects rank-3 [B, T, 1|H] and [B, T, H]" }
+    }
+    let bsz = im.shape[0u64]
+    let seq = im.shape[1u64]
+    let hid = im.shape[2u64]
+    let eff_inp = match h0 {
+        .Some(s0) => {
+            let s0m = ctx.resolve_meta(s0)?
+            if s0m.rank != 2u8 || s0m.shape[0u64] != bsz || s0m.shape[1u64] != hid {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_affine_scan_with_state h0 must be [B, H]" }
+            }
+            if seq == 0u64 {
+                let empty = ag_affine_scan(mut ctx, mut tape, decay, inp)?
+                return (empty, s0)
+            }
+            let a0 = ag_slice_dim(mut ctx, mut tape, decay, 1i64, 0i64, 1i64)?
+            let a0_2d = ag_squeeze(mut ctx, mut tape, a0, 1i64)?
+            let carry = ag_mul(mut ctx, mut tape, a0_2d, s0)?
+            let carry_3d = ag_unsqueeze(mut ctx, mut tape, carry, 1i64)?
+            let x0 = ag_slice_dim(mut ctx, mut tape, inp, 1i64, 0i64, 1i64)?
+            let x0_new = ag_add(mut ctx, mut tape, x0, carry_3d)?
+            if seq == 1u64 {
+                x0_new
+            } else {
+                let rest = ag_slice_dim(mut ctx, mut tape, inp, 1i64, 1i64, seq.to_i64())?
+                ag_cat(mut ctx, mut tape, [x0_new, rest], 1i64)?
+            }
+        }
+        .None => inp
+    }
+    let states = ag_affine_scan(mut ctx, mut tape, decay, eff_inp)?
+    if seq == 0u64 {
+        let zero_final = if marrow_core.dev_is_gpu(im.device) {
+            ctx.full_on_device([bsz, hid], 0.0f32, im.dtype, im.device, false)?
+        } else {
+            ctx.zeros([bsz, hid], im.dtype, false)?
+        }
+        return (states, zero_final)
+    }
+    let last_3d = ag_slice_dim(mut ctx, mut tape, states, 1i64, (seq - 1u64).to_i64(), seq.to_i64())?
+    let last_2d = ag_squeeze(mut ctx, mut tape, last_3d, 1i64)?
+    (states, last_2d)
+}
+
+/// Chunked / recurrent Gated Delta Rule (`Qwen3.5` / DeltaNet hybrid linear attention).
+/// Inputs: `q, k, v: [B, T, H, D]`, `log_g: [B, T, H]` (log decay <= 0), `beta: [B, T, H]` (gate in (0, 1)).
+/// State recurrence per `(b, h)`:
+///   `S_t = exp(log_g_t) * S_{t-1} + beta_t * outer(v_t - (exp(log_g_t) * S_{t-1}) @ k_t, k_t)`
+///   `o_t = S_t @ q_t`
+/// Applies Q/K L2 normalization and returns `(output [B, T, H, D], final_state [B, H, D, D])`.
+pub fn ag_gated_delta_rule(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    q: marrow_core.Tensor,
+    k: marrow_core.Tensor,
+    v: marrow_core.Tensor,
+    log_g: marrow_core.Tensor,
+    beta: marrow_core.Tensor,
+    init_state: Option<marrow_core.Tensor>,
+    qk_norm_eps: f32,
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let qm = ctx.resolve_meta(q)?
+    let km = ctx.resolve_meta(k)?
+    let vm = ctx.resolve_meta(v)?
+    let gm = ctx.resolve_meta(log_g)?
+    let bm = ctx.resolve_meta(beta)?
+    if qm.rank != 4u8 || km.rank != 4u8 || vm.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule expects rank-4 [B, T, H, D] for q, k, v" }
+    }
+    let bsz = qm.shape[0u64]
+    let seq = qm.shape[1u64]
+    let nh = qm.shape[2u64]
+    let hd = qm.shape[3u64]
+    if km.shape[0u64] != bsz || km.shape[1u64] != seq || km.shape[2u64] != nh || km.shape[3u64] != hd {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule k shape mismatch" }
+    }
+    if vm.shape[0u64] != bsz || vm.shape[1u64] != seq || vm.shape[2u64] != nh || vm.shape[3u64] != hd {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule v shape mismatch" }
+    }
+    if gm.rank != 3u8 || gm.shape[0u64] != bsz || gm.shape[1u64] != seq || gm.shape[2u64] != nh {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule log_g must be [B, T, H]" }
+    }
+    if bm.rank != 3u8 || bm.shape[0u64] != bsz || bm.shape[1u64] != seq || bm.shape[2u64] != nh {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule beta must be [B, T, H]" }
+    }
+    // Optional Q/K L2 norm when qk_norm_eps > 0.
+    let q_n = if qk_norm_eps > 0.0f32 {
+        let q2 = ag_mul(mut ctx, mut tape, q, q)?
+        let qsum = ag_sum_dim(mut ctx, mut tape, q2, 3i64, true)?
+        let qsum_e = ag_add_scalar(mut ctx, mut tape, qsum, qk_norm_eps)?
+        let qdenom = ag_rsqrt(mut ctx, mut tape, qsum_e)?
+        ag_mul(mut ctx, mut tape, q, qdenom)?
+    } else {
+        q
+    }
+    let k_n = if qk_norm_eps > 0.0f32 {
+        let k2 = ag_mul(mut ctx, mut tape, k, k)?
+        let ksum = ag_sum_dim(mut ctx, mut tape, k2, 3i64, true)?
+        let ksum_e = ag_add_scalar(mut ctx, mut tape, ksum, qk_norm_eps)?
+        let kdenom = ag_rsqrt(mut ctx, mut tape, ksum_e)?
+        ag_mul(mut ctx, mut tape, k, kdenom)?
+    } else {
+        k
+    }
+    let state = match init_state {
+        .Some(s0) => {
+            let s0m = ctx.resolve_meta(s0)?
+            if s0m.rank != 4u8 || s0m.shape[0u64] != bsz || s0m.shape[1u64] != nh || s0m.shape[2u64] != hd || s0m.shape[3u64] != hd {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_gated_delta_rule init_state must be [B, H, D, D]" }
+            }
+            s0
+        }
+        .None => if marrow_core.dev_is_gpu(qm.device) {
+            ctx.full_on_device([bsz, nh, hd, hd], 0.0f32, qm.dtype, qm.device, false)?
+        } else {
+            ctx.zeros([bsz, nh, hd, hd], qm.dtype, false)?
+        }
+    }
+    if seq == 0u64 {
+        let empty = if marrow_core.dev_is_gpu(qm.device) {
+            ctx.full_on_device([bsz, 0u64, nh, hd], 0.0f32, qm.dtype, qm.device, false)?
+        } else {
+            ctx.zeros([bsz, 0u64, nh, hd], qm.dtype, false)?
+        }
+        return (empty, state)
+    }
+    let out_steps = Vec.with_capacity<marrow_core.Tensor>(seq)
+    for t in 0u64..seq {
+        let ti = t.to_i64()
+        let qt_sl = ag_slice_dim(mut ctx, mut tape, q_n, 1i64, ti, ti + 1i64)?
+        let qt = ag_squeeze(mut ctx, mut tape, qt_sl, 1i64)?
+        let kt_sl = ag_slice_dim(mut ctx, mut tape, k_n, 1i64, ti, ti + 1i64)?
+        let kt = ag_squeeze(mut ctx, mut tape, kt_sl, 1i64)?
+        let vt_sl = ag_slice_dim(mut ctx, mut tape, v, 1i64, ti, ti + 1i64)?
+        let vt = ag_squeeze(mut ctx, mut tape, vt_sl, 1i64)?
+        let gt_sl = ag_slice_dim(mut ctx, mut tape, log_g, 1i64, ti, ti + 1i64)?
+        let gt_raw = ag_squeeze(mut ctx, mut tape, gt_sl, 1i64)?
+        let decay_t = ag_exp(mut ctx, mut tape, gt_raw)?
+        let decay_3d = ag_unsqueeze(mut ctx, mut tape, decay_t, 2i64)?
+        let decay_4d = ag_unsqueeze(mut ctx, mut tape, decay_3d, 3i64)?
+        let bt_sl = ag_slice_dim(mut ctx, mut tape, beta, 1i64, ti, ti + 1i64)?
+        let bt_raw = ag_squeeze(mut ctx, mut tape, bt_sl, 1i64)?
+        let bt_3d = ag_unsqueeze(mut ctx, mut tape, bt_raw, 2i64)?
+        let s_dec = ag_mul(mut ctx, mut tape, state, decay_4d)?
+        let kt_col = ag_unsqueeze(mut ctx, mut tape, kt, 3i64)?
+        let kv_mm = ag_matmul(mut ctx, mut tape, s_dec, kt_col)?
+        let kv_mem = ag_squeeze(mut ctx, mut tape, kv_mm, 3i64)?
+        let err = ag_sub(mut ctx, mut tape, vt, kv_mem)?
+        let delta = ag_mul(mut ctx, mut tape, err, bt_3d)?
+        let d_col = ag_unsqueeze(mut ctx, mut tape, delta, 3i64)?
+        let k_row = ag_unsqueeze(mut ctx, mut tape, kt, 2i64)?
+        let upd = ag_matmul(mut ctx, mut tape, d_col, k_row)?
+        state = ag_add(mut ctx, mut tape, s_dec, upd)?
+        let qt_col = ag_unsqueeze(mut ctx, mut tape, qt, 3i64)?
+        let ot_mm = ag_matmul(mut ctx, mut tape, state, qt_col)?
+        let ot = ag_squeeze(mut ctx, mut tape, ot_mm, 3i64)?
+        let ot_4d = ag_unsqueeze(mut ctx, mut tape, ot, 1i64)?
+        out_steps.push(ot_4d)
+    }
+    let out = if seq == 1u64 {
+        out_steps[0u64]
+    } else {
+        ag_cat(mut ctx, mut tape, out_steps.view_of(), 1i64)?
+    }
+    (out, state)
+}

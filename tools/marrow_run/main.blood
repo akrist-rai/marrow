@@ -300,6 +300,7 @@ fn dtype_label(dtype: marrow_core.DType) -> str {
         marrow_core.DType.Bool => "Bool"
         marrow_core.DType.C64 => "C64"
         marrow_core.DType.F8E4M3 => "F8_E4M3"
+        marrow_core.DType.F8E5M2 => "F8_E5M2"
     }
 }
 

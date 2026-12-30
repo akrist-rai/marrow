@@ -12,6 +12,7 @@ pub struct LoraConfig {
     pub use_qlora: bool
     pub qlora_nf4: bool
     pub qlora_group_size: u64
+    pub use_rslora: bool
     pub compute_dtype: marrow_core.DType
 }
 
@@ -26,6 +27,23 @@ pub fn LoraConfig.default(rank: u64) -> LoraConfig {
         use_qlora: false,
         qlora_nf4: true,
         qlora_group_size: 64u64,
+        use_rslora: false,
+        compute_dtype: marrow_core.DType.F32,
+    }
+}
+
+pub fn LoraConfig.rslora(rank: u64, alpha: f32) -> LoraConfig {
+    LoraConfig {
+        rank: rank,
+        alpha: alpha,
+        dropout: 0.0f32,
+        target_qkv: true,
+        target_o: true,
+        target_ffn: true,
+        use_qlora: false,
+        qlora_nf4: true,
+        qlora_group_size: 64u64,
+        use_rslora: true,
         compute_dtype: marrow_core.DType.F32,
     }
 }
@@ -41,6 +59,7 @@ pub fn LoraConfig.qlora(rank: u64, compute_dtype: marrow_core.DType) -> LoraConf
         use_qlora: true,
         qlora_nf4: true,
         qlora_group_size: 64u64,
+        use_rslora: false,
         compute_dtype: compute_dtype,
     }
 }
@@ -166,7 +185,9 @@ pub fn LoraLinear.from_f32_weight(
 
     let a_opt: Option<marrow_core.Tensor> = .None
     let b_lora_opt: Option<marrow_core.Tensor> = .None
-    let scale = if enable_lora && cfg.rank > 0u64 { cfg.alpha / cfg.rank.to_f32() } else { 0.0f32 }
+    let scale = if enable_lora && cfg.rank > 0u64 {
+        if cfg.use_rslora { cfg.alpha / std.f32.sqrt(cfg.rank.to_f32()) } else { cfg.alpha / cfg.rank.to_f32() }
+    } else { 0.0f32 }
     if enable_lora && cfg.rank > 0u64 {
         let a_cpu = ctx.zeros([cfg.rank, cols], marrow_core.DType.F32, true)?
         let bound = 1.0f32 / std.f32.sqrt(cols.to_f32())

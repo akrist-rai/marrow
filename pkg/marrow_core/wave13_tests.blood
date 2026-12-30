@@ -1,0 +1,120 @@
+/// Wave 13 tests for FP8 E5M2, orphan DEV_OP wrappers, NF4 SIMD GEMM, double quant, and fake quant.
+namespace marrow_core
+
+test "wave13 DType.F8E5M2 metadata and round-trip" {
+    assert(DType.F8E5M2.byte_size() == 1u64)
+    assert(DType.F8E5M2.is_float())
+    assert(DType.F8E5M2.to_pt2_enum() == 23u64)
+    assert(dtype_code_i64(DType.F8E4M3) == 10i64)
+    assert(dtype_code_i64(DType.F8E5M2) == 11i64)
+    let vals = [0.0f32, 1.0f32, -1.0f32, 4.0f32, -16.0f32, 1024.0f32, -0.25f32]
+    for i in 0u64..vals.len() {
+        let b = f32_to_f8e5m2(vals[i])
+        let r = f8e5m2_to_f32(b)
+        assert(std.f32.abs(r - vals[i]) <= 1e-4f32)
+    }
+    // Check dynamic range larger than F8E4M3 (> 448).
+    let big = f8e5m2_to_f32(f32_to_f8e5m2(4096.0f32))
+    assert(std.f32.abs(big - 4096.0f32) <= 1.0f32)
+}
+
+test "wave13 dev_moe_topk_router dev_fp8_gemv and dev_ssm_step" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(1301u64)
+        let logits = ctx.from_f32_slice([0.1f32, 2.5, -0.5, 1.2, 3.0, -1.0, 0.5, 0.2], [2u64, 4u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let (idx_t, w_t) = ctx.dev_moe_topk_router(logits, 2u64, true) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let idx = ctx.to_i64_vec(idx_t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let wt = ctx.to_f32_vec(w_t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        assert(idx[0] == 1i64 && idx[1] == 3i64)
+        assert(idx[2] == 0i64 && idx[3] == 2i64)
+        assert(std.f32.abs((wt[0] + wt[1]) - 1.0f32) < 1e-5f32)
+        assert(std.f32.abs((wt[2] + wt[3]) - 1.0f32) < 1e-5f32)
+        assert(wt[0] > wt[1] && wt[2] > wt[3])
+
+        // FP8 GEMV reference parity + add_to_out.
+        let x = ctx.from_f32_slice([1.0f32, -2.0, 0.5, 1.5], [4u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let wf = [0.5f32, -1.0, 2.0, 0.25, -0.5, 1.5, 1.0, -2.0]
+        let wb = Vec.with_capacity<u8>(8u64)
+        for i in 0u64..8u64 { wb.push(f32_to_f8e4m3(wf[i])) }
+        let w_fp8 = ctx.from_raw_bytes(wb.view_of(), [2u64, 4u64], DType.F8E4M3, false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let y_t = ctx.dev_fp8_gemv(x, w_fp8, 2.0f32, false, .None) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let yv = ctx.to_f32_vec(y_t) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let xv = [1.0f32, -2.0, 0.5, 1.5]
+        for r in 0u64..2u64 {
+            let ref_s: f32 = 0.0f32
+            for c in 0u64..4u64 {
+                ref_s += xv[c] * f8e4m3_to_f32(wb[r * 4u64 + c]) * 2.0f32
+            }
+            assert(std.f32.abs(yv[r] - ref_s) < 1e-4f32)
+        }
+
+        // SSM step exact recurrence.
+        let s = ctx.zeros([1u64, 1u64, 2u64, 2u64], DType.F32, false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let q = ctx.from_f32_slice([1.0f32, 2.0], [1u64, 1u64, 2u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let k = ctx.from_f32_slice([3.0f32, -1.0], [1u64, 1u64, 2u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let v = ctx.from_f32_slice([2.0f32, 5.0], [1u64, 1u64, 2u64], false) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        // S = outer(k, v) -> q @ S = (q.k) * v = (3 - 2) * [2, 5] = [2, 5]
+        let o1 = ctx.dev_ssm_step(s, q, k, v, 0.5f32) catch {
+            err => { std.r#test.fail_msg(std.text.show(err)); return }
+        }
+        let o1v = ctx.to_f32_vec(o1) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        assert(std.f32.abs(o1v[0] - 2.0f32) < 1e-5f32)
+        assert(std.f32.abs(o1v[1] - 5.0f32) < 1e-5f32)
+    }
+}
+
+test "wave13 NF4 SIMD GEMM double quant and fake_quant" {
+    let rows = 8u64
+    let cols = 16u64
+    let m = 2u64
+    let w = Vec.with_capacity<f32>(rows * cols)
+    for i in 0u64..(rows * cols) {
+        w.push(((i * 19u64 + 5u64) % 41u64).to_f32() / 20.5f32 - 1.0f32)
+    }
+    let x = Vec.with_capacity<f32>(m * cols)
+    for i in 0u64..(m * cols) {
+        x.push(((i * 13u64 + 2u64) % 29u64).to_f32() / 14.5f32 - 1.0f32)
+    }
+    let qw = quantize_nf4_groupwise(w.view_of(), rows, cols, 8u64) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let out = quant_gemm_nf4_simd_f32(x.view_of(), m, qw) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    let dq = dequantize_nf4_groupwise(qw)
+    for mi in 0u64..m {
+        for r in 0u64..rows {
+            let ref_s: f32 = 0.0f32
+            for c in 0u64..cols { ref_s += x[mi * cols + c] * dq[r * cols + c] }
+            assert(std.f32.abs(out[mi * rows + r] - ref_s) < 1e-4f32)
+        }
+    }
+    let scales = [0.1f32, 0.25, 0.5, 0.75, 1.0, 0.05, 0.3, 0.9]
+    let ds = quantize_nf4_double_scales(scales, 4u64)
+    let rec = dequantize_nf4_double_scales(ds)
+    for i in 0u64..scales.len() {
+        assert(std.f32.abs(rec[i] - scales[i]) < 0.02f32)
+    }
+    let fq8 = fake_quant_f32_elem(0.73f32, 0.1f32, 0u8)
+    assert(std.f32.abs(fq8 - 0.7f32) < 0.06f32)
+    let fq_fp8 = fake_quant_f32_elem(1.5f32, 1.0f32, 2u8)
+    assert(std.f32.abs(fq_fp8 - 1.5f32) < 1e-4f32)
+}
