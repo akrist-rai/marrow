@@ -1,0 +1,99 @@
+/// Wave 18 tests for expanded ONNX operator coverage.
+namespace marrow_io
+
+fn make_attr_i(name: str, val: i64) -> OnnxAttr {
+    OnnxAttr { name: name.clone(), s_val: "", i_val: val, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: true, has_f: false }
+}
+
+fn make_attr_f(name: str, val: f32) -> OnnxAttr {
+    OnnxAttr { name: name.clone(), s_val: "", i_val: 0i64, f_val: val, ints: Vec.new<i64>(), has_i: false, has_f: true }
+}
+
+fn make_attr_ints(name: str, vals: [i64]) -> OnnxAttr {
+    let v = Vec.with_capacity<i64>(vals.len())
+    for i in 0u64..vals.len() { v.push(vals[i]) }
+    OnnxAttr { name: name.clone(), s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move v, has_i: false, has_f: false }
+}
+
+fn run_single_node(op: str, ins: [OnnxTensor], out_names: [str], attrs: [OnnxAttr]) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let in_names = Vec.new<str>()
+    for i in 0u64..ins.len() { in_names.push(ins[i].name.clone()) }
+    let outs = Vec.new<str>()
+    for i in 0u64..out_names.len() { outs.push(out_names[i].clone()) }
+    let av = Vec.new<OnnxAttr>()
+    for i in 0u64..attrs.len() {
+        let ai = attrs[i]
+        let iv = Vec.new<i64>()
+        for j in 0u64..ai.ints.len() { iv.push(ai.ints[j]) }
+        av.push(OnnxAttr { name: ai.name.clone(), s_val: ai.s_val.clone(), i_val: ai.i_val, f_val: ai.f_val, ints: move iv, has_i: ai.has_i, has_f: ai.has_f })
+    }
+    let nodes = Vec.new<OnnxNode>()
+    nodes.push(OnnxNode { op_type: op.clone(), inputs: in_names.clone(), outputs: outs.clone(), attrs: move av })
+    let prog = OnnxProgram {
+        ir_version: 8i64, opset: 17i64, input_names: in_names, output_names: outs,
+        initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: nodes,
+    }
+    check_onnx_cpu_ops(prog)?
+    run_onnx_f32(prog, ins)?
+}
+
+test "onnx wave18 Constant Cast Shape ConstantOfShape Range Expand" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let c = run_single_node("Constant", [], ["y"], [make_attr_f("value_float", 3.5f32)]) catch { _ => { assert(false); return } }
+        assert(c[0u64].data.len() == 1u64 && c[0u64].data[0u64] == 3.5f32)
+
+        let x = onnx_test_operand("x", [2u64, 3u64], [1.7f32, -2.2f32, 0.0f32, 4.9f32, -0.5f32, 2.0f32])
+        let cast_b = run_single_node("Cast", [clone_onnx_tensor(x)], ["y"], [make_attr_i("to", 9i64)]) catch { _ => { assert(false); return } }
+        assert(cast_b[0u64].data[2u64] == 0.0f32 && cast_b[0u64].data[0u64] == 1.0f32)
+        let cast_i = run_single_node("Cast", [clone_onnx_tensor(x)], ["y"], [make_attr_i("to", 7i64)]) catch { _ => { assert(false); return } }
+        assert(cast_i[0u64].data[0u64] == 1.0f32 && cast_i[0u64].data[3u64] == 4.0f32)
+
+        let sh = run_single_node("Shape", [clone_onnx_tensor(x)], ["y"], []) catch { _ => { assert(false); return } }
+        assert(sh[0u64].data.len() == 2u64 && sh[0u64].data[0u64] == 2.0f32 && sh[0u64].data[1u64] == 3.0f32)
+
+        let cos = run_single_node("ConstantOfShape", [clone_onnx_tensor(sh[0u64])], ["y"], [make_attr_f("value", 7.0f32)]) catch { _ => { assert(false); return } }
+        assert(cos[0u64].dims.len() == 2u64 && cos[0u64].data.len() == 6u64 && cos[0u64].data[5u64] == 7.0f32)
+
+        let r0 = onnx_test_operand("s", [], [1.0f32])
+        let r1 = onnx_test_operand("l", [], [7.0f32])
+        let r2 = onnx_test_operand("d", [], [2.0f32])
+        let rng = run_single_node("Range", [r0, r1, r2], ["y"], []) catch { _ => { assert(false); return } }
+        assert(rng[0u64].data.len() == 3u64 && rng[0u64].data[0u64] == 1.0f32 && rng[0u64].data[2u64] == 5.0f32)
+
+        let v1 = onnx_test_operand("v", [1u64, 3u64], [1.0f32, 2.0f32, 3.0f32])
+        let esh = onnx_test_operand("esh", [2u64], [2.0f32, 3.0f32])
+        let exp = run_single_node("Expand", [v1, esh], ["y"], []) catch { _ => { assert(false); return } }
+        assert(exp[0u64].data.len() == 6u64 && exp[0u64].data[4u64] == 2.0f32)
+    }
+}
+
+test "onnx wave18 Where Equal Less Greater Clip Split ReduceSum ArgMax TopK" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = onnx_test_operand("a", [4u64], [1.0f32, 5.0f32, 3.0f32, 2.0f32])
+        let b = onnx_test_operand("b", [4u64], [2.0f32, 5.0f32, 1.0f32, 4.0f32])
+        let eq = run_single_node("Equal", [clone_onnx_tensor(a), clone_onnx_tensor(b)], ["y"], []) catch { _ => { assert(false); return } }
+        let lt = run_single_node("Less", [clone_onnx_tensor(a), clone_onnx_tensor(b)], ["y"], []) catch { _ => { assert(false); return } }
+        let gt = run_single_node("Greater", [clone_onnx_tensor(a), clone_onnx_tensor(b)], ["y"], []) catch { _ => { assert(false); return } }
+        assert(eq[0u64].data[1u64] == 1.0f32 && lt[0u64].data[0u64] == 1.0f32 && gt[0u64].data[2u64] == 1.0f32)
+
+        let wh = run_single_node("Where", [clone_onnx_tensor(gt[0u64]), clone_onnx_tensor(a), clone_onnx_tensor(b)], ["y"], []) catch { _ => { assert(false); return } }
+        assert(wh[0u64].data[0u64] == 2.0f32 && wh[0u64].data[2u64] == 3.0f32)
+
+        let cl = run_single_node("Clip", [clone_onnx_tensor(a)], ["y"], [make_attr_f("min", 2.0f32), make_attr_f("max", 4.0f32)]) catch { _ => { assert(false); return } }
+        assert(cl[0u64].data[0u64] == 2.0f32 && cl[0u64].data[1u64] == 4.0f32 && cl[0u64].data[2u64] == 3.0f32)
+
+        let sp = run_single_node("Split", [clone_onnx_tensor(a)], ["y0", "y1"], [make_attr_i("axis", 0i64)]) catch { _ => { assert(false); return } }
+        assert(sp.len() == 2u64 && sp[0u64].data.len() == 2u64 && sp[1u64].data[1u64] == 2.0f32)
+
+        let m = onnx_test_operand("m", [2u64, 3u64], [1.0f32, 4.0f32, 2.0f32, 6.0f32, 3.0f32, 5.0f32])
+        let rs = run_single_node("ReduceSum", [clone_onnx_tensor(m)], ["y"], [make_attr_ints("axes", [1i64]), make_attr_i("keepdims", 0i64)]) catch { _ => { assert(false); return } }
+        assert(rs[0u64].data.len() == 2u64 && rs[0u64].data[0u64] == 7.0f32 && rs[0u64].data[1u64] == 14.0f32)
+
+        let am = run_single_node("ArgMax", [clone_onnx_tensor(m)], ["y"], [make_attr_i("axis", 1i64), make_attr_i("keepdims", 0i64)]) catch { _ => { assert(false); return } }
+        assert(am[0u64].data[0u64] == 1.0f32 && am[0u64].data[1u64] == 0.0f32)
+
+        let k_t = onnx_test_operand("k", [1u64], [2.0f32])
+        let tk = run_single_node("TopK", [m, k_t], ["vals", "idxs"], [make_attr_i("axis", 1i64), make_attr_i("largest", 1i64)]) catch { _ => { assert(false); return } }
+        assert(tk.len() == 2u64 && tk[0u64].data[0u64] == 4.0f32 && tk[1u64].data[0u64] == 1.0f32 && tk[0u64].data[2u64] == 6.0f32)
+    }
+}
