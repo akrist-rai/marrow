@@ -33,6 +33,7 @@ fn kv_elem_bytes_for_dtype(kv_dtype: KvDType) -> u64 {
         KvDType.F32 => 4u64
         KvDType.Fp16 => 2u64
         KvDType.Int8 => 1u64
+        KvDType.Q4 => 1u64
     }
 }
 

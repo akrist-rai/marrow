@@ -567,12 +567,14 @@ fn parse_kv_dtype(s: str) -> Option<marrow_nn.KvDType> {
     if s == "f32" || s == "fp32" { return .Some(marrow_nn.KvDType.F32) }
     if s == "f16" || s == "fp16" { return .Some(marrow_nn.KvDType.Fp16) }
     if s == "i8" || s == "int8" { return .Some(marrow_nn.KvDType.Int8) }
+    if s == "q4" || s == "q4_0" || s == "i4" || s == "int4" { return .Some(marrow_nn.KvDType.Q4) }
     .None
 }
 
 fn kv_dtype_name(code: u8) -> str {
     if code == 0u8 { return "f32" }
     if code == 1u8 { return "fp16" }
+    if code == 3u8 { return "q4_0" }
     "int8"
 }
 
@@ -977,6 +979,7 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
     let file_path = ""
     let tok_path = ""
     let kv_dtype_req = "fp16"
+    let kv_quant_start: u64 = 0u64
     let stride: u64 = 128u64
     let max_tokens: u64 = 256u64
     let max_seq: u64 = 1024u64
@@ -1185,6 +1188,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     let device_req = "auto"
     let quant_req = "auto"
     let kv_dtype_req = "fp16"
+    let kv_quant_start: u64 = 0u64
     let explicit_kv = false
     let offload_requested = false
     let req_gl: i64 = -1i64
@@ -1320,6 +1324,14 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-dtype"); return 2u8 }
             kv_dtype_req = args[idx + 1u64].clone()
             explicit_kv = true
+            idx += 2u64
+        } else if arg == "--kv-quant-start" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-quant-start"); return 2u8 }
+            let .Some(qs) = parse_u64_strict(args[idx + 1u64].clone()) else {
+                emit_error(json_mode, 2u8, "invalid --kv-quant-start (expected non-negative integer)")
+                return 2u8
+            }
+            kv_quant_start = qs
             idx += 2u64
         } else if arg == "--gpu-layers" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --gpu-layers"); return 2u8 }
@@ -1475,7 +1487,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return 2u8
     }
     let .Some(kv_dt) = parse_kv_dtype(kv_dtype_req.clone()) else {
-        emit_error_with_fix(json_mode, 2u8, "invalid --kv-dtype value '${kv_dtype_req}'", "use --kv-dtype f32|fp16|int8 or run: marrow_run fit ${model_path} --json")
+        emit_error_with_fix(json_mode, 2u8, "invalid --kv-dtype value '${kv_dtype_req}'", "use --kv-dtype f32|fp16|int8|q4_0 or run: marrow_run fit ${model_path} --json")
         return 2u8
     }
 

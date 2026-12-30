@@ -23,6 +23,7 @@ pub enum KvDType {
     F32
     Fp16
     Int8
+    Q4
 }
 
 pub fn kv_dtype_code(dt: KvDType) -> i32 {
@@ -30,6 +31,7 @@ pub fn kv_dtype_code(dt: KvDType) -> i32 {
         KvDType.F32 => 0i32
         KvDType.Fp16 => 1i32
         KvDType.Int8 => 2i32
+        KvDType.Q4 => 3i32
     }
 }
 

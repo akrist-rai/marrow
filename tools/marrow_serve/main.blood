@@ -668,6 +668,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let api_key = ""
     let device_req = "auto"
     let kv_dt = marrow_nn.KvDType.Fp16
+    let kv_quant_start: u64 = 0u64
     let dmode = marrow_nn.DecodeMode.Fp16
 
     let idx: u64 = 0u64
@@ -692,10 +693,14 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
             let k = args[idx + 1u64].clone()
             if k == "f32" { kv_dt = marrow_nn.KvDType.F32 }
             else if k == "int8" || k == "i8" { kv_dt = marrow_nn.KvDType.Int8 }
+            else if k == "q4_0" || k == "q4" || k == "int4" || k == "i4" { kv_dt = marrow_nn.KvDType.Q4 }
             else { kv_dt = marrow_nn.KvDType.Fp16 }
             idx += 2u64
+        } else if arg == "--kv-quant-start" && idx + 1u64 < args.len() {
+            kv_quant_start = parse_u64_arg(args[idx + 1u64].clone())
+            idx += 2u64
         } else if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--tokenizer PATH] [--max-seq 2048] [--max-batch 8] [--quant f32|fp16|int8|int4] [--kv-dtype fp16|f32|int8] [--api-key KEY] [--max-requests N]\n") catch { _ => {} }
+            std.sys.Stdio.write_out("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--tokenizer PATH] [--max-seq 2048] [--max-batch 8] [--quant f32|fp16|int8|int4] [--kv-dtype fp16|f32|int8|q4_0] [--kv-quant-start N] [--api-key KEY] [--max-requests N]\n") catch { _ => {} }
             return 0u8
         } else {
             model_path = arg

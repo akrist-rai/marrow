@@ -68,6 +68,7 @@ pub extern service MetalTrainSys {
     fn kv_set_head_dim(handle: u64, head_dim: u64) -> i32 = "marrow_metal_kv_set_head_dim"
     fn kv_set_tied_lm_head(handle: u64, tied: i32) -> i32 = "marrow_metal_kv_set_tied_lm_head"
     fn kv_set_kv_dtype(handle: u64, kv_dtype: i32) -> i32 = "marrow_metal_kv_set_kv_dtype"
+    fn kv_set_quant_start(handle: u64, quant_start: u64) -> i32 = "marrow_metal_kv_set_quant_start"
     fn kv_set_arch_flags(handle: u64, ffn_act: i32, rmsnorm_unit_offset: i32, attn_logit_softcap: f32, final_logit_softcap: f32, sliding_window: u64, swa_pattern: u64) -> i32 = "marrow_metal_kv_set_arch_flags"
     fn kv_forward_hidden(handle: u64, @ptr tokens: [u32], seq_q: u64, @ptr mut hidden_out: [f32]) -> i32 = "marrow_metal_kv_forward_hidden"
     fn kv_set_rope_scaling(handle: u64, scale_type: i32, factor: f32, low_freq: f32, high_freq: f32, orig_ctx: u64) -> i32 = "marrow_metal_kv_set_rope_scaling"
