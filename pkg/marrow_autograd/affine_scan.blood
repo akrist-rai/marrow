@@ -716,7 +716,6 @@ pub fn ag_momentum_delta_rule_ext(
     if gm.rank != 3u8 || bm.rank != 3u8 || tm.rank != 3u8 || gm.shape[0u64] != bsz || gm.shape[1u64] != seq || gm.shape[2u64] != nh {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_momentum_delta_rule_ext log_g/beta/theta must be [B, T, H]" }
     }
-    let is_cuda = match qm.device { marrow_core.Device.Cuda { .. } => true, _ => false }
     if seq == 0u64 {
         let z_out = if marrow_core.dev_is_gpu(qm.device) {
             ctx.full_on_device([bsz, 0u64, nh, hd], 0.0f32, qm.dtype, qm.device, false)?
@@ -729,7 +728,7 @@ pub fn ag_momentum_delta_rule_ext(
         return (z_out, s_out, m_out, rn_out)
     }
 
-    if is_cuda {
+    if marrow_core.dev_is_gpu(qm.device) {
         let has_is = init_s.is_some()
         let has_im = init_m.is_some()
         let need_is = match init_s { .Some(s0) => (ctx.resolve_meta(s0)?).requires_grad, .None => false }
@@ -1004,7 +1003,6 @@ pub fn ag_sparse_bank_gdn(
     if gm.shape[0u64] != bsz || gm.shape[1u64] != seq || gm.shape[2u64] != nh || bm.shape[3u64] != eb || rm.shape[3u64] != eb {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_sparse_bank_gdn shape mismatch" }
     }
-    let is_cuda = match qm.device { marrow_core.Device.Cuda { .. } => true, _ => false }
     if seq == 0u64 {
         let z_out = if marrow_core.dev_is_gpu(qm.device) {
             ctx.full_on_device([bsz, 0u64, nh, hd], 0.0f32, qm.dtype, qm.device, false)?
@@ -1018,7 +1016,7 @@ pub fn ag_sparse_bank_gdn(
         return (z_out, s_out)
     }
 
-    if is_cuda {
+    if marrow_core.dev_is_gpu(qm.device) {
         let has_init = init_state.is_some()
         let need_s0 = match init_state { .Some(s0) => (ctx.resolve_meta(s0)?).requires_grad, .None => false }
         let need_grad = tape.grad_enabled && (needs_grad_any(ctx, [q, k, v, log_g, beta, r_weights])? || need_s0)

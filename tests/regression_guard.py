@@ -144,6 +144,22 @@ def check_cuda_smem_barriers() -> list[str]:
                     if read_pat.search(rhs):
                         saw_broadcast_read = True
                         synced_since_read = False
+    # Also reject divergent __syncthreads() inside thread-dependent if/else branches across all CUDA kernels.
+    for kf in sorted((REPO_ROOT / "pkg/marrow_cuda/kernels").glob("*.cu")):
+        lines = kf.read_text(encoding="utf-8").splitlines()
+        stack: list[tuple[int, int, str]] = []
+        for lno, line in enumerate(lines, 1):
+            code = line.split("//", 1)[0]
+            cond_m = re.search(r"\b(if\s*\([^)]*(?:active|tid|threadIdx|\br\s*[<>=!])|else)\b", code)
+            if "__syncthreads()" in code and stack:
+                errs.append(f"{kf.relative_to(REPO_ROOT)}:{lno} divergent __syncthreads() inside {stack[-1][2]} (line {stack[-1][1]})")
+            opens = code.count("{")
+            closes = code.count("}")
+            for _ in range(closes):
+                if stack and stack[-1][0] == len(stack):
+                    stack.pop()
+            if cond_m and opens > closes:
+                stack.append((len(stack) + 1, lno, cond_m.group(0)))
     return errs
 
 
@@ -375,6 +391,7 @@ def check_marrow_sig_coverage() -> list[str]:
         "ag_causal_conv1d",
         "ag_gated_delta_rule_ext",
         "ag_momentum_delta_rule_ext",
+        "ag_sparse_bank_gdn",
     )
     for sym in required_symbols:
         if sym not in sig_text:

@@ -67,6 +67,7 @@ fn ag_affine_scan_with_state(mut ctx, mut tape, decay: Tensor, inp: Tensor, h0: 
 fn ag_gated_delta_rule(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, init_state: Option<Tensor>, qk_norm_eps: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
 fn ag_gated_delta_rule_ext(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, init_state: Option<Tensor>, qk_norm_eps: f32, shift_key: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
 fn ag_momentum_delta_rule_ext(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, theta: Tensor, init_s: Option<Tensor>, init_m: Option<Tensor>, shift_key: bool, return_r_norm: bool) -> (Tensor, Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_sparse_bank_gdn(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, r_weights: Tensor, init_state: Option<Tensor>, shift_key: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
 fn ag_linear_cross_entropy_fwd_bwd(mut ctx, hidden: Tensor, weight: Tensor, bias_opt: Option<Tensor>, targets: Tensor, ignore_index: i64, label_smoothing: f32, softcap: f32, chunk_size: u64, filter_eps: f32, reduction: u8, compute_grads: bool) -> (Tensor, Option<Tensor>, Option<Tensor>, Option<Tensor>) needs { Backend } fails { MarrowError }
 fn ag_tiled_mlp(mut ctx, mut tape, x: Tensor, w_gate: Tensor, w_up: Tensor, w_down: Tensor, chunk_rows: u64) -> Tensor needs { Backend } fails { MarrowError }
 
