@@ -432,7 +432,8 @@ fn run_finetune_body(
         let tg_t = if use_gpu {
             ctx.to_device_backend(tg_cpu, target_dev) catch { err => { emit_error(json_mode, 7u8, "h2d tgt: ${std.text.show(err)}"); return 7u8 } }
         } else { tg_cpu }
-        let loss_scale = (if trainer.amp.scaler.enabled { trainer.amp.scaler.scale } else { 1.0f32 }) / grad_accum.to_f32()
+        // UnifiedTrainer averages accumulated gradients before clipping.
+        let loss_scale = if trainer.amp.scaler.enabled { trainer.amp.scaler.scale } else { 1.0f32 }
         let lv = lm.forward_backward_step(mut ctx, mut tape, in_t, tg_t, -100i64, 0.0f32, chunk_ce, grad_ckpt, loss_scale) catch {
             err => { emit_error(json_mode, 7u8, "step failed: ${std.text.show(err)}"); return 7u8 }
         }
@@ -636,10 +637,7 @@ fn scratch_update(
         let host = if gpu { m.ctx.to_device_backend(loss, marrow_core.Device.Cpu)? } else { loss }
         let value = m.ctx.to_f32_vec(host)?[0u64]
         if !std.f32.is_finite(value) { fail snapshot_error("non-finite train loss") }
-        let mean = if accum == 1u64 { loss } else {
-            marrow_autograd.ag_mul_scalar(mut m.ctx, mut m.tape, loss, 1.0f32 / accum.to_f32())?
-        }
-        let scaled = trainer.amp.scale_loss(mut m.ctx, mut m.tape, mean)?
+        let scaled = trainer.amp.scale_loss(mut m.ctx, mut m.tape, loss)?
         m.tape.backward(mut m.ctx, scaled, .None, false)?
         let elapsed = (std.perf.now_ns() - start_ns).to_f64() / 1.0e9f64
         let processed = ((trainer.step - start_step) * accum + micro + 1u64) * seq_len

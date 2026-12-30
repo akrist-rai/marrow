@@ -107,9 +107,16 @@ def run_suite(exe: Path, work: Path) -> None:
     (work / "chat.jsonl").write_text(json.dumps(chat) + "\n", encoding="utf-8")
     finetune = (
         "finetune", "base", "--device", "cpu", "--data", "chat.jsonl", "--out", "adapter",
-        "--lora", "--rank", "8", "--seq-len", "24", "--grad-accum", "2",
+        "--lora", "--rank", "8", "--seq-len", "24",
     )
+    # The same two examples must give the same gradient before clipping.
+    cli(*finetune, "--batch", "2", "--steps", "1", "--telemetry", "batch.jsonl")
+    finetune += ("--grad-accum", "2")
     check_live(*finetune, name="lora", start=0)
+    batch = json.loads((work / "batch.jsonl").read_bytes())
+    accumulated = json.loads((work / "lora final.jsonl").read_bytes().splitlines()[0])
+    assert batch["grad_norm"] > 0
+    assert abs(batch["grad_norm"] - accumulated["grad_norm"]) < 1e-4, (batch, accumulated)
     cli(*finetune, "--live-telemetry", "adapter/adapter_config.json", success=False)
     cli(*train, "--live-telemetry", "run/meta.json", "--save-ckpt", "run", success=False)
     cli(*train, "--live-telemetry", "./same.jsonl", "--telemetry", "same.jsonl", success=False)
