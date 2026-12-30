@@ -205,12 +205,19 @@ pub fn ag_linear(mut ctx: marrow_core.Context, mut tape: Tape, input: marrow_cor
 }
 
 pub fn ag_rms_norm(mut ctx: marrow_core.Context, mut tape: Tape, input: marrow_core.Tensor, weight: Option<marrow_core.Tensor>, eps: f32) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let out = ctx.rms_norm(input, weight, eps)?
     let w_req = match weight {
         .Some(wt) => ctx.resolve_meta(wt)?.requires_grad
         .None => false
     }
-    if !tape.grad_enabled || (!ctx.resolve_meta(input)?.requires_grad && !w_req) {
+    let in_meta = ctx.resolve_meta(input)?
+    let need_grad = tape.grad_enabled && (in_meta.requires_grad || w_req)
+    let (out, saved_rstd): (marrow_core.Tensor, Option<SavedTensor>) = if need_grad && marrow_core.dev_is_gpu(in_meta.device) {
+        let (o, rs) = ctx.dev_rmsnorm_with_rstd(input, weight, eps)?
+        (o, .Some(save_tensor(ctx, rs)?))
+    } else {
+        (ctx.rms_norm(input, weight, eps)?, .None)
+    }
+    if !need_grad {
         return out
     }
     let _li = tape.ensure_leaf_node(mut ctx, input)?
@@ -222,7 +229,7 @@ pub fn ag_rms_norm(mut ctx: marrow_core.Context, mut tape: Tape, input: marrow_c
         .None => .None
     }
     let si = save_tensor(ctx, input)?
-    mark_output_grad(mut ctx, mut tape, out, GradNode.RmsNorm { input: si, weight: sw, eps: eps })?
+    mark_output_grad(mut ctx, mut tape, out, GradNode.RmsNorm { input: si, weight: sw, rstd: saved_rstd, eps: eps })?
 }
 
 pub fn ag_layer_norm(mut ctx: marrow_core.Context, mut tape: Tape, input: marrow_core.Tensor, weight: Option<marrow_core.Tensor>, bias: Option<marrow_core.Tensor>, eps: f32) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {

@@ -613,6 +613,25 @@ fn norm_width(input: TensorMeta) -> u64 fails { MarrowError } {
     input.shape[input.rank.to_u64() - 1u64]
 }
 
+pub fn Context.dev_rmsnorm_with_rstd(mut ctx: Context, input: Tensor, weight: Option<Tensor>, eps: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
+    let cols = norm_width(xm)?
+    check_channel_vector(ctx, weight, xm, cols)?
+    let rows = compute_numel(xm.shape, xm.rank) / cols
+    let has_w = if weight.is_some() { 1i64 } else { 0i64 }
+    let wptr = match weight { .Some(wt) => (ctx.dev_ptr_contig(wt)?).0, .None => 0u64 }
+    let out = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+    let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
+    let rstd_shape = [rows, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rstd = ctx.alloc_device_tensor(rstd_shape, 1u8, DType.F32, dev, false)?
+    let (rptr, _rd, _rm) = ctx.dev_tensor_ptr(rstd)?
+    match Backend.dev_exec(dev, DEV_OP_RMSNORM_FWD, xm.dtype, [xptr, wptr, optr, rptr], [rows.to_i64(), cols.to_i64(), has_w], [eps]) {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+    (out, rstd)
+}
+
 pub fn Context.dev_rmsnorm(mut ctx: Context, input: Tensor, weight: Option<Tensor>, eps: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
     let cols = norm_width(xm)?

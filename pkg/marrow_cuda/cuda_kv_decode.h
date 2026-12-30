@@ -119,9 +119,17 @@ typedef struct {
      * are shared across requests. */
     CUgraphExec prompt_graph[CUDA_KV_PROMPT_SLOTS];
     uint64_t prompt_length[CUDA_KV_PROMPT_SLOTS];
-    int prompt_last[CUDA_KV_PROMPT_SLOTS];
+    int prompt_mode[CUDA_KV_PROMPT_SLOTS];
     uint32_t prompt_next;
     int32_t prompt_capture_failed;
+    /* Pinned host staging for prompt token H2D and greedy argmax D2H. */
+    uint32_t* h_tokens_pin;
+    uint32_t* h_argmax_pin;
+    uint64_t h_tokens_pin_cap;
+    /* Explicit Q8_1 activation reuse tag for Q->K->V and Gate->Up DP4A groups. */
+    uint64_t q8_last_x;
+    uint64_t q8_last_seq;
+    uint64_t q8_last_k;
 } CudaKvSession;
 
 #define CUDA_KV_MAX_SESSIONS 32
@@ -464,11 +472,15 @@ static int32_t kv_linear_dispatch_s(
                     kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0 &&
                     (!add_to_out || kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, row_need) == 0)) {
                     uint64_t q8_ptr = (uint64_t)s->d_q8_1;
-                    /* A shared FP16 cast does not populate the DP4A input. */
-                    {
+                    int32_t have_q8 = (reuse_a16 != 0 && s->q8_last_x == d_x &&
+                                       s->q8_last_seq == seq_q && s->q8_last_k == k);
+                    if (!have_q8) {
                         void* qp[3] = { &d_x, &q8_ptr, &total_q8 };
                         unsigned int q_grid = (unsigned int)((total_q8 + 7) / 8);
                         if (p_cuLaunchKernel(g_decode.fn_quantize_q8_1, q_grid, 1, 1, 256, 1, 1, 0, st, qp, NULL) != 0) return -28;
+                        s->q8_last_x = d_x;
+                        s->q8_last_seq = seq_q;
+                        s->q8_last_k = k;
                     }
                     uint64_t w_ptr = w->d_q;
                     uint64_t out_ptr = add_to_out ? (uint64_t)s->d_row_tmp : d_y;
@@ -944,6 +956,8 @@ MARROW_API void marrow_cuda_kv_close(uint64_t handle) {
     if (s->d_q_rot) marrow_cuda_train_free(s->d_q_rot);
     if (s->d_q8_1) { p_cuMemFree_v2(s->d_q8_1); s->d_q8_1 = 0; s->q8_1_bytes = 0; }
     if (s->d_row_tmp) { p_cuMemFree_v2(s->d_row_tmp); s->d_row_tmp = 0; s->row_tmp_bytes = 0; }
+    if (s->h_tokens_pin && p_cuMemFreeHost) { p_cuMemFreeHost(s->h_tokens_pin); s->h_tokens_pin = NULL; s->h_tokens_pin_cap = 0; }
+    if (s->h_argmax_pin && p_cuMemFreeHost) { p_cuMemFreeHost(s->h_argmax_pin); s->h_argmax_pin = NULL; }
     if (s->d_gate) marrow_cuda_train_free(s->d_gate);
     if (s->d_up && !s->paired_scratch) marrow_cuda_train_free(s->d_up);
     if (s->d_logits) marrow_cuda_train_free(s->d_logits);
@@ -1125,10 +1139,20 @@ static int32_t kv_store_ggml(
 ) {
     CudaKvSession* s = kv_get_session(handle);
     if (!s || s->finalized || index >= s->n_weights || !raw_bytes || byte_len == 0u) return -1;
+    int32_t use_dp4a = 0;
     if (packed) {
-        if (s->mode != 1 || (index && !kv_is_proj_weight(s, index)) || ggml_type == 12) return -2;
+        if (s->mode != 1 || (index && !kv_is_proj_weight(s, index))) return -2;
         kv_ensure_ggml_fns();
-        if (!g_decode.fn_gguf_gemv || !g_decode.fn_gguf_unpack || !g_decode.fn_gguf_embed) return -2;
+        if (index > 0u && g_decode.fn_quantize_q8_1) {
+            if (ggml_type == 12 && g_decode.fn_gemv_q4_k_dp4a && g_decode.fn_gemm_q4_k_dp4a && g_decode.fn_deq_q4_k_f16) use_dp4a = 1;
+            else if (ggml_type == 13 && g_decode.fn_gemv_q5_k_dp4a && g_decode.fn_gemm_q5_k_dp4a && g_decode.fn_deq_q5_k_f16) use_dp4a = 1;
+            else if (ggml_type == 14 && g_decode.fn_gemv_q6_k_dp4a && g_decode.fn_gemm_q6_k_dp4a && g_decode.fn_deq_q6_k_f16) use_dp4a = 1;
+            else if (ggml_type == 8 && g_decode.fn_gemv_q8_0_dp4a && g_decode.fn_gemm_q8_0_dp4a && g_decode.fn_deq_q8_0_f16) use_dp4a = 1;
+        }
+        if (!use_dp4a) {
+            if (ggml_type == 12) return -2;
+            if (!g_decode.fn_gguf_gemv || !g_decode.fn_gguf_unpack || !g_decode.fn_gguf_embed) return -2;
+        }
     } else if (index == 0u) {
         return -5;
     }
@@ -1154,7 +1178,7 @@ static int32_t kv_store_ggml(
     if (rc != 0) return rc;
     rc = marrow_cuda_train_h2d_bytes(w->d_q, raw_bytes, byte_len);
     if (rc != 0) { kv_free_weight(w); return rc; }
-    w->kind = packed ? 8 : kind;
+    w->kind = (packed && !use_dp4a) ? 8 : kind;
     w->ggml_type = ggml_type;
     w->rows = rows;
     w->cols = cols;
@@ -2165,7 +2189,48 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
     return 0;
 }
 
-static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int last_only) {
+static int32_t kv_enqueue_prefill_tail(CudaKvSession* s, uint64_t seq_q, int greedy) {
+    CUstream st = kv_stream(s);
+    uint64_t one = 1u;
+    uint64_t last_x = s->d_x + (seq_q - 1u) * s->dim * sizeof(float);
+    void* nfp[7] = { &last_x, &s->weights[s->n_weights - 2u].d_f32, &s->d_h, &s->d_rstd, &one, &s->dim, &s->eps };
+    p_cuLaunchKernel(g_train.fn_rmsnorm_fwd, 1, 1, 1, 256, 1, 1, 0, st, nfp, NULL);
+    const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
+        ? &s->weights[0]
+        : &s->weights[s->n_weights - 1u];
+    int32_t rc = kv_linear_dispatch_s(s, w_lm, s->d_h, s->d_logits, 1u, s->vocab, s->dim, 0, 0);
+    if (rc != 0) return rc;
+    if (s->final_logit_softcap > 0.0f && g_train.fn_softcap_f32) {
+        uint64_t vn = s->vocab;
+        float cap = s->final_logit_softcap;
+        void* scp[3] = { &s->d_logits, &vn, &cap };
+        kv_launch_1d_s(g_train.fn_softcap_f32, vn, scp, st);
+    }
+    if (greedy) kv_launch_argmax_s(s);
+    return 0;
+}
+
+static void kv_ensure_prompt_pin(CudaKvSession* s, uint64_t seq_q) {
+    if (!p_cuMemHostAlloc || !p_cuMemFreeHost) return;
+    if (!s->h_argmax_pin) {
+        void* p = NULL;
+        if (p_cuMemHostAlloc(&p, sizeof(uint32_t), CU_MEMHOSTALLOC_PORTABLE) == 0) {
+            s->h_argmax_pin = (uint32_t*)p;
+        }
+    }
+    if (seq_q <= 16384u && (!s->h_tokens_pin || s->h_tokens_pin_cap < seq_q)) {
+        uint64_t new_cap = (s->max_seq >= seq_q && s->max_seq <= 16384u) ? s->max_seq : seq_q;
+        void* p = NULL;
+        if (p_cuMemHostAlloc(&p, (size_t)(new_cap * sizeof(uint32_t)), CU_MEMHOSTALLOC_PORTABLE) == 0) {
+            if (s->h_tokens_pin) p_cuMemFreeHost(s->h_tokens_pin);
+            s->h_tokens_pin = (uint32_t*)p;
+            s->h_tokens_pin_cap = new_cap;
+        }
+    }
+}
+
+/* mode: 0 = hidden only, 1 = hidden + LM-head logits, 2 = hidden + LM-head + argmax. */
+static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int mode) {
     if (s->pos || s->single_prompt || rows < 16u || s->mode != 1 || s->kv_dtype != 1 ||
         s->prompt_capture_failed || !s->stream || !s->d_ws || !s->d_up || !s->d_q_rot ||
         (s->q_dim && s->dim > 2u * s->q_dim) || !p_cuStreamBeginCapture_v2 ||
@@ -2173,7 +2238,7 @@ static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int last_onl
         !p_cuGraphExecDestroy || !p_cuGraphLaunch) return NULL;
     unsigned i = 0;
     while (i < CUDA_KV_PROMPT_SLOTS &&
-           (s->prompt_length[i] != rows || s->prompt_last[i] != last_only)) ++i;
+           (s->prompt_length[i] != rows || s->prompt_mode[i] != mode)) ++i;
     if (i == CUDA_KV_PROMPT_SLOTS) {
         // Run unseen lengths normally to initialize cuBLAS and avoid
         // capturing a graph that may never be replayed.
@@ -2181,7 +2246,7 @@ static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int last_onl
             unsigned next = s->prompt_next++ % CUDA_KV_PROMPT_SLOTS;
             if (s->prompt_graph[next]) continue;
             s->prompt_length[next] = rows;
-            s->prompt_last[next] = last_only;
+            s->prompt_mode[next] = mode;
             break;
         }
         return NULL;
@@ -2191,10 +2256,17 @@ static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int last_onl
     for (uint64_t j = 1; j < s->n_weights - 2; ++j) {
         if (kv_is_proj_weight(s, j) && s->weights[j].kind != 1) return NULL;
     }
+    if (mode >= 1) {
+        const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
+            ? &s->weights[0]
+            : &s->weights[s->n_weights - 1u];
+        if (w_lm->kind != 1) return NULL;
+    }
     CUgraph graph = NULL;
     CUgraphExec exec = NULL;
     if (p_cuStreamBeginCapture_v2(s->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == 0) {
-        int32_t status = kv_enqueue_prompt(s, rows, last_only);
+        int32_t status = kv_enqueue_prompt(s, rows, mode != 0);
+        if (!status && mode >= 1) status = kv_enqueue_prefill_tail(s, rows, mode == 2);
         CUresult end = p_cuStreamEndCapture(s->stream, &graph);
         if (!status && !end && graph && p_cuGraphInstantiateWithFlags(&exec, graph, 0) != 0) exec = NULL;
         if (graph) p_cuGraphDestroy(graph);
@@ -2204,16 +2276,31 @@ static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int last_onl
     return exec;
 }
 
-static int32_t kv_prefill_rows(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q, int last_only) {
+static int32_t kv_prefill_rows(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q, int mode, int* out_did_tail) {
+    if (out_did_tail) *out_did_tail = 0;
     if (!s || !s->finalized || !tokens || seq_q == 0u || s->pos + seq_q > s->max_seq) return -1;
     CUstream st = kv_stream(s);
+    s->q8_last_x = 0u;
+    kv_ensure_prompt_pin(s, seq_q);
+    const uint32_t* src_toks = tokens;
+    if (s->h_tokens_pin && seq_q <= s->h_tokens_pin_cap) {
+        memcpy(s->h_tokens_pin, tokens, (size_t)(seq_q * sizeof(uint32_t)));
+        src_toks = s->h_tokens_pin;
+    }
     // The caller's token buffer changes on every invocation. Never capture it.
-    CUresult hrc = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, tokens, (size_t)(seq_q * sizeof(uint32_t)), st);
+    CUresult hrc = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, src_toks, (size_t)(seq_q * sizeof(uint32_t)), st);
     if (hrc != 0) return (int32_t)hrc;
     // Short inputs always need the same work in either mode.
-    if (seq_q < 256u) last_only = 0;
-    CUgraphExec graph = kv_prompt_graph(s, seq_q, last_only);
-    int32_t status = graph ? (int32_t)p_cuGraphLaunch(graph, st) : kv_enqueue_prompt(s, seq_q, last_only);
+    int graph_mode = (seq_q < 256u && mode == 0) ? 0 : mode;
+    int last_only = (mode != 0 && seq_q >= 256u) ? 1 : 0;
+    CUgraphExec graph = kv_prompt_graph(s, seq_q, graph_mode);
+    int32_t status = 0;
+    if (graph) {
+        status = (int32_t)p_cuGraphLaunch(graph, st);
+        if (status == 0 && mode >= 1 && out_did_tail) *out_did_tail = 1;
+    } else {
+        status = kv_enqueue_prompt(s, seq_q, last_only);
+    }
     if (status != 0) return status;
     s->pos += seq_q;
     s->d_pos_dirty = 1;
@@ -2221,29 +2308,19 @@ static int32_t kv_prefill_rows(CudaKvSession* s, const uint32_t* tokens, uint64_
 }
 
 static int32_t kv_run_prefill_hidden(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q) {
-    return kv_prefill_rows(s, tokens, seq_q, 0);
+    return kv_prefill_rows(s, tokens, seq_q, 0, NULL);
+}
+
+static int32_t kv_run_prefill_mode(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q, int greedy) {
+    int did_tail = 0;
+    int32_t rc = kv_prefill_rows(s, tokens, seq_q, greedy ? 2 : 1, &did_tail);
+    if (rc != 0) return rc;
+    if (did_tail) return 0;
+    return kv_enqueue_prefill_tail(s, seq_q, greedy);
 }
 
 static int32_t kv_run_prefill(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q) {
-    int32_t rc = kv_prefill_rows(s, tokens, seq_q, 1);
-    if (rc != 0) return rc;
-    CUstream st = kv_stream(s);
-    uint64_t one = 1u;
-    uint64_t last_x = s->d_x + (seq_q - 1u) * s->dim * sizeof(float);
-    void* nfp[7] = { &last_x, &s->weights[s->n_weights - 2u].d_f32, &s->d_h, &s->d_rstd, &one, &s->dim, &s->eps };
-    p_cuLaunchKernel(g_train.fn_rmsnorm_fwd, 1, 1, 1, 256, 1, 1, 0, st, nfp, NULL);
-    const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
-        ? &s->weights[0]
-        : &s->weights[s->n_weights - 1u];
-    rc = kv_linear_dispatch_s(s, w_lm, s->d_h, s->d_logits, 1u, s->vocab, s->dim, 0, 0);
-    if (rc != 0) return rc;
-    if (s->final_logit_softcap > 0.0f && g_train.fn_softcap_f32) {
-        uint64_t vn = s->vocab;
-        float cap = s->final_logit_softcap;
-        void* scp[3] = { &s->d_logits, &vn, &cap };
-        kv_launch_1d_s(g_train.fn_softcap_f32, vn, scp, st);
-    }
-    return 0;
+    return kv_run_prefill_mode(s, tokens, seq_q, 0);
 }
 
 MARROW_API int32_t marrow_cuda_kv_verify_greedy(
@@ -2304,9 +2381,16 @@ MARROW_API int32_t marrow_cuda_kv_forward_greedy(uint64_t handle, const uint32_t
         p_cuStreamSynchronize(st);
         return (int32_t)p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
     }
-    int32_t rc = kv_run_prefill(s, tokens, seq_q);
+    int32_t rc = kv_run_prefill_mode(s, tokens, seq_q, 1);
     if (rc != 0) return rc;
-    kv_launch_argmax_s(s);
+    if (s->h_argmax_pin && p_cuMemcpyDtoHAsync_v2) {
+        CUresult dr = p_cuMemcpyDtoHAsync_v2(s->h_argmax_pin, (CUdeviceptr)s->d_argmax, sizeof(uint32_t), st);
+        CUresult sr = p_cuStreamSynchronize(st);
+        if (dr != 0) return (int32_t)dr;
+        if (sr != 0) return (int32_t)sr;
+        *out_token = *s->h_argmax_pin;
+        return 0;
+    }
     p_cuStreamSynchronize(st);
     return (int32_t)p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
 }

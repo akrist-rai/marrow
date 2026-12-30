@@ -54,6 +54,8 @@ pub fn backward_sdpa(
     k: SavedTensor,
     v: SavedTensor,
     mask: Option<SavedTensor>,
+    saved_out: Option<SavedTensor>,
+    saved_lse: Option<SavedTensor>,
     is_causal: bool,
     scale: f32,
     g: marrow_core.Tensor,
@@ -85,6 +87,10 @@ pub fn backward_sdpa(
         // The masked CUDA kernel recomputes normalization and dP in the same pass.
         let (op, lp) = if mt.is_some() && dev is marrow_core.Device.Cuda { .. } {
             (0u64, 0u64)
+        } else if saved_out is .Some(so) && saved_lse is .Some(sl) {
+            ctx.check_version(so.meta)?
+            ctx.check_version(sl.meta)?
+            ((ctx.dev_ptr_contig(so.tensor)?).0, (ctx.dev_ptr_contig(sl.tensor)?).0)
         } else {
             let (out_t, lse_t) = ctx.dev_sdpa(q.tensor, k.tensor, v.tensor, mt, is_causal, eff_scale)?
             ((ctx.dev_ptr_contig(out_t)?).0, (ctx.dev_ptr_contig(lse_t)?).0)

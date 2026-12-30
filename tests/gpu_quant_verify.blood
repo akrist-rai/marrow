@@ -10,7 +10,7 @@ fn build_eval_decoder(
     heads: u64,
     kv_heads: u64,
     vocab: u64,
-) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+) -> marrow_nn.Sequential needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let model = marrow_nn.Sequential.build(mut ctx, mut reg, "qdec", dim, [
         .Embedding { vocab: vocab },
         .CausalStack { depth: depth, hidden: hidden, heads: heads, kv_heads: kv_heads },
@@ -129,7 +129,9 @@ fn verify_end_to_end_quant_decode() needs { std.sys.Stdio, marrow_core.Backend, 
     let i4_exact_diff = max_abs_diff(gpu_i4_logits.view_of(), ref4_logits.view_of())
     let i4_vs_f32_cos = cosine_sim(gpu_i4_logits.view_of(), f32_logits.view_of())
     let i4_vs_f32_rel = rel_l2(gpu_i4_logits.view_of(), f32_logits.view_of())
-    if !(i4_exact_diff < 5e-4f32) || !(i4_vs_f32_cos > 0.98f64) {
+    // Metal packs INT4 group scales and zeros as FP16 (~8e-4 rounding vs CPU FP32 dequant).
+    // Exact greedy token IDs are checked above by check_ids_eq.
+    if !(i4_exact_diff < 1.5e-3f32) || !(i4_vs_f32_cos > 0.98f64) {
         fail marrow_core.MarrowError.Io { detail: "INT4 decode parity failed: diff=${i4_exact_diff}, cos=${i4_vs_f32_cos}" }
     }
 

@@ -71,8 +71,16 @@ pub fn ag_sdpa(
     is_causal: bool,
     scale: f32,
 ) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let out = ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?
-    if !tape.grad_enabled || !needs_grad_any(ctx, [q, k, v])? { return out }
+    let qm = ctx.resolve_meta(q)?
+    let need_grad = tape.grad_enabled && needs_grad_any(ctx, [q, k, v])?
+    let on_cuda_masked = attn_mask.is_some() && qm.device is marrow_core.Device.Cuda { .. }
+    let (out, saved_out, saved_lse): (marrow_core.Tensor, Option<SavedTensor>, Option<SavedTensor>) = if need_grad && marrow_core.dev_is_gpu(qm.device) && !on_cuda_masked {
+        let (o, lse) = ctx.dev_sdpa(q, k, v, attn_mask, is_causal, scale)?
+        (o, .Some(save_tensor(ctx, o)?), .Some(save_tensor(ctx, lse)?))
+    } else {
+        (ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?, .None, .None)
+    }
+    if !need_grad { return out }
     let _lq = tape.ensure_leaf_node(mut ctx, q)?
     let _lk = tape.ensure_leaf_node(mut ctx, k)?
     let _lv = tape.ensure_leaf_node(mut ctx, v)?
@@ -82,6 +90,8 @@ pub fn ag_sdpa(
         k: save_tensor(ctx, k)?,
         v: save_tensor(ctx, v)?,
         mask: sm,
+        out: saved_out,
+        lse: saved_lse,
         is_causal: is_causal,
         scale: scale,
     })?

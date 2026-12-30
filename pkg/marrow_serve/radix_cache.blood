@@ -83,6 +83,47 @@ pub fn RadixPrefixCache.lookup_prefix(rc: view RadixPrefixCache, tokens: [u32]) 
     (best_slot, best_len)
 }
 
+fn best_slot_in_subtree(rc: view RadixPrefixCache, start: u64) -> Option<u64> {
+    if rc.nodes[start].kv_slot >= 0i64 {
+        return .Some(rc.nodes[start].kv_slot.to_u64())
+    }
+    let stack = Vec.new<u64>()
+    stack.push(start)
+    let best_slot: Option<u64> = .None
+    let best_tick: u64 = 0u64
+    while !stack.is_empty() {
+        let nid = stack.pop() catch { _ => break }
+        let node = rc.nodes[nid]
+        if node.kv_slot >= 0i64 && (best_slot.is_none() || node.last_tick >= best_tick) {
+            best_tick = node.last_tick
+            best_slot = .Some(node.kv_slot.to_u64())
+        }
+        for i in 0u64..node.edges.len() {
+            stack.push(node.edges[i].child)
+        }
+    }
+    best_slot
+}
+
+/// Match the longest shared prefix against any cached prompt subtree for CoW forking.
+/// Exact matches still replay the final token so callers get fresh logits.
+pub fn RadixPrefixCache.lookup_shared_prefix(rc: view RadixPrefixCache, tokens: [u32]) -> (Option<u64>, u64) {
+    if tokens.len() <= 1u64 { return (.None, 0u64) }
+    let cur = 0u64
+    let deep_len = 0u64
+    for i in 0u64..tokens.len() {
+        let .Some(nxt) = find_child(rc.nodes[cur], tokens[i]) else { break }
+        cur = nxt
+        deep_len = i + 1u64
+    }
+    if deep_len == 0u64 { return (.None, 0u64) }
+    let keep = if deep_len == tokens.len() { deep_len - 1u64 } else { deep_len }
+    if keep == 0u64 { return (.None, 0u64) }
+    let slot = best_slot_in_subtree(rc, cur)
+    if slot.is_none() { return (.None, 0u64) }
+    (slot, keep)
+}
+
 pub fn RadixPrefixCache.record_hit(mut rc: RadixPrefixCache, slot: u64) {
     if slot_node(rc, slot) is .Some(node) {
         rc.tick += 1u64

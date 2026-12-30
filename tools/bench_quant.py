@@ -191,7 +191,7 @@ pub fn main() -> u8 needs {{ std.sys.Stdio, std.sys.Env }} {{
 
 
 def build_runner(workspace: Path) -> Path:
-    packages = ["marrow_core", "marrow_autograd", "marrow_nn", "marrow_io", GPU, GPU + "_nn"]
+    packages = ["marrow_core", "marrow_autograd", "marrow_optim", "marrow_nn", "marrow_io", GPU, GPU + "_nn"]
     for package in packages:
         shutil.copytree(
             ROOT / "pkg" / package,

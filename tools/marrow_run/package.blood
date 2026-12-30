@@ -26,6 +26,7 @@ Package {
         Dep { name: "marrow_data", caps: [.Fs, .Scheduler] }
         Dep { name: "marrow_io" }
         Dep { name: "marrow_tokenizer" }
+        Dep { name: "marrow_grammar" }
         Dep { name: "marrow_prof" }
         Dep { name: "marrow_cpu_mt", caps: [.Scheduler] }
         Dep { name: "gguf", source: .Blood }

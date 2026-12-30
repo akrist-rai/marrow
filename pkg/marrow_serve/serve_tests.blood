@@ -239,4 +239,19 @@ test "serve_radix_cache_options_metrics_chunked_auth_and_tools" {
     assert(check_bearer_auth("", ""))
     assert(check_bearer_auth("Bearer secret", "secret"))
     assert(!check_bearer_auth("Bearer wrong", "secret"))
+
+    // 6. Shared-prefix subtree lookup for CoW forking
+    let rc2 = RadixPrefixCache.new(4u64)
+    rc2.insert([10u32, 20u32, 30u32, 1u32], 0u64)
+    let (sh_sl, sh_len) = rc2.lookup_shared_prefix([10u32, 20u32, 30u32, 2u32])
+    assert(sh_sl == .Some(0u64) && sh_len == 3u64 && rc2.hits() == 0u64)
+    let (ex_sl, ex_len) = rc2.lookup_shared_prefix([10u32, 20u32, 30u32, 1u32])
+    assert(ex_sl == .Some(0u64) && ex_len == 3u64)
+    let (miss_sl, miss_len) = rc2.lookup_shared_prefix([99u32, 100u32])
+    assert(miss_sl.is_none() && miss_len == 0u64)
+
+    // 7. Streaming tool_calls SSE delta formatting
+    let tc_ev = format_sse_tool_calls_chunk_for("chatcmpl-9", "qwen3", tc)
+    assert(str_has(tc_ev, "\"delta\":{\"tool_calls\":[{"))
+    assert(str_has(tc_ev, "\"finish_reason\":null"))
 }

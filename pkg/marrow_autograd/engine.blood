@@ -545,7 +545,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     }
                 }
             }
-            GradNode.RmsNorm { input, weight, eps } => {
+            GradNode.RmsNorm { input, weight, rstd, eps } => {
                 ctx.check_version(input.meta)?
                 if marrow_core.dev_is_gpu(input.meta.device) {
                     let (gptr, dev, _gm) = ctx.dev_ptr_contig(g)?
@@ -554,6 +554,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     let rows = marrow_core.compute_numel(xm.shape, xm.rank) / cols
                     let has_w = if weight.is_some() { 1i64 } else { 0i64 }
                     let wptr = match weight { .Some(ws) => { ctx.check_version(ws.meta)?; (ctx.dev_ptr_contig(ws.tensor)?).0 }, .None => 0u64 }
+                    let rptr = match rstd { .Some(rs) => { ctx.check_version(rs.meta)?; (ctx.dev_ptr_contig(rs.tensor)?).0 }, .None => 0u64 }
                     let need_dx = if input.meta.requires_grad { 1i64 } else { 0i64 }
                     let need_dw = match weight { .Some(ws) => if ws.meta.requires_grad { 1i64 } else { 0i64 }, .None => 0i64 }
                     let dx_opt: Option<marrow_core.Tensor> = if need_dx != 0i64 { .Some(ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?) } else { .None }
@@ -561,7 +562,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     let dw_opt: Option<marrow_core.Tensor> = if need_dw != 0i64 { .Some(ctx.alloc_device_tensor(dw_sh, 1u8, xm.dtype, dev, false)?) } else { .None }
                     let dxp = match dx_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
                     let dwp = match dw_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
-                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_RMSNORM_BWD, xm.dtype, [gptr, xptr, wptr, 0u64, dxp, dwp], [rows.to_i64(), cols.to_i64(), has_w, need_dx, need_dw], [eps]) {
+                    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_RMSNORM_BWD, xm.dtype, [gptr, xptr, wptr, rptr, dxp, dwp], [rows.to_i64(), cols.to_i64(), has_w, need_dx, need_dw], [eps]) {
                         .Ok(_) => {}
                         .Err(err) => fail err
                     }
@@ -1094,11 +1095,11 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, drive.meta.grad_node_idx, db)?
                 }
             }
-            GradNode.Sdpa { q, k, v, mask, is_causal, scale } => {
+            GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, scale } => {
                 ctx.check_version(q.meta)?
                 ctx.check_version(k.meta)?
                 ctx.check_version(v.meta)?
-                let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, is_causal, scale, g)?
+                let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, out, lse, is_causal, scale, g)?
                 if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
                 if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
                 if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }

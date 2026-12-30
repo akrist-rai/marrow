@@ -188,6 +188,18 @@ pub fn format_sse_chunk_for(id: str, model: str, delta: str) -> str {
     sse_choice(id, model, delta, "")
 }
 
+pub fn format_sse_tool_calls_chunk_for(id: str, model: str, tool_calls_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
+    out.push_str(tool_calls_json)
+    out.push_str("},\"finish_reason\":null}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn build_sse_finish_for(id: str, model: str, reason: str) -> str {
     let event = build_sse_event(sse_choice(id, model, "", reason))
     let done = build_sse_done()

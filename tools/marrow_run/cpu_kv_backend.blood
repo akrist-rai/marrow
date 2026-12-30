@@ -916,6 +916,7 @@ fn run_generate_hybrid_offload(
     deterministic: bool,
     kv_dtype_req: str,
     no_think: bool,
+    mut run_gram: RunGrammar,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, RunGpuSys, std.tasks.Tasks } {
     let resolved_tok = if tok_path.is_empty() { "${model_dir}/tokenizer.json" } else { tok_path.clone() }
     let tok_bytes = std.sys.Fs.read(resolved_tok) catch {
@@ -978,6 +979,9 @@ fn run_generate_hybrid_offload(
     let decode_ns: u64 = 0u64
     let emitted_bytes: u64 = 0u64
     let stream_text = stream_out && !json_mode && !bench_mode
+    prepare_run_grammar(mut run_gram, tok, hcfg.vocab)
+    let gstate = marrow_grammar.GrammarState.new(run_gram.schema)
+    let grammar_bytes: u64 = 0u64
 
     let hidden_buf = Vec.filled<f32>(p_u.len() * hcfg.dim, 0.0f32)
     for step in 0u64..max_tokens {
@@ -996,6 +1000,7 @@ fn run_generate_hybrid_offload(
         let logits = cpu_kv_forward_from_hidden(mut cpu_tail, hidden_buf.view_of(), cur_seq) catch {
             err => { emit_error(json_mode, 7u8, "hybrid CPU tail fwd failed: ${std.text.show(err)}"); return 7u8 }
         }
+        apply_run_grammar_mask(mut run_gram, gstate, mut logits.view_of_mut())
         let next_tok = marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng)
         let t1 = std.perf.now_ns()
         if step == 0u64 { prefill_ms = (t1 - t0).to_f64() / 1.0e6f64 }
@@ -1004,6 +1009,10 @@ fn run_generate_hybrid_offload(
         history.push(next_tok)
         if marrow_nn.is_stop_token(next_tok, gcfg) { break }
         gen_u.push(next_tok.to_u32())
+        if advance_run_grammar(run_gram, mut gstate, tok, gen_u.view_of(), mut grammar_bytes) {
+            let _ = advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes)
+            break
+        }
         if advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes) { break }
     }
     let final_text = finish_completion(tok, gen_u.view_of(), stop_strings, stream_text, emitted_bytes)
@@ -1063,6 +1072,7 @@ fn run_generate_cpu(
     kv_dtype_req: str,
     chat_mode: bool,
     no_think: bool,
+    mut run_gram: RunGrammar,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, std.tasks.Tasks } {
     let resolved_tok = tok_path.clone()
     if resolved_tok.is_empty() {
@@ -1148,6 +1158,9 @@ fn run_generate_cpu(
         let decode_ns: u64 = 0u64
         let emitted_bytes: u64 = 0u64
         let stream_text = stream_out && !json_mode && !bench_mode
+        prepare_run_grammar(mut run_gram, tok, eng.vocab)
+        let gstate = marrow_grammar.GrammarState.new(run_gram.schema)
+        let grammar_bytes: u64 = 0u64
 
         for step in 0u64..max_tokens {
             let t0 = std.perf.now_ns()
@@ -1160,6 +1173,7 @@ fn run_generate_cpu(
                     err => { emit_error(json_mode, 7u8, "cpu fwd failed: ${std.text.show(err)}"); return 7u8 }
                 }
             }
+            apply_run_grammar_mask(mut run_gram, gstate, mut logits.view_of_mut())
             let next_tok = marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng)
             let t1 = std.perf.now_ns()
             if step == 0u64 { prefill_ms = (t1 - t0).to_f64() / 1.0e6f64 }
@@ -1168,6 +1182,10 @@ fn run_generate_cpu(
             history.push(next_tok)
             if marrow_nn.is_stop_token(next_tok, gcfg) { break }
             gen_u.push(next_tok.to_u32())
+            if advance_run_grammar(run_gram, mut gstate, tok, gen_u.view_of(), mut grammar_bytes) {
+                let _ = advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes)
+                break
+            }
             if advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes) { break }
         }
         let final_text = finish_completion(tok, gen_u.view_of(), stop_strings, stream_text, emitted_bytes)

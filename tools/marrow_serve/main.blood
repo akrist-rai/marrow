@@ -49,6 +49,8 @@ extern service ServeGpuSys {
     fn kv_batch_reset_slot(pool_handle: u64, slot: u64) -> i32 = "marrow_run_kv_batch_reset_slot"
     fn kv_batch_truncate_slot(pool_handle: u64, slot: u64, keep: u64) -> i32 = "marrow_run_kv_batch_truncate_slot"
     fn kv_batch_decode_step(pool_handle: u64, @ptr tokens: [u32], @ptr slots: [u64], batch_n: u64, @ptr mut logits_out: [f32]) -> i32 = "marrow_run_kv_batch_decode_step"
+    fn kv_batch_step_no_logits(pool_handle: u64, @ptr tokens: [u32], @ptr slots: [u64], batch_n: u64) -> i32 = "marrow_run_kv_batch_step_no_logits"
+    fn kv_batch_prefill_slot(pool_handle: u64, slot: u64, @ptr tokens: [u32], seq_q: u64) -> i32 = "marrow_run_kv_batch_prefill_slot"
     fn kv_batch_stats(pool_handle: u64, mut out_used: u64, mut out_total: u64) = "marrow_run_kv_batch_stats"
     fn kv_batch_fork_slot(pool_handle: u64, src_slot: u64, dst_slot: u64) -> i32 = "marrow_run_kv_batch_fork_slot"
     fn kv_batch_slot_pos(pool_handle: u64, slot: u64) -> u64 = "marrow_run_kv_batch_slot_pos"
@@ -432,14 +434,25 @@ fn alloc_free_slot(gens: [ActiveGen], max_batch: u64, radix: view marrow_serve.R
 fn checkout_prompt(
     mut radix: marrow_serve.RadixPrefixCache, pool: u64, fallback: u64, tokens: [u32],
 ) -> (u64, u64) needs { ServeGpuSys } {
-    let (src, n) = radix.lookup_prefix(tokens)
-    if src is .Some(slot) {
-        let reusable = ServeGpuSys.kv_batch_truncate_slot(pool, slot, n) == 0i32
-        if reusable { radix.record_hit(slot) }
-        radix.clear_slot(slot)
-        if reusable { return (slot, n) }
-        let _ = ServeGpuSys.kv_batch_reset_slot(pool, slot)
-        return (slot, 0u64)
+    let (src, n) = radix.lookup_shared_prefix(tokens)
+    if src is .Some(src_slot) && n > 0u64 {
+        if fallback != src_slot {
+            radix.clear_slot(fallback)
+            let forked = ServeGpuSys.kv_batch_fork_slot(pool, src_slot, fallback) == 0i32
+            let trimmed = forked && ServeGpuSys.kv_batch_truncate_slot(pool, fallback, n) == 0i32
+            if trimmed {
+                radix.record_hit(src_slot)
+                return (fallback, n)
+            }
+            let _ = ServeGpuSys.kv_batch_reset_slot(pool, fallback)
+            return (fallback, 0u64)
+        }
+        let reusable = ServeGpuSys.kv_batch_truncate_slot(pool, src_slot, n) == 0i32
+        if reusable { radix.record_hit(src_slot) }
+        radix.clear_slot(src_slot)
+        if reusable { return (src_slot, n) }
+        let _ = ServeGpuSys.kv_batch_reset_slot(pool, src_slot)
+        return (src_slot, 0u64)
     }
     radix.clear_slot(fallback)
     let _ = ServeGpuSys.kv_batch_reset_slot(pool, fallback)
@@ -964,17 +977,29 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     handled += 1u64
                                     if !ka { drop_conn = true }
                                 } else {
-                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
                                     let has_schema = !creq.json_schema.is_empty()
-                                    let has_tools = !creq.tools_json.is_empty()
-                                    let use_grammar = has_schema || has_tools
-                                    let schema = if has_schema {
-                                        marrow_grammar.compile_json_schema_str(creq.json_schema.clone()) catch { _ => marrow_grammar.GrammarSchema.any_json() }
-                                    } else if has_tools {
-                                        marrow_grammar.compile_openai_tools_json(std.bytes.of_str(creq.tools_json.clone())) catch { _ => marrow_grammar.GrammarSchema.any_json() }
-                                    } else {
-                                        marrow_grammar.GrammarSchema.any_json()
+                                    let tc_choice = creq.tool_choice.clone()
+                                    let has_tools = !creq.tools_json.is_empty() && tc_choice != "none"
+                                    let force_tool_grammar = has_tools && tc_choice != "auto"
+                                    let use_grammar = has_schema || force_tool_grammar
+                                    let schema = marrow_grammar.GrammarSchema.any_json()
+                                    let schema_err = ""
+                                    if has_schema {
+                                        schema = marrow_grammar.compile_json_schema_str(creq.json_schema.clone()) catch {
+                                            _ => { schema_err = "invalid json_schema"; marrow_grammar.GrammarSchema.any_json() }
+                                        }
+                                    } else if force_tool_grammar {
+                                        schema = marrow_grammar.compile_openai_tools_json(std.bytes.of_str(creq.tools_json.clone())) catch {
+                                            _ => { schema_err = "invalid tools schema"; marrow_grammar.GrammarSchema.any_json() }
+                                        }
                                     }
+                                    if !schema_err.is_empty() {
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${schema_err}\"}", ka))
+                                        handled += 1u64
+                                        if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                        continue
+                                    }
+                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
                                     if use_grammar {
                                         let (vp, vm) = ensure_vocab_grammar_cache(tok, vocab_n, move vocab_pieces, move vocab_mask_opt)
                                         vocab_pieces = move vp
@@ -1060,15 +1085,14 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 }
             }
 
-            // 3. One iteration-level Continuous Batching step across ALL active slots!
+            // 3. Chunked paged prefill (no LM-head or D2H logits), then batched decode step.
             let b_toks = Vec.with_capacity<u32>(max_batch)
             let b_slots = Vec.with_capacity<u64>(max_batch)
             let b_gidx = Vec.with_capacity<u64>(max_batch)
-            let b_is_prefill_only = Vec.with_capacity<bool>(max_batch)
+            let did_prefill = false
 
             for gi in 0u64..gens.len() {
                 if !gens[gi].active { continue }
-                // Observe resets during prefill and buffered generation, before the next write.
                 let fd_raw = gens[gi].raw_fd
                 if read_inbox(fd_raw, mut gens[gi].inbox) is .Failed {
                     close_raw_fd(fd_raw)
@@ -1079,23 +1103,33 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 }
                 let pid_len = gens[gi].prompt_ids.len()
                 if gens[gi].prefill_idx + 1u64 < pid_len {
-                    // Still prefilling prompt prefix tokens (logits discarded).
+                    let rem = pid_len - 1u64 - gens[gi].prefill_idx
+                    let chunk = if rem > 128u64 { 128u64 } else { rem }
+                    let pslice = gens[gi].prompt_ids.view_of()[gens[gi].prefill_idx..(gens[gi].prefill_idx + chunk)]
+                    let prc = ServeGpuSys.kv_batch_prefill_slot(batch_pool, gens[gi].slot, pslice, chunk)
+                    if prc != 0i32 {
+                        if !gens[gi].stream_sse {
+                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"prefill failed: ${prc}\"}"))
+                        }
+                        close_raw_fd(gens[gi].raw_fd)
+                        let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
+                        gens[gi].active = false
+                        handled += 1u64
+                        continue
+                    }
+                    gens[gi].prefill_idx += chunk
+                    did_prefill = true
+                    if gens[gi].prefill_idx + 1u64 < pid_len { continue }
+                }
+                if gens[gi].prefill_idx + 1u64 == pid_len {
                     b_toks.push(gens[gi].prompt_ids[gens[gi].prefill_idx])
                     b_slots.push(gens[gi].slot)
                     b_gidx.push(gi)
-                    b_is_prefill_only.push(true)
-                } else if gens[gi].prefill_idx + 1u64 == pid_len {
-                    // Last prompt token -> emit first generated token!
-                    b_toks.push(gens[gi].prompt_ids[gens[gi].prefill_idx])
-                    b_slots.push(gens[gi].slot)
-                    b_gidx.push(gi)
-                    b_is_prefill_only.push(false)
                 } else {
                     let last_t = gens[gi].history[gens[gi].history.len() - 1u64].to_u32()
                     b_toks.push(last_t)
                     b_slots.push(gens[gi].slot)
                     b_gidx.push(gi)
-                    b_is_prefill_only.push(false)
                 }
             }
 
@@ -1116,10 +1150,6 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 } else {
                     for bi in 0u64..bn {
                         let gi = b_gidx[bi]
-                        if b_is_prefill_only[bi] {
-                            gens[gi].prefill_idx += 1u64
-                            continue
-                        }
                         let is_first = gens[gi].prefill_idx + 1u64 == gens[gi].prompt_ids.len()
                         if is_first {
                             gens[gi].prefill_idx += 1u64
@@ -1180,7 +1210,9 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 gens[gi].finish_reason = "stop"
                                 done = true
                             }
-                            if gens[gi].stream_sse && !delta.is_empty() {
+                            if gens[gi].stream_sse && gens[gi].has_tools {
+                                if done { text_out = delta }
+                            } else if gens[gi].stream_sse && !delta.is_empty() {
                                 let chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), delta)
                                 let ev = marrow_serve.build_sse_event(chunk)
                                 if !send_raw_ok(gens[gi].raw_fd, ev) {
@@ -1199,6 +1231,16 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         if done {
                             park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                             if gens[gi].stream_sse {
+                                if gens[gi].has_tools && !text_out.is_empty() {
+                                    if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
+                                        let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
+                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(tc_chunk))
+                                        gens[gi].finish_reason = "tool_calls"
+                                    } else {
+                                        let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
+                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
+                                    }
+                                }
                                 let terminal = marrow_serve.build_sse_finish_for(gens[gi].request_id.clone(), model_id.clone(), gens[gi].finish_reason.clone())
                                 let _ = send_raw_ok(gens[gi].raw_fd, terminal)
                                 close_raw_fd(gens[gi].raw_fd)
@@ -1217,7 +1259,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         }
                     }
                 }
-            } else {
+            } else if !did_prefill {
                 // Idle: yield briefly via poller timeout (2 ms) so CPU stays cool.
                 match move poller_opt {
                     .Some(p) => {

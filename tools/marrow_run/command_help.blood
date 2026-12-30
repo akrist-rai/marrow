@@ -84,6 +84,7 @@ fn command_usage(cmd: str) -> str {
         out.push("  --speculative ngram                 --bench   --stream\n")
         out.push("  --chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain\n")
         out.push("  --no-think          --system TEXT   --stop STR (repeatable)\n")
+        out.push("  --json-schema JSON|@FILE            --grammar FILE\n")
         out.push("\n")
         out.push("Sampling\n")
         out.push("  --temp F        --top-k K       --top-p P       --min-p M    --seed N\n")

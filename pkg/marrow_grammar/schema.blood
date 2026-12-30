@@ -231,6 +231,7 @@ fn skip_json_value(mut c: JsonCursor) fails { marrow_core.MarrowError } {
     if match_literal(mut c, "true") || match_literal(mut c, "false") || match_literal(mut c, "null") {
         return ()
     }
+    let num_start = c.pos
     while c.pos < c.data.len() {
         let ch = c.data[c.pos]
         if (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8 {
@@ -238,6 +239,9 @@ fn skip_json_value(mut c: JsonCursor) fails { marrow_core.MarrowError } {
         } else {
             break
         }
+    }
+    if c.pos == num_start {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected token in JSON schema" }
     }
 }
 
@@ -606,7 +610,15 @@ pub fn compile_json_schema(schema_json: [u8]) -> GrammarSchema fails { marrow_co
             }
         }
     }
+    skip_ws(mut c)
+    if !(peek(c) is .Some(123u8)) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "JSON schema root must be an object" }
+    }
     let root = parse_schema_node_ext(mut c, mut nodes, mut defs, 0u64)?
+    skip_ws(mut c)
+    if c.pos != c.data.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "trailing data in JSON schema" }
+    }
     GrammarSchema { nodes: move nodes, root: root }
 }
 

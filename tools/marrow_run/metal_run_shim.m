@@ -247,6 +247,12 @@ int32_t marrow_run_kv_batch_reset_slot(uint64_t pool_handle, uint64_t slot) {
 int32_t marrow_run_kv_batch_decode_step(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out) {
     return marrow_metal_kv_batch_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
 }
+int32_t marrow_run_kv_batch_step_no_logits(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n) {
+    return marrow_metal_kv_batch_step_no_logits(pool_handle, tokens, slots, batch_n);
+}
+int32_t marrow_run_kv_batch_prefill_slot(uint64_t pool_handle, uint64_t slot, const uint32_t* tokens, uint64_t seq_q) {
+    return marrow_metal_kv_batch_prefill_slot(pool_handle, slot, tokens, seq_q);
+}
 void marrow_run_kv_batch_stats(uint64_t pool_handle, uint64_t* out_used, uint64_t* out_total) {
     marrow_metal_kv_batch_stats(pool_handle, out_used, out_total);
 }

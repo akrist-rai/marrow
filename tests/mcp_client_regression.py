@@ -30,8 +30,9 @@ def check(binary: Path) -> None:
         ('unknown "name"', {}, "unknown"),
     ]
     base = {"model_path": "x", "tokenizer_path": "y", "prompt": "hello"}
-    for invalid in (0, -1, "1", 513, False):
+    for invalid in (0, -1, "1", 4097, False):
         cases.append(("marrow_generate", {**base, "max_tokens": invalid}, "max_tokens"))
+    cases.append(("marrow_generate", {**base, "max_seq": 128, "max_tokens": 129}, "max_tokens"))
     cases.append(("marrow_generate", {**base, "json_schema": []}, "json_schema"))
     cases.append(("marrow_generate", {**base, "json_schema": "{"}, "json_schema"))
     cases.append(("marrow_generate", base, "tokenizer"))

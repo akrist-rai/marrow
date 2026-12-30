@@ -149,3 +149,17 @@ test "grammar_trie_cache_parity" {
     let _k2c = mask_logits_fast(mut vm, schema, st2, pieces, mut l2_cached)
     assert(vm.cache_hits >= 1u64)
 }
+
+test "compile_json_schema_rejects_invalid" {
+    let bad_lit = false
+    let _ = compile_json_schema_str("not-json") catch { _ => { bad_lit = true; GrammarSchema.any_json() } }
+    assert(bad_lit)
+
+    let bad_str = false
+    let _ = compile_json_schema_str("\"{not-valid-json\"") catch { _ => { bad_str = true; GrammarSchema.any_json() } }
+    assert(bad_str)
+
+    let bad_tail = false
+    let _ = compile_json_schema_str("{} trailing") catch { _ => { bad_tail = true; GrammarSchema.any_json() } }
+    assert(bad_tail)
+}

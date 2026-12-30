@@ -1021,4 +1021,79 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
     }
 }
 
+int32_t marrow_metal_kv_batch_step_no_logits(
+    uint64_t pool_handle, const uint32_t *tokens, const uint64_t *slots, uint64_t batch_n
+) {
+    @autoreleasepool {
+        MetalKvPagedPool *p = mp_get_pool(pool_handle);
+        if (!p || !tokens || !slots || batch_n == 0u || batch_n > p->max_batch) return -1;
+        MetalKvSession *s = mt_kv_get(p->session_handle);
+        if (!s || !s->finalized) return -2;
+        uint64_t eb = mp_elem_bytes(p->kv_dtype);
+        for (uint64_t b = 0u; b < batch_n; ++b) {
+            uint64_t sl = slots[b];
+            if (sl >= p->max_batch) return -4;
+            uint32_t pos = p->h_slot_pos[sl];
+            if ((uint64_t)pos >= p->max_seq) return -5;
+            uint64_t lblk = (uint64_t)(pos / METAL_KV_PAGE_TOKENS);
+            int32_t *row = &p->h_block_table[sl * p->max_blocks_per_seq];
+            if (row[lblk] < 0) {
+                int32_t np = mp_alloc_page(p);
+                if (np < 0) return -6;
+                row[lblk] = np;
+            } else if (p->h_page_refcount[row[lblk]] > 1u) {
+                int32_t old_p = row[lblk];
+                int32_t new_p = mp_alloc_page(p);
+                if (new_p < 0) return -6;
+                uint64_t page_bytes = p->kv_heads * METAL_KV_PAGE_TOKENS * p->head_dim * eb;
+                uint64_t so = (uint64_t)old_p * page_bytes;
+                uint64_t doff = (uint64_t)new_p * page_bytes;
+                id<MTLCommandBuffer> bcb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+                id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+                for (uint64_t l = 0u; l < p->depth; ++l) {
+                    [blit copyFromBuffer:mt_buf(p->k_pool[l]) sourceOffset:so toBuffer:mt_buf(p->k_pool[l]) destinationOffset:doff size:page_bytes];
+                    [blit copyFromBuffer:mt_buf(p->v_pool[l]) sourceOffset:so toBuffer:mt_buf(p->v_pool[l]) destinationOffset:doff size:page_bytes];
+                    if (p->kv_dtype == 2) {
+                        uint64_t sbytes = p->kv_heads * METAL_KV_PAGE_TOKENS * sizeof(float);
+                        uint64_t sso = (uint64_t)old_p * sbytes;
+                        uint64_t sdo = (uint64_t)new_p * sbytes;
+                        [blit copyFromBuffer:mt_buf(p->k_scale_pool[l]) sourceOffset:sso toBuffer:mt_buf(p->k_scale_pool[l]) destinationOffset:sdo size:sbytes];
+                        [blit copyFromBuffer:mt_buf(p->v_scale_pool[l]) sourceOffset:sso toBuffer:mt_buf(p->v_scale_pool[l]) destinationOffset:sdo size:sbytes];
+                    }
+                }
+                [blit endEncoding];
+                [bcb commit];
+                [bcb waitUntilCompleted];
+                p->h_page_refcount[old_p] -= 1u;
+                row[lblk] = new_p;
+            }
+            memcpy(&p->h_tbl_tmp[b * p->max_blocks_per_seq], row, (size_t)p->max_blocks_per_seq * sizeof(int32_t));
+            p->h_pos_tmp[b] = pos;
+        }
+        memcpy([mt_buf(p->d_block_table) contents], p->h_tbl_tmp, (size_t)(batch_n * p->max_blocks_per_seq * sizeof(int32_t)));
+        memcpy([mt_buf(p->d_slot_pos) contents], p->h_pos_tmp, (size_t)(batch_n * sizeof(uint32_t)));
+        memcpy([mt_buf(p->d_tokens) contents], tokens, (size_t)(batch_n * sizeof(uint32_t)));
+        id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        mp_encode_batch_body(e, p, s, batch_n, 0);
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
+        return 0;
+    }
+}
+
+int32_t marrow_metal_kv_batch_prefill_slot(
+    uint64_t pool_handle, uint64_t slot, const uint32_t *tokens, uint64_t seq_q
+) {
+    if (!tokens || seq_q == 0u) return -1;
+    for (uint64_t t = 0u; t < seq_q; ++t) {
+        int32_t rc = marrow_metal_kv_batch_step_no_logits(pool_handle, &tokens[t], &slot, 1u);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 #endif

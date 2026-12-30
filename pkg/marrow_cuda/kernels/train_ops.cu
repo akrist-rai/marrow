@@ -183,14 +183,24 @@ __global__ void t_rmsnorm_bwd_dx(const float* dy, const float* x, const float* w
 }
 
 __global__ void t_rmsnorm_bwd_dw(const float* dy, const float* x, const float* rstd, float* dw, uint64_t rows, uint64_t cols) {
-    uint64_t c = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= cols) return;
+    uint64_t c = (uint64_t)blockIdx.x * 32u + (uint64_t)threadIdx.x;
+    __shared__ float sdw[8][32];
     float acc = 0.0f;
-    for (uint64_t r = 0; r < rows; ++r) {
-        uint64_t idx = r * cols + c;
-        acc += dy[idx] * x[idx] * rstd[r];
+    if (c < cols) {
+        uint64_t r_start = (uint64_t)blockIdx.y * 8u + (uint64_t)threadIdx.y;
+        uint64_t r_stride = (uint64_t)gridDim.y * 8u;
+        for (uint64_t r = r_start; r < rows; r += r_stride) {
+            uint64_t idx = r * cols + c;
+            acc += dy[idx] * x[idx] * rstd[r];
+        }
     }
-    dw[c] += acc;
+    sdw[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < cols) {
+        float sum = sdw[0][threadIdx.x] + sdw[1][threadIdx.x] + sdw[2][threadIdx.x] + sdw[3][threadIdx.x] +
+                    sdw[4][threadIdx.x] + sdw[5][threadIdx.x] + sdw[6][threadIdx.x] + sdw[7][threadIdx.x];
+        atomicAdd(&dw[c], sum);
+    }
 }
 
 __global__ void t_layernorm_fwd(const float* x, const float* w, const float* b, float* y, float* mean_out, float* rstd_out, uint64_t rows, uint64_t cols, float eps) {
@@ -397,39 +407,37 @@ __global__ void t_batchnorm2d_bwd(
 }
 
 __global__ void t_rope_fwd(const float* x, float* y, uint64_t total_rows, uint64_t seq_len, uint64_t head_dim, float theta) {
-    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= total_rows || seq_len == 0 || head_dim < 2) return;
+    uint64_t half = head_dim >> 1;
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (seq_len == 0 || half == 0 || idx >= total_rows * half) return;
+    uint64_t row = idx / half;
+    uint64_t d = idx % half;
     uint64_t pos = row % seq_len;
-    uint64_t half = head_dim / 2;
     uint64_t base = row * head_dim;
-    for (uint64_t d = 0; d < half; ++d) {
-        float freq = powf(theta, -2.0f * (float)d / (float)head_dim);
-        float angle = (float)pos * freq;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        float x0 = x[base + d];
-        float x1 = x[base + d + half];
-        y[base + d] = x0 * c - x1 * s;
-        y[base + d + half] = x0 * s + x1 * c;
-    }
+    float freq = powf(theta, -2.0f * (float)d / (float)head_dim);
+    float s, c;
+    sincosf((float)pos * freq, &s, &c);
+    float x0 = x[base + d];
+    float x1 = x[base + d + half];
+    y[base + d] = x0 * c - x1 * s;
+    y[base + d + half] = x0 * s + x1 * c;
 }
 
 __global__ void t_rope_bwd(const float* dy, float* dx, uint64_t total_rows, uint64_t seq_len, uint64_t head_dim, float theta) {
-    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= total_rows || seq_len == 0 || head_dim < 2) return;
+    uint64_t half = head_dim >> 1;
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (seq_len == 0 || half == 0 || idx >= total_rows * half) return;
+    uint64_t row = idx / half;
+    uint64_t d = idx % half;
     uint64_t pos = row % seq_len;
-    uint64_t half = head_dim / 2;
     uint64_t base = row * head_dim;
-    for (uint64_t d = 0; d < half; ++d) {
-        float freq = powf(theta, -2.0f * (float)d / (float)head_dim);
-        float angle = (float)pos * freq;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        float g0 = dy[base + d];
-        float g1 = dy[base + d + half];
-        dx[base + d] = g0 * c + g1 * s;
-        dx[base + d + half] = -g0 * s + g1 * c;
-    }
+    float freq = powf(theta, -2.0f * (float)d / (float)head_dim);
+    float s, c;
+    sincosf((float)pos * freq, &s, &c);
+    float g0 = dy[base + d];
+    float g1 = dy[base + d + half];
+    dx[base + d] = g0 * c + g1 * s;
+    dx[base + d + half] = -g0 * s + g1 * c;
 }
 
 __global__ void t_sdpa_fwd(
@@ -4576,6 +4584,8 @@ __device__ __forceinline__ void kv_fa2_body(
                 q_reg[i][1] = vq1 ? kv_fa2_pack_f16(q_head[(uint64_t)sq1 * D + i * 8 + a], q_head[(uint64_t)sq1 * D + i * 8 + a + 1]) : 0u;
             }
         }
+    } else {
+        (void)q_reg;
     }
 
     float4 o_acc[D / 8];

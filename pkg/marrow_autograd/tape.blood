@@ -143,7 +143,7 @@ pub enum GradNode {
     Bmm { lhs: SavedTensor, rhs: SavedTensor }
     Addmm { bias: SavedTensor, lhs: SavedTensor, rhs: SavedTensor, beta: f32, alpha: f32 }
     Linear { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor> }
-    RmsNorm { input: SavedTensor, weight: Option<SavedTensor>, eps: f32 }
+    RmsNorm { input: SavedTensor, weight: Option<SavedTensor>, rstd: Option<SavedTensor>, eps: f32 }
     LayerNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, eps: f32 }
     Softmax { saved_out: SavedTensor, input_node: u64, dim: i64 }
     LogSoftmax { saved_out: SavedTensor, input_node: u64, dim: i64 }
@@ -164,7 +164,7 @@ pub enum GradNode {
     AddScalar { input: SavedTensor, scalar: f32 }
     ActExt { op: ActExtKind, input: SavedTensor }
     AffineScan { decay: SavedTensor, drive: SavedTensor, state: SavedTensor }
-    Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, is_causal: bool, scale: f32 }
+    Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, out: Option<SavedTensor>, lse: Option<SavedTensor>, is_causal: bool, scale: f32 }
     RoPE { input: SavedTensor, theta: f32, seq_len: u64 }
     RoPEOffset { input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64 }
     Conv1d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, stride: u64, pad: u64, dilation: u64, groups: u64 }
@@ -235,7 +235,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.Bmm { lhs, rhs } => GradNode.Bmm { lhs: lhs, rhs: rhs }
         GradNode.Addmm { bias, lhs, rhs, beta, alpha } => GradNode.Addmm { bias: bias, lhs: lhs, rhs: rhs, beta: beta, alpha: alpha }
         GradNode.Linear { input, weight, bias } => GradNode.Linear { input: input, weight: weight, bias: bias }
-        GradNode.RmsNorm { input, weight, eps } => GradNode.RmsNorm { input: input, weight: weight, eps: eps }
+        GradNode.RmsNorm { input, weight, rstd, eps } => GradNode.RmsNorm { input: input, weight: weight, rstd: rstd, eps: eps }
         GradNode.LayerNorm { input, weight, bias, eps } => GradNode.LayerNorm { input: input, weight: weight, bias: bias, eps: eps }
         GradNode.Softmax { saved_out, input_node, dim } => GradNode.Softmax { saved_out: saved_out, input_node: input_node, dim: dim }
         GradNode.LogSoftmax { saved_out, input_node, dim } => GradNode.LogSoftmax { saved_out: saved_out, input_node: input_node, dim: dim }
@@ -256,7 +256,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.AddScalar { input, scalar } => GradNode.AddScalar { input: input, scalar: scalar }
         GradNode.ActExt { op, input } => GradNode.ActExt { op: op, input: input }
         GradNode.AffineScan { decay, drive, state } => GradNode.AffineScan { decay: decay, drive: drive, state: state }
-        GradNode.Sdpa { q, k, v, mask, is_causal, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, is_causal: is_causal, scale: scale }
+        GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, out: out, lse: lse, is_causal: is_causal, scale: scale }
         GradNode.RoPE { input, theta, seq_len } => GradNode.RoPE { input: input, theta: theta, seq_len: seq_len }
         GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => GradNode.RoPEOffset { input: input, theta: theta, seq_len: seq_len, pos_offset: pos_offset }
         GradNode.Conv1d { input, weight, bias, stride, pad, dilation, groups } => GradNode.Conv1d { input: input, weight: weight, bias: bias, stride: stride, pad: pad, dilation: dilation, groups: groups }

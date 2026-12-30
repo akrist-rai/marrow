@@ -248,55 +248,148 @@ fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs }
     .Ok("{\"status\":\"ok\",\"bytes\":${pb.len()}}")
 }
 
-fn tool_marrow_generate(model_path: str, tok_path: str, prompt: str, max_tokens: u64, json_schema: str) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
+struct McpModelCache {
+    loaded: bool
+    model_path: str
+    tok_path: str
+    max_seq: u64
+    tok: Option<marrow_tokenizer.Tokenizer>
+    gen: Option<marrow_nn.DecoderGenerator>
+    meta: Option<marrow_nn.LoadedModelMeta>
+    vocab_pieces: Vec<str>
+    vocab_mask: Option<marrow_grammar.CompiledVocabMask>
+}
+
+fn McpModelCache.new() -> McpModelCache {
+    McpModelCache {
+        loaded: false,
+        model_path: "",
+        tok_path: "",
+        max_seq: 0u64,
+        tok: .None,
+        gen: .None,
+        meta: .None,
+        vocab_pieces: Vec.new<str>(),
+        vocab_mask: .None,
+    }
+}
+
+fn close_mcp_cache(mut cache: McpModelCache) needs { McpGpuSys } {
+    if cache.loaded {
+        provide { McpKvBackend } {
+            match std.mem.replace(mut cache.gen, .None) {
+                .Some(g) => { g.close() catch { _ => {} } }
+                .None => {}
+            }
+        }
+    }
+    cache.loaded = false
+    cache.model_path = ""
+    cache.tok_path = ""
+    cache.max_seq = 0u64
+    cache.tok = .None
+    cache.meta = .None
+    cache.vocab_pieces = Vec.new<str>()
+    cache.vocab_mask = .None
+}
+
+fn tool_marrow_generate(
+    mut cache: McpModelCache,
+    model_path: str,
+    tok_path: str,
+    prompt: str,
+    max_tokens: u64,
+    req_max_seq: u64,
+    json_schema: str,
+) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
     let use_schema = !json_schema.is_empty()
     let schema = if use_schema {
         marrow_grammar.compile_json_schema_str(json_schema) catch { _ => return .Err("invalid json_schema") }
     } else {
         marrow_grammar.GrammarSchema.any_json()
     }
-    let tb = std.sys.Fs.read(tok_path) catch { _ => return .Err("failed reading tokenizer") }
-    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch { _ => return .Err("failed parsing tokenizer") }
-    let pu = tok.encode(prompt, false)
-    if pu.is_empty() { return .Err("prompt produced no tokens") }
-    if pu.len() > 512u64 - max_tokens {
-        return .Err("prompt and max_tokens exceed the 512 token context")
+    let target_seq = if req_max_seq > 0u64 { req_max_seq } else { 4096u64 }
+    if target_seq < 128u64 { target_seq = 128u64 }
+    if target_seq > 32768u64 { target_seq = 32768u64 }
+    if max_tokens >= target_seq {
+        return .Err("max_tokens must leave space for the prompt in the ${target_seq} token context")
     }
-    let cuda_status = McpGpuSys.gpu_init(1i32)
-    let has_cuda = cuda_status == 0i32
-    if !has_cuda && McpGpuSys.gpu_init(2i32) != 0i32 {
-        return .Err(marrow_nn.gpu_init_message(cuda_status))
-    }
-    let load_res = provide { McpByteSource, McpKvBackend, McpPackedUpload } {
-        if ends_with_ci(model_path.clone(), ".gguf") {
-            let gb = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading GGUF") }
-            marrow_nn.load_gguf_generator_bytes(gb.view_of(), 512u64, marrow_nn.DecodeMode.Fp16, has_cuda, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading GGUF") }
-        } else {
-            let cb = std.sys.Fs.read("${model_path}/config.json") catch { _ => return .Err("failed reading config.json") }
-            let idx_buf = Vec.new<u8>()
-            if (std.sys.Fs.exists("${model_path}/model.safetensors.index.json") catch { _ => false }) {
-                idx_buf = std.sys.Fs.read("${model_path}/model.safetensors.index.json") catch { _ => Vec.new<u8>() }
-            }
-            let idx_opt: Option<[u8]> = if !idx_buf.is_empty() { .Some(idx_buf.view_of()) } else { .None }
-            marrow_nn.load_hf_generator(model_path, cb.view_of(), idx_opt, 512u64, marrow_nn.DecodeMode.Fp16, 64u64, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading HF model") }
+    let cache_hit = cache.loaded && cache.model_path == model_path && cache.tok_path == tok_path && cache.max_seq >= target_seq
+    if !cache_hit {
+        close_mcp_cache(mut cache)
+        let tb = std.sys.Fs.read(tok_path.clone()) catch { _ => return .Err("failed reading tokenizer") }
+        let tok_new = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch { _ => return .Err("failed parsing tokenizer") }
+        let cuda_status = McpGpuSys.gpu_init(1i32)
+        let has_cuda = cuda_status == 0i32
+        if !has_cuda && McpGpuSys.gpu_init(2i32) != 0i32 {
+            return .Err(marrow_nn.gpu_init_message(cuda_status))
         }
+        let load_res = provide { McpByteSource, McpKvBackend, McpPackedUpload } {
+            if ends_with_ci(model_path.clone(), ".gguf") {
+                let gb = std.sys.Fs.read(model_path.clone()) catch { _ => return .Err("failed reading GGUF") }
+                marrow_nn.load_gguf_generator_bytes(gb.view_of(), target_seq, marrow_nn.DecodeMode.Fp16, has_cuda, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading GGUF") }
+            } else {
+                let cb = std.sys.Fs.read("${model_path}/config.json") catch { _ => return .Err("failed reading config.json") }
+                let idx_buf = Vec.new<u8>()
+                if (std.sys.Fs.exists("${model_path}/model.safetensors.index.json") catch { _ => false }) {
+                    idx_buf = std.sys.Fs.read("${model_path}/model.safetensors.index.json") catch { _ => Vec.new<u8>() }
+                }
+                let idx_opt: Option<[u8]> = if !idx_buf.is_empty() { .Some(idx_buf.view_of()) } else { .None }
+                marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), idx_opt, target_seq, marrow_nn.DecodeMode.Fp16, 64u64, marrow_nn.KvDType.Fp16) catch { _ => return .Err("failed loading HF model") }
+            }
+        }
+        cache.loaded = true
+        cache.model_path = model_path.clone()
+        cache.tok_path = tok_path.clone()
+        cache.max_seq = target_seq
+        cache.tok = .Some(move tok_new)
+        cache.gen = .Some(move load_res.0)
+        cache.meta = .Some(move load_res.1)
+        cache.vocab_pieces = Vec.new<str>()
+        cache.vocab_mask = .None
     }
-    let g = load_res.0
-    let meta = load_res.1
+
+    let tok_opt = std.mem.replace(mut cache.tok, .None)
+    let .Some(tok) = tok_opt else { return .Err("tokenizer missing from cache") }
+    let pu = tok.encode(prompt, false)
+    if pu.is_empty() {
+        cache.tok = .Some(move tok)
+        return .Err("prompt produced no tokens")
+    }
+    if pu.len() > cache.max_seq - max_tokens {
+        let lim = cache.max_seq
+        cache.tok = .Some(move tok)
+        return .Err("prompt and max_tokens exceed the ${lim} token context")
+    }
+    let gen_opt = std.mem.replace(mut cache.gen, .None)
+    let .Some(g) = gen_opt else {
+        cache.tok = .Some(move tok)
+        return .Err("generator missing from cache")
+    }
+    let meta_opt = std.mem.replace(mut cache.meta, .None)
+    let .Some(meta) = meta_opt else {
+        cache.tok = .Some(move tok)
+        cache.gen = .Some(move g)
+        return .Err("metadata missing from cache")
+    }
+
     let pids = Vec.with_capacity<i64>(pu.len())
     for i in 0u64..pu.len() { pids.push(pu[i].to_i64()) }
     let gen_u = Vec.new<u32>()
     let gs = marrow_grammar.GrammarState.new(schema)
-    let vocab_pieces = Vec.new<str>()
     let vocab = g.plan.shape.vocab
-    if use_schema {
+    if use_schema && cache.vocab_pieces.is_empty() {
         for tid in 0u64..vocab {
-            if tid < tok.vocab_size() { vocab_pieces.push(tok.decode([tid.to_u32()], false)) }
-            else { vocab_pieces.push("") }
+            if tid < tok.vocab_size() { cache.vocab_pieces.push(tok.decode([tid.to_u32()], false)) }
+            else { cache.vocab_pieces.push("") }
         }
+    }
+    if use_schema && cache.vocab_mask.is_none() {
+        cache.vocab_mask = .Some(marrow_grammar.CompiledVocabMask.build(cache.vocab_pieces.view_of()))
     }
     let step_failed = false
     provide { McpKvBackend } {
+        g.reset() catch { _ => {} }
         let hist = Vec.new<i64>()
         for i in 0u64..pids.len() { hist.push(pids[i]) }
         for step in 0u64..max_tokens {
@@ -306,7 +399,15 @@ fn tool_marrow_generate(model_path: str, tok_path: str, prompt: str, max_tokens:
             } else {
                 let lv = if step == 0u64 { g.step_logits(pids.view_of()) catch { _ => { step_failed = true; break } } }
                 else { g.step_logits([hist[hist.len() - 1u64]]) catch { _ => { step_failed = true; break } } }
-                let _ = marrow_grammar.mask_logits(schema, gs, vocab_pieces.view_of(), mut lv.view_of_mut())
+                match std.mem.replace(mut cache.vocab_mask, .None) {
+                    .Some(vm) => {
+                        let _ = marrow_grammar.mask_logits_fast(mut vm, schema, gs, cache.vocab_pieces.view_of(), mut lv.view_of_mut())
+                        cache.vocab_mask = .Some(move vm)
+                    }
+                    .None => {
+                        let _ = marrow_grammar.mask_logits(schema, gs, cache.vocab_pieces.view_of(), mut lv.view_of_mut())
+                    }
+                }
                 let bi: u64 = 0u64
                 let bv: f32 = -1.0e38f32
                 for vi in 0u64..vocab { if lv[vi] > bv { bv = lv[vi]; bi = vi } }
@@ -325,12 +426,14 @@ fn tool_marrow_generate(model_path: str, tok_path: str, prompt: str, max_tokens:
                 if gs.is_complete(schema) { break }
             }
         }
-        g.close() catch { _ => return .Err("failed closing generation session") }
     }
-    if step_failed { return .Err("generation step failed") }
     let text_out = tok.decode_prefix(gen_u.view_of(), false)
+    cache.tok = .Some(move tok)
+    cache.gen = .Some(move g)
+    cache.meta = .Some(move meta)
+    if step_failed { return .Err("generation step failed") }
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"status\":\"ok\",\"generated_tokens\":${gen_u.len()},\"text\":")
+    out.push_str("{\"status\":\"ok\",\"cache_hit\":${cache_hit},\"generated_tokens\":${gen_u.len()},\"text\":")
     out.push_byte(34u8)
     marrow_core.push_json_escaped(mut out, text_out)
     out.push_byte(34u8)
@@ -435,7 +538,7 @@ fn text_arg(args: std.json.DocNode, key: str, fallback: str) -> Option<str> {
     node.as_str()
 }
 
-fn call_tool(name: str, args: std.json.DocNode) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
+fn call_tool(mut cache: McpModelCache, name: str, args: std.json.DocNode) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
     if args.kind() != std.json.Kind.Object { return .Err("arguments must be an object") }
     if name == "marrow_info" { return .Ok(tool_marrow_info()) }
     if name != "marrow_fit" && name != "marrow_inspect" && name != "marrow_generate" && name != "marrow_quantize" {
@@ -453,10 +556,12 @@ fn call_tool(name: str, args: std.json.DocNode) -> Result<str, str> needs { std.
         if tok.is_empty() { return .Err("missing tokenizer_path") }
         let .Some(prompt) = text_arg(args, "prompt", "") else { return .Err("prompt must be a string") }
         if prompt.is_empty() { return .Err("missing prompt") }
-        let .Some(n) = positive_arg(args, "max_tokens", 24u64) else { return .Err("max_tokens must be a positive integer") }
-        if n >= 512u64 { return .Err("max_tokens must leave space for the prompt in the 512 token context") }
+        let .Some(ms) = positive_arg(args, "max_seq", 4096u64) else { return .Err("max_seq must be a positive integer") }
+        let eff_ms = if ms < 128u64 { 128u64 } else if ms > 32768u64 { 32768u64 } else { ms }
+        let .Some(n) = positive_arg(args, "max_tokens", 64u64) else { return .Err("max_tokens must be a positive integer") }
+        if n >= eff_ms { return .Err("max_tokens must leave space for the prompt in the ${eff_ms} token context") }
         let .Some(schema) = text_arg(args, "json_schema", "") else { return .Err("json_schema must be a string") }
-        return tool_marrow_generate(path, tok, prompt, n, schema)
+        return tool_marrow_generate(mut cache, path, tok, prompt, n, eff_ms, schema)
     }
     let .Some(out) = text_arg(args, "out_path", "") else { return .Err("out_path must be a string") }
     if out.is_empty() { return .Err("missing out_path") }
@@ -476,7 +581,7 @@ fn reply_tool_error(id_raw: str, message: str) needs { std.sys.Stdio } {
     mcp_reply_text(id_raw, std.bytes.Bytes.into_str_lossy(move out), true)
 }
 
-fn dispatch_mcp_line(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, McpDiskFs, McpGpuSys } {
+fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, McpDiskFs, McpGpuSys } {
     let doc = std.json.Doc.parse_bytes(std.bytes.of_str(line)) catch { _ => return () }
     let root = doc.root()
     let method = if root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
@@ -512,7 +617,7 @@ fn dispatch_mcp_line(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, 
             return reply_tool_error(id_raw, "missing arguments")
         }
         let args = params.get("arguments") ?? params
-        match call_tool(tname, args) {
+        match call_tool(mut cache, tname, args) {
             .Ok(payload) => mcp_reply_text(id_raw, payload, false)
             .Err(message) => reply_tool_error(id_raw, message)
         }
@@ -522,11 +627,12 @@ fn dispatch_mcp_line(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, 
 }
 
 fn tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"marrow_info\",\"description\":\"Report marrow version, GPU backends, VRAM, and sandbox caps\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_fit\",\"description\":\"Recommend weight quant, KV dtype, and max_seq for a model\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"max_seq\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_inspect\",\"description\":\"Inspect GGUF, ONNX, or binary model metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_generate\",\"description\":\"Generate text or schema-constrained JSON natively on GPU\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"tokenizer_path\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":511},\"json_schema\":{\"type\":\"string\"}},\"required\":[\"model_path\",\"tokenizer_path\",\"prompt\"]}},{\"name\":\"marrow_quantize\",\"description\":\"Quantize a GGUF or safetensors model to INT8 or INT4 safetensors\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"out_path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"i4\",\"int4\",\"i8\",\"int8\"]},\"group_size\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\",\"out_path\"]}}]}"
+    "{\"tools\":[{\"name\":\"marrow_info\",\"description\":\"Report marrow version, GPU backends, VRAM, and sandbox caps\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"marrow_fit\",\"description\":\"Recommend weight quant, KV dtype, and max_seq for a model\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"max_seq\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_inspect\",\"description\":\"Inspect GGUF, ONNX, or binary model metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"model_path\"]}},{\"name\":\"marrow_generate\",\"description\":\"Generate text or schema-constrained JSON natively on GPU with resident model caching\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"tokenizer_path\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32767},\"max_seq\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":32768},\"json_schema\":{\"type\":\"string\"}},\"required\":[\"model_path\",\"tokenizer_path\",\"prompt\"]}},{\"name\":\"marrow_quantize\",\"description\":\"Quantize a GGUF or safetensors model to INT8 or INT4 safetensors\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model_path\":{\"type\":\"string\",\"minLength\":1},\"out_path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"i4\",\"int4\",\"i8\",\"int8\"]},\"group_size\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"model_path\",\"out_path\"]}}]}"
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     provide { McpDiskFs, McpGpuSys } {
+        let cache = McpModelCache.new()
         let cur = std.bytes.Bytes.new()
         let chunk = std.bytes.Bytes.new()
         while true {
@@ -535,7 +641,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if got == 0u64 {
                 if cur.len() > 0u64 {
                     let tail = std.bytes.Bytes.into_str_lossy(move cur)
-                    dispatch_mcp_line(tail)
+                    dispatch_mcp_line(mut cache, tail)
                 }
                 break
             }
@@ -546,13 +652,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     if cur.len() > 0u64 {
                         let line = std.bytes.Bytes.into_str_lossy(move cur)
                         cur = std.bytes.Bytes.new()
-                        dispatch_mcp_line(line)
+                        dispatch_mcp_line(mut cache, line)
                     }
                 } else if b != 13u8 {
                     cur.push_byte(b)
                 }
             }
         }
+        close_mcp_cache(mut cache)
     }
     0u8
 }

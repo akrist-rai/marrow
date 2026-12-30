@@ -192,7 +192,7 @@ fn command_flag(args: [str], flag: str) -> bool {
         let arg = args[i].clone()
         if arg == flag { return true }
         if flag == "--json" && arg == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
-        if arg == "--prompt" || arg == "-p" || arg == "--system" || arg == "--stop" { i += 1u64 }
+        if arg == "--prompt" || arg == "-p" || arg == "--system" || arg == "--stop" || arg == "--json-schema" || arg == "--grammar" { i += 1u64 }
         i += 1u64
     }
     false
@@ -373,6 +373,54 @@ fn finish_completion(
     text
 }
 
+struct RunGrammar {
+    active: bool
+    schema: marrow_grammar.GrammarSchema
+    pieces: Vec<str>
+    mask: Option<marrow_grammar.CompiledVocabMask>
+}
+
+fn prepare_run_grammar(mut gram: RunGrammar, tok: view marrow_tokenizer.Tokenizer, vocab: u64) {
+    if !gram.active { return () }
+    if gram.pieces.is_empty() {
+        for tid in 0u64..vocab {
+            if tid < tok.vocab_size() { gram.pieces.push(tok.decode([tid.to_u32()], false)) }
+            else { gram.pieces.push("") }
+        }
+    }
+    if gram.mask.is_none() {
+        gram.mask = .Some(marrow_grammar.CompiledVocabMask.build(gram.pieces.view_of()))
+    }
+}
+
+fn apply_run_grammar_mask(mut gram: RunGrammar, gstate: view marrow_grammar.GrammarState, mut logits: [f32]) {
+    if !gram.active { return () }
+    match std.mem.replace(mut gram.mask, .None) {
+        .Some(vm) => {
+            let _ = marrow_grammar.mask_logits_fast(mut vm, gram.schema, gstate, gram.pieces.view_of(), mut logits)
+            gram.mask = .Some(move vm)
+        }
+        .None => {
+            let _ = marrow_grammar.mask_logits(gram.schema, gstate, gram.pieces.view_of(), mut logits)
+        }
+    }
+}
+
+fn advance_run_grammar(
+    gram: view RunGrammar,
+    mut gstate: marrow_grammar.GrammarState,
+    tok: view marrow_tokenizer.Tokenizer,
+    gen_u: [u32],
+    mut grammar_bytes: u64,
+) -> bool {
+    if !gram.active { return false }
+    let full_g = tok.decode_prefix(gen_u, false)
+    let (gpiece, _) = marrow_tokenizer.completion_delta(full_g, grammar_bytes, [], true)
+    grammar_bytes = std.bytes.of_str(full_g).len()
+    let _ = gstate.accept_bytes(gram.schema, std.bytes.of_str(gpiece))
+    gstate.is_complete(gram.schema)
+}
+
 fn generate_turn(
     mut g: marrow_nn.DecoderGenerator,
     tok: view marrow_tokenizer.Tokenizer,
@@ -381,12 +429,17 @@ fn generate_turn(
     stop_strings: [str],
     stream_out: bool,
     json_mode: bool,
+    mut gram: RunGrammar,
 ) -> (Vec<i64>, str, f64, f64) needs { std.sys.Stdio, marrow_nn.DecoderInferBackend } fails { marrow_core.MarrowError } {
     let has_penalty = (cfg.repetition_penalty != 1.0f32 && cfg.repetition_penalty > 0.0f32)
         || cfg.presence_penalty != 0.0f32
         || cfg.frequency_penalty != 0.0f32
-    let fast_greedy = cfg.temperature <= 0.0f32 && !has_penalty
+    let use_grammar = gram.active
+    let fast_greedy = cfg.temperature <= 0.0f32 && !has_penalty && !use_grammar
     let vocab = g.plan.shape.vocab
+    let gstate = marrow_grammar.GrammarState.new(gram.schema)
+    prepare_run_grammar(mut gram, tok, vocab)
+    let grammar_bytes: u64 = 0u64
     let logits = if fast_greedy {
         Vec.new<f32>()
     } else {
@@ -476,6 +529,7 @@ fn generate_turn(
                 g.step_logits([gen_ids[gen_ids.len() - 1u64]])?
             }
             for vi in 0u64..lv.len() { logits[vi] = lv[vi] }
+            apply_run_grammar_mask(mut gram, gstate, mut logits.view_of_mut())
             marrow_nn.sample_next_token(logits.view_of(), history.view_of(), cfg, mut rng)
         }
         let t1 = std.perf.now_ns()
@@ -490,6 +544,10 @@ fn generate_turn(
             break
         }
         gen_u.push(next_tok.to_u32())
+        if advance_run_grammar(gram, mut gstate, tok, gen_u.view_of(), mut grammar_bytes) {
+            let _ = advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes)
+            break
+        }
         if advance_completion(tok, gen_u.view_of(), stop_strings, stream_text, mut emitted_bytes) { break }
     }
     let final_text = finish_completion(tok, gen_u.view_of(), stop_strings, stream_text, emitted_bytes)
@@ -1028,6 +1086,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     let json_mode = wants_json_output(args)
     let deterministic = false
     let spec_mode = ""
+    let json_schema_req = ""
+    let grammar_file_req = ""
     let no_think = false
     let stop_strings = Vec.new<str>()
 
@@ -1158,6 +1218,14 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                 req_gl = layers.to_i64()
             }
             idx += 2u64
+        } else if arg == "--json-schema" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --json-schema"); return 2u8 }
+            json_schema_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--grammar" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --grammar"); return 2u8 }
+            grammar_file_req = args[idx + 1u64].clone()
+            idx += 2u64
         } else if arg == "--speculative" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --speculative"); return 2u8 }
             spec_mode = args[idx + 1u64].clone()
@@ -1174,7 +1242,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             idx += 1u64
         } else if arg == "--help" || arg == "-h" {
             let input = if subcmd == "chat" { "chat <model.gguf|hf_dir>" } else { "generate <model.gguf|hf_dir> --prompt TEXT" }
-            std.sys.Stdio.write_out("usage: marrow_run $input [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--bench] [--json]\n") catch { _ => {} }
+            std.sys.Stdio.write_out("usage: marrow_run $input [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--json-schema JSON|@FILE] [--grammar FILE] [--bench] [--json]\n") catch { _ => {} }
             if subcmd == "chat" { std.sys.Stdio.write_out("Read one turn per line from stdin. Use /reset or /quit. --json writes one response per line.\n") catch { _ => {} } }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
@@ -1204,6 +1272,41 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     }
     if max_seq == 0u64 || max_tokens == 0u64 {
         emit_error(json_mode, 2u8, "--max-tokens and --max-seq must be positive")
+        return 2u8
+    }
+    let run_gram = RunGrammar {
+        active: false,
+        schema: marrow_grammar.GrammarSchema.any_json(),
+        pieces: Vec.new<str>(),
+        mask: .None,
+    }
+    if !json_schema_req.is_empty() && !grammar_file_req.is_empty() {
+        emit_error(json_mode, 2u8, "pass either --json-schema or --grammar, not both")
+        return 2u8
+    }
+    if !json_schema_req.is_empty() || !grammar_file_req.is_empty() {
+        let raw_schema = if !grammar_file_req.is_empty() {
+            let gb = std.sys.Fs.read(grammar_file_req.clone()) catch {
+                _ => { emit_error(json_mode, 2u8, "failed reading --grammar file"); return 2u8 }
+            }
+            std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move gb))
+        } else if std.text.starts_with(json_schema_req.clone(), "@") {
+            let path = json_schema_req[1u64..json_schema_req.len()]
+            let sb = std.sys.Fs.read(path) catch {
+                _ => { emit_error(json_mode, 2u8, "failed reading --json-schema file"); return 2u8 }
+            }
+            std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move sb))
+        } else {
+            json_schema_req.clone()
+        }
+        let compiled = marrow_grammar.compile_json_schema_str(raw_schema) catch {
+            _ => { emit_error(json_mode, 2u8, "invalid --json-schema or --grammar JSON schema"); return 2u8 }
+        }
+        run_gram.active = true
+        run_gram.schema = move compiled
+    }
+    if run_gram.active && !spec_mode.is_empty() {
+        emit_error_with_fix(json_mode, 2u8, "--speculative cannot be combined with --json-schema or --grammar", "Omit --speculative for constrained generation.")
         return 2u8
     }
     if !spec_mode.is_empty() && subcmd == "chat" {
@@ -1323,7 +1426,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return run_generate_cpu(
             model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
             max_tokens, explicit_limit, max_seq, dmode, group_size, cpu_cfg, stop_strings.view_of(),
-            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think, mut run_gram,
         )
     }
 
@@ -1363,7 +1466,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             return run_generate_cpu(
                 model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, group_size, hyb_cfg, stop_strings.view_of(),
-                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think, mut run_gram,
             )
         }
         if plan.gpu_layers < plan.depth {
@@ -1374,7 +1477,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             return run_generate_hybrid_offload(
                 model_path, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, kv_dt, group_size, plan.gpu_layers, plan.depth,
-                hyb_cfg, stop_strings.view_of(), stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, no_think,
+                hyb_cfg, stop_strings.view_of(), stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, no_think, mut run_gram,
             )
         }
     }
@@ -1545,7 +1648,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                 let stps = if dt_s > 0.0f64 { sg_ids.len().to_f64() / dt_s } else { 0.0f64 }
                 (sg_ids, stxt, 0.0f64, stps)
             } else {
-                generate_turn(mut g, tok, p_ids.view_of(), gen_cfg, stop_strings.view_of(), (stream_out || chat_mode) && !machine, machine) catch {
+                generate_turn(mut g, tok, p_ids.view_of(), gen_cfg, stop_strings.view_of(), (stream_out || chat_mode) && !machine, machine, mut run_gram) catch {
                     err => {
                         emit_error(machine, 7u8, "generation failed: ${std.text.show(err)}")
                         g.close() catch { _ => {} }

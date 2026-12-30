@@ -113,7 +113,7 @@ These examples ship with the source archive. The [verification checklist](docs/v
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `391` passing tests.
+1. Run the test suite in the repository root. It prints `392` passing tests.
 
 ```bash
 blood test
