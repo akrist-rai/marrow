@@ -1,0 +1,128 @@
+{
+  "backend": "metal",
+  "platform": "macOS-27.3.1-arm64",
+  "commit": "786d2f1",
+  "captured_at": "2026-12-30T18:58:34+07:00",
+  "protocol": "same-session warm medians (cold run 1 discarded, run 2 recorded for marrow; 20 timed iters)",
+  "background_load_note": "LoginItems system daemon at 99.3% CPU (untouched); Antigravity Helper at 53.1% CPU",
+  "peers": {
+    "mlx": "0.33.0",
+    "torch_mps": "2.16.0"
+  },
+  "wins_vs_mlx": "12/16",
+  "wins_vs_torch_mps": "16/16",
+  "ops": {
+    "sdpa_hd64_fwd:f32": {
+      "marrow_ms": 0.583,
+      "mlx_ms": 0.9801,
+      "torch_mps_ms": 0.9626,
+      "speedup_vs_mlx": 1.681,
+      "speedup_vs_torch_mps": 1.651
+    },
+    "sdpa_hd64_fwdbwd:f32": {
+      "marrow_ms": 2.192,
+      "mlx_ms": 2.9363,
+      "torch_mps_ms": 3.3169,
+      "speedup_vs_mlx": 1.34,
+      "speedup_vs_torch_mps": 1.513
+    },
+    "sdpa_hd128_fwd:f32": {
+      "marrow_ms": 0.795,
+      "mlx_ms": 0.4509,
+      "torch_mps_ms": 0.9694,
+      "speedup_vs_mlx": 0.567,
+      "speedup_vs_torch_mps": 1.219
+    },
+    "sdpa_hd128_fwdbwd:f32": {
+      "marrow_ms": 3.284,
+      "mlx_ms": 3.1036,
+      "torch_mps_ms": 5.4678,
+      "speedup_vs_mlx": 0.945,
+      "speedup_vs_torch_mps": 1.665
+    },
+    "ce_1024x32000_fwdbwd:f32": {
+      "marrow_ms": 1.2965,
+      "mlx_ms": 3.6943,
+      "torch_mps_ms": 9.9669,
+      "speedup_vs_mlx": 2.849,
+      "speedup_vs_torch_mps": 7.688
+    },
+    "rmsnorm_1024x1024_fwdbwd:f32": {
+      "marrow_ms": 0.3895,
+      "mlx_ms": 0.4589,
+      "torch_mps_ms": 1.296,
+      "speedup_vs_mlx": 1.178,
+      "speedup_vs_torch_mps": 3.327
+    },
+    "layernorm_1024x1024_fwdbwd:f32": {
+      "marrow_ms": 0.433,
+      "mlx_ms": 0.4936,
+      "torch_mps_ms": 0.6896,
+      "speedup_vs_mlx": 1.14,
+      "speedup_vs_torch_mps": 1.593
+    },
+    "adamw_16m:f32": {
+      "marrow_ms": 4.0555,
+      "mlx_ms": 18.683,
+      "torch_mps_ms": 11.0322,
+      "speedup_vs_mlx": 4.607,
+      "speedup_vs_torch_mps": 2.72
+    },
+    "sdpa_hd64_fwd:fp16": {
+      "marrow_ms": 0.275,
+      "mlx_ms": 0.2873,
+      "torch_mps_ms": 0.3224,
+      "speedup_vs_mlx": 1.045,
+      "speedup_vs_torch_mps": 1.172
+    },
+    "sdpa_hd64_fwdbwd:fp16": {
+      "marrow_ms": 1.6035,
+      "mlx_ms": 1.8325,
+      "torch_mps_ms": 3.1134,
+      "speedup_vs_mlx": 1.143,
+      "speedup_vs_torch_mps": 1.942
+    },
+    "sdpa_hd128_fwd:fp16": {
+      "marrow_ms": 0.3805,
+      "mlx_ms": 0.3751,
+      "torch_mps_ms": 0.5057,
+      "speedup_vs_mlx": 0.986,
+      "speedup_vs_torch_mps": 1.329
+    },
+    "sdpa_hd128_fwdbwd:fp16": {
+      "marrow_ms": 1.708,
+      "mlx_ms": 2.6192,
+      "torch_mps_ms": 5.2339,
+      "speedup_vs_mlx": 1.533,
+      "speedup_vs_torch_mps": 3.064
+    },
+    "ce_1024x32000_fwdbwd:fp16": {
+      "marrow_ms": 0.8275,
+      "mlx_ms": 2.1256,
+      "torch_mps_ms": 5.6029,
+      "speedup_vs_mlx": 2.569,
+      "speedup_vs_torch_mps": 6.771
+    },
+    "rmsnorm_1024x1024_fwdbwd:fp16": {
+      "marrow_ms": 0.378,
+      "mlx_ms": 0.3822,
+      "torch_mps_ms": 1.7262,
+      "speedup_vs_mlx": 1.011,
+      "speedup_vs_torch_mps": 4.567
+    },
+    "layernorm_1024x1024_fwdbwd:fp16": {
+      "marrow_ms": 0.435,
+      "mlx_ms": 0.4186,
+      "torch_mps_ms": 0.4676,
+      "speedup_vs_mlx": 0.962,
+      "speedup_vs_torch_mps": 1.075
+    },
+    "adamw_16m:fp16": {
+      "marrow_ms": 3.9405,
+      "mlx_ms": 24.0396,
+      "torch_mps_ms": 20.8103,
+      "speedup_vs_mlx": 6.101,
+      "speedup_vs_torch_mps": 5.281
+    }
+  }
+}
