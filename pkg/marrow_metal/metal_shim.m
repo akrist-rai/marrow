@@ -3331,6 +3331,46 @@ static void mmg_prepare_conv_stack(MarrowMetalGraph *g) {
                     y = [graph reLUWithTensor:x name:nil];
                     output = op->p1;
                     break;
+                case MMG_OP_SILU:
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    y = [graph multiplicationWithPrimaryTensor:x secondaryTensor:[graph sigmoidWithTensor:x name:nil] name:nil];
+                    output = op->p1;
+                    break;
+                case MMG_OP_SIGMOID:
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    y = [graph sigmoidWithTensor:x name:nil];
+                    output = op->p1;
+                    break;
+                case MMG_OP_TANH:
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    y = [graph tanhWithTensor:x name:nil];
+                    output = op->p1;
+                    break;
+                case MMG_OP_GELU_ERF: {
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    MPSGraphTensor *c_inv = [graph constantWithScalar:0.7071067811865475 dataType:dt];
+                    MPSGraphTensor *c_one = [graph constantWithScalar:1.0 dataType:dt];
+                    MPSGraphTensor *c_half = [graph constantWithScalar:0.5 dataType:dt];
+                    MPSGraphTensor *e = [graph erfWithTensor:[graph multiplicationWithPrimaryTensor:x secondaryTensor:c_inv name:nil] name:nil];
+                    y = [graph multiplicationWithPrimaryTensor:[graph multiplicationWithPrimaryTensor:x secondaryTensor:c_half name:nil]
+                        secondaryTensor:[graph additionWithPrimaryTensor:e secondaryTensor:c_one name:nil] name:nil];
+                    output = op->p1;
+                    break;
+                }
+                case MMG_OP_GELU_TANH: {
+                    if (mmg_elements(x.shape) != u[0]) return;
+                    MPSGraphTensor *c_half = [graph constantWithScalar:0.5 dataType:dt];
+                    MPSGraphTensor *c_one = [graph constantWithScalar:1.0 dataType:dt];
+                    MPSGraphTensor *c_s = [graph constantWithScalar:0.7978845608028654 dataType:dt];
+                    MPSGraphTensor *c_k = [graph constantWithScalar:0.044715 dataType:dt];
+                    MPSGraphTensor *x3 = [graph multiplicationWithPrimaryTensor:[graph multiplicationWithPrimaryTensor:x secondaryTensor:x name:nil] secondaryTensor:x name:nil];
+                    MPSGraphTensor *inner = [graph multiplicationWithPrimaryTensor:c_s
+                        secondaryTensor:[graph additionWithPrimaryTensor:x secondaryTensor:[graph multiplicationWithPrimaryTensor:c_k secondaryTensor:x3 name:nil] name:nil] name:nil];
+                    y = [graph multiplicationWithPrimaryTensor:[graph multiplicationWithPrimaryTensor:x secondaryTensor:c_half name:nil]
+                        secondaryTensor:[graph additionWithPrimaryTensor:c_one secondaryTensor:[graph tanhWithTensor:inner name:nil] name:nil] name:nil];
+                    output = op->p1;
+                    break;
+                }
                 default: return;
             }
             NSNumber *key = @(mmg_buf_idx(output));

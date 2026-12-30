@@ -436,6 +436,9 @@ fn run_onnx_cli(
     iters: u64,
     bench_mode: bool,
     trace_path: str,
+    target_dev: marrow_core.Device,
+    dev_name: str,
+    backend_name: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, marrow_core.Backend } {
     let recorder = marrow_prof.TraceRecorder.new()
     let t0 = std.perf.now_ns()
@@ -492,8 +495,14 @@ fn run_onnx_cli(
         let count = if pass == 0u64 { warmup } else { iters }
         for it in 0u64..count {
             let start = std.perf.now_ns()
-            let output = marrow_io.run_onnx_f32(prog, inputs.view_of()) catch {
-                err => { emit_error(json_mode, 7u8, "ONNX execution failed: ${std.text.show(err)}"); return 7u8 }
+            let output = if target_dev == marrow_core.Device.Cpu {
+                marrow_io.run_onnx_f32(prog, inputs.view_of()) catch {
+                    err => { emit_error(json_mode, 7u8, "ONNX execution failed: ${std.text.show(err)}"); return 7u8 }
+                }
+            } else {
+                marrow_io.run_onnx_device(prog, inputs.view_of(), target_dev) catch {
+                    err => { emit_error(json_mode, 7u8, "ONNX ${dev_name} execution failed: ${std.text.show(err)}"); return 7u8 }
+                }
             }
             let end = std.perf.now_ns()
             if pass == 1u64 {
@@ -524,8 +533,7 @@ fn run_onnx_cli(
     }
     if json_mode || bench_mode {
         let timing = timing_json(mut times_ms, t1 - t0, warmup)
-        let backend = if threads == 1u64 { "cpu_simd" } else { "marrow_cpu_mt" }
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"device\":\"cpu\",\"backend\":\"${backend}\",\"threads\":${threads},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"device\":\"${dev_name}\",\"backend\":\"${backend_name}\",\"threads\":${threads},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
     } else {
         std.sys.Stdio.write_out("onnx: ran ${prog.nodes.len()} nodes -> ${outs.len()} output(s)\n") catch { _ => {} }
     }
@@ -799,19 +807,45 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             return 2u8
         }
         if ends_with_ci(model_path.clone(), ".onnx") {
+            if parse_cuda_device_index(device_req.clone()) is .Some(cuda_idx) {
+                let src = RunGpuSys.set_device(cuda_idx)
+                if src != 0i32 {
+                    emit_error(json_mode, 2u8, "invalid or unavailable CUDA device index ${cuda_idx} (rc=${src})")
+                    return 2u8
+                }
+                let status = RunGpuSys.gpu_init(1i32)
+                if status != 0i32 {
+                    emit_error(json_mode, 4u8, marrow_nn.gpu_init_message(status))
+                    return 4u8
+                }
+                return provide { RunGpuBackend } {
+                    run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
+                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cuda { index: cuda_idx.to_u8() }, "cuda", "marrow_cuda")
+                }
+            }
+            if device_req == "metal" {
+                if RunGpuSys.gpu_init(2i32) != 0i32 {
+                    emit_error(json_mode, 4u8, "Metal device unavailable")
+                    return 4u8
+                }
+                return provide { RunGpuBackend } {
+                    run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
+                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Metal { index: 0u8 }, "metal", "marrow_metal")
+                }
+            }
             if device_req != "auto" && device_req != "cpu" {
-                emit_error_with_fix(json_mode, 2u8, "ONNX CLI does not support --device ${device_req}", "Pass --device cpu")
+                emit_error_with_fix(json_mode, 2u8, "ONNX CLI does not support --device ${device_req}", "Pass --device cpu, --device metal, or --device cuda")
                 return 2u8
             }
             if threads == 1u64 {
                 return provide { marrow_core.Backend.CpuSimd } {
                     run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                        threads, warmup, iters, bench_mode, trace_path)
+                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cpu, "cpu", "cpu_simd")
                 }
             }
             return provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } {
                 run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                    threads, warmup, iters, bench_mode, trace_path)
+                    threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cpu, "cpu", "marrow_cpu_mt")
             }
         }
         if inspect {
