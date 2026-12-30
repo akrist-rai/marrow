@@ -1475,6 +1475,282 @@ kernel void mt_kv_flash_attn_128_f16(
     mt_kv_flash_attn_f16_impl<128u>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
 }
 
+// HD=256 tiled FlashAttention (BR=16, BC=16, 2 simdgroups=64 threads -> ~18.8 KB threadgroup memory).
+template <typename KV_T>
+inline void mt_kv_fa256_impl(
+    device const float* q, device const KV_T* k_cache, device const KV_T* v_cache,
+    device float* out, constant KvSdpaParams& p,
+    uint2 bid, uint tid, uint lane, uint sg,
+    threadgroup half* smQ, threadgroup half* smKV, threadgroup float* smS, threadgroup half* smP
+) {
+    constexpr uint HD = 256u;
+    constexpr uint DS = 264u;
+    constexpr uint BR = 16u;
+    constexpr uint BC = 16u;
+    constexpr uint SS = 20u;
+    constexpr uint NTG = 64u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    uint64_t h = (uint64_t)bid.y;
+    uint64_t t0 = (uint64_t)bid.x * BR;
+    if (h >= p.heads || t0 >= p.seq_q) return;
+    uint64_t g = p.heads / p.kv_heads;
+    uint64_t kvh = h / g;
+    uint64_t q_stride = p.heads * HD;
+    uint64_t kv_base = kvh * p.max_seq * HD;
+    uint64_t max_valid = min(p.pos_offset + t0 + BR, p.pos_offset + p.seq_q);
+    for (uint i = tid; i < BR * (HD / 4u); i += NTG) {
+        uint r = i / (HD / 4u);
+        uint c4 = (i % (HD / 4u)) * 4u;
+        uint64_t qi = t0 + r;
+        if (qi < p.seq_q) {
+            device const float4* src = (device const float4*)(q + qi * q_stride + h * HD + c4);
+            *((threadgroup half4*)(smQ + r * DS + c4)) = half4(*src);
+        } else {
+            *((threadgroup half4*)(smQ + r * DS + c4)) = half4(0.0h);
+        }
+    }
+    float row_m[8], row_l[8], row_corr[8];
+    for (uint r = 0u; r < 8u; ++r) { row_m[r] = -3.4028235e38f; row_l[r] = 0.0f; row_corr[r] = 0.0f; }
+    simdgroup_float8x8 o_acc[32];
+    for (uint i = 0u; i < 32u; ++i) o_acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sg_r = sg * 8u;
+    uint sgm_r = ((lane >> 1) & 3u) + ((lane >> 4) << 2);
+    for (uint64_t bc = 0u; bc < max_valid; bc += BC) {
+        for (uint i = tid; i < BC * (HD / 4u); i += NTG) {
+            uint r = i / (HD / 4u);
+            uint c4 = (i % (HD / 4u)) * 4u;
+            uint64_t sk = bc + r;
+            if (sk < max_valid) {
+                uint64_t idx = kv_base + sk * HD + c4;
+                if (sizeof(KV_T) == 2) {
+                    *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)((device const half*)k_cache + idx));
+                } else {
+                    *((threadgroup half4*)(smKV + r * DS + c4)) = half4(*((device const float4*)((device const float*)k_cache + idx)));
+                }
+            } else {
+                *((threadgroup half4*)(smKV + r * DS + c4)) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s_acc[2];
+        s_acc[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        s_acc[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kk = 0u; kk < HD; kk += 8u) {
+            simdgroup_half8x8 qm, k0, k1;
+            simdgroup_load(qm, smQ + sg_r * DS + kk, DS);
+            simdgroup_load(k0, smKV + 0u * DS + kk, DS, ulong2(0u, 0u), true);
+            simdgroup_load(k1, smKV + 8u * DS + kk, DS, ulong2(0u, 0u), true);
+            simdgroup_multiply_accumulate(s_acc[0], qm, k0, s_acc[0]);
+            simdgroup_multiply_accumulate(s_acc[1], qm, k1, s_acc[1]);
+        }
+        simdgroup_store(s_acc[0], smS + sg_r * SS, SS);
+        simdgroup_store(s_acc[1], smS + sg_r * SS + 8u, SS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 8u; ++r) {
+            uint64_t qi = t0 + sg_r + r;
+            uint64_t qpos = p.pos_offset + qi;
+            bool row_ok = (qi < p.seq_q);
+            bool active = (lane < BC);
+            uint64_t sk = bc + lane;
+            bool vk = active && row_ok && (sk < max_valid) && (sk <= qpos);
+            float sc = vk ? (smS[(sg_r + r) * SS + lane] * p.scale) : -3.4028235e38f;
+            float m_tile = simd_max(sc);
+            float m_new = max(row_m[r], m_tile);
+            float corr = (m_new > -3.0e38f && row_m[r] > -3.0e38f) ? fast::exp2((row_m[r] - m_new) * LOG2E) : 0.0f;
+            float pr = (vk && m_new > -3.0e38f) ? fast::exp2((sc - m_new) * LOG2E) : 0.0f;
+            row_l[r] = row_l[r] * corr + simd_sum(pr);
+            row_m[r] = m_new;
+            row_corr[r] = corr;
+            if (active) smP[(sg_r + r) * SS + lane] = (half)pr;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < BC * (HD / 4u); i += NTG) {
+            uint r = i / (HD / 4u);
+            uint c4 = (i % (HD / 4u)) * 4u;
+            uint64_t sk = bc + r;
+            if (sk < max_valid) {
+                uint64_t idx = kv_base + sk * HD + c4;
+                if (sizeof(KV_T) == 2) {
+                    *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)((device const half*)v_cache + idx));
+                } else {
+                    *((threadgroup half4*)(smKV + r * DS + c4)) = half4(*((device const float4*)((device const float*)v_cache + idx)));
+                }
+            } else {
+                *((threadgroup half4*)(smKV + r * DS + c4)) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rc = row_corr[sgm_r];
+        if (bc > 0u) {
+            for (uint i = 0u; i < 32u; ++i) {
+                o_acc[i].thread_elements()[0] *= rc;
+                o_acc[i].thread_elements()[1] *= rc;
+            }
+        }
+        for (uint kk = 0u; kk < BC; kk += 8u) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, smP + sg_r * SS + kk, SS);
+            for (uint st = 0u; st < 32u; ++st) {
+                simdgroup_half8x8 vm;
+                simdgroup_load(vm, smKV + kk * DS + st * 8u, DS);
+                simdgroup_multiply_accumulate(o_acc[st], pm, vm, o_acc[st]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint c0 = 0u; c0 < HD; c0 += 16u) {
+        simdgroup_store(o_acc[c0 >> 3], smS + sg_r * SS, SS);
+        simdgroup_store(o_acc[(c0 >> 3) + 1u], smS + sg_r * SS + 8u, SS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < 16u) {
+            for (uint r = 0u; r < 8u; ++r) {
+                uint64_t qi = t0 + sg_r + r;
+                if (qi < p.seq_q) {
+                    float inv = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f;
+                    out[qi * q_stride + h * HD + c0 + lane] = smS[(sg_r + r) * SS + lane] * inv;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void mt_kv_flash_attn_256_f32(
+    device const float* q [[buffer(0)]], device const float* k_cache [[buffer(1)]], device const float* v_cache [[buffer(2)]],
+    device float* out [[buffer(3)]], constant KvSdpaParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half smQ[16u * 264u]; threadgroup half smKV[16u * 264u];
+    threadgroup float smS[16u * 20u]; threadgroup half smP[16u * 20u];
+    mt_kv_fa256_impl<float>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
+}
+
+kernel void mt_kv_flash_attn_256_f16(
+    device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]], device const half* v_cache [[buffer(2)]],
+    device float* out [[buffer(3)]], constant KvSdpaParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half smQ[16u * 264u]; threadgroup half smKV[16u * 264u];
+    threadgroup float smS[16u * 20u]; threadgroup half smP[16u * 20u];
+    mt_kv_fa256_impl<half>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
+}
+
+// M-invariant FlashDecoding Split-KV (fixed split_tokens=256) for long single-token decode.
+struct KvSplitParams { uint64_t heads, kv_heads, head_dim, total_len, max_seq, n_splits; float scale; uint32_t _pad; };
+template <typename KV_T>
+inline void mt_kv_split_kv_impl(
+    device const float* q, device const KV_T* k_cache, device const KV_T* v_cache,
+    device float* partials, constant KvSplitParams& p,
+    uint2 bid, uint tid, uint lane, uint sg,
+    threadgroup float* sm_scores, threadgroup float* sm_max, threadgroup float* sm_sum
+) {
+    uint64_t h = (uint64_t)bid.x;
+    uint64_t sp = (uint64_t)bid.y;
+    if (h >= p.heads || sp >= p.n_splits) return;
+    uint64_t start = sp * 256u;
+    uint64_t end = min(start + 256u, p.total_len);
+    uint64_t hd = p.head_dim;
+    uint64_t kvh = h / (p.heads / p.kv_heads);
+    device const float* qr = q + h * hd;
+    device const KV_T* kb = k_cache + kvh * p.max_seq * hd;
+    device const KV_T* vb = v_cache + kvh * p.max_seq * hd;
+    float local_m = -3.4028235e38f;
+    for (uint64_t t = start + tid; t < end; t += 128u) {
+        device const KV_T* kr = kb + t * hd;
+        float dot = 0.0f;
+        for (uint64_t d = 0u; d < hd; ++d) dot += qr[d] * float(kr[d]);
+        float s = dot * p.scale;
+        sm_scores[t - start] = s;
+        if (s > local_m) local_m = s;
+    }
+    local_m = simd_max(local_m);
+    if (lane == 0u) sm_max[sg] = local_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = max(max(sm_max[0], sm_max[1]), max(sm_max[2], sm_max[3]));
+    float local_l = 0.0f;
+    for (uint64_t t = start + tid; t < end; t += 128u) {
+        float w = fast::exp2((sm_scores[t - start] - m) * 1.4426950408889634f);
+        sm_scores[t - start] = w;
+        local_l += w;
+    }
+    local_l = simd_sum(local_l);
+    if (lane == 0u) sm_sum[sg] = local_l;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float l = sm_sum[0] + sm_sum[1] + sm_sum[2] + sm_sum[3];
+    uint64_t stride = hd + 2u;
+    device float* dst = partials + (h * p.n_splits + sp) * stride;
+    if (tid == 0u) { dst[0] = m; dst[1] = l; }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    uint64_t n_tok = end - start;
+    for (uint64_t d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint64_t i = 0u; i < n_tok; ++i) {
+            acc += sm_scores[i] * float(vb[(start + i) * hd + d]);
+        }
+        dst[2u + d] = acc * inv_l;
+    }
+}
+
+kernel void mt_kv_split_kv_decode_f32(
+    device const float* q [[buffer(0)]], device const float* k_cache [[buffer(1)]], device const float* v_cache [[buffer(2)]],
+    device float* partials [[buffer(3)]], constant KvSplitParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_scores[256]; threadgroup float sm_max[4]; threadgroup float sm_sum[4];
+    mt_kv_split_kv_impl<float>(q, k_cache, v_cache, partials, p, bid, tid, lane, sg, sm_scores, sm_max, sm_sum);
+}
+
+kernel void mt_kv_split_kv_decode_f16(
+    device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]], device const half* v_cache [[buffer(2)]],
+    device float* partials [[buffer(3)]], constant KvSplitParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_scores[256]; threadgroup float sm_max[4]; threadgroup float sm_sum[4];
+    mt_kv_split_kv_impl<half>(q, k_cache, v_cache, partials, p, bid, tid, lane, sg, sm_scores, sm_max, sm_sum);
+}
+
+kernel void mt_kv_split_kv_combine_f32(
+    device const float* partials [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant KvSplitParams& p [[buffer(2)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint64_t h = (uint64_t)bid;
+    if (h >= p.heads) return;
+    uint64_t hd = p.head_dim;
+    uint64_t stride = hd + 2u;
+    device const float* base = partials + h * p.n_splits * stride;
+    float m = -3.4028235e38f;
+    float l = 0.0f;
+    for (uint64_t s = 0u; s < p.n_splits; ++s) {
+        float ms = base[s * stride];
+        float ls = base[s * stride + 1u];
+        if (ls <= 0.0f) continue;
+        float mn = max(m, ms);
+        float c0 = (l > 0.0f) ? fast::exp2((m - mn) * 1.4426950408889634f) : 0.0f;
+        float c1 = fast::exp2((ms - mn) * 1.4426950408889634f);
+        l = l * c0 + ls * c1;
+        m = mn;
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (uint64_t d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint64_t s = 0u; s < p.n_splits; ++s) {
+            float ms = base[s * stride];
+            float ls = base[s * stride + 1u];
+            if (ls <= 0.0f) continue;
+            float w = ls * fast::exp2((ms - m) * 1.4426950408889634f);
+            acc += w * base[s * stride + 2u + d];
+        }
+        out[h * hd + d] = acc * inv_l;
+    }
+}
+
 // Native packed GGML block kernels (Q5_0=6, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14).
 inline float mt_gguf_f16(device const uchar* p) {
     ushort bits = ushort(p[0]) | (ushort(p[1]) << 8);
@@ -1571,12 +1847,17 @@ inline float mt_gguf_dot(device const float* x, device const uchar* raw, uint64_
             device const uchar* blk = base + (i >> 8) * 144u;
             float d = mt_gguf_f16(blk);
             float m = mt_gguf_f16(blk + 2u);
+            device const uchar* qs = blk + 16u + lane;
+            float part = 0.0f;
+            #pragma clang loop unroll(full)
             for (uint t = 0u; t < 8u; ++t) {
                 uchar sc, mn;
                 mt_gguf_scale_min_k4(t, blk + 4u, sc, mn);
-                uint q = (blk[16u + 32u * (t >> 1) + lane] >> ((t & 1u) * 4u)) & 15u;
-                sum += x[i + t * 32u + lane] * (d * float(sc) * float(q) - m * float(mn));
+                uint q = (qs[32u * (t >> 1)] >> ((t & 1u) * 4u)) & 15u;
+                float xv = x[i + t * 32u + lane];
+                part = fma(xv, d * float(sc) * float(q) - m * float(mn), part);
             }
+            sum += part;
         }
     } else if (ggml_type == 13) {
         device const uchar* base = raw + row * uint64_t(k >> 8) * 176u;
@@ -1672,11 +1953,10 @@ kernel void mt_kv_gguf_prefill_f32(
             if (p.ggml_type == 8) {
                 device const uchar* blk = raw + (nr * (p.k >> 5) + (kb >> 5)) * 34u;
                 half dh = (half)mt_gguf_f16(blk);
-                device const char4* q4 = (device const char4*)(blk + 2u + b_half);
-                *((threadgroup half4*)(dstB + 0u)) = half4(q4[0]) * dh;
-                *((threadgroup half4*)(dstB + 4u)) = half4(q4[1]) * dh;
-                *((threadgroup half4*)(dstB + 8u)) = half4(q4[2]) * dh;
-                *((threadgroup half4*)(dstB + 12u)) = half4(q4[3]) * dh;
+                device const char* q = (device const char*)(blk + 2u + b_half);
+                for (uint j = 0u; j < 16u; j += 4u) {
+                    *((threadgroup half4*)(dstB + j)) = half4((half)q[j], (half)q[j + 1u], (half)q[j + 2u], (half)q[j + 3u]) * dh;
+                }
             } else if (p.ggml_type == 6) {
                 device const uchar* blk = raw + (nr * (p.k >> 5) + (kb >> 5)) * 22u;
                 float d = mt_gguf_f16(blk);
@@ -1833,6 +2113,195 @@ kernel void mt_kv_gguf_swiglu_f32(
     float g = mt_gguf_dot(xt, wg, row, uint(p.k), p.tg, lane);
     float u = mt_gguf_dot(xt, wu, row, uint(p.k), p.tu, lane);
     if (lane == 0u) out[tok * p.n + row] = (g / (1.0f + exp(-g))) * u;
+}
+
+inline float mt_gguf_dot_sh(threadgroup const float* x, device const uchar* raw, uint64_t row, uint k, int ggml_type, uint lane) {
+    float sum = 0.0f;
+    if (ggml_type == 6 || ggml_type == 8) {
+        uint stride = (ggml_type == 6) ? 22u : 34u;
+        device const uchar* base = raw + row * uint64_t(k >> 5) * uint64_t(stride);
+        threadgroup const float4* x4 = (threadgroup const float4*)x;
+        for (uint i = lane; i < (k >> 3); i += 32u) {
+            device const uchar* blk = base + (i >> 2) * stride;
+            float d = mt_gguf_f16(blk);
+            uint j = i & 3u;
+            float part = 0.0f;
+            if (ggml_type == 6) {
+                float4 a = x4[(i >> 2) * 8u + j];
+                float4 b = x4[(i >> 2) * 8u + j + 4u];
+                device const uchar* q = blk + 6u + 4u * j;
+                uint hi = uint(blk[2u + (j >> 1)]) >> ((j & 1u) * 4u);
+                uint top = uint(blk[4u + (j >> 1)]) >> ((j & 1u) * 4u);
+                for (uint t = 0u; t < 4u; ++t) {
+                    int lo = int(q[t] & 15u) + int((hi >> t) & 1u) * 16 - 16;
+                    int up = int(q[t] >> 4) + int((top >> t) & 1u) * 16 - 16;
+                    part += a[t] * float(lo) + b[t] * float(up);
+                }
+            } else {
+                threadgroup const float4* xa = x4 + 2u * i;
+                device const char* q = (device const char*)(blk + 2u + j * 8u);
+                float4 p0 = xa[0], p1 = xa[1];
+                for (uint t = 0u; t < 4u; ++t) {
+                    part += p0[t] * float(q[t]) + p1[t] * float(q[t + 4u]);
+                }
+            }
+            sum += part * d;
+        }
+    } else if (ggml_type == 12) {
+        device const uchar* base = raw + row * uint64_t(k >> 8) * 144u;
+        for (uint i = 0u; i < k; i += 256u) {
+            device const uchar* blk = base + (i >> 8) * 144u;
+            float d = mt_gguf_f16(blk);
+            float m = mt_gguf_f16(blk + 2u);
+            device const uchar* qs = blk + 16u + lane;
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < 8u; ++t) {
+                uchar sc, mn;
+                mt_gguf_scale_min_k4(t, blk + 4u, sc, mn);
+                uint q = (qs[32u * (t >> 1)] >> ((t & 1u) * 4u)) & 15u;
+                sum = fma(x[i + t * 32u + lane], d * float(sc) * float(q) - m * float(mn), sum);
+            }
+        }
+    } else if (ggml_type == 13) {
+        device const uchar* base = raw + row * uint64_t(k >> 8) * 176u;
+        for (uint i = 0u; i < k; i += 256u) {
+            device const uchar* blk = base + (i >> 8) * 176u;
+            uint hi = blk[16u + lane];
+            float d = mt_gguf_f16(blk);
+            float m = mt_gguf_f16(blk + 2u);
+            for (uint t = 0u; t < 8u; ++t) {
+                uchar sc, mn;
+                mt_gguf_scale_min_k4(t, blk + 4u, sc, mn);
+                uint lo = (blk[48u + 32u * (t >> 1) + lane] >> ((t & 1u) * 4u)) & 15u;
+                uint v = lo + ((hi >> t) & 1u) * 16u;
+                sum = fma(x[i + t * 32u + lane], d * float(sc) * float(v) - m * float(mn), sum);
+            }
+        }
+    } else {
+        device const uchar* base = raw + row * uint64_t(k >> 8) * 210u;
+        for (uint i = 0u; i < k; i += 128u) {
+            device const uchar* blk = base + (i >> 8) * 210u;
+            uint h = (i >> 7) & 1u;
+            device const uchar* q = blk + h * 64u + lane;
+            uint hi = blk[128u + h * 32u + lane];
+            float d = mt_gguf_f16(blk + 208u);
+            float part = 0.0f;
+            for (uint t = 0u; t < 4u; ++t) {
+                uint lo = (q[(t & 1u) * 32u] >> ((t >> 1) * 4u)) & 15u;
+                int v = int(lo + ((hi >> (2u * t)) & 3u) * 16u) - 32;
+                int sc = int((char)blk[192u + h * 8u + 2u * t + (lane >> 4)]);
+                part += x[i + 32u * t + lane] * float(v * sc);
+            }
+            sum += part * d;
+        }
+    }
+    return simd_sum(sum);
+}
+
+struct KvGgufQkvRmsParams { uint64_t q_dim; uint64_t dim; uint64_t kv_dim; int32_t tq; int32_t tk; int32_t tv; float eps; };
+kernel void mt_kv_gguf_qkv_rms_f32(
+    device const float* x [[buffer(0)]],
+    device const float* rms_w [[buffer(1)]],
+    device const uchar* wq [[buffer(2)]],
+    device const uchar* wk [[buffer(3)]],
+    device const uchar* wv [[buffer(4)]],
+    device float* oq [[buffer(5)]],
+    device float* ok [[buffer(6)]],
+    device float* ov [[buffer(7)]],
+    constant KvGgufQkvRmsParams& p [[buffer(8)]],
+    threadgroup float4* sh_x [[threadgroup(0)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float rms_sm[4];
+    uint dim4 = (uint)(p.dim >> 2);
+    device const float4* x4 = (device const float4*)x;
+    device const float4* w4 = (device const float4*)rms_w;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim4; i += 128u) { float4 v = x4[i]; sh_x[i] = v; ss += dot(v, v); }
+    ss = simd_sum(ss);
+    if (lane == 0u) rms_sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((rms_sm[0] + rms_sm[1] + rms_sm[2] + rms_sm[3]) / (float)p.dim + p.eps);
+    for (uint i = tid; i < dim4; i += 128u) sh_x[i] = sh_x[i] * inv * w4[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint64_t row = (uint64_t)tgid * 4u + (uint64_t)sg;
+    if (row >= p.q_dim + 2u * p.kv_dim) return;
+    bool is_q = row < p.q_dim;
+    bool is_k = !is_q && row < p.q_dim + p.kv_dim;
+    device const uchar* raw = is_q ? wq : (is_k ? wk : wv);
+    device float* dst = is_q ? oq : (is_k ? ok : ov);
+    uint64_t rr = is_q ? row : (is_k ? (row - p.q_dim) : (row - p.q_dim - p.kv_dim));
+    int tp = is_q ? p.tq : (is_k ? p.tk : p.tv);
+    float s = mt_gguf_dot_sh((threadgroup const float*)sh_x, raw, rr, uint(p.dim), tp, lane);
+    if (lane == 0u) dst[rr] = s;
+}
+
+struct KvGgufSwiRmsParams { uint64_t n; uint64_t k; int32_t tg; int32_t tu; float eps; uint32_t _pad; };
+kernel void mt_kv_gguf_swiglu_rms_f32(
+    device const float* x [[buffer(0)]],
+    device const float* rms_w [[buffer(1)]],
+    device const uchar* wg [[buffer(2)]],
+    device const uchar* wu [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant KvGgufSwiRmsParams& p [[buffer(5)]],
+    threadgroup float4* sh_x [[threadgroup(0)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float rms_sm[4];
+    uint dim4 = (uint)(p.k >> 2);
+    device const float4* x4 = (device const float4*)x;
+    device const float4* w4 = (device const float4*)rms_w;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim4; i += 128u) { float4 v = x4[i]; sh_x[i] = v; ss += dot(v, v); }
+    ss = simd_sum(ss);
+    if (lane == 0u) rms_sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((rms_sm[0] + rms_sm[1] + rms_sm[2] + rms_sm[3]) / (float)p.k + p.eps);
+    for (uint i = tid; i < dim4; i += 128u) sh_x[i] = sh_x[i] * inv * w4[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint64_t row = (uint64_t)tgid * 4u + (uint64_t)sg;
+    if (row >= p.n) return;
+    threadgroup const float* xt = (threadgroup const float*)sh_x;
+    float g = mt_gguf_dot_sh(xt, wg, row, uint(p.k), p.tg, lane);
+    float u = mt_gguf_dot_sh(xt, wu, row, uint(p.k), p.tu, lane);
+    if (lane == 0u) out[row] = (g / (1.0f + exp(-g))) * u;
+}
+
+struct KvGgufGemvRmsParams { uint64_t n; uint64_t k; int32_t ggml_type; int32_t add_to_out; float eps; uint32_t _pad; };
+kernel void mt_kv_gguf_gemv_rms_f32(
+    device const float* x [[buffer(0)]],
+    device const float* rms_w [[buffer(1)]],
+    device const uchar* raw [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant KvGgufGemvRmsParams& p [[buffer(4)]],
+    threadgroup float4* sh_x [[threadgroup(0)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float rms_sm[4];
+    uint dim4 = (uint)(p.k >> 2);
+    device const float4* x4 = (device const float4*)x;
+    device const float4* w4 = (device const float4*)rms_w;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim4; i += 128u) { float4 v = x4[i]; sh_x[i] = v; ss += dot(v, v); }
+    ss = simd_sum(ss);
+    if (lane == 0u) rms_sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((rms_sm[0] + rms_sm[1] + rms_sm[2] + rms_sm[3]) / (float)p.k + p.eps);
+    for (uint i = tid; i < dim4; i += 128u) sh_x[i] = sh_x[i] * inv * w4[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint64_t row = (uint64_t)tgid * 4u + (uint64_t)sg;
+    if (row >= p.n) return;
+    float s = mt_gguf_dot_sh((threadgroup const float*)sh_x, raw, row, uint(p.k), p.ggml_type, lane);
+    if (lane == 0u) y[row] = (p.add_to_out != 0) ? (y[row] + s) : s;
 }
 
 struct KvGemvParams { uint64_t n; uint64_t k; int32_t add_to_out; };
@@ -3703,7 +4172,31 @@ static NSString *const kMarrowMetalKvNaxMslSource = @R"MSL(
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct KvNaxPrefillParams { uint64_t seq_q; uint64_t n; uint64_t k; uint64_t group_size; int32_t add_to_out; };
+struct KvNaxPrefillParams { uint64_t seq_q; uint64_t n; uint64_t k; uint64_t group_size; int32_t add_to_out; int32_t ggml_type; };
+
+static inline uint2 mt_nax_swizzle_tg(uint2 tgid, uint64_t m, uint64_t n) {
+    uint num_n = uint((n + 63u) >> 6);
+    uint num_m = uint((m + 63u) >> 6);
+    if (num_n == 0u || num_m == 0u) return tgid;
+    uint pid = tgid.y * num_n + tgid.x;
+    constexpr uint GROUP_N = 8u;
+    uint g_size = GROUP_N * num_m;
+    uint gid_grp = pid / g_size;
+    uint first_n = gid_grp * GROUP_N;
+    uint gn = min(num_n - first_n, GROUP_N);
+    uint rem = pid - gid_grp * g_size;
+    return uint2(first_n + (rem % gn), rem / gn);
+}
+
+static inline float mt_nax_gguf_f16(device const uchar* p) {
+    ushort bits = ushort(p[0]) | (ushort(p[1]) << 8);
+    return float(as_type<half>(bits));
+}
+
+static inline void mt_nax_scale_min_k4(uint j, device const uchar* q, thread uchar& d_out, thread uchar& m_out) {
+    if (j < 4u) { d_out = q[j] & 63u; m_out = q[j + 4u] & 63u; }
+    else { d_out = (q[j + 4u] & 0xFu) | ((q[j - 4u] >> 6) << 4); m_out = (q[j + 4u] >> 4) | ((q[j] >> 6) << 4); }
+}
 
 kernel void mt_kv_nax_prefill_f16_64x64(
     device half* x [[buffer(0)]],
@@ -3712,14 +4205,15 @@ kernel void mt_kv_nax_prefill_f16_64x64(
     constant KvNaxPrefillParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
+    uint2 st = mt_nax_swizzle_tg(tgid, p.seq_q, p.n);
     tensor<device half, dextents<int32_t, 2>, tensor_inline> A(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> B(w, dextents<int32_t, 2>(int(p.k), int(p.n)));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
     constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<2>> op;
-    auto mA = A.slice(0, int(tgid.y * 64u));
-    auto mB = B.slice(0, int(tgid.x * 64u));
-    auto mC = C.slice(int(tgid.x * 64u), int(tgid.y * 64u));
+    auto mA = A.slice(0, int(st.y * 64u));
+    auto mB = B.slice(0, int(st.x * 64u));
+    auto mC = C.slice(int(st.x * 64u), int(st.y * 64u));
     op.run(mA, mB, mC);
 }
 
@@ -3730,14 +4224,15 @@ kernel void mt_kv_nax_prefill_f16_64x64_acc(
     constant KvNaxPrefillParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
+    uint2 st = mt_nax_swizzle_tg(tgid, p.seq_q, p.n);
     tensor<device half, dextents<int32_t, 2>, tensor_inline> A(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> B(w, dextents<int32_t, 2>(int(p.k), int(p.n)));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
     constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<2>> op;
-    auto mA = A.slice(0, int(tgid.y * 64u));
-    auto mB = B.slice(0, int(tgid.x * 64u));
-    auto mC = C.slice(int(tgid.x * 64u), int(tgid.y * 64u));
+    auto mA = A.slice(0, int(st.y * 64u));
+    auto mB = B.slice(0, int(st.x * 64u));
+    auto mC = C.slice(int(st.x * 64u), int(st.y * 64u));
     auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
     cT.load(mC);
     op.run(mA, mB, cT);
@@ -3754,11 +4249,14 @@ kernel void mt_kv_nax_prefill_q8_32x64(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup half smB[64u * 64u];
-    uint64_t n0 = (uint64_t)tgid.x * 64u;
-    uint64_t t0 = (uint64_t)tgid.y * 64u;
+    uint2 st = mt_nax_swizzle_tg(tgid, p.seq_q, p.n);
+    uint64_t n0 = (uint64_t)st.x * 64u;
+    uint64_t t0 = (uint64_t)st.y * 64u;
     uint lr = tid >> 2;
     uint lc = (tid & 3u) << 4;
     bool k_vec = ((p.k & 7u) == 0u);
+    half sc0 = (n0 + lr < p.n) ? (half)scales[n0 + lr] : 0.0h;
+    half sc1 = (n0 + 32u + lr < p.n) ? (half)scales[n0 + 32u + lr] : 0.0h;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> gA(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(smB, dextents<int32_t, 2>(64, 64));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
@@ -3778,7 +4276,7 @@ kernel void mt_kv_nax_prefill_q8_32x64(
             threadgroup half* dstB = smB + (hn + lr) * 64u + lc;
             if (nr < p.n) {
                 device const char* qr = qdata + nr * p.k + kb + lc;
-                half sc = (half)scales[nr];
+                half sc = (hn == 0u) ? sc0 : sc1;
                 if (k_vec && kb + lc + 16u <= p.k) {
                     device const char4* qr4 = (device const char4*)qr;
                     *((threadgroup half4*)(dstB + 0u)) = half4(qr4[0]) * sc;
@@ -3814,8 +4312,9 @@ kernel void mt_kv_nax_prefill_q4_32x64(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup half smB[64u * 64u];
-    uint64_t n0 = (uint64_t)tgid.x * 64u;
-    uint64_t t0 = (uint64_t)tgid.y * 64u;
+    uint2 st = mt_nax_swizzle_tg(tgid, p.seq_q, p.n);
+    uint64_t n0 = (uint64_t)st.x * 64u;
+    uint64_t t0 = (uint64_t)st.y * 64u;
     uint lr = tid >> 2;
     uint lc = (tid & 3u) << 4;
     uint64_t packed_cols = p.k >> 1;
@@ -3890,6 +4389,117 @@ kernel void mt_kv_nax_prefill_q4_32x64(
     }
     cT.store(mC);
 }
+
+kernel void mt_kv_nax_prefill_gguf_64x64(
+    device half* x [[buffer(0)]],
+    device const uchar* raw [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KvNaxPrefillParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half smB[64u * 64u];
+    uint2 st = mt_nax_swizzle_tg(tgid, p.seq_q, p.n);
+    uint64_t n0 = (uint64_t)st.x * 64u;
+    uint64_t t0 = (uint64_t)st.y * 64u;
+    uint lr = tid >> 2;
+    uint lc = (tid & 3u) << 4;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> gA(x, dextents<int32_t, 2>(int(p.k), int(p.seq_q)));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(smB, dextents<int32_t, 2>(64, 64));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> C(y, dextents<int32_t, 2>(int(p.n), int(p.seq_q)));
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(gA), decltype(tB), float>();
+    auto mC = C.slice(int(n0), int(t0));
+    if (p.add_to_out != 0) {
+        cT.load(mC);
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    for (uint64_t kb = 0u; kb < p.k; kb += 64u) {
+        uint64_t col = kb + lc;
+        for (uint hn = 0u; hn < 64u; hn += 32u) {
+            uint64_t nr = n0 + hn + lr;
+            threadgroup half* dstB = smB + (hn + lr) * 64u + lc;
+            if (nr < p.n && col + 16u <= p.k) {
+                uint b_off = (uint)(col & 31u);
+                if (p.ggml_type == 8) {
+                    device const uchar* blk = raw + (nr * (p.k >> 5) + (col >> 5)) * 34u;
+                    half dh = (half)mt_nax_gguf_f16(blk);
+                    device const char* q = (device const char*)(blk + 2u + b_off);
+                    for (uint j = 0u; j < 16u; j += 4u) {
+                        *((threadgroup half4*)(dstB + j)) = half4((half)q[j], (half)q[j + 1u], (half)q[j + 2u], (half)q[j + 3u]) * dh;
+                    }
+                } else if (p.ggml_type == 6) {
+                    device const uchar* blk = raw + (nr * (p.k >> 5) + (col >> 5)) * 22u;
+                    float d = mt_nax_gguf_f16(blk);
+                    uint qh = uint(blk[2u]) | (uint(blk[3u]) << 8) | (uint(blk[4u]) << 16) | (uint(blk[5u]) << 24);
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint col32 = b_off + j;
+                        uint q4 = (col32 < 16u) ? (blk[6u + col32] & 15u) : (blk[6u + col32 - 16u] >> 4);
+                        uint hi = (qh >> col32) & 1u;
+                        dstB[j] = (half)(d * float(int(q4 + 16u * hi) - 16));
+                    }
+                } else if (p.ggml_type == 12) {
+                    device const uchar* blk = raw + (nr * (p.k >> 8) + (col >> 8)) * 144u;
+                    uint grp = ((uint)col & 255u) >> 5;
+                    uchar sc, mn;
+                    mt_nax_scale_min_k4(grp, blk + 4u, sc, mn);
+                    half dh = (half)(mt_nax_gguf_f16(blk) * float(sc));
+                    half mh = (half)(mt_nax_gguf_f16(blk + 2u) * float(mn));
+                    device const uchar4* qs4 = (device const uchar4*)(blk + 16u + (grp >> 1) * 32u + b_off);
+                    uint sh = (grp & 1u) * 4u;
+                    for (uint q = 0u; q < 4u; ++q) {
+                        uchar4 v = qs4[q];
+                        *((threadgroup half4*)(dstB + q * 4u)) = half4((half)((v.x >> sh) & 15u), (half)((v.y >> sh) & 15u), (half)((v.z >> sh) & 15u), (half)((v.w >> sh) & 15u)) * dh - mh;
+                    }
+                } else if (p.ggml_type == 13) {
+                    device const uchar* blk = raw + (nr * (p.k >> 8) + (col >> 8)) * 176u;
+                    uint grp = ((uint)col & 255u) >> 5;
+                    uchar sc, mn;
+                    mt_nax_scale_min_k4(grp, blk + 4u, sc, mn);
+                    float d = mt_nax_gguf_f16(blk) * float(sc);
+                    float m = mt_nax_gguf_f16(blk + 2u) * float(mn);
+                    device const uchar* qs = blk + 48u + (grp >> 1) * 32u + b_off;
+                    device const uchar* qh = blk + 16u + b_off;
+                    uint sh = (grp & 1u) * 4u;
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint lo = (qs[j] >> sh) & 15u;
+                        uint hi = (qh[j] >> grp) & 1u;
+                        dstB[j] = (half)(d * float(lo + 16u * hi) - m);
+                    }
+                } else {
+                    device const uchar* blk = raw + (nr * (p.k >> 8) + (col >> 8)) * 210u;
+                    uint jj0 = ((uint)col & 255u);
+                    uint hi_i = jj0 >> 7;
+                    uint grp = (jj0 >> 5) & 3u;
+                    uint lane0 = jj0 & 31u;
+                    float d = mt_nax_gguf_f16(blk + 208u) * float(int((char)blk[192u + (jj0 >> 4)]));
+                    device const uchar* ql = blk + hi_i * 64u + (grp & 1u) * 32u + lane0;
+                    device const uchar* qh = blk + 128u + hi_i * 32u + lane0;
+                    uint sh_l = 4u * (grp >> 1);
+                    uint sh_h = grp * 2u;
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint lo = (ql[j] >> sh_l) & 15u;
+                        uint hi = (qh[j] >> sh_h) & 3u;
+                        dstB[j] = (half)(d * float(int(lo + 16u * hi) - 32));
+                    }
+                }
+            } else {
+                *((threadgroup half4*)(dstB + 0u)) = half4(0.0h);
+                *((threadgroup half4*)(dstB + 4u)) = half4(0.0h);
+                *((threadgroup half4*)(dstB + 8u)) = half4(0.0h);
+                *((threadgroup half4*)(dstB + 12u)) = half4(0.0h);
+            }
+        }
+        auto mA = gA.slice(int(kb), int(t0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(mA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    cT.store(mC);
+}
 )MSL";
 
 static id<MTLLibrary> g_mt_kv_nax_lib = nil;
@@ -3897,6 +4507,7 @@ static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_f16_acc = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q8 = nil;
 static id<MTLComputePipelineState> g_mt_kv_nax_prefill_q4 = nil;
+static id<MTLComputePipelineState> g_mt_kv_nax_prefill_gguf = nil;
 
 static id<MTLLibrary> g_mt_kv_lib = nil;
 static id<MTLComputePipelineState> g_mt_kv_emb_slot = nil;
@@ -3931,9 +4542,17 @@ static id<MTLComputePipelineState> g_mt_kv_fa64_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_fa128_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_emb_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_gemv_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_gemv_rms_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_prefill_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_qkv_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_qkv_rms_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_swiglu_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_gguf_swiglu_rms_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa256_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa256_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_split_kv_f32_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_split_kv_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_split_kv_combine_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gemv_f32_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gemv_f16w_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_argmax_slot = nil;
@@ -3987,6 +4606,7 @@ static void mt_kv_ensure_nax_psos(void) {
                 g_mt_kv_nax_prefill_f16_acc = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_f16_64x64_acc");
                 g_mt_kv_nax_prefill_q8 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q8_32x64");
                 g_mt_kv_nax_prefill_q4 = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_q4_32x64");
+                g_mt_kv_nax_prefill_gguf = mm_archive_pso(g_mt_kv_nax_lib, &g_mm_kv_nax_archive, @"mt_kv_nax_prefill_gguf_64x64");
                 mm_archive_flush_one(&g_mm_kv_nax_archive);
             } else if (nerr) {
                 fprintf(stderr, "marrow_mt_kv: Metal 4 NAX prefill unavailable: %s\n", [[nerr localizedDescription] UTF8String]);
@@ -4046,11 +4666,19 @@ static int32_t mt_kv_init_pipelines(void) {
 #define g_mt_kv_fa32_f16 mt_kv_lazy(&g_mt_kv_fa32_f16_slot, @"mt_kv_flash_attn_32_f16")
 #define g_mt_kv_fa64_f16 mt_kv_lazy(&g_mt_kv_fa64_f16_slot, @"mt_kv_flash_attn_64_f16")
 #define g_mt_kv_fa128_f16 mt_kv_lazy(&g_mt_kv_fa128_f16_slot, @"mt_kv_flash_attn_128_f16")
+#define g_mt_kv_fa256 mt_kv_lazy(&g_mt_kv_fa256_slot, @"mt_kv_flash_attn_256_f32")
+#define g_mt_kv_fa256_f16 mt_kv_lazy(&g_mt_kv_fa256_f16_slot, @"mt_kv_flash_attn_256_f16")
+#define g_mt_kv_split_kv_f32 mt_kv_lazy(&g_mt_kv_split_kv_f32_slot, @"mt_kv_split_kv_decode_f32")
+#define g_mt_kv_split_kv_f16 mt_kv_lazy(&g_mt_kv_split_kv_f16_slot, @"mt_kv_split_kv_decode_f16")
+#define g_mt_kv_split_kv_combine mt_kv_lazy(&g_mt_kv_split_kv_combine_slot, @"mt_kv_split_kv_combine_f32")
 #define g_mt_kv_gguf_emb mt_kv_lazy(&g_mt_kv_gguf_emb_slot, @"mt_kv_gguf_embed_f32")
 #define g_mt_kv_gguf_gemv mt_kv_lazy(&g_mt_kv_gguf_gemv_slot, @"mt_kv_gguf_gemv_f32")
+#define g_mt_kv_gguf_gemv_rms mt_kv_lazy(&g_mt_kv_gguf_gemv_rms_slot, @"mt_kv_gguf_gemv_rms_f32")
 #define g_mt_kv_gguf_prefill mt_kv_lazy(&g_mt_kv_gguf_prefill_slot, @"mt_kv_gguf_prefill_f32")
 #define g_mt_kv_gguf_qkv mt_kv_lazy(&g_mt_kv_gguf_qkv_slot, @"mt_kv_gguf_qkv_f32")
+#define g_mt_kv_gguf_qkv_rms mt_kv_lazy(&g_mt_kv_gguf_qkv_rms_slot, @"mt_kv_gguf_qkv_rms_f32")
 #define g_mt_kv_gguf_swiglu mt_kv_lazy(&g_mt_kv_gguf_swiglu_slot, @"mt_kv_gguf_swiglu_f32")
+#define g_mt_kv_gguf_swiglu_rms mt_kv_lazy(&g_mt_kv_gguf_swiglu_rms_slot, @"mt_kv_gguf_swiglu_rms_f32")
 #define g_mt_kv_gemv_f32 mt_kv_lazy(&g_mt_kv_gemv_f32_slot, @"mt_kv_gemv_f32")
 #define g_mt_kv_gemv_f16w mt_kv_lazy(&g_mt_kv_gemv_f16w_slot, @"mt_kv_gemv_f16w_f32")
 #define g_mt_kv_argmax mt_kv_lazy(&g_mt_kv_argmax_slot, @"mt_kv_argmax_f32")
@@ -4159,6 +4787,8 @@ typedef struct {
     uint64_t d_logits;
     uint64_t d_argmax;
     uint64_t d_out_tokens;
+    uint64_t d_split_kv;
+    uint64_t split_kv_bytes;
     void *queue_obj;
 } MetalKvSession;
 
@@ -4289,6 +4919,9 @@ void marrow_metal_kv_close(uint64_t handle) {
     if (s->d_logits) marrow_metal_train_free(s->d_logits);
     if (s->d_argmax) marrow_metal_train_free(s->d_argmax);
     if (s->d_out_tokens) marrow_metal_train_free(s->d_out_tokens);
+    if (s->d_split_kv) marrow_metal_train_free(s->d_split_kv);
+    s->d_split_kv = 0u;
+    s->split_kv_bytes = 0u;
     if (s->queue_obj) {
         CFBridgingRelease(s->queue_obj);
         s->queue_obj = NULL;
@@ -4822,6 +5455,27 @@ static void mt_kv_encode_linear(
 ) {
     if (w->kind == 4 && w->d_q != 0u && g_mt_kv_gguf_gemv) {
         int32_t k_ok = ((k & 31u) == 0u) && ((w->ggml_type != 12 && w->ggml_type != 13 && w->ggml_type != 14) || ((k & 255u) == 0u));
+        if (seq_q >= 16u && d_x_f16 != 0u && k_ok && ((k & 63u) == 0u)) {
+            mt_kv_ensure_nax_psos();
+            if (g_mt_kv_nax_prefill_gguf) {
+                if (!x_f16_ready) {
+                    uint64_t x_n = seq_q * k;
+                    [e setComputePipelineState:g_mt_kv_f32_to_f16];
+                    [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:1];
+                    [e setBytes:&x_n length:8 atIndex:2];
+                    [e dispatchThreads:MTLSizeMake((NSUInteger)x_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                struct { uint64_t seq_q, n, k, group_size; int32_t add_to_out, ggml_type; } npp = { seq_q, n, k, 0u, add_to_out, w->ggml_type };
+                [e setComputePipelineState:g_mt_kv_nax_prefill_gguf];
+                [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(w->d_q) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(d_y) offset:0 atIndex:2];
+                [e setBytes:&npp length:sizeof(npp) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 63u) / 64u), (NSUInteger)((seq_q + 63u) / 64u), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+        }
         if (seq_q >= 8u && g_mt_kv_gguf_prefill && k_ok) {
             struct { uint64_t seq_q, n, k; int32_t ggml_type, add_to_out; } gpp = { seq_q, n, k, w->ggml_type, add_to_out };
             [e setComputePipelineState:g_mt_kv_gguf_prefill];
@@ -4847,7 +5501,7 @@ static void mt_kv_encode_linear(
         NSUInteger gx_p64 = (NSUInteger)((n + 63u) / 64u);
         NSUInteger gy_p = (NSUInteger)((seq_q + 31u) / 32u);
         NSUInteger gy_p64 = (NSUInteger)((seq_q + 63u) / 64u);
-        struct { uint64_t seq_q, n, k, group_size; int32_t add_to_out; } pp = { seq_q, n, k, w->group_size, add_to_out };
+        struct { uint64_t seq_q, n, k, group_size; int32_t add_to_out, ggml_type; } pp = { seq_q, n, k, w->group_size, add_to_out, 0 };
         if (w->kind == 2 && w->d_q != 0u && w->d_scales != 0u) {
             if (g_mt_kv_nax_prefill_q8 && d_x_f16 != 0u && seq_q >= 16u) {
                 if (!x_f16_ready) {
@@ -5012,7 +5666,8 @@ static void mt_kv_encode_qkv(
         if (seq_q >= 16u && s->d_x_f16 != 0u &&
             (((wq->kind == 1 && wq->d_f16 != 0u) || (wk->kind == 1 && wk->d_f16 != 0u) || (wv->kind == 1 && wv->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16 ||
              ((wq->kind == 2 || wk->kind == 2 || wv->kind == 2) && g_mt_kv_nax_prefill_q8) ||
-             ((wq->kind == 3 || wk->kind == 3 || wv->kind == 3) && g_mt_kv_nax_prefill_q4))) {
+             ((wq->kind == 3 || wk->kind == 3 || wv->kind == 3) && g_mt_kv_nax_prefill_q4) ||
+             ((wq->kind == 4 || wk->kind == 4 || wv->kind == 4) && g_mt_kv_nax_prefill_gguf))) {
             uint64_t x_n = seq_q * s->dim;
             [e setComputePipelineState:g_mt_kv_f32_to_f16];
             [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:0];
@@ -5119,7 +5774,8 @@ static void mt_kv_encode_swiglu(
         if (seq_q >= 16u && s->d_x_f16 != 0u &&
             ((((wg->kind == 1 && wg->d_f16 != 0u) || (wu->kind == 1 && wu->d_f16 != 0u)) && g_mt_kv_nax_prefill_f16) ||
              ((wg->kind == 2 || wu->kind == 2) && g_mt_kv_nax_prefill_q8) ||
-             ((wg->kind == 3 || wu->kind == 3) && g_mt_kv_nax_prefill_q4))) {
+             ((wg->kind == 3 || wu->kind == 3) && g_mt_kv_nax_prefill_q4) ||
+             ((wg->kind == 4 || wu->kind == 4) && g_mt_kv_nax_prefill_gguf))) {
             uint64_t x_n = seq_q * s->dim;
             [e setComputePipelineState:g_mt_kv_f32_to_f16];
             [e setBuffer:mt_buf(s->d_h) offset:0 atIndex:0];
@@ -5208,7 +5864,7 @@ static void mt_kv_encode_swiglu(
 
 static void mt_kv_encode_forward_step(
     id<MTLComputeCommandEncoder> e,
-    const MetalKvSession *s,
+    MetalKvSession *s,
     uint64_t d_id_buf,
     uint64_t seq_q,
     uint64_t pos_offset,
@@ -5318,6 +5974,28 @@ static void mt_kv_encode_forward_step(
                 [e setBuffer:mt_buf(s->d_v_in) offset:0 atIndex:10];
                 [e setBytes:&qrp length:sizeof(qrp) atIndex:11];
                 [e dispatchThreadgroups:MTLSizeMake(gx8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (can_fuse_q4_rms && !s->has_qkv_bias && g_mt_kv_gguf_qkv_rms &&
+                       wq->kind == 4 && wk->kind == 4 && wv->kind == 4 &&
+                       (s->dim & 31u) == 0u &&
+                       ((wq->ggml_type != 12 && wq->ggml_type != 13 && wq->ggml_type != 14) || ((s->dim & 255u) == 0u)) &&
+                       ((wk->ggml_type != 12 && wk->ggml_type != 13 && wk->ggml_type != 14) || ((s->dim & 255u) == 0u)) &&
+                       ((wv->ggml_type != 12 && wv->ggml_type != 13 && wv->ggml_type != 14) || ((s->dim & 255u) == 0u))) {
+                struct { uint64_t q_dim, dim, kv_dim; int32_t tq, tk, tv; float eps; } gqrp = { qd, s->dim, s->kv_dim, wq->ggml_type, wk->ggml_type, wv->ggml_type, s->eps };
+                NSUInteger gx4 = (NSUInteger)((qd + 2u * s->kv_dim + 3u) / 4u);
+                NSUInteger sh_bytes = (NSUInteger)(((s->dim + 3u) / 4u) * 16u);
+                if (sh_bytes < 16u) sh_bytes = 16u;
+                [e setComputePipelineState:g_mt_kv_gguf_qkv_rms];
+                [e setThreadgroupMemoryLength:sh_bytes atIndex:0];
+                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(s->weights[b].d_f32) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(wq->d_q) offset:0 atIndex:2];
+                [e setBuffer:mt_buf(wk->d_q) offset:0 atIndex:3];
+                [e setBuffer:mt_buf(wv->d_q) offset:0 atIndex:4];
+                [e setBuffer:mt_buf(s->d_q_in) offset:0 atIndex:5];
+                [e setBuffer:mt_buf(s->d_k_in) offset:0 atIndex:6];
+                [e setBuffer:mt_buf(s->d_v_in) offset:0 atIndex:7];
+                [e setBytes:&gqrp length:sizeof(gqrp) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake(gx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (can_fuse_q4_rms && !s->has_qkv_bias && g_mt_kv_qkv_q4_rms &&
                        wq->kind == 3 && wk->kind == 3 && wv->kind == 3 &&
                        wq->group_size == wk->group_size && wq->group_size == wv->group_size &&
@@ -5467,11 +6145,14 @@ static void mt_kv_encode_forward_step(
                     s->heads, s->kv_heads, seq_q, s->head_dim, pos_offset, s->max_seq, scale
                 };
                 id<MTLComputePipelineState> fa_f16_pso = nil;
+                NSUInteger fa_br = 32u, fa_ntg = 128u;
                 if (seq_q >= 16u) {
                     if (s->head_dim == 32u) fa_f16_pso = g_mt_kv_fa32_f16;
                     else if (s->head_dim == 64u) fa_f16_pso = g_mt_kv_fa64_f16;
                     else if (s->head_dim == 128u) fa_f16_pso = g_mt_kv_fa128_f16;
+                    else if (s->head_dim == 256u) { fa_f16_pso = g_mt_kv_fa256_f16; fa_br = 16u; fa_ntg = 64u; }
                 }
+                uint64_t total_len = pos_offset + seq_q;
                 if (fa_f16_pso) {
                     [e setComputePipelineState:fa_f16_pso];
                     [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
@@ -5479,7 +6160,42 @@ static void mt_kv_encode_forward_step(
                     [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
                     [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:3];
                     [e setBytes:&sp length:sizeof(sp) atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((seq_q + 31u) / 32u), (NSUInteger)s->heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((seq_q + fa_br - 1u) / fa_br), (NSUInteger)s->heads, 1) threadsPerThreadgroup:MTLSizeMake(fa_ntg, 1, 1)];
+                } else if (seq_q == 1u && total_len >= 512u && s->head_dim <= 256u && g_mt_kv_split_kv_f16 && g_mt_kv_split_kv_combine) {
+                    uint64_t n_splits = (total_len + 255u) / 256u;
+                    uint64_t need_b = s->heads * n_splits * (s->head_dim + 2u) * sizeof(float);
+                    if (!s->d_split_kv || s->split_kv_bytes < need_b) {
+                        uint64_t new_b = need_b < (1u << 20) ? (1u << 20) : (need_b * 2u);
+                        if (s->d_split_kv) marrow_metal_train_free(s->d_split_kv);
+                        s->d_split_kv = 0u;
+                        s->split_kv_bytes = 0u;
+                        if (marrow_metal_train_alloc(new_b, &s->d_split_kv) == 0) s->split_kv_bytes = new_b;
+                    }
+                    if (s->d_split_kv) {
+                        struct { uint64_t heads, kv_heads, head_dim, total_len, max_seq, n_splits; float scale; uint32_t _pad; } skp = {
+                            s->heads, s->kv_heads, s->head_dim, total_len, s->max_seq, n_splits, scale, 0u
+                        };
+                        [e setComputePipelineState:g_mt_kv_split_kv_f16];
+                        [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
+                        [e setBuffer:mt_buf(s->k_cache[l]) offset:0 atIndex:1];
+                        [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
+                        [e setBuffer:mt_buf(s->d_split_kv) offset:0 atIndex:3];
+                        [e setBytes:&skp length:sizeof(skp) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)s->heads, (NSUInteger)n_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [e setComputePipelineState:g_mt_kv_split_kv_combine];
+                        [e setBuffer:mt_buf(s->d_split_kv) offset:0 atIndex:0];
+                        [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:1];
+                        [e setBytes:&skp length:sizeof(skp) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)s->heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [e setComputePipelineState:g_mt_kv_gqa_sdpa_f16];
+                        [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
+                        [e setBuffer:mt_buf(s->k_cache[l]) offset:0 atIndex:1];
+                        [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
+                        [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:3];
+                        [e setBytes:&sp length:sizeof(sp) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(s->heads * seq_q), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 } else {
                     [e setComputePipelineState:g_mt_kv_gqa_sdpa_f16];
                     [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
@@ -5537,11 +6253,14 @@ static void mt_kv_encode_forward_step(
                 s->heads, s->kv_heads, seq_q, s->head_dim, pos_offset, s->max_seq, scale
             };
             id<MTLComputePipelineState> fa_pso = nil;
+            NSUInteger fa_br = 32u, fa_ntg = 128u;
             if (seq_q >= 16u) {
                 if (s->head_dim == 32u) fa_pso = g_mt_kv_fa32;
                 else if (s->head_dim == 64u) fa_pso = g_mt_kv_fa64;
                 else if (s->head_dim == 128u) fa_pso = g_mt_kv_fa128;
+                else if (s->head_dim == 256u) { fa_pso = g_mt_kv_fa256; fa_br = 16u; fa_ntg = 64u; }
             }
+            uint64_t total_len = pos_offset + seq_q;
             if (fa_pso) {
                 [e setComputePipelineState:fa_pso];
                 [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
@@ -5549,7 +6268,42 @@ static void mt_kv_encode_forward_step(
                 [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
                 [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:3];
                 [e setBytes:&sp length:sizeof(sp) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((seq_q + 31u) / 32u), (NSUInteger)s->heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((seq_q + fa_br - 1u) / fa_br), (NSUInteger)s->heads, 1) threadsPerThreadgroup:MTLSizeMake(fa_ntg, 1, 1)];
+            } else if (seq_q == 1u && total_len >= 512u && s->head_dim <= 256u && g_mt_kv_split_kv_f32 && g_mt_kv_split_kv_combine) {
+                uint64_t n_splits = (total_len + 255u) / 256u;
+                uint64_t need_b = s->heads * n_splits * (s->head_dim + 2u) * sizeof(float);
+                if (!s->d_split_kv || s->split_kv_bytes < need_b) {
+                    uint64_t new_b = need_b < (1u << 20) ? (1u << 20) : (need_b * 2u);
+                    if (s->d_split_kv) marrow_metal_train_free(s->d_split_kv);
+                    s->d_split_kv = 0u;
+                    s->split_kv_bytes = 0u;
+                    if (marrow_metal_train_alloc(new_b, &s->d_split_kv) == 0) s->split_kv_bytes = new_b;
+                }
+                if (s->d_split_kv) {
+                    struct { uint64_t heads, kv_heads, head_dim, total_len, max_seq, n_splits; float scale; uint32_t _pad; } skp = {
+                        s->heads, s->kv_heads, s->head_dim, total_len, s->max_seq, n_splits, scale, 0u
+                    };
+                    [e setComputePipelineState:g_mt_kv_split_kv_f32];
+                    [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->k_cache[l]) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
+                    [e setBuffer:mt_buf(s->d_split_kv) offset:0 atIndex:3];
+                    [e setBytes:&skp length:sizeof(skp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)s->heads, (NSUInteger)n_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e setComputePipelineState:g_mt_kv_split_kv_combine];
+                    [e setBuffer:mt_buf(s->d_split_kv) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:1];
+                    [e setBytes:&skp length:sizeof(skp) atIndex:2];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)s->heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [e setComputePipelineState:g_mt_kv_gqa_sdpa];
+                    [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
+                    [e setBuffer:mt_buf(s->k_cache[l]) offset:0 atIndex:1];
+                    [e setBuffer:mt_buf(s->v_cache[l]) offset:0 atIndex:2];
+                    [e setBuffer:mt_buf(s->d_attn_out) offset:0 atIndex:3];
+                    [e setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(s->heads * seq_q), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             } else {
                 [e setComputePipelineState:g_mt_kv_gqa_sdpa];
                 [e setBuffer:mt_buf(s->d_q_rot) offset:0 atIndex:0];
@@ -5605,6 +6359,24 @@ static void mt_kv_encode_forward_step(
                 [e setBuffer:mt_buf(s->d_gate) offset:0 atIndex:6];
                 [e setBytes:&srp length:sizeof(srp) atIndex:7];
                 [e dispatchThreadgroups:MTLSizeMake(gx8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (can_fuse_q4_rms && g_mt_kv_gguf_swiglu_rms &&
+                       wg->kind == 4 && wu->kind == 4 &&
+                       (s->dim & 31u) == 0u &&
+                       ((wg->ggml_type != 12 && wg->ggml_type != 13 && wg->ggml_type != 14) || ((s->dim & 255u) == 0u)) &&
+                       ((wu->ggml_type != 12 && wu->ggml_type != 13 && wu->ggml_type != 14) || ((s->dim & 255u) == 0u))) {
+                struct { uint64_t n, k; int32_t tg, tu; float eps; uint32_t _pad; } gsrp = { s->hidden, s->dim, wg->ggml_type, wu->ggml_type, s->eps, 0u };
+                NSUInteger gx4 = (NSUInteger)((s->hidden + 3u) / 4u);
+                NSUInteger sh_bytes = (NSUInteger)(((s->dim + 3u) / 4u) * 16u);
+                if (sh_bytes < 16u) sh_bytes = 16u;
+                [e setComputePipelineState:g_mt_kv_gguf_swiglu_rms];
+                [e setThreadgroupMemoryLength:sh_bytes atIndex:0];
+                [e setBuffer:mt_buf(s->d_x) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(s->weights[b + 5u].d_f32) offset:0 atIndex:1];
+                [e setBuffer:mt_buf(wg->d_q) offset:0 atIndex:2];
+                [e setBuffer:mt_buf(wu->d_q) offset:0 atIndex:3];
+                [e setBuffer:mt_buf(s->d_gate) offset:0 atIndex:4];
+                [e setBytes:&gsrp length:sizeof(gsrp) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(gx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (can_fuse_q4_rms && g_mt_kv_swiglu_q4_rms &&
                        wg->kind == 3 && wu->kind == 3 && wg->group_size == wu->group_size &&
                        (wg->group_size & 15u) == 0u) {
