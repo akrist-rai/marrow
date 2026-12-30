@@ -1,0 +1,111 @@
+{
+  "device": "metal",
+  "rope_scales": {
+    "linear_4k": {
+      "max_pos": 4096,
+      "cpu_tokens": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "gpu_tokens": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "exact_match": true
+    },
+    "llama3_8k": {
+      "max_pos": 8192,
+      "cpu_tokens": [
+        62,
+        62,
+        62,
+        62,
+        62,
+        62,
+        62,
+        62
+      ],
+      "gpu_tokens": [
+        62,
+        62,
+        62,
+        62,
+        62,
+        62,
+        62,
+        62
+      ],
+      "exact_match": true
+    },
+    "yarn_16k": {
+      "max_pos": 16384,
+      "cpu_tokens": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "gpu_tokens": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "exact_match": true
+    },
+    "dynamic_32k": {
+      "max_pos": 32768,
+      "cpu_tokens": [
+        42,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "gpu_tokens": [
+        42,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "exact_match": true
+    }
+  },
+  "kv_drift": {
+    "tokens_scored": 1199,
+    "fp32_ppl": 164.3691,
+    "fp16_ppl": 164.368,
+    "int8_ppl": 164.3753,
+    "fp16_rel_drift": 7e-06,
+    "int8_rel_drift": 3.8e-05,
+    "pass": true
+  },
+  "overall_pass": true
+}

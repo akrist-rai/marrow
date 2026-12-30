@@ -1,7 +1,9 @@
 """Thin zero-dependency Python wrapper around marrow native binaries and C ABI exports."""
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -10,8 +12,50 @@ __version__ = "0.3.5"
 
 def default_binary(name: str = "marrow_run") -> Path:
     repo_root = Path(__file__).resolve().parents[2]
-    suffix = ".exe" if Path("C:/").exists() else ""
+    suffix = ".exe" if os.name == "nt" else ""
     return repo_root / "build" / f"{name}{suffix}"
+
+
+def default_dlpack_lib() -> Path:
+    env_lib = os.environ.get("MARROW_DLPACK_LIB")
+    if env_lib:
+        return Path(env_lib)
+    repo_root = Path(__file__).resolve().parents[2]
+    if os.name == "nt":
+        return repo_root / "build" / "marrow_dlpack.dll"
+    ext = "dylib" if os.uname().sysname == "Darwin" else "so"
+    return repo_root / "build" / f"libmarrow_dlpack.{ext}"
+
+
+def load_dlpack_bridge(lib_path: str | Path | None = None) -> ctypes.CDLL:
+    """Load the thread-safe zero-copy DLPack bridge compiled from pkg/marrow_py/dlpack_bridge.c."""
+    target = Path(lib_path) if lib_path is not None else default_dlpack_lib()
+    if not target.exists():
+        raise FileNotFoundError(
+            f"marrow DLPack bridge not found at {target}. Set MARROW_DLPACK_LIB or compile pkg/marrow_py/dlpack_bridge.c."
+        )
+    lib = ctypes.CDLL(str(target))
+    lib.marrow_py_live_handles.argtypes = []
+    lib.marrow_py_live_handles.restype = ctypes.c_uint64
+    lib.marrow_py_tensor_create_f32.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int64), ctypes.c_int32]
+    lib.marrow_py_tensor_create_f32.restype = ctypes.c_uint64
+    lib.marrow_py_tensor_free.argtypes = [ctypes.c_uint64]
+    lib.marrow_py_tensor_free.restype = None
+    lib.marrow_py_tensor_ndim.argtypes = [ctypes.c_uint64]
+    lib.marrow_py_tensor_ndim.restype = ctypes.c_int32
+    lib.marrow_py_tensor_shape.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_int64), ctypes.c_int32]
+    lib.marrow_py_tensor_shape.restype = ctypes.c_int32
+    lib.marrow_py_tensor_copy_f32.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_float), ctypes.c_uint64]
+    lib.marrow_py_tensor_copy_f32.restype = ctypes.c_int32
+    lib.marrow_py_tensor_add.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    lib.marrow_py_tensor_add.restype = ctypes.c_uint64
+    lib.marrow_py_tensor_matmul.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    lib.marrow_py_tensor_matmul.restype = ctypes.c_uint64
+    lib.marrow_py_to_dlpack.argtypes = [ctypes.c_uint64]
+    lib.marrow_py_to_dlpack.restype = ctypes.c_void_p
+    lib.marrow_py_from_dlpack.argtypes = [ctypes.c_void_p]
+    lib.marrow_py_from_dlpack.restype = ctypes.c_uint64
+    return lib
 
 
 def fit_estimate_bytes(

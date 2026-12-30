@@ -116,6 +116,25 @@ pub fn UnifiedTrainer.finish_micro_step(
     let avg_loss = (tr.loss_sum / tr.accum_count.to_f64()).to_f32()
     tr.loss_sum = 0.0f64
     tr.accum_count = 0u64
+    if target_accum > 1u64 {
+        let inv_accum = 1.0f32 / target_accum.to_f32()
+        for pi in 0u64..opt.params.len() {
+            if ctx.get_grad(opt.params[pi])? is .Some(g_t) {
+                let gmeta = ctx.resolve_meta(g_t)?
+                if marrow_core.dev_is_gpu(gmeta.device) {
+                    let scaled = ctx.mul_scalar(g_t, inv_accum)?
+                    ctx.pin(scaled)?
+                    ctx.set_grad(opt.params[pi], scaled)?
+                } else {
+                    let gv = ctx.to_f32_vec(g_t)?
+                    let scaled = Vec.with_capacity<f32>(gv.len())
+                    for j in 0u64..gv.len() { scaled.push(gv[j] * inv_accum) }
+                    ctx.write_f32_inplace(g_t, scaled)?
+                }
+            }
+        }
+        ctx.drain_external_frees_backend()
+    }
     let lr = tr.scheduler.step_adamw(mut opt, tr.step)
     let (did_step, gnorm) = tr.amp.unscale_and_step_adamw(mut ctx, mut opt, tr.cfg.max_grad_norm)?
     opt.zero_grad_backend(mut ctx)?
@@ -131,6 +150,14 @@ pub fn UnifiedTrainer.finish_micro_step(
     tr.step += 1u64
     tr.history.push(rec)
     .Some(rec)
+}
+
+pub fn UnifiedTrainer.should_eval(tr: UnifiedTrainer) -> bool {
+    tr.cfg.eval_every > 0u64 && tr.step > 0u64 && (tr.step % tr.cfg.eval_every) == 0u64
+}
+
+pub fn UnifiedTrainer.should_save(tr: UnifiedTrainer) -> bool {
+    tr.cfg.save_every > 0u64 && tr.step > 0u64 && (tr.step % tr.cfg.save_every) == 0u64
 }
 
 pub fn UnifiedTrainer.telemetry_jsonl(tr: UnifiedTrainer) -> str {

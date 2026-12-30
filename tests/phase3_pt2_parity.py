@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,7 +27,17 @@ from marrow_export import export_module_to_pt2
 WORK_DIR = REPO_ROOT / "build" / "phase3_models"
 MARROW_RUN_EXE = REPO_ROOT / "build" / "marrow_run.exe"
 RECEIPT_PATH = REPO_ROOT / "results" / "phase3-pt2-parity.json"
-BLOOD_EXE = Path("D:/tools/blood-0.0.25/bin/blood.exe")
+def _find_blood_exe() -> Path:
+    env_bin = os.environ.get("BLOOD_BIN")
+    if env_bin and Path(env_bin).exists():
+        return Path(env_bin)
+    found = shutil.which("blood")
+    if found:
+        return Path(found)
+    return Path("blood")
+
+
+BLOOD_EXE = _find_blood_exe()
 
 
 def write_npy_tensor(path: Path, tensor: torch.Tensor) -> None:

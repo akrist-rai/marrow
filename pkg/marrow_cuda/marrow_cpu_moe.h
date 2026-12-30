@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -423,10 +427,96 @@ MCM_AVX2_ATTR static void mcm_gemv_q6_k_avx2(const uint8_t* w_bytes, const float
 }
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+static inline void mcm_gemv_f32_neon(const float* w, const float* x, float* y, int rows, int cols) {
+    for (int r = 0; r < rows; ++r) {
+        const float* wr = w + (size_t)r * (size_t)cols;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            acc = vmlaq_f32(acc, vld1q_f32(wr + c), vld1q_f32(x + c));
+        }
+        float sum = vaddvq_f32(acc);
+        for (; c < cols; ++c) sum += wr[c] * x[c];
+        y[r] = sum;
+    }
+}
+
+static inline void mcm_gemv_q8_0_neon(const uint8_t* w_bytes, const float* x, float* y, int rows, int cols) {
+    int n_blocks = cols >> 5;
+    size_t row_bytes = (size_t)n_blocks * 34u;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = w_bytes + (size_t)r * row_bytes;
+        float sum = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = wr + (size_t)b * 34u;
+            float d = mcm_f16_to_f32(mcm_read_u16_le(blk));
+            const int8_t* qs = (const int8_t*)(blk + 2);
+            const float* xb = x + (size_t)b * 32u;
+            float32x4_t bacc = vdupq_n_f32(0.0f);
+            for (int i = 0; i < 32; i += 8) {
+                int8x8_t q8 = vld1_s8(qs + i);
+                int16x8_t q16 = vmovl_s8(q8);
+                float32x4_t ql = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+                float32x4_t qh = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+                bacc = vmlaq_f32(bacc, ql, vld1q_f32(xb + i));
+                bacc = vmlaq_f32(bacc, qh, vld1q_f32(xb + i + 4));
+            }
+            sum += d * vaddvq_f32(bacc);
+        }
+        y[r] = sum;
+    }
+}
+
+static inline void mcm_gemv_q4_k_neon(const uint8_t* w_bytes, const float* x, float* y, int rows, int cols) {
+    int n_blocks = cols >> 8;
+    size_t row_bytes = (size_t)n_blocks * 144u;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = w_bytes + (size_t)r * row_bytes;
+        float sum = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = wr + (size_t)b * 144u;
+            float d = mcm_f16_to_f32(mcm_read_u16_le(blk));
+            float dmin = mcm_f16_to_f32(mcm_read_u16_le(blk + 2));
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qs = blk + 16;
+            const float* xb = x + (size_t)b * 256u;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc1, m1, sc2, m2;
+                mcm_get_scale_min_k4(j * 2, scales, &sc1, &m1);
+                mcm_get_scale_min_k4(j * 2 + 1, scales, &sc2, &m2);
+                float32x4_t vd1 = vdupq_n_f32(d * (float)sc1);
+                float32x4_t vm1 = vdupq_n_f32(dmin * (float)m1);
+                float32x4_t vd2 = vdupq_n_f32(d * (float)sc2);
+                float32x4_t vm2 = vdupq_n_f32(dmin * (float)m2);
+                const uint8_t* q = qs + j * 32;
+                const float* x0 = xb + j * 64;
+                const float* x1 = x0 + 32;
+                for (int l = 0; l < 32; l += 4) {
+                    uint32_t wv;
+                    memcpy(&wv, q + l, 4);
+                    uint32_t lo_i[4] = { wv & 0x0Fu, (wv >> 8) & 0x0Fu, (wv >> 16) & 0x0Fu, (wv >> 24) & 0x0Fu };
+                    uint32_t hi_i[4] = { (wv >> 4) & 0x0Fu, (wv >> 12) & 0x0Fu, (wv >> 20) & 0x0Fu, (wv >> 28) & 0x0Fu };
+                    float32x4_t ql = vcvtq_f32_u32(vld1q_u32(lo_i));
+                    float32x4_t qh = vcvtq_f32_u32(vld1q_u32(hi_i));
+                    acc = vmlaq_f32(acc, vsubq_f32(vmulq_f32(vd1, ql), vm1), vld1q_f32(x0 + l));
+                    acc = vmlaq_f32(acc, vsubq_f32(vmulq_f32(vd2, qh), vm2), vld1q_f32(x1 + l));
+                }
+            }
+            sum += vaddvq_f32(acc);
+        }
+        y[r] = sum;
+    }
+}
+#endif
+
 static inline void marrow_cpu_gemv_f32_c(const float* w, const float* x, float* y, int rows, int cols) {
     if (!w || !x || !y || rows <= 0 || cols <= 0) return;
 #if defined(_M_X64) || defined(__x86_64__)
     if (marrow_cpu_has_avx2_fma_c()) { mcm_gemv_f32_avx2(w, x, y, rows, cols); return; }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    mcm_gemv_f32_neon(w, x, y, rows, cols); return;
 #endif
     for (int r = 0; r < rows; ++r) {
         const float* wr = w + (size_t)r * (size_t)cols;
@@ -453,6 +543,8 @@ static inline void marrow_cpu_gemv_q8_0_c(const uint8_t* w_bytes, const float* x
     if (!w_bytes || !x || !y || rows <= 0 || cols <= 0 || (cols & 31) != 0) return;
 #if defined(_M_X64) || defined(__x86_64__)
     if (marrow_cpu_has_avx2_fma_c()) { mcm_gemv_q8_0_avx2(w_bytes, x, y, rows, cols); return; }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    mcm_gemv_q8_0_neon(w_bytes, x, y, rows, cols); return;
 #endif
     int n_blocks = cols >> 5;
     size_t row_bytes = (size_t)n_blocks * 34u;
@@ -476,6 +568,8 @@ static inline void marrow_cpu_gemv_q4_k_c(const uint8_t* w_bytes, const float* x
     if (!w_bytes || !x || !y || rows <= 0 || cols <= 0 || (cols & 255) != 0) return;
 #if defined(_M_X64) || defined(__x86_64__)
     if (marrow_cpu_has_avx2_fma_c()) { mcm_gemv_q4_k_avx2(w_bytes, x, y, rows, cols); return; }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    mcm_gemv_q4_k_neon(w_bytes, x, y, rows, cols); return;
 #endif
     int n_blocks = cols >> 8;
     size_t row_bytes = (size_t)n_blocks * 144u;
