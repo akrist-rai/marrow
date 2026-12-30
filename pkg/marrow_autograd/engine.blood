@@ -111,6 +111,18 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
         GradNode.MomGdnChunkFinal { out_node } => {
             push_if_valid(mut stack, out_node)
         }
+        GradNode.SparseGdn { q, k, v, log_g, beta, r_weights, init_state, .. } => {
+            push_if_valid(mut stack, q.meta.grad_node_idx)
+            push_if_valid(mut stack, k.meta.grad_node_idx)
+            push_if_valid(mut stack, v.meta.grad_node_idx)
+            push_if_valid(mut stack, log_g.meta.grad_node_idx)
+            push_if_valid(mut stack, beta.meta.grad_node_idx)
+            push_if_valid(mut stack, r_weights.meta.grad_node_idx)
+            if init_state is .Some(s0) { push_if_valid(mut stack, s0.meta.grad_node_idx) }
+        }
+        GradNode.SparseGdnFinal { out_node } => {
+            push_if_valid(mut stack, out_node)
+        }
         GradNode.Sdpa { q, k, v, .. } => {
             push_if_valid(mut stack, q.meta.grad_node_idx)
             push_if_valid(mut stack, k.meta.grad_node_idx)
@@ -414,6 +426,9 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     let hs = final_s_node != marrow_core.NO_GRAD_NODE && final_s_node < n_nodes && node_grads[final_s_node] != marrow_core.NO_GRAD_NODE
                     let hm = final_m_node != marrow_core.NO_GRAD_NODE && final_m_node < n_nodes && node_grads[final_m_node] != marrow_core.NO_GRAD_NODE
                     hs || hm
+                }
+                .Some(GradNode.SparseGdn { final_node, .. }) => {
+                    final_node != marrow_core.NO_GRAD_NODE && final_node < n_nodes && node_grads[final_node] != marrow_core.NO_GRAD_NODE
                 }
                 _ => false,
             }
@@ -1202,6 +1217,29 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 }
                 if init_m is .Some(m0) && dim_opt is .Some(dm) {
                     if m0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, m0.meta.grad_node_idx, dm)? }
+                }
+            }
+            GradNode.SparseGdnFinal { out_node } => {
+                finish_edge(mut deps, mut ready, out_node)
+            }
+            GradNode.SparseGdn { q, k, v, log_g, beta, r_weights, init_state, ckpts, shift_key, final_node } => {
+                let g_out_opt: Option<marrow_core.Tensor> = if g_raw != marrow_core.NO_GRAD_NODE { .Some(g) } else { .None }
+                let g_fin_opt: Option<marrow_core.Tensor> = if final_node != marrow_core.NO_GRAD_NODE && final_node < n_nodes && node_grads[final_node] != marrow_core.NO_GRAD_NODE {
+                    .Some(marrow_core.Tensor { key_raw: node_grads[final_node] })
+                } else {
+                    .None
+                }
+                let (dq, dk, dv, dlg, dbt, drw, dis_opt) = backward_sparse_gdn(
+                    mut ctx, q, k, v, log_g, beta, r_weights, init_state, ckpts, shift_key, g_out_opt, g_fin_opt,
+                )?
+                if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
+                if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
+                if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }
+                if log_g.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, log_g.meta.grad_node_idx, dlg)? }
+                if beta.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, beta.meta.grad_node_idx, dbt)? }
+                if r_weights.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, r_weights.meta.grad_node_idx, drw)? }
+                if init_state is .Some(s0) && dis_opt is .Some(di) {
+                    if s0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, s0.meta.grad_node_idx, di)? }
                 }
             }
             GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, window_size, scale } => {

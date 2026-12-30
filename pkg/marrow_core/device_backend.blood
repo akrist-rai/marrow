@@ -70,6 +70,8 @@ pub const DEV_OP_GDN_CHUNK_FWD: u16 = 68u16
 pub const DEV_OP_GDN_CHUNK_BWD: u16 = 69u16
 pub const DEV_OP_MOM_GDN_CHUNK_FWD: u16 = 70u16
 pub const DEV_OP_MOM_GDN_CHUNK_BWD: u16 = 71u16
+pub const DEV_OP_SPARSE_GDN_FWD: u16 = 72u16
+pub const DEV_OP_SPARSE_GDN_BWD: u16 = 73u16
 
 // Unary sub-opcodes (`ints[0]` for `DEV_OP_UNARY` / `DEV_OP_UNARY_BWD`).
 pub const DEV_UNARY_NEG: i64 = 0i64

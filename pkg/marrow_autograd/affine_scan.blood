@@ -969,3 +969,213 @@ fn backward_mom_gdn_chunk(
     }
     (dqt, dkt, dvt, dlgt, dbtt, dtht, dis_opt, dim_opt)
 }
+
+/// Zero-expansion multi-bank sparse Gated Delta Rule (`q, k, v: [B, T, H, D]`, `log_g, beta, r_weights: [B, T, H, E]`).
+/// Returns `(out: [B, T, H, D], final_state: [B, H, E, D, D])` with sparse-skip fast paths on CUDA.
+pub fn ag_sparse_bank_gdn(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    q: marrow_core.Tensor,
+    k: marrow_core.Tensor,
+    v: marrow_core.Tensor,
+    log_g: marrow_core.Tensor,
+    beta: marrow_core.Tensor,
+    r_weights: marrow_core.Tensor,
+    init_state: Option<marrow_core.Tensor>,
+    shift_key: bool,
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let qm = ctx.resolve_meta(q)?
+    let km = ctx.resolve_meta(k)?
+    let vm = ctx.resolve_meta(v)?
+    let gm = ctx.resolve_meta(log_g)?
+    let bm = ctx.resolve_meta(beta)?
+    let rm = ctx.resolve_meta(r_weights)?
+    if qm.rank != 4u8 || km.rank != 4u8 || vm.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_sparse_bank_gdn expects rank-4 [B, T, H, D] for q, k, v" }
+    }
+    if gm.rank != 4u8 || bm.rank != 4u8 || rm.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_sparse_bank_gdn expects rank-4 [B, T, H, E] for log_g, beta, r_weights" }
+    }
+    let bsz = qm.shape[0u64]
+    let seq = qm.shape[1u64]
+    let nh = qm.shape[2u64]
+    let hd = qm.shape[3u64]
+    let eb = gm.shape[3u64]
+    if gm.shape[0u64] != bsz || gm.shape[1u64] != seq || gm.shape[2u64] != nh || bm.shape[3u64] != eb || rm.shape[3u64] != eb {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ag_sparse_bank_gdn shape mismatch" }
+    }
+    let is_cuda = match qm.device { marrow_core.Device.Cuda { .. } => true, _ => false }
+    if seq == 0u64 {
+        let z_out = if marrow_core.dev_is_gpu(qm.device) {
+            ctx.full_on_device([bsz, 0u64, nh, hd], 0.0f32, qm.dtype, qm.device, false)?
+        } else { ctx.zeros([bsz, 0u64, nh, hd], qm.dtype, false)? }
+        let s_out = match init_state {
+            .Some(s0) => s0
+            .None => if marrow_core.dev_is_gpu(qm.device) {
+                ctx.full_on_device([bsz, nh, eb, hd, hd], 0.0f32, qm.dtype, qm.device, false)?
+            } else { ctx.zeros([bsz, nh, eb, hd, hd], qm.dtype, false)? }
+        }
+        return (z_out, s_out)
+    }
+
+    if is_cuda {
+        let has_init = init_state.is_some()
+        let need_s0 = match init_state { .Some(s0) => (ctx.resolve_meta(s0)?).requires_grad, .None => false }
+        let need_grad = tape.grad_enabled && (needs_grad_any(ctx, [q, k, v, log_g, beta, r_weights])? || need_s0)
+        let (qp, dev, qmc) = ctx.dev_ptr_contig(q)?
+        let (kp, _1, _m1) = ctx.dev_ptr_contig(k)?
+        let (vp, _2, _m2) = ctx.dev_ptr_contig(v)?
+        let (lgp, _3, _m3) = ctx.dev_ptr_contig(log_g)?
+        let (btp, _4, _m4) = ctx.dev_ptr_contig(beta)?
+        let (rwp, _5, _m5) = ctx.dev_ptr_contig(r_weights)?
+        let s0p = match init_state { .Some(s0) => (ctx.dev_ptr_contig(s0)?).0, .None => 0u64 }
+        let out_t = ctx.alloc_device_tensor([bsz, seq, nh, hd, 0u64, 0u64, 0u64, 0u64], 4u8, qmc.dtype, dev, false)?
+        let fin_t = ctx.alloc_device_tensor([bsz, nh, eb, hd, hd, 0u64, 0u64, 0u64], 5u8, qmc.dtype, dev, false)?
+        let n_ck = (seq + 15u64) / 16u64
+        let ck_t = if need_grad {
+            ctx.alloc_device_tensor([bsz * nh * eb, n_ck, hd, hd, 0u64, 0u64, 0u64, 0u64], 4u8, marrow_core.DType.F32, dev, false)?
+        } else {
+            fin_t
+        }
+        let (op, _od, _om) = ctx.dev_tensor_ptr(out_t)?
+        let (fp, _fd, _fm) = ctx.dev_tensor_ptr(fin_t)?
+        let ckp = if need_grad { (ctx.dev_tensor_ptr(ck_t)?).0 } else { 0u64 }
+        let ints = [
+            bsz.to_i64(), seq.to_i64(), nh.to_i64(), eb.to_i64(), hd.to_i64(),
+            if has_init { 1i64 } else { 0i64 },
+            if shift_key { 1i64 } else { 0i64 },
+            if need_grad { 1i64 } else { 0i64 },
+        ]
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SPARSE_GDN_FWD, qmc.dtype, [qp, kp, vp, lgp, btp, rwp, s0p, op, fp, ckp], ints, []) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        if !need_grad {
+            return (out_t, fin_t)
+        }
+        let _lq = tape.ensure_leaf_node(mut ctx, q)?
+        let _lk = tape.ensure_leaf_node(mut ctx, k)?
+        let _lv = tape.ensure_leaf_node(mut ctx, v)?
+        let _llg = tape.ensure_leaf_node(mut ctx, log_g)?
+        let _lbt = tape.ensure_leaf_node(mut ctx, beta)?
+        let _lrw = tape.ensure_leaf_node(mut ctx, r_weights)?
+        let saved_s0: Option<SavedTensor> = match init_state {
+            .Some(s0) => {
+                let _ls = tape.ensure_leaf_node(mut ctx, s0)?
+                .Some(save_tensor(ctx, s0)?)
+            }
+            .None => .None
+        }
+        let out_node_id = tape.nodes.len()
+        let final_node_id = out_node_id + 1u64
+        let out_grad = mark_output_grad(mut ctx, mut tape, out_t, GradNode.SparseGdn {
+            q: save_tensor(ctx, q)?,
+            k: save_tensor(ctx, k)?,
+            v: save_tensor(ctx, v)?,
+            log_g: save_tensor(ctx, log_g)?,
+            beta: save_tensor(ctx, beta)?,
+            r_weights: save_tensor(ctx, r_weights)?,
+            init_state: saved_s0,
+            ckpts: save_tensor(ctx, ck_t)?,
+            shift_key: shift_key,
+            final_node: final_node_id,
+        })?
+        let fin_grad = mark_output_grad(mut ctx, mut tape, fin_t, GradNode.SparseGdnFinal { out_node: out_node_id })?
+        return (out_grad, fin_grad)
+    }
+
+    // Pure CPU/Metal fallback over E banks reusing ag_gated_delta_rule_ext
+    let out_acc = ctx.zeros([bsz, seq, nh, hd], qm.dtype, false)?
+    let fin_list = Vec.with_capacity<marrow_core.Tensor>(eb)
+    for e in 0u64..eb {
+        let ei = e.to_i64()
+        let lg_sl = ag_slice_dim(mut ctx, mut tape, log_g, 3i64, ei, ei + 1i64)?
+        let lg_e = ag_squeeze(mut ctx, mut tape, lg_sl, 3i64)?
+        let bt_sl = ag_slice_dim(mut ctx, mut tape, beta, 3i64, ei, ei + 1i64)?
+        let bt_e = ag_squeeze(mut ctx, mut tape, bt_sl, 3i64)?
+        let rw_e = ag_slice_dim(mut ctx, mut tape, r_weights, 3i64, ei, ei + 1i64)?
+        let s0_e: Option<marrow_core.Tensor> = match init_state {
+            .Some(s0) => {
+                let s_sl = ag_slice_dim(mut ctx, mut tape, s0, 2i64, ei, ei + 1i64)?
+                .Some(ag_squeeze(mut ctx, mut tape, s_sl, 2i64)?)
+            }
+            .None => .None
+        }
+        let (o_e, fs_e) = ag_gated_delta_rule_ext(mut ctx, mut tape, q, k, v, lg_e, bt_e, s0_e, 0.0f32, shift_key)?
+        let w_oe = ag_mul(mut ctx, mut tape, o_e, rw_e)?
+        out_acc = if e == 0u64 { w_oe } else { ag_add(mut ctx, mut tape, out_acc, w_oe)? }
+        fin_list.push(ag_unsqueeze(mut ctx, mut tape, fs_e, 2i64)?)
+    }
+    let fin_all = if eb == 1u64 { fin_list[0u64] } else { ag_cat(mut ctx, mut tape, fin_list.view_of(), 2i64)? }
+    (out_acc, fin_all)
+}
+
+fn backward_sparse_gdn(
+    mut ctx: marrow_core.Context,
+    q: SavedTensor,
+    k: SavedTensor,
+    v: SavedTensor,
+    log_g: SavedTensor,
+    beta: SavedTensor,
+    r_weights: SavedTensor,
+    init_state: Option<SavedTensor>,
+    ckpts: SavedTensor,
+    shift_key: bool,
+    g_out: Option<marrow_core.Tensor>,
+    g_final: Option<marrow_core.Tensor>,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor, Option<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.check_version(q.meta)?
+    ctx.check_version(k.meta)?
+    ctx.check_version(v.meta)?
+    ctx.check_version(log_g.meta)?
+    ctx.check_version(beta.meta)?
+    ctx.check_version(r_weights.meta)?
+    ctx.check_version(ckpts.meta)?
+    let bsz = q.meta.shape[0u64]
+    let seq = q.meta.shape[1u64]
+    let nh = q.meta.shape[2u64]
+    let hd = q.meta.shape[3u64]
+    let eb = log_g.meta.shape[3u64]
+    let (qp, dev, qm) = ctx.dev_ptr_contig(q.tensor)?
+    let (kp, _1, _m1) = ctx.dev_ptr_contig(k.tensor)?
+    let (vp, _2, _m2) = ctx.dev_ptr_contig(v.tensor)?
+    let (lgp, _3, _m3) = ctx.dev_ptr_contig(log_g.tensor)?
+    let (btp, _4, _m4) = ctx.dev_ptr_contig(beta.tensor)?
+    let (rwp, _5, _m5) = ctx.dev_ptr_contig(r_weights.tensor)?
+    let (ckp, _6, _m6) = ctx.dev_ptr_contig(ckpts.tensor)?
+    let has_dout = g_out.is_some()
+    let has_dfinal = g_final.is_some()
+    let has_dinit = match init_state { .Some(s0) => s0.meta.requires_grad, .None => false }
+    let dop = match g_out { .Some(t) => (ctx.dev_ptr_contig(t)?).0, .None => 0u64 }
+    let dfp = match g_final { .Some(t) => (ctx.dev_ptr_contig(t)?).0, .None => 0u64 }
+    let dqt = ctx.alloc_device_tensor(qm.shape, 4u8, qm.dtype, dev, false)?
+    let dkt = ctx.alloc_device_tensor(qm.shape, 4u8, qm.dtype, dev, false)?
+    let dvt = ctx.alloc_device_tensor(qm.shape, 4u8, qm.dtype, dev, false)?
+    let dlgt = ctx.alloc_device_tensor([bsz, seq, nh, eb, 0u64, 0u64, 0u64, 0u64], 4u8, qm.dtype, dev, false)?
+    let dbtt = ctx.alloc_device_tensor([bsz, seq, nh, eb, 0u64, 0u64, 0u64, 0u64], 4u8, qm.dtype, dev, false)?
+    let drwt = ctx.alloc_device_tensor([bsz, seq, nh, eb, 0u64, 0u64, 0u64, 0u64], 4u8, qm.dtype, dev, false)?
+    let dinit_opt: Option<marrow_core.Tensor> = if has_dinit {
+        .Some(ctx.alloc_device_tensor([bsz, nh, eb, hd, hd, 0u64, 0u64, 0u64], 5u8, qm.dtype, dev, false)?)
+    } else {
+        .None
+    }
+    let (dqp, _d1, _x1) = ctx.dev_tensor_ptr(dqt)?
+    let (dkp, _d2, _x2) = ctx.dev_tensor_ptr(dkt)?
+    let (dvp, _d3, _x3) = ctx.dev_tensor_ptr(dvt)?
+    let (dlgp, _d4, _x4) = ctx.dev_tensor_ptr(dlgt)?
+    let (dbtp, _d5, _x5) = ctx.dev_tensor_ptr(dbtt)?
+    let (drwp, _d6, _x6) = ctx.dev_tensor_ptr(drwt)?
+    let dip = match dinit_opt { .Some(t) => (ctx.dev_tensor_ptr(t)?).0, .None => 0u64 }
+    let ints = [
+        bsz.to_i64(), seq.to_i64(), nh.to_i64(), eb.to_i64(), hd.to_i64(),
+        if has_dout { 1i64 } else { 0i64 },
+        if has_dfinal { 1i64 } else { 0i64 },
+        if has_dinit { 1i64 } else { 0i64 },
+        if shift_key { 1i64 } else { 0i64 },
+    ]
+    match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SPARSE_GDN_BWD, qm.dtype, [qp, kp, vp, lgp, btp, rwp, ckp, dop, dfp, dqp, dkp, dvp, dlgp, dbtp, drwp, dip], ints, []) {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+    (dqt, dkt, dvt, dlgt, dbtt, drwt, dinit_opt)
+}

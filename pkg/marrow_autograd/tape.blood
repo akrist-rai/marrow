@@ -169,6 +169,8 @@ pub enum GradNode {
     GdnChunkFinal { out_node: u64 }
     MomGdnChunk { q: SavedTensor, k: SavedTensor, v: SavedTensor, log_g: SavedTensor, beta: SavedTensor, theta: SavedTensor, init_s: Option<SavedTensor>, init_m: Option<SavedTensor>, s_ckpts: SavedTensor, m_ckpts: SavedTensor, shift_key: bool, final_s_node: u64, final_m_node: u64 }
     MomGdnChunkFinal { out_node: u64 }
+    SparseGdn { q: SavedTensor, k: SavedTensor, v: SavedTensor, log_g: SavedTensor, beta: SavedTensor, r_weights: SavedTensor, init_state: Option<SavedTensor>, ckpts: SavedTensor, shift_key: bool, final_node: u64 }
+    SparseGdnFinal { out_node: u64 }
     Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, out: Option<SavedTensor>, lse: Option<SavedTensor>, is_causal: bool, window_size: u64, scale: f32 }
     RoPE { input: SavedTensor, theta: f32, seq_len: u64 }
     RoPEOffset { input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64 }
@@ -266,6 +268,8 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.GdnChunkFinal { out_node } => GradNode.GdnChunkFinal { out_node: out_node }
         GradNode.MomGdnChunk { q, k, v, log_g, beta, theta, init_s, init_m, s_ckpts, m_ckpts, shift_key, final_s_node, final_m_node } => GradNode.MomGdnChunk { q: q, k: k, v: v, log_g: log_g, beta: beta, theta: theta, init_s: init_s, init_m: init_m, s_ckpts: s_ckpts, m_ckpts: m_ckpts, shift_key: shift_key, final_s_node: final_s_node, final_m_node: final_m_node }
         GradNode.MomGdnChunkFinal { out_node } => GradNode.MomGdnChunkFinal { out_node: out_node }
+        GradNode.SparseGdn { q, k, v, log_g, beta, r_weights, init_state, ckpts, shift_key, final_node } => GradNode.SparseGdn { q: q, k: k, v: v, log_g: log_g, beta: beta, r_weights: r_weights, init_state: init_state, ckpts: ckpts, shift_key: shift_key, final_node: final_node }
+        GradNode.SparseGdnFinal { out_node } => GradNode.SparseGdnFinal { out_node: out_node }
         GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, window_size, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, out: out, lse: lse, is_causal: is_causal, window_size: window_size, scale: scale }
         GradNode.RoPE { input, theta, seq_len } => GradNode.RoPE { input: input, theta: theta, seq_len: seq_len }
         GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => GradNode.RoPEOffset { input: input, theta: theta, seq_len: seq_len, pos_offset: pos_offset }
