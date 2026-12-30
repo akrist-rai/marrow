@@ -11,7 +11,7 @@
     "i8_exact_diff": "0.0001334",
     "i8_cos_vs_f32": "0.999990",
     "i8_rel_l2": "0.004394",
-    "i4_exact_diff": "0.0008079",
+    "i4_exact_diff": "0.0008080",
     "i4_cos_vs_f32": "0.998026",
     "i4_rel_l2": "0.063222",
     "bytes_f32": "1313280",
@@ -24,19 +24,19 @@
       "f32": {
         "weight_bytes": 251710464,
         "kv_bytes": 3145728,
-        "prefill_ms": 5.7121,
-        "decode_ms": 327.1547,
-        "decode_tok_s": 388.2,
+        "prefill_ms": 5.6747,
+        "decode_ms": 298.177,
+        "decode_tok_s": 425.92,
         "hash": 141983708,
         "mem_vs_fp16": 1.818,
-        "speed_vs_fp16": 0.573
+        "speed_vs_fp16": 0.6
       },
       "fp16": {
         "weight_bytes": 138464256,
         "kv_bytes": 3145728,
-        "prefill_ms": 2.6602,
-        "decode_ms": 187.4787,
-        "decode_tok_s": 677.41,
+        "prefill_ms": 2.5119,
+        "decode_ms": 179.0219,
+        "decode_tok_s": 709.41,
         "hash": 141983708,
         "mem_vs_fp16": 1.0,
         "speed_vs_fp16": 1.0
@@ -44,41 +44,41 @@
       "int8": {
         "weight_bytes": 82095104,
         "kv_bytes": 3145728,
-        "prefill_ms": 2.568,
-        "decode_ms": 128.6763,
-        "decode_tok_s": 986.97,
+        "prefill_ms": 2.5296,
+        "decode_ms": 123.2908,
+        "decode_tok_s": 1030.09,
         "hash": 141983708,
         "mem_vs_fp16": 0.593,
-        "speed_vs_fp16": 1.457
+        "speed_vs_fp16": 1.452
       },
       "int4_g64": {
         "weight_bytes": 57068544,
         "kv_bytes": 3145728,
-        "prefill_ms": 2.9561,
-        "decode_ms": 118.2634,
-        "decode_tok_s": 1073.87,
+        "prefill_ms": 2.9778,
+        "decode_ms": 102.5894,
+        "decode_tok_s": 1237.94,
         "hash": 969068132,
         "mem_vs_fp16": 0.412,
-        "speed_vs_fp16": 1.585
+        "speed_vs_fp16": 1.745
       }
     },
     "llama_12l_d1024": {
       "f32": {
         "weight_bytes": 608276480,
         "kv_bytes": 4718592,
-        "prefill_ms": 14.0274,
-        "decode_ms": 815.264,
-        "decode_tok_s": 155.78,
+        "prefill_ms": 13.5916,
+        "decode_ms": 712.2883,
+        "decode_tok_s": 178.3,
         "hash": 674967917,
         "mem_vs_fp16": 1.895,
-        "speed_vs_fp16": 0.506
+        "speed_vs_fp16": 0.529
       },
       "fp16": {
         "weight_bytes": 320966656,
         "kv_bytes": 4718592,
-        "prefill_ms": 5.8205,
-        "decode_ms": 412.5936,
-        "decode_tok_s": 307.81,
+        "prefill_ms": 5.1814,
+        "decode_ms": 376.8222,
+        "decode_tok_s": 337.03,
         "hash": 674967917,
         "mem_vs_fp16": 1.0,
         "speed_vs_fp16": 1.0
@@ -86,22 +86,22 @@
       "int8": {
         "weight_bytes": 177786880,
         "kv_bytes": 4718592,
-        "prefill_ms": 4.8982,
-        "decode_ms": 247.3195,
-        "decode_tok_s": 513.51,
+        "prefill_ms": 4.8991,
+        "decode_ms": 243.862,
+        "decode_tok_s": 520.79,
         "hash": 769806273,
         "mem_vs_fp16": 0.554,
-        "speed_vs_fp16": 1.668
+        "speed_vs_fp16": 1.545
       },
       "int4_g64": {
         "weight_bytes": 114462720,
         "kv_bytes": 4718592,
-        "prefill_ms": 5.8559,
-        "decode_ms": 198.1972,
-        "decode_tok_s": 640.78,
+        "prefill_ms": 5.8806,
+        "decode_ms": 179.8045,
+        "decode_tok_s": 706.32,
         "hash": 877146979,
         "mem_vs_fp16": 0.357,
-        "speed_vs_fp16": 2.082
+        "speed_vs_fp16": 2.096
       }
     }
   }

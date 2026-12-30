@@ -1,128 +1,128 @@
 {
   "backend": "metal",
   "platform": "macOS-27.3.1-arm64",
-  "commit": "786d2f1",
-  "captured_at": "2026-12-30T18:58:34+07:00",
+  "commit": "0d03ba1",
+  "captured_at": "2026-12-30T19:22:48+07:00",
   "protocol": "same-session warm medians (cold run 1 discarded, run 2 recorded for marrow; 20 timed iters)",
-  "background_load_note": "LoginItems system daemon at 99.3% CPU (untouched); Antigravity Helper at 53.1% CPU",
+  "background_load_note": "LoginItems system daemon ~95% CPU (untouched)",
   "peers": {
     "mlx": "0.33.0",
     "torch_mps": "2.16.0"
   },
-  "wins_vs_mlx": "12/16",
+  "wins_vs_mlx": "11/16 (ties=1)",
   "wins_vs_torch_mps": "16/16",
   "ops": {
     "sdpa_hd64_fwd:f32": {
-      "marrow_ms": 0.583,
-      "mlx_ms": 0.9801,
-      "torch_mps_ms": 0.9626,
-      "speedup_vs_mlx": 1.681,
-      "speedup_vs_torch_mps": 1.651
+      "marrow_ms": 0.312,
+      "mlx_ms": 0.6597,
+      "torch_mps_ms": 0.5377,
+      "speedup_vs_mlx": 2.114,
+      "speedup_vs_torch_mps": 1.723
     },
     "sdpa_hd64_fwdbwd:f32": {
-      "marrow_ms": 2.192,
-      "mlx_ms": 2.9363,
-      "torch_mps_ms": 3.3169,
-      "speedup_vs_mlx": 1.34,
-      "speedup_vs_torch_mps": 1.513
+      "marrow_ms": 2.071,
+      "mlx_ms": 2.1424,
+      "torch_mps_ms": 3.088,
+      "speedup_vs_mlx": 1.034,
+      "speedup_vs_torch_mps": 1.491
     },
     "sdpa_hd128_fwd:f32": {
-      "marrow_ms": 0.795,
-      "mlx_ms": 0.4509,
-      "torch_mps_ms": 0.9694,
-      "speedup_vs_mlx": 0.567,
-      "speedup_vs_torch_mps": 1.219
+      "marrow_ms": 0.7825,
+      "mlx_ms": 0.4865,
+      "torch_mps_ms": 0.9031,
+      "speedup_vs_mlx": 0.622,
+      "speedup_vs_torch_mps": 1.154
     },
     "sdpa_hd128_fwdbwd:f32": {
-      "marrow_ms": 3.284,
-      "mlx_ms": 3.1036,
-      "torch_mps_ms": 5.4678,
-      "speedup_vs_mlx": 0.945,
-      "speedup_vs_torch_mps": 1.665
+      "marrow_ms": 3.256,
+      "mlx_ms": 2.9942,
+      "torch_mps_ms": 4.3003,
+      "speedup_vs_mlx": 0.92,
+      "speedup_vs_torch_mps": 1.321
     },
     "ce_1024x32000_fwdbwd:f32": {
-      "marrow_ms": 1.2965,
-      "mlx_ms": 3.6943,
-      "torch_mps_ms": 9.9669,
-      "speedup_vs_mlx": 2.849,
-      "speedup_vs_torch_mps": 7.688
+      "marrow_ms": 1.1105,
+      "mlx_ms": 3.2592,
+      "torch_mps_ms": 9.1021,
+      "speedup_vs_mlx": 2.935,
+      "speedup_vs_torch_mps": 8.196
     },
     "rmsnorm_1024x1024_fwdbwd:f32": {
-      "marrow_ms": 0.3895,
-      "mlx_ms": 0.4589,
-      "torch_mps_ms": 1.296,
-      "speedup_vs_mlx": 1.178,
-      "speedup_vs_torch_mps": 3.327
+      "marrow_ms": 0.361,
+      "mlx_ms": 0.3051,
+      "torch_mps_ms": 0.9175,
+      "speedup_vs_mlx": 0.845,
+      "speedup_vs_torch_mps": 2.542
     },
     "layernorm_1024x1024_fwdbwd:f32": {
-      "marrow_ms": 0.433,
-      "mlx_ms": 0.4936,
-      "torch_mps_ms": 0.6896,
-      "speedup_vs_mlx": 1.14,
-      "speedup_vs_torch_mps": 1.593
+      "marrow_ms": 0.3665,
+      "mlx_ms": 0.3665,
+      "torch_mps_ms": 0.4111,
+      "speedup_vs_mlx": 1.0,
+      "speedup_vs_torch_mps": 1.122
     },
     "adamw_16m:f32": {
-      "marrow_ms": 4.0555,
-      "mlx_ms": 18.683,
-      "torch_mps_ms": 11.0322,
-      "speedup_vs_mlx": 4.607,
-      "speedup_vs_torch_mps": 2.72
+      "marrow_ms": 3.7995,
+      "mlx_ms": 16.3627,
+      "torch_mps_ms": 10.9646,
+      "speedup_vs_mlx": 4.307,
+      "speedup_vs_torch_mps": 2.886
     },
     "sdpa_hd64_fwd:fp16": {
-      "marrow_ms": 0.275,
-      "mlx_ms": 0.2873,
-      "torch_mps_ms": 0.3224,
-      "speedup_vs_mlx": 1.045,
-      "speedup_vs_torch_mps": 1.172
+      "marrow_ms": 0.274,
+      "mlx_ms": 0.2718,
+      "torch_mps_ms": 0.3256,
+      "speedup_vs_mlx": 0.992,
+      "speedup_vs_torch_mps": 1.188
     },
     "sdpa_hd64_fwdbwd:fp16": {
-      "marrow_ms": 1.6035,
-      "mlx_ms": 1.8325,
-      "torch_mps_ms": 3.1134,
-      "speedup_vs_mlx": 1.143,
-      "speedup_vs_torch_mps": 1.942
+      "marrow_ms": 1.199,
+      "mlx_ms": 1.7819,
+      "torch_mps_ms": 2.9299,
+      "speedup_vs_mlx": 1.486,
+      "speedup_vs_torch_mps": 2.444
     },
     "sdpa_hd128_fwd:fp16": {
-      "marrow_ms": 0.3805,
-      "mlx_ms": 0.3751,
-      "torch_mps_ms": 0.5057,
-      "speedup_vs_mlx": 0.986,
-      "speedup_vs_torch_mps": 1.329
+      "marrow_ms": 0.3735,
+      "mlx_ms": 0.3744,
+      "torch_mps_ms": 0.4676,
+      "speedup_vs_mlx": 1.002,
+      "speedup_vs_torch_mps": 1.252
     },
     "sdpa_hd128_fwdbwd:fp16": {
-      "marrow_ms": 1.708,
-      "mlx_ms": 2.6192,
-      "torch_mps_ms": 5.2339,
-      "speedup_vs_mlx": 1.533,
-      "speedup_vs_torch_mps": 3.064
+      "marrow_ms": 1.4405,
+      "mlx_ms": 2.4422,
+      "torch_mps_ms": 4.3306,
+      "speedup_vs_mlx": 1.695,
+      "speedup_vs_torch_mps": 3.006
     },
     "ce_1024x32000_fwdbwd:fp16": {
-      "marrow_ms": 0.8275,
-      "mlx_ms": 2.1256,
-      "torch_mps_ms": 5.6029,
-      "speedup_vs_mlx": 2.569,
-      "speedup_vs_torch_mps": 6.771
+      "marrow_ms": 0.7095,
+      "mlx_ms": 1.7342,
+      "torch_mps_ms": 4.5911,
+      "speedup_vs_mlx": 2.444,
+      "speedup_vs_torch_mps": 6.471
     },
     "rmsnorm_1024x1024_fwdbwd:fp16": {
-      "marrow_ms": 0.378,
-      "mlx_ms": 0.3822,
-      "torch_mps_ms": 1.7262,
-      "speedup_vs_mlx": 1.011,
-      "speedup_vs_torch_mps": 4.567
+      "marrow_ms": 0.2835,
+      "mlx_ms": 0.3425,
+      "torch_mps_ms": 1.2617,
+      "speedup_vs_mlx": 1.208,
+      "speedup_vs_torch_mps": 4.45
     },
     "layernorm_1024x1024_fwdbwd:fp16": {
-      "marrow_ms": 0.435,
-      "mlx_ms": 0.4186,
-      "torch_mps_ms": 0.4676,
-      "speedup_vs_mlx": 0.962,
-      "speedup_vs_torch_mps": 1.075
+      "marrow_ms": 0.295,
+      "mlx_ms": 0.3161,
+      "torch_mps_ms": 0.352,
+      "speedup_vs_mlx": 1.072,
+      "speedup_vs_torch_mps": 1.193
     },
     "adamw_16m:fp16": {
-      "marrow_ms": 3.9405,
-      "mlx_ms": 24.0396,
-      "torch_mps_ms": 20.8103,
-      "speedup_vs_mlx": 6.101,
-      "speedup_vs_torch_mps": 5.281
+      "marrow_ms": 3.882,
+      "mlx_ms": 19.1915,
+      "torch_mps_ms": 6.2403,
+      "speedup_vs_mlx": 4.944,
+      "speedup_vs_torch_mps": 1.607
     }
   }
 }
