@@ -1,5 +1,6 @@
 // Unified GPU-native device-dispatch kernels for F32 (0), F16 (1), and BF16 (2).
 // Included inside `extern "C"` in `train_ops.cu` and compiled into `marrow_cuda_train_ops.cubin`.
+#include "ozaki_det.inc.cu"
 
 __device__ __forceinline__ float dev_bf16_to_f32(uint16_t h) {
     return __uint_as_float((uint32_t)h << 16);
@@ -1425,4 +1426,40 @@ __global__ void d_adamw8bit(
         mq[idx] = d_q8_nearest(mj / nmsc, sm_qms);
         vq[idx] = d_q8_nearest(vj / nvsc, sm_qmu);
     }
+}
+
+__global__ void d_ozaki_gemm_nt_f32(
+    const float* a, const float* b, float* c,
+    uint64_t m, uint64_t n, uint64_t k, float alpha
+) {
+    uint64_t col = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t row = (uint64_t)blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m || col >= n) return;
+    const float* ar = a + row * k;
+    const float* br = b + col * k;
+    float am_a = 0.0f, am_b = 0.0f;
+    for (uint64_t i = 0; i < k; ++i) {
+        float va = fabsf(ar[i]);
+        float vb = fabsf(br[i]);
+        if (va > am_a) am_a = va;
+        if (vb > am_b) am_b = vb;
+    }
+    if (am_a == 0.0f || am_b == 0.0f) {
+        c[row * n + col] = 0.0f;
+        return;
+    }
+    float sc_a = am_a / 16256.0f;
+    float sc_b = am_b / 16256.0f;
+    float inv_a = 16256.0f / am_a;
+    float inv_b = 16256.0f / am_b;
+    int64_t hh = 0, hl = 0, ll = 0;
+    for (uint64_t i = 0; i < k; ++i) {
+        int8_t ah, al, bh, bl;
+        marrow_ozaki_split_i8(ar[i], inv_a, &ah, &al);
+        marrow_ozaki_split_i8(br[i], inv_b, &bh, &bl);
+        hh += (int64_t)ah * (int64_t)bh;
+        hl += (int64_t)ah * (int64_t)bl + (int64_t)al * (int64_t)bh;
+        ll += (int64_t)al * (int64_t)bl;
+    }
+    c[row * n + col] = alpha * marrow_ozaki_dot_combine(hh, hl, ll, sc_a, sc_b);
 }

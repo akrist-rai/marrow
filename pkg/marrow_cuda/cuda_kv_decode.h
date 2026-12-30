@@ -1059,8 +1059,16 @@ MARROW_API int32_t marrow_cuda_kv_set_tied_lm_head(uint64_t handle, int32_t tied
 MARROW_API int32_t marrow_cuda_kv_set_kv_dtype(uint64_t handle, int32_t kv_dtype) {
     CudaKvSession* s = kv_get_session(handle);
     if (!s || s->finalized) return -1;
-    if (kv_dtype < 0 || kv_dtype > 2) return -2;
+    if (kv_dtype < 0 || kv_dtype > 3) return -2;
+    if (kv_dtype == 3 && ((s->head_dim & 31u) != 0u || s->head_dim > 256u)) return -3;
     s->kv_dtype = kv_dtype;
+    return 0;
+}
+
+MARROW_API int32_t marrow_cuda_kv_set_quant_start(uint64_t handle, uint64_t quant_start) {
+    CudaKvSession* s = kv_get_session(handle);
+    if (!s || s->finalized) return -1;
+    (void)quant_start;
     return 0;
 }
 

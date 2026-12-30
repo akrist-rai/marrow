@@ -57,6 +57,7 @@ typedef struct {
     CUfunction dfn_topk;
     CUfunction dfn_adamw_typed;
     CUfunction dfn_adamw8bit;
+    CUfunction dfn_ozaki_gemm_nt;
     CUfunction dfn_sgd_typed;
     CUfunction dfn_norm_sq;
     CUfunction dfn_scale_inv_sqrt;
@@ -491,6 +492,16 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int64_t m = ints[2], n = ints[3], k = ints[4];
             float alpha = (n_floats > 0) ? floats[0] : 1.0f;
             float beta = (n_floats > 1) ? floats[1] : 0.0f;
+            const char* det_env = getenv("MARROW_DETERMINISTIC");
+            if (det_env && det_env[0] == '2' && dtype_code == 0 && !ta && tb && beta == 0.0f && m > 0 && n > 0 && k > 0) {
+                if (!g_ops.dfn_ozaki_gemm_nt && dev_load_fn(&g_ops.dfn_ozaki_gemm_nt, "d_ozaki_gemm_nt_f32")) return -11;
+                uint64_t pa = ptrs[0], pb = ptrs[1], pc = ptrs[2];
+                uint64_t um = (uint64_t)m, un = (uint64_t)n, uk = (uint64_t)k;
+                void* args[7] = { &pa, &pb, &pc, &um, &un, &uk, &alpha };
+                unsigned int gx = (unsigned int)((un + 15u) / 16u);
+                unsigned int gy = (unsigned int)((um + 15u) / 16u);
+                return p_cuLaunchKernel(g_ops.dfn_ozaki_gemm_nt, gx, gy, 1, 16, 16, 1, 0, g_train.stream, args, NULL);
+            }
             return dev_cublaslt_gemm_batched(dtype_code, ta, tb, 1, m, n, k, 0, 0, 0, alpha, ptrs[0], ptrs[1], beta, ptrs[2]);
         }
         case 9: { /* BMM */

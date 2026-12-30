@@ -637,7 +637,7 @@ MARROW_API int32_t marrow_cuda_gemm_f32(
     size_t a_bytes = (size_t)((trans_a ? k : m) * lda) * sizeof(float);
     size_t b_bytes = (size_t)((trans_b ? n : k) * ldb) * sizeof(float);
     size_t c_bytes = (size_t)(m * ldc) * sizeof(float);
-    size_t ws_bytes = 4u * 1024u * 1024u;
+    size_t ws_bytes = 32u * 1024u * 1024u;
     if (ensure_dev_buf(&g_gemm.da, &g_gemm.cap_a, a_bytes) != 0) return 20;
     if (ensure_dev_buf(&g_gemm.db, &g_gemm.cap_b, b_bytes) != 0) return 21;
     if (ensure_dev_buf(&g_gemm.dc, &g_gemm.cap_c, c_bytes) != 0) return 22;
@@ -951,6 +951,7 @@ typedef struct {
     int32_t trans_b;
     int32_t use_f16_bias;
     int32_t fused_bias;
+    int32_t epilogue_act; /* 0=none, 1=RELU_BIAS, 2=GELU_BIAS */
     int32_t out_is_f32;
     int32_t compute_type;
     CUdeviceptr p0;
@@ -1565,12 +1566,19 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     if (p_cublasLtMatmulDescCreate(&desc, compute_type, CUDA_R_32F) != 0) return -1;
     if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_left, sizeof(op_left))) goto fail;
     if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_right, sizeof(op_right))) goto fail;
+    int32_t epi_used = CUBLASLT_EPILOGUE_BIAS;
     if (use_bias) {
         int32_t bdt = (out_dt == CUDA_R_32F) ? CUDA_R_32F : dt;
         void* bp = (out_dt == CUDA_R_32F) ? (void*)(uintptr_t)op->p4 : (void*)(uintptr_t)op->p3;
         if (bp != NULL) {
-            int32_t epi = CUBLASLT_EPILOGUE_BIAS;
-            if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi))) goto fail;
+            epi_used = (op->epilogue_act == 2) ? CUBLASLT_EPILOGUE_GELU_BIAS
+                     : (op->epilogue_act == 1) ? CUBLASLT_EPILOGUE_RELU_BIAS
+                     : CUBLASLT_EPILOGUE_BIAS;
+            if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) {
+                epi_used = CUBLASLT_EPILOGUE_BIAS;
+                op->epilogue_act = 0;
+                if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) goto fail;
+            }
             if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp))) goto fail;
             if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bdt, sizeof(bdt))) goto fail;
         } else {
@@ -1586,6 +1594,13 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     cublasLtMatmulHeuristicResult_t hres;
     int returned = 0;
     cublasStatus_t st = p_cublasLtMatmulAlgoGetHeuristic(g_lt, desc, lb, la, lc, lc, pref, 1, &hres, &returned);
+    if ((st || returned <= 0 || hres.state) && use_bias && epi_used != CUBLASLT_EPILOGUE_BIAS) {
+        epi_used = CUBLASLT_EPILOGUE_BIAS;
+        op->epilogue_act = 0;
+        if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) goto fail;
+        returned = 0;
+        st = p_cublasLtMatmulAlgoGetHeuristic(g_lt, desc, lb, la, lc, lc, pref, 1, &hres, &returned);
+    }
     if (st || returned <= 0 || hres.state) goto fail;
     p_cublasLtMatmulPreferenceDestroy(pref);
     op->lt_desc = desc;

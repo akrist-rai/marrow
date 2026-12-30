@@ -6304,3 +6304,324 @@ t_gemm_q8_0_dp4a_f32(
         y[(size_t)lane * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
     }
 }
+
+/* Fused Q/K RMSNorm + RoPE + FP16 KV-cache append in a single launch. */
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_fused_qk_norm_rope_f16(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    float* __restrict__ q_out,
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    uint64_t seq_q, uint64_t heads, uint64_t kv_heads,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq,
+    float eps, float mscale
+) {
+    uint64_t bid = (uint64_t)blockIdx.x;
+    uint64_t tid = (uint64_t)threadIdx.x;
+    uint64_t total_heads = heads + kv_heads;
+    uint64_t s = bid / total_heads;
+    uint64_t hh = bid % total_heads;
+    if (s >= seq_q || head_dim > 256u) return;
+    uint64_t half_d = head_dim >> 1;
+    uint64_t pos = pos_offset + s;
+    __shared__ float buf[256];
+    __shared__ float sm_sum[4];
+    int is_k = (hh >= heads);
+    uint64_t h_idx = is_k ? (hh - heads) : hh;
+    const float* src = is_k ? (k_in + (s * kv_heads + h_idx) * head_dim)
+                            : (q_in + (s * heads + h_idx) * head_dim);
+    const float* nw = is_k ? k_norm_w : q_norm_w;
+    float acc = 0.0f;
+    for (uint64_t d = tid; d < head_dim; d += 128u) {
+        float x = src[d];
+        buf[d] = x;
+        acc += x * x;
+    }
+    acc = marrow_warp_sum_f32(acc);
+    if ((tid & 31u) == 0u) sm_sum[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0u) sm_sum[0] = rsqrtf((sm_sum[0] + sm_sum[1] + sm_sum[2] + sm_sum[3]) / (float)head_dim + eps);
+    __syncthreads();
+    float rstd = sm_sum[0];
+    for (uint64_t d = tid; d < head_dim; d += 128u) {
+        buf[d] = buf[d] * rstd * (nw ? nw[d] : 1.0f);
+    }
+    __syncthreads();
+    for (uint64_t d = tid; d < half_d; d += 128u) {
+        float ang = (float)pos * inv_freq[d];
+        float cs = __cosf(ang) * mscale;
+        float sn = __sinf(ang) * mscale;
+        float x0 = buf[d];
+        float x1 = buf[d + half_d];
+        float r0 = x0 * cs - x1 * sn;
+        float r1 = x0 * sn + x1 * cs;
+        if (is_k) {
+            uint64_t cb = (h_idx * max_seq + pos) * head_dim;
+            k_cache[cb + d] = __float2half_rn(r0);
+            k_cache[cb + d + half_d] = __float2half_rn(r1);
+            const float* vp = v_in + (s * kv_heads + h_idx) * head_dim;
+            v_cache[cb + d] = __float2half_rn(vp[d]);
+            v_cache[cb + d + half_d] = __float2half_rn(vp[d + half_d]);
+        } else {
+            uint64_t ob = (h_idx * seq_q + s) * head_dim;
+            q_out[ob + d] = r0;
+            q_out[ob + d + half_d] = r1;
+        }
+    }
+}
+
+/* Register-dequantized W4A16 tiled prefill GEMM (no intermediate FP16 weight buffer). */
+extern "C" __global__ void __launch_bounds__(128, 2)
+t_marlin_w4a16_prefill(
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ packed,
+    const float* __restrict__ scales,
+    const float* __restrict__ zeros,
+    float* __restrict__ y,
+    uint64_t seq_q, uint64_t n, uint64_t k, uint64_t group_size, int32_t add_to_out
+) {
+    uint64_t row = (uint64_t)blockIdx.y * 16u + (uint64_t)(threadIdx.x >> 3);
+    uint64_t col = (uint64_t)blockIdx.x * 8u + (uint64_t)(threadIdx.x & 7u);
+    if (col >= n) return;
+    __shared__ float sm_x[16][32];
+    uint64_t tx = threadIdx.x & 31u;
+    uint64_t ty = threadIdx.x >> 5;
+    uint64_t k_half = k >> 1;
+    uint64_t n_grp = k / group_size;
+    const uint8_t* w_row = packed + col * k_half;
+    const float* s_row = scales + col * n_grp;
+    const float* z_row = zeros + col * n_grp;
+    float acc = 0.0f;
+    for (uint64_t kb = 0; kb < k; kb += 32u) {
+        for (uint64_t r = ty; r < 16u; r += 4u) {
+            uint64_t gr = (uint64_t)blockIdx.y * 16u + r;
+            sm_x[r][tx] = (gr < seq_q && kb + tx < k) ? x[gr * k + kb + tx] : 0.0f;
+        }
+        __syncthreads();
+        if (row < seq_q) {
+            uint64_t lr = threadIdx.x >> 3;
+            for (uint64_t kk = 0; kk < 32u; kk += 2u) {
+                uint64_t gk = kb + kk;
+                if (gk + 1u < k) {
+                    uint8_t bv = w_row[gk >> 1];
+                    uint64_t g0 = gk / group_size;
+                    float sc = s_row[g0];
+                    float zv = z_row[g0];
+                    float w0 = (float)(bv & 0x0Fu) * sc + zv;
+                    float w1 = (float)(bv >> 4) * sc + zv;
+                    acc = fmaf(sm_x[lr][kk], w0, acc);
+                    acc = fmaf(sm_x[lr][kk + 1u], w1, acc);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row < seq_q) {
+        uint64_t out_i = row * n + col;
+        y[out_i] = add_to_out ? (y[out_i] + acc) : acc;
+    }
+}
+
+/* Asymmetric Q4_0 KIVI KV-cache (half2 scale/min per 32 dims + optional FP16 sink tokens). */
+__device__ __forceinline__ void t_q4_pack_group(
+    const float* src, uint8_t* dst_q, __half2* dst_sz, uint32_t lane
+) {
+    float v = src[lane];
+    float mn = v, mx = v;
+    for (int off = 16; off > 0; off >>= 1) {
+        mn = fminf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, off));
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    }
+    float rng = mx - mn;
+    float sc = (rng > 1.0e-12f) ? (rng / 15.0f) : 0.0f;
+    float inv = (sc > 0.0f) ? (15.0f / rng) : 0.0f;
+    uint32_t qv = (uint32_t)min(max((int)rintf((v - mn) * inv), 0), 15);
+    uint32_t hi = __shfl_down_sync(0xFFFFFFFFu, qv, 16);
+    if (lane < 16u) dst_q[lane] = (uint8_t)(qv | (hi << 4));
+    if (lane == 0u) *dst_sz = __floats2half2_rn(sc, mn);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_kv_rope_append_freq_q4(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    float* __restrict__ q_out,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    __half2* __restrict__ k_scale,
+    __half2* __restrict__ v_scale,
+    __half* __restrict__ k_sink,
+    __half* __restrict__ v_sink,
+    const float* __restrict__ inv_freq,
+    uint64_t seq_q, uint64_t heads, uint64_t kv_heads,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq,
+    uint64_t sink_len, float mscale
+) {
+    uint64_t bid = (uint64_t)blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    uint64_t s = bid / kv_heads;
+    uint64_t kh = bid % kv_heads;
+    if (s >= seq_q || head_dim > 256u || (head_dim & 31u) != 0u) return;
+    uint64_t pos = pos_offset + s;
+    uint64_t half_d = head_dim >> 1;
+    uint64_t group = heads / kv_heads;
+    for (uint64_t g = 0; g < group; ++g) {
+        uint64_t h = kh * group + g;
+        uint64_t ib = (s * heads + h) * head_dim;
+        uint64_t ob = (h * seq_q + s) * head_dim;
+        for (uint64_t d = tid; d < half_d; d += 128u) {
+            float ang = (float)pos * inv_freq[d];
+            float cs = __cosf(ang) * mscale;
+            float sn = __sinf(ang) * mscale;
+            float x0 = q_in[ib + d];
+            float x1 = q_in[ib + d + half_d];
+            q_out[ob + d] = x0 * cs - x1 * sn;
+            q_out[ob + d + half_d] = x0 * sn + x1 * cs;
+        }
+    }
+    __shared__ float k_rot[256];
+    __shared__ float v_tmp[256];
+    uint64_t kb = (s * kv_heads + kh) * head_dim;
+    for (uint64_t d = tid; d < half_d; d += 128u) {
+        float ang = (float)pos * inv_freq[d];
+        float cs = __cosf(ang) * mscale;
+        float sn = __sinf(ang) * mscale;
+        float k0 = k_in[kb + d];
+        float k1 = k_in[kb + d + half_d];
+        k_rot[d] = k0 * cs - k1 * sn;
+        k_rot[d + half_d] = k0 * sn + k1 * cs;
+        v_tmp[d] = v_in[kb + d];
+        v_tmp[d + half_d] = v_in[kb + d + half_d];
+    }
+    __syncthreads();
+    if (pos < sink_len) {
+        uint64_t sb = (kh * sink_len + pos) * head_dim;
+        for (uint64_t d = tid; d < head_dim; d += 128u) {
+            k_sink[sb + d] = __float2half_rn(k_rot[d]);
+            v_sink[sb + d] = __float2half_rn(v_tmp[d]);
+        }
+        return;
+    }
+    uint64_t qpos = pos - sink_len;
+    uint64_t qmax = max_seq - sink_len;
+    uint64_t n_grp = head_dim >> 5;
+    uint64_t q_row = (kh * qmax + qpos) * half_d;
+    uint64_t s_row = (kh * qmax + qpos) * n_grp;
+    for (uint64_t gi = warp; gi < n_grp; gi += 4u) {
+        t_q4_pack_group(k_rot + (gi << 5), k_cache + q_row + (gi << 4), k_scale + s_row + gi, lane);
+        t_q4_pack_group(v_tmp + (gi << 5), v_cache + q_row + (gi << 4), v_scale + s_row + gi, lane);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_kv_gqa_sdpa_q4(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const __half2* __restrict__ k_scale,
+    const __half2* __restrict__ v_scale,
+    const __half* __restrict__ k_sink,
+    const __half* __restrict__ v_sink,
+    float* __restrict__ out,
+    uint64_t heads, uint64_t kv_heads, uint64_t seq_q,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq,
+    uint64_t sink_len, float scale
+) {
+    uint64_t gid = (uint64_t)blockIdx.x;
+    if (gid >= heads * seq_q || kv_heads == 0 || head_dim == 0 || head_dim > 256u) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    __shared__ float sm_max[4];
+    __shared__ float sm_den[4];
+    __shared__ float sm_o[4][256];
+    uint64_t sq = gid % seq_q;
+    uint64_t h = gid / seq_q;
+    uint64_t kv_h = h / (heads / kv_heads);
+    uint64_t q_base = (h * seq_q + sq) * head_dim;
+    uint64_t out_base = (sq * heads + h) * head_dim;
+    uint64_t valid_len = pos_offset + sq + 1u;
+    uint64_t n_grp = head_dim >> 5;
+    uint64_t qmax = max_seq - sink_len;
+    uint64_t half_hd = head_dim >> 1;
+    uint64_t k_q_base = kv_h * qmax * half_hd;
+    uint64_t k_s_base = kv_h * qmax * n_grp;
+    uint64_t sink_base = kv_h * sink_len * head_dim;
+    const float LOG2E = 1.4426950408889634f;
+    float scale2 = scale * LOG2E;
+
+    float q_reg[8];
+    float o_reg[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint64_t d = (uint64_t)i * 32u + lane;
+        q_reg[i] = (d < head_dim) ? q[q_base + d] : 0.0f;
+        o_reg[i] = 0.0f;
+    }
+    float row_max = -3.4028235e38f;
+    float denom = 0.0f;
+    for (uint64_t sk = warp; sk < valid_len; sk += 4u) {
+        float dot_v = 0.0f;
+        if (sk < sink_len) {
+            uint64_t sr = sink_base + sk * head_dim;
+            for (uint64_t g = 0; g < n_grp; ++g) dot_v += q_reg[g] * __half2float(k_sink[sr + (g << 5) + lane]);
+        } else {
+            uint64_t qp = sk - sink_len;
+            uint64_t qr = k_q_base + qp * half_hd;
+            uint64_t sr = k_s_base + qp * n_grp;
+            for (uint64_t g = 0; g < n_grp; ++g) {
+                float2 sz = __half22float2(k_scale[sr + g]);
+                uint8_t pk = k_cache[qr + (g << 4) + (lane & 15u)];
+                uint32_t q4 = (lane < 16u) ? (pk & 0x0Fu) : (pk >> 4);
+                dot_v += q_reg[g] * ((float)q4 * sz.x + sz.y);
+            }
+        }
+        float score = marrow_warp_sum_f32(dot_v) * scale2;
+        float corr = 1.0f, prob = 0.0f;
+        if (score > row_max) {
+            corr = (row_max > -3.0e38f) ? exp2f(row_max - score) : 0.0f;
+            row_max = score;
+            denom = denom * corr + 1.0f;
+            prob = 1.0f;
+        } else {
+            prob = exp2f(score - row_max);
+            denom += prob;
+        }
+        if (sk < sink_len) {
+            uint64_t sr = sink_base + sk * head_dim;
+            for (uint64_t g = 0; g < n_grp; ++g) o_reg[g] = o_reg[g] * corr + prob * __half2float(v_sink[sr + (g << 5) + lane]);
+        } else {
+            uint64_t qp = sk - sink_len;
+            uint64_t qr = k_q_base + qp * half_hd;
+            uint64_t sr = k_s_base + qp * n_grp;
+            for (uint64_t g = 0; g < n_grp; ++g) {
+                float2 sz = __half22float2(v_scale[sr + g]);
+                uint8_t pk = v_cache[qr + (g << 4) + (lane & 15u)];
+                uint32_t q4 = (lane < 16u) ? (pk & 0x0Fu) : (pk >> 4);
+                o_reg[g] = o_reg[g] * corr + prob * ((float)q4 * sz.x + sz.y);
+            }
+        }
+    }
+    if (lane == 0u) { sm_max[warp] = row_max; sm_den[warp] = denom; }
+    for (uint64_t g = 0; g < n_grp; ++g) sm_o[warp][(g << 5) + lane] = o_reg[g];
+    __syncthreads();
+    float gm = fmaxf(fmaxf(sm_max[0], sm_max[1]), fmaxf(sm_max[2], sm_max[3]));
+    float w_sg[4];
+    float gd = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        w_sg[i] = (sm_den[i] > 0.0f) ? exp2f(sm_max[i] - gm) : 0.0f;
+        gd += sm_den[i] * w_sg[i];
+    }
+    float inv_d = (gd > 0.0f) ? (1.0f / gd) : 0.0f;
+    for (uint64_t d = tid; d < head_dim; d += 128u) {
+        float acc = sm_o[0][d] * w_sg[0] + sm_o[1][d] * w_sg[1] + sm_o[2][d] * w_sg[2] + sm_o[3][d] * w_sg[3];
+        out[out_base + d] = acc * inv_d;
+    }
+}
