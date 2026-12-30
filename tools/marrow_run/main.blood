@@ -65,6 +65,7 @@ extern service RunGpuSys {
         @ptr mut c: [f32], ldc: i64,
     ) -> i32 = "marrow_run_accel_gemm_f32"
     fn gpu_mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "marrow_run_gpu_mem_info"
+    fn gpu_sm() -> i32 = "marrow_run_gpu_sm"
     fn kv_create(
         depth: u64, dim: u64, hidden: u64,
         heads: u64, kv_heads: u64, vocab: u64,

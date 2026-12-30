@@ -272,3 +272,115 @@ test "ParamGroup, Adam, RMSprop, Adagrad, Adafactor state dict, SequentialLR, an
         assert(std.f32.abs(g_un[0u64] - 1.0f32) < 1e-5f32)
     }
 }
+
+test "direct opt.lr mutation syncs across all 7 optimizers and preserves group scales" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1234u64)
+        let ones = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        let grad = ctx.from_f32_slice(ones, [2u64, 2u64], false) catch { _ => { assert(false); return } }
+
+        // SGD with ParamGroup ratio 1.0 : 0.1, plus 0.0 -> restore
+        let s0 = ctx.from_f32_slice([10.0f32, 10.0f32, 10.0f32, 10.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let s1 = ctx.from_f32_slice([10.0f32, 10.0f32, 10.0f32, 10.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(s0, grad) catch { _ => { assert(false); return } }
+        ctx.set_grad(s1, grad) catch { _ => { assert(false); return } }
+        let sgd = SGD.from_param_groups([ParamGroup.new([s0], 1.0f32, 0.0f32), ParamGroup.new([s1], 0.1f32, 0.0f32)], 0.0f32, 0.0f32, false)
+        sgd.lr = 0.5f32
+        sgd.step(mut ctx) catch { _ => { assert(false); return } }
+        let sv0 = ctx.to_f32_vec(s0) catch { _ => { assert(false); return } }
+        let sv1 = ctx.to_f32_vec(s1) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(sv0[0u64] - 9.5f32) < 1e-4f32)
+        assert(std.f32.abs(sv1[0u64] - 9.95f32) < 1e-4f32)
+        sgd.lr = 0.0f32
+        sgd.step(mut ctx) catch { _ => { assert(false); return } }
+        let sv0_z = ctx.to_f32_vec(s0) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(sv0_z[0u64] - 9.5f32) < 1e-4f32)
+        sgd.lr = 1.0f32
+        sgd.step(mut ctx) catch { _ => { assert(false); return } }
+        let sv0_r = ctx.to_f32_vec(s0) catch { _ => { assert(false); return } }
+        let sv1_r = ctx.to_f32_vec(s1) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(sv0_r[0u64] - 8.5f32) < 1e-4f32)
+        assert(std.f32.abs(sv1_r[0u64] - 9.85f32) < 1e-4f32)
+
+        // AdamW with direct opt.lr mutation and group ratio
+        let a0 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let a1 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(a0, grad) catch { _ => { assert(false); return } }
+        ctx.set_grad(a1, grad) catch { _ => { assert(false); return } }
+        let aw = AdamW.from_param_groups(ctx, [ParamGroup.new([a0], 0.1f32, 0.0f32), ParamGroup.new([a1], 0.01f32, 0.0f32)], 0.9f32, 0.999f32, 1e-8f32, true) catch { _ => { assert(false); return } }
+        aw.lr = 0.0f32
+        aw.step(mut ctx) catch { _ => { assert(false); return } }
+        let av0 = ctx.to_f32_vec(a0) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(av0[0u64] - 5.0f32) < 1e-5f32)
+        aw.lr = 0.2f32
+        aw.step(mut ctx) catch { _ => { assert(false); return } }
+        let av0b = ctx.to_f32_vec(a0) catch { _ => { assert(false); return } }
+        let av1b = ctx.to_f32_vec(a1) catch { _ => { assert(false); return } }
+        let d0 = 5.0f32 - av0b[0u64]
+        let d1 = 5.0f32 - av1b[0u64]
+        assert(std.f32.abs(d0 - 0.2f32) < 1e-3f32)
+        assert(std.f32.abs(d1 - 0.02f32) < 1e-3f32)
+
+        // RMSprop
+        let r0 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(r0, grad) catch { _ => { assert(false); return } }
+        let rms = RMSprop.new(ctx, [r0], 0.1f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+        rms.lr = 0.0f32
+        rms.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(r0) catch { _ => { assert(false); return } })[0u64] - 5.0f32) < 1e-5f32)
+        rms.lr = 0.05f32
+        rms.step(mut ctx) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(r0) catch { _ => { assert(false); return } })[0u64] < 4.9f32)
+
+        // Adagrad
+        let g0 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(g0, grad) catch { _ => { assert(false); return } }
+        let ag = Adagrad.new(ctx, [g0], 0.5f32, 0.0f32, 0.0f32, 1e-8f32) catch { _ => { assert(false); return } }
+        ag.lr = 0.0f32
+        ag.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(g0) catch { _ => { assert(false); return } })[0u64] - 5.0f32) < 1e-5f32)
+        ag.lr = 0.25f32
+        ag.step(mut ctx) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(g0) catch { _ => { assert(false); return } })[0u64] < 4.9f32)
+
+        // Muon
+        let m0 = ctx.from_f32_slice([1.0f32, 0.0f32, 0.0f32, 1.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let mg = ctx.from_f32_slice([1.0f32, 0.0f32, 0.0f32, 1.0f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_grad(m0, mg) catch { _ => { assert(false); return } }
+        let mu = Muon.new(ctx, [m0], 0.1f32, 0.0f32) catch { _ => { assert(false); return } }
+        mu.lr = 0.0f32
+        mu.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(m0) catch { _ => { assert(false); return } })[0u64] - 1.0f32) < 1e-5f32)
+        mu.lr = 0.2f32
+        mu.step(mut ctx) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(m0) catch { _ => { assert(false); return } })[0u64] < 0.95f32)
+
+        // Adafactor
+        let f0 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(f0, grad) catch { _ => { assert(false); return } }
+        let af = Adafactor.new(ctx, [f0], 0.1f32) catch { _ => { assert(false); return } }
+        af.lr = 0.0f32
+        af.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(f0) catch { _ => { assert(false); return } })[0u64] - 5.0f32) < 1e-5f32)
+        af.lr = 0.2f32
+        af.step(mut ctx) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(f0) catch { _ => { assert(false); return } })[0u64] < 4.9f32)
+
+        // AdamW8bit with direct opt.lr mutation and set_group_lrs ratio
+        let q0 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let q1 = ctx.from_f32_slice([5.0f32, 5.0f32, 5.0f32, 5.0f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(q0, grad) catch { _ => { assert(false); return } }
+        ctx.set_grad(q1, grad) catch { _ => { assert(false); return } }
+        let aw8 = AdamW8bit.new(ctx, [q0, q1], 0.1f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, 256u64) catch { _ => { assert(false); return } }
+        aw8.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+        aw8.lr = 0.0f32
+        aw8.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(q0) catch { _ => { assert(false); return } })[0u64] - 5.0f32) < 1e-5f32)
+        aw8.lr = 0.2f32
+        aw8.step(mut ctx) catch { _ => { assert(false); return } }
+        let qv0 = ctx.to_f32_vec(q0) catch { _ => { assert(false); return } }
+        let qv1 = ctx.to_f32_vec(q1) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((5.0f32 - qv0[0u64]) - 0.2f32) < 0.03f32)
+        assert(std.f32.abs((5.0f32 - qv1[0u64]) - 0.02f32) < 0.005f32)
+    }
+}

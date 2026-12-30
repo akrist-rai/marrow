@@ -69,6 +69,13 @@ typedef struct {
     CUfunction dfn_scan;
     CUfunction dfn_scan_bwd;
     CUfunction dfn_scan_reduce;
+    CUfunction dfn_cconv_fwd;
+    CUfunction dfn_cconv_bwd_dx;
+    CUfunction dfn_cconv_bwd_dw;
+    CUfunction dfn_gdn_fwd_d64;
+    CUfunction dfn_gdn_fwd_gen;
+    CUfunction dfn_gdn_bwd_d64;
+    CUfunction dfn_gdn_bwd_gen;
     DevLtCacheEntry lt_cache[DEV_LT_CACHE_MAX];
     uint64_t lt_clock;
 } MarrowDeviceOps;
@@ -83,13 +90,15 @@ static int32_t dev_ensure_init(void) {
     if (g_ops.ready) return 0;
     if (!g_train.ready) {
         const char* env_cubin = getenv("MARROW_CUDA_CUBIN");
-        const char* candidates[3] = {
+        const char* candidates[5] = {
             env_cubin ? env_cubin : "",
             "build/marrow_cuda_train_ops.cubin",
+            "build/marrow_cuda_train_ops.fatbin",
             "../build/marrow_cuda_train_ops.cubin",
+            "../build/marrow_cuda_train_ops.fatbin",
         };
         int32_t loaded = -1;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (candidates[i][0] == '\0') continue;
             loaded = marrow_cuda_train_init(candidates[i], (uint64_t)strlen(candidates[i]));
             if (loaded == 0) break;
@@ -152,8 +161,18 @@ static size_t dev_align256(size_t n) {
     return (n + 255u) & ~((size_t)255u);
 }
 
+static void dev_release_scratch(void) {
+    if (g_ops.scratch != 0) {
+        p_cuMemFree_v2(g_ops.scratch);
+        g_ops.scratch = 0;
+        g_ops.scratch_cap = 0;
+        g_ops.scratch_off = 0;
+    }
+}
+
 static int32_t dev_scratch_reserve(size_t total_bytes) {
     if (total_bytes <= g_ops.scratch_cap && g_ops.scratch != 0) return 0;
+    if (g_train.graph_capturing) return -20;
     if (g_ops.scratch != 0) {
         p_cuStreamSynchronize(g_train.stream);
         p_cuMemFree_v2(g_ops.scratch);
@@ -352,6 +371,7 @@ static int32_t dev_affine_scan(
 }
 
 MARROW_API int32_t marrow_cuda_dev_sync(void) {
+    if (g_train.graph_capturing) return -21;
     if (!g_train.stream) return 0;
     return (int32_t)p_cuStreamSynchronize(g_train.stream);
 }
@@ -839,11 +859,12 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t vf = dev_upcast_f32(ptrs[2], kvn, dtype_code);
             uint64_t of = (dtype_code == 0) ? ptrs[4] : dev_scratch_alloc((size_t)qn * 4);
             uint64_t lse = ptrs[5] ? ptrs[5] : dev_scratch_alloc((size_t)(b * h * sq) * 4);
+            uint64_t window_size = (n_ints >= 14 && ints[13] > 0) ? (uint64_t)ints[13] : 0u;
             if (has_mask) {
                 rc = dev_masked_sdpa(qf, kf, vf, ptrs[3], 0, of, 0, 0, lse, ints, n_ints, dtype_code, sc);
                 if (rc != 0) return rc;
             } else {
-                marrow_cuda_train_sdpa_fwd(qf, kf, vf, of, lse, b, h, kvh, sq, sk, hd, is_causal, sc);
+                marrow_cuda_train_sdpa_fwd_win(qf, kf, vf, of, lse, b, h, kvh, sq, sk, hd, is_causal, sc, window_size);
             }
             if (dtype_code != 0) dev_downcast_f32(of, ptrs[4], qn, dtype_code);
             return 0;
@@ -878,6 +899,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             uint64_t dqf = (dtype_code == 0 && ptrs[6]) ? ptrs[6] : dev_scratch_alloc((size_t)qn * 4);
             uint64_t dkf = (dtype_code == 0 && ptrs[7]) ? ptrs[7] : dev_scratch_alloc((size_t)kvn * 4);
             uint64_t dvf = (dtype_code == 0 && ptrs[8]) ? ptrs[8] : dev_scratch_alloc((size_t)kvn * 4);
+            uint64_t window_size = (n_ints >= 14 && ints[13] > 0) ? (uint64_t)ints[13] : 0u;
             if (has_mask) {
                 if (kvn) {
                     marrow_cuda_train_zero(dkf, kvn);
@@ -886,7 +908,7 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 rc = dev_masked_sdpa(qf, kf, vf, ptrs[9], dof, dqf, dkf, dvf, 0, ints, n_ints, dtype_code, sc);
                 if (rc != 0) return rc;
             } else {
-                marrow_cuda_train_sdpa_bwd(dof, of, qf, kf, vf, lse, delta, dqf, dkf, dvf, b, h, kvh, sq, sk, hd, is_causal, sc);
+                marrow_cuda_train_sdpa_bwd_win(dof, of, qf, kf, vf, lse, delta, dqf, dkf, dvf, b, h, kvh, sq, sk, hd, is_causal, sc, window_size);
             }
             if (dtype_code != 0 && ptrs[6]) dev_downcast_f32(dqf, ptrs[6], qn, dtype_code);
             if (dtype_code != 0 && ptrs[7]) dev_downcast_f32(dkf, ptrs[7], kvn, dtype_code);
@@ -1310,6 +1332,150 @@ MARROW_API int32_t marrow_cuda_dev_exec(
         case 56: /* AFFINE_SCAN_FWD */
         case 57: /* AFFINE_SCAN_BWD */
             return dev_affine_scan(op_id, dtype_code, ptrs, n_ptrs, ints, n_ints);
+        case 65: /* EMPTY_CACHE */
+            marrow_cuda_train_empty_cache();
+            return 0;
+        case 66: { /* CAUSAL_CONV1D_FWD */
+            if (n_ptrs < 4 || n_ints < 6) return -1;
+            if (!g_ops.dfn_cconv_fwd && dev_load_fn(&g_ops.dfn_cconv_fwd, "d_causal_conv1d_fwd_f32")) return -11;
+            uint64_t b = (uint64_t)ints[0], t = (uint64_t)ints[1], c = (uint64_t)ints[2], k = (uint64_t)ints[3];
+            int32_t has_b = (int32_t)ints[4], use_silu = (int32_t)ints[5];
+            uint64_t total = b * t * c;
+            if (!total || !k || k > 8u) return total ? -1 : 0;
+            size_t need = (dtype_code != 0) ? (2u * dev_align256((size_t)total * 4u) + dev_align256((size_t)(c * k) * 4u) + (has_b ? dev_align256((size_t)c * 4u) : 0u)) : 0u;
+            if (need && dev_scratch_reserve(need) != 0) return -12;
+            uint64_t xf = dev_upcast_f32(ptrs[0], total, dtype_code);
+            uint64_t wf = dev_upcast_f32(ptrs[1], c * k, dtype_code);
+            uint64_t bf = (has_b && ptrs[2]) ? dev_upcast_f32(ptrs[2], c, dtype_code) : 0u;
+            uint64_t yf = (dtype_code == 0) ? ptrs[3] : dev_scratch_alloc((size_t)total * 4u);
+            void* args[10] = { &xf, &wf, &bf, &yf, &b, &t, &c, &k, &has_b, &use_silu };
+            dev_launch_1d(g_ops.dfn_cconv_fwd, total, args);
+            if (dtype_code != 0) dev_downcast_f32(yf, ptrs[3], total, dtype_code);
+            return 0;
+        }
+        case 67: { /* CAUSAL_CONV1D_BWD */
+            if (n_ptrs < 7 || n_ints < 9) return -1;
+            if (!g_ops.dfn_cconv_bwd_dx && dev_load_fn(&g_ops.dfn_cconv_bwd_dx, "d_causal_conv1d_bwd_dx_f32")) return -11;
+            if (!g_ops.dfn_cconv_bwd_dw && dev_load_fn(&g_ops.dfn_cconv_bwd_dw, "d_causal_conv1d_bwd_dw_f32")) return -11;
+            uint64_t b = (uint64_t)ints[0], t = (uint64_t)ints[1], c = (uint64_t)ints[2], k = (uint64_t)ints[3];
+            int32_t has_b = (int32_t)ints[4], use_silu = (int32_t)ints[5];
+            int32_t need_dx = (int32_t)ints[6], need_dw = (int32_t)ints[7], need_db = (int32_t)ints[8];
+            uint64_t total = b * t * c;
+            if (!total || !k || k > 8u) return total ? -1 : 0;
+            size_t need = (dtype_code != 0) ? (3u * dev_align256((size_t)total * 4u) + 2u * dev_align256((size_t)(c * k) * 4u) + (has_b ? 2u * dev_align256((size_t)c * 4u) : 0u)) : 0u;
+            if (need && dev_scratch_reserve(need) != 0) return -12;
+            uint64_t dyf = dev_upcast_f32(ptrs[0], total, dtype_code);
+            uint64_t xf = dev_upcast_f32(ptrs[1], total, dtype_code);
+            uint64_t wf = dev_upcast_f32(ptrs[2], c * k, dtype_code);
+            uint64_t bf = (has_b && ptrs[3]) ? dev_upcast_f32(ptrs[3], c, dtype_code) : 0u;
+            uint64_t dxf = (need_dx && ptrs[4]) ? ((dtype_code == 0) ? ptrs[4] : dev_scratch_alloc((size_t)total * 4u)) : 0u;
+            uint64_t dwf = (need_dw && ptrs[5]) ? ((dtype_code == 0) ? ptrs[5] : dev_scratch_alloc((size_t)(c * k) * 4u)) : 0u;
+            uint64_t dbf = (need_db && has_b && ptrs[6]) ? ((dtype_code == 0) ? ptrs[6] : dev_scratch_alloc((size_t)c * 4u)) : 0u;
+            if (need_dx && dxf) {
+                void* args_x[11] = { &dyf, &xf, &wf, &bf, &dxf, &b, &t, &c, &k, &has_b, &use_silu };
+                dev_launch_1d(g_ops.dfn_cconv_bwd_dx, total, args_x);
+                if (dtype_code != 0) dev_downcast_f32(dxf, ptrs[4], total, dtype_code);
+            }
+            if ((need_dw && dwf) || (need_db && dbf)) {
+                void* args_w[14] = { &dyf, &xf, &wf, &bf, &dwf, &dbf, &b, &t, &c, &k, &has_b, &use_silu, &need_dw, &need_db };
+                p_cuLaunchKernel(g_ops.dfn_cconv_bwd_dw, (unsigned int)c, 1, 1, 128, 1, 1, 0, g_train.stream, args_w, NULL);
+                if (dtype_code != 0 && need_dw && ptrs[5]) dev_downcast_f32(dwf, ptrs[5], c * k, dtype_code);
+                if (dtype_code != 0 && need_db && has_b && ptrs[6]) dev_downcast_f32(dbf, ptrs[6], c, dtype_code);
+            }
+            return 0;
+        }
+        case 68: { /* GDN_CHUNK_FWD */
+            if (n_ptrs < 9 || n_ints < 7) return -1;
+            uint64_t b = (uint64_t)ints[0], t = (uint64_t)ints[1], h = (uint64_t)ints[2], d = (uint64_t)ints[3];
+            int32_t has_init = (int32_t)ints[4], shift_key = (int32_t)ints[5], save_ckpts = (int32_t)ints[6];
+            uint64_t bh = b * h, qn = b * t * h * d, gbn = b * t * h, sn = bh * d * d;
+            uint64_t n_ck = (t + 15u) / 16u;
+            if (!bh || !d) return 0;
+            size_t need = 0u;
+            if (dtype_code != 0) {
+                need = 4u * dev_align256((size_t)qn * 4u) + 2u * dev_align256((size_t)gbn * 4u) + (has_init ? dev_align256((size_t)sn * 4u) : 0u) + dev_align256((size_t)sn * 4u);
+            }
+            if (need && dev_scratch_reserve(need) != 0) return -12;
+            uint64_t qf = dev_upcast_f32(ptrs[0], qn, dtype_code);
+            uint64_t kf = dev_upcast_f32(ptrs[1], qn, dtype_code);
+            uint64_t vf = dev_upcast_f32(ptrs[2], qn, dtype_code);
+            uint64_t lgf = dev_upcast_f32(ptrs[3], gbn, dtype_code);
+            uint64_t btf = dev_upcast_f32(ptrs[4], gbn, dtype_code);
+            uint64_t s0f = (has_init && ptrs[5]) ? dev_upcast_f32(ptrs[5], sn, dtype_code) : 0u;
+            uint64_t of = (dtype_code == 0) ? ptrs[6] : dev_scratch_alloc((size_t)qn * 4u);
+            uint64_t sf = (dtype_code == 0) ? ptrs[7] : dev_scratch_alloc((size_t)sn * 4u);
+            uint64_t ck = (save_ckpts && ptrs[8]) ? ptrs[8] : 0u;
+            (void)n_ck;
+            CUfunction fn = NULL;
+            unsigned int threads = 64u;
+            if (d <= 64u) {
+                if (!g_ops.dfn_gdn_fwd_d64 && dev_load_fn(&g_ops.dfn_gdn_fwd_d64, "d_gdn_chunk_fwd_d64_f32")) return -11;
+                fn = g_ops.dfn_gdn_fwd_d64;
+                threads = (d <= 32u) ? 32u : 64u;
+            } else {
+                if (!g_ops.dfn_gdn_fwd_gen && dev_load_fn(&g_ops.dfn_gdn_fwd_gen, "d_gdn_chunk_fwd_gen_f32")) return -11;
+                fn = g_ops.dfn_gdn_fwd_gen;
+                threads = 128u;
+            }
+            void* args[16] = { &qf, &kf, &vf, &lgf, &btf, &s0f, &of, &sf, &ck, &b, &t, &h, &d, &has_init, &shift_key, &save_ckpts };
+            p_cuLaunchKernel(fn, (unsigned int)bh, 1, 1, threads, 1, 1, 0, g_train.stream, args, NULL);
+            if (dtype_code != 0) {
+                dev_downcast_f32(of, ptrs[6], qn, dtype_code);
+                dev_downcast_f32(sf, ptrs[7], sn, dtype_code);
+            }
+            return 0;
+        }
+        case 69: { /* GDN_CHUNK_BWD */
+            if (n_ptrs < 14 || n_ints < 8) return -1;
+            uint64_t b = (uint64_t)ints[0], t = (uint64_t)ints[1], h = (uint64_t)ints[2], d = (uint64_t)ints[3];
+            int32_t has_dout = (int32_t)ints[4], has_dfinal = (int32_t)ints[5], has_dinit = (int32_t)ints[6], shift_key = (int32_t)ints[7];
+            uint64_t bh = b * h, qn = b * t * h * d, gbn = b * t * h, sn = bh * d * d;
+            if (!bh || !d || !t) return 0;
+            uint64_t slots = (d <= 64u) ? 16u : 18u;
+            size_t chunk_b = dev_align256((size_t)(bh * slots * d * d) * 4u);
+            size_t need = chunk_b;
+            if (dtype_code != 0) {
+                need += 7u * dev_align256((size_t)qn * 4u) + 4u * dev_align256((size_t)gbn * 4u) + (has_dfinal ? dev_align256((size_t)sn * 4u) : 0u) + (has_dinit ? dev_align256((size_t)sn * 4u) : 0u);
+            }
+            if (dev_scratch_reserve(need) != 0) return -12;
+            uint64_t qf = dev_upcast_f32(ptrs[0], qn, dtype_code);
+            uint64_t kf = dev_upcast_f32(ptrs[1], qn, dtype_code);
+            uint64_t vf = dev_upcast_f32(ptrs[2], qn, dtype_code);
+            uint64_t lgf = dev_upcast_f32(ptrs[3], gbn, dtype_code);
+            uint64_t btf = dev_upcast_f32(ptrs[4], gbn, dtype_code);
+            uint64_t ck = ptrs[5];
+            uint64_t dof = (has_dout && ptrs[6]) ? dev_upcast_f32(ptrs[6], qn, dtype_code) : 0u;
+            uint64_t dff = (has_dfinal && ptrs[7]) ? dev_upcast_f32(ptrs[7], sn, dtype_code) : 0u;
+            uint64_t dqf = (dtype_code == 0) ? ptrs[8] : dev_scratch_alloc((size_t)qn * 4u);
+            uint64_t dkf = (dtype_code == 0) ? ptrs[9] : dev_scratch_alloc((size_t)qn * 4u);
+            uint64_t dvf = (dtype_code == 0) ? ptrs[10] : dev_scratch_alloc((size_t)qn * 4u);
+            uint64_t dlgf = (dtype_code == 0) ? ptrs[11] : dev_scratch_alloc((size_t)gbn * 4u);
+            uint64_t dbtf = (dtype_code == 0) ? ptrs[12] : dev_scratch_alloc((size_t)gbn * 4u);
+            uint64_t dif = (has_dinit && ptrs[13]) ? ((dtype_code == 0) ? ptrs[13] : dev_scratch_alloc((size_t)sn * 4u)) : 0u;
+            uint64_t chunk_sc = dev_scratch_alloc(chunk_b);
+            CUfunction fn = NULL;
+            unsigned int threads = 64u;
+            if (d <= 64u) {
+                if (!g_ops.dfn_gdn_bwd_d64 && dev_load_fn(&g_ops.dfn_gdn_bwd_d64, "d_gdn_chunk_bwd_d64_f32")) return -11;
+                fn = g_ops.dfn_gdn_bwd_d64;
+                threads = (d <= 32u) ? 32u : 64u;
+            } else {
+                if (!g_ops.dfn_gdn_bwd_gen && dev_load_fn(&g_ops.dfn_gdn_bwd_gen, "d_gdn_chunk_bwd_gen_f32")) return -11;
+                fn = g_ops.dfn_gdn_bwd_gen;
+                threads = 128u;
+            }
+            void* args[23] = { &qf, &kf, &vf, &lgf, &btf, &ck, &dof, &dff, &dqf, &dkf, &dvf, &dlgf, &dbtf, &dif, &chunk_sc, &b, &t, &h, &d, &has_dout, &has_dfinal, &has_dinit, &shift_key };
+            p_cuLaunchKernel(fn, (unsigned int)bh, 1, 1, threads, 1, 1, 0, g_train.stream, args, NULL);
+            if (dtype_code != 0) {
+                dev_downcast_f32(dqf, ptrs[8], qn, dtype_code);
+                dev_downcast_f32(dkf, ptrs[9], qn, dtype_code);
+                dev_downcast_f32(dvf, ptrs[10], qn, dtype_code);
+                dev_downcast_f32(dlgf, ptrs[11], gbn, dtype_code);
+                dev_downcast_f32(dbtf, ptrs[12], gbn, dtype_code);
+                if (has_dinit && ptrs[13]) dev_downcast_f32(dif, ptrs[13], sn, dtype_code);
+            }
+            return 0;
+        }
         default:
             return -1;
     }

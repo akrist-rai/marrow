@@ -29,7 +29,7 @@ def host_compiler():
 
 
 DEFAULT_FATBIN_ARCHES = ("sm_75", "sm_80", "sm_86", "sm_87", "sm_89", "sm_90")
-DEFAULT_PTX_ARCHES = ("compute_80", "compute_90")
+DEFAULT_PTX_ARCHES = ("compute_75", "compute_80", "compute_90")
 
 
 def _nvcc_supports_arch(sm: str) -> bool:
@@ -42,9 +42,20 @@ def _nvcc_supports_arch(sm: str) -> bool:
         return False
 
 
+def _detect_native_arch() -> str:
+    cap = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "--id=0"],
+        text=True,
+    ).strip()
+    major, minor = cap.split(".")
+    return f"sm_{int(major)}{int(minor)}"
+
+
 def build_cubin(source: Path, output: Path, arch: str, check_spills: bool = False):
     output = output.absolute()
     output.parent.mkdir(exist_ok=True, parents=True)
+    if arch == "native":
+        arch = _detect_native_arch()
     with tempfile.TemporaryDirectory(dir=output.parent, prefix="cuda-") as temp:
         target = Path(temp) / output.name
         # nvcc can fail while setting up MSVC if its temporary path contains spaces.
@@ -64,6 +75,16 @@ def build_cubin(source: Path, output: Path, arch: str, check_spills: bool = Fals
                 gencode_flags.extend(["-gencode", f"arch={ptx},code={ptx}"])
             cmd = [
                 "nvcc", "--fatbin", "-O3", *extra, *gencode_flags, *host_compiler(),
+                str(source.absolute()), "-o", str(target),
+            ]
+        elif arch.startswith("sm_"):
+            # Embed both native SASS and matching PTX in a fatbin so newer GPUs JIT cleanly.
+            cap = arch.replace("sm_", "compute_")
+            cmd = [
+                "nvcc", "--fatbin", "-O3", *extra,
+                "-gencode", f"arch={cap},code={arch}",
+                "-gencode", f"arch={cap},code={cap}",
+                *host_compiler(),
                 str(source.absolute()), "-o", str(target),
             ]
         else:

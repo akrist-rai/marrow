@@ -48,6 +48,7 @@ pub struct SGD {
     pub dev_v: Vec<Option<marrow_core.Tensor>>
     pub dev_master: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
+    synced_lr: f32
     pub momentum: f32
     pub dampening: f32
     pub weight_decay: f32
@@ -72,7 +73,7 @@ pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: 
         dv_vec.push(.None)
         dms_vec.push(.None)
     }
-    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: lr, synced_lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
 }
 
 pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32, nesterov: bool) -> SGD {
@@ -89,20 +90,21 @@ pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32
         sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
     }
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
-    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, velocities: v_vec, dev_v: dv_vec, dev_master: dms_vec, lr: base_lr, synced_lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
 pub fn SGD.set_lr(mut opt: SGD, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -117,10 +119,14 @@ pub fn SGD.set_group_lrs(mut opt: SGD, lrs: [f32]) fails { marrow_core.MarrowErr
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(valid_nonnegative(opt.momentum) && valid_nonnegative(opt.dampening)) {
@@ -320,6 +326,7 @@ pub struct AdamW {
     pub step_count: u64
     pub param_steps: Vec<u64>
     pub lr: f32
+    synced_lr: f32
     pub beta1: f32
     pub beta2: f32
     pub eps: f32
@@ -375,6 +382,7 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
         step_count: 0u64,
         param_steps: initial_steps(params.len()),
         lr: lr,
+        synced_lr: lr,
         beta1: beta1,
         beta2: beta2,
         eps: eps,
@@ -424,6 +432,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
         step_count: 0u64,
         param_steps: initial_steps(count),
         lr: base_lr,
+        synced_lr: base_lr,
         beta1: beta1,
         beta2: beta2,
         eps: eps,
@@ -436,13 +445,14 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
 pub fn AdamW.set_lr(mut opt: AdamW, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -457,7 +467,10 @@ pub fn AdamW.set_group_lrs(mut opt: AdamW, lrs: [f32]) fails { marrow_core.Marro
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 /// Convenience wrapper returning coupled L2 `Adam` (`decoupled = false`).
@@ -466,6 +479,7 @@ pub fn Adam.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
 }
 
 pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(opt.beta1 >= 0.0f32 && opt.beta1 < 1.0f32 && opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32 && valid_positive(opt.eps)) {
@@ -689,6 +703,7 @@ pub struct RMSprop {
     pub dev_ga: Vec<Option<marrow_core.Tensor>>
     pub dev_mb: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
+    synced_lr: f32
     pub alpha: f32
     pub eps: f32
     pub weight_decay: f32
@@ -742,6 +757,7 @@ pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
         dev_ga: dga_vec,
         dev_mb: dmb_vec,
         lr: lr,
+        synced_lr: lr,
         alpha: alpha,
         eps: eps,
         weight_decay: weight_decay,
@@ -754,13 +770,14 @@ pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
 pub fn RMSprop.set_lr(mut opt: RMSprop, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -775,10 +792,14 @@ pub fn RMSprop.set_group_lrs(mut opt: RMSprop, lrs: [f32]) fails { marrow_core.M
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(opt.alpha >= 0.0f32 && opt.alpha < 1.0f32 && valid_nonnegative(opt.momentum) && valid_positive(opt.eps)) {
@@ -956,6 +977,7 @@ pub struct Adagrad {
     pub step_count: u64
     pub param_steps: Vec<u64>
     pub lr: f32
+    synced_lr: f32
     pub lr_decay: f32
     pub weight_decay: f32
     pub eps: f32
@@ -983,20 +1005,21 @@ pub fn Adagrad.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
         s_vec.push(move s)
         ds_vec.push(.None)
     }
-    Adagrad { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, sums: s_vec, dev_sums: ds_vec, step_count: 0u64, param_steps: initial_steps(params.len()), lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
+    Adagrad { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, sums: s_vec, dev_sums: ds_vec, step_count: 0u64, param_steps: initial_steps(params.len()), lr: lr, synced_lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn Adagrad.set_lr(mut opt: Adagrad, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -1011,10 +1034,14 @@ pub fn Adagrad.set_group_lrs(mut opt: Adagrad, lrs: [f32]) fails { marrow_core.M
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(valid_nonnegative(opt.lr_decay) && valid_positive(opt.eps)) {
@@ -1198,6 +1225,7 @@ pub struct Muon {
     pub dev_m: Vec<Option<marrow_core.Tensor>>
     pub dev_master: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
+    synced_lr: f32
     pub momentum: f32
     pub ns_steps: u64
 }
@@ -1226,7 +1254,7 @@ pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
         dm_vec.push(.None)
         dms_vec.push(.None)
     }
-    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: lr, synced_lr: lr, momentum: momentum, ns_steps: 5u64 }
 }
 
 pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], momentum: f32) -> Muon fails { marrow_core.MarrowError } {
@@ -1249,20 +1277,21 @@ pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], mo
         dms_vec.push(.None)
         sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 })
     }
-    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, momentum_bufs: m_vec, dev_m: dm_vec, dev_master: dms_vec, lr: base_lr, synced_lr: base_lr, momentum: momentum, ns_steps: 5u64 }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios even across `set_lr(0.0)`.
 pub fn Muon.set_lr(mut opt: Muon, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -1277,10 +1306,14 @@ pub fn Muon.set_group_lrs(mut opt: Muon, lrs: [f32]) fails { marrow_core.MarrowE
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(valid_nonnegative(opt.momentum)) {
@@ -1502,6 +1535,7 @@ pub struct Adafactor {
     pub dev_rf: Vec<Option<marrow_core.Tensor>>
     pub dev_cf: Vec<Option<marrow_core.Tensor>>
     pub lr: f32
+    synced_lr: f32
     pub beta2: f32
     pub eps: f32
 }
@@ -1537,7 +1571,7 @@ pub fn Adafactor.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr:
         dr_vec.push(.None)
         dc_vec.push(.None)
     }
-    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: lr, synced_lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
 }
 
 pub fn Adafactor.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup]) -> Adafactor fails { marrow_core.MarrowError } {
@@ -1567,20 +1601,21 @@ pub fn Adafactor.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup
         dr_vec.push(.None)
         dc_vec.push(.None)
     }
-    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, dev_rf: dr_vec, dev_cf: dc_vec, lr: base_lr, synced_lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn Adafactor.set_lr(mut opt: Adafactor, lr: f32) {
     if opt.param_lr_scales.len() == opt.param_lrs.len() {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
-    } else if opt.lr > 0.0f32 {
-        let ratio = lr / opt.lr
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
     } else {
         for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
     }
     opt.lr = lr
+    opt.synced_lr = lr
 }
 
 /// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
@@ -1595,10 +1630,14 @@ pub fn Adafactor.set_group_lrs(mut opt: Adafactor, lrs: [f32]) fails { marrow_co
         opt.param_lrs[i] = lrs[i]
         opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
     }
-    if !lrs.is_empty() { opt.lr = base }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
     if !(opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32 && valid_positive(opt.eps)) {
@@ -1877,6 +1916,7 @@ pub fn quantize_blockwise_8bit(src: [f32], qmap: [f32], block_size: u64) -> (Vec
 pub struct AdamW8bit {
     pub params: Vec<marrow_core.Tensor>
     pub param_lrs: Vec<f32>
+    pub param_lr_scales: Vec<f32>
     pub param_wds: Vec<f32>
     pub m_q: Vec<Vec<u8>>
     pub m_scales: Vec<Vec<f32>>
@@ -1892,6 +1932,7 @@ pub struct AdamW8bit {
     pub block_size: u64
     pub step_count: u64
     pub lr: f32
+    synced_lr: f32
     pub beta1: f32
     pub beta2: f32
     pub eps: f32
@@ -1918,6 +1959,7 @@ pub fn AdamW8bit.new(
     let zero_m = quantize_dynamic_8bit_code(0.0f32, qms.view_of())
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
+    let sc_vec = Vec.with_capacity<f32>(params.len())
     let wd_vec = Vec.with_capacity<f32>(params.len())
     let mq_vec = Vec.with_capacity<Vec<u8>>(params.len())
     let ms_vec = Vec.with_capacity<Vec<f32>>(params.len())
@@ -1939,6 +1981,7 @@ pub fn AdamW8bit.new(
         for _b in 0u64..nb { ms.push(1.0f32); vs.push(1.0f32) }
         p_vec.push(params[i])
         lr_vec.push(lr)
+        sc_vec.push(1.0f32)
         wd_vec.push(weight_decay)
         mq_vec.push(move mq)
         ms_vec.push(move ms)
@@ -1952,6 +1995,7 @@ pub fn AdamW8bit.new(
     AdamW8bit {
         params: p_vec,
         param_lrs: lr_vec,
+        param_lr_scales: sc_vec,
         param_wds: wd_vec,
         m_q: mq_vec,
         m_scales: ms_vec,
@@ -1967,6 +2011,7 @@ pub fn AdamW8bit.new(
         block_size: bs,
         step_count: 0u64,
         lr: lr,
+        synced_lr: lr,
         beta1: beta1,
         beta2: beta2,
         eps: eps,
@@ -1982,9 +2027,36 @@ pub fn AdamW8bit.state_bytes(opt: AdamW8bit) -> u64 {
     total
 }
 
+/// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
 pub fn AdamW8bit.set_lr(mut opt: AdamW8bit, lr: f32) {
+    if opt.param_lr_scales.len() == opt.param_lrs.len() {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr * opt.param_lr_scales[i] }
+    } else if opt.synced_lr > 0.0f32 {
+        let ratio = lr / opt.synced_lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    opt.synced_lr = lr
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn AdamW8bit.set_group_lrs(mut opt: AdamW8bit, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    check_rates(lrs)?
+    let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
+    opt.param_lr_scales.clear()
+    for i in 0u64..lrs.len() {
+        opt.param_lrs[i] = lrs[i]
+        opt.param_lr_scales.push(if base > 0.0f32 { lrs[i] / base } else { 1.0f32 })
+    }
+    if !lrs.is_empty() {
+        opt.lr = base
+        opt.synced_lr = base
+    }
 }
 
 pub fn AdamW8bit.release_device_state(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -2012,6 +2084,9 @@ pub fn AdamW8bit.zero_grad(opt: AdamW8bit, mut ctx: marrow_core.Context) needs {
 }
 
 pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
     let next_step = opt.step_count + 1u64
     let bc1 = 1.0f32 - std.f32.pow(opt.beta1, next_step.to_f32())
     let bc2 = 1.0f32 - std.f32.pow(opt.beta2, next_step.to_f32())

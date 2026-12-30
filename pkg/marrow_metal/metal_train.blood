@@ -6,6 +6,8 @@ pub extern service MetalTrainSys {
     fn alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_metal_train_alloc"
     fn free(ptr: u64) = "marrow_metal_train_free"
     fn live_allocs() -> u64 = "marrow_metal_train_live_allocs"
+    fn empty_cache() = "marrow_metal_train_empty_cache"
+    fn pool_bytes() -> u64 = "marrow_metal_train_pool_bytes"
     fn llama_graph(@ptr handles: [u64], count: u64, tokens: u64, targets: u64, loss: u64,
         layers: u64, batch: u64, seq: u64, dim: u64, heads: u64, kv_heads: u64, hd: u64,
         hidden: u64, vocab: u64, eps: f32, theta: f32, prec: i32, scale: f32) -> i32 = "marrow_metal_train_llama_graph"

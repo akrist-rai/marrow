@@ -144,6 +144,105 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
     ctx.register_f32_tensor(move out_data, bucket, out_sh, batch_rk + 2u8, false)
 }
 
+/// Scaled dot-product attention with optional sliding window (`window_size > 0`) and optional bool/additive float `attn_mask`.
+pub fn Context.sdpa_window(
+    mut ctx: Context,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    attn_mask: Option<Tensor>,
+    is_causal: bool,
+    window_size: u64,
+    scale: f32,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    if window_size == 0u64 {
+        return ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?
+    }
+    let qm0 = ctx.resolve_meta(q)?
+    if dev_is_gpu(qm0.device) {
+        let (out, _lse) = ctx.dev_sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?
+        return out
+    }
+    let args = ctx.sdpa_args(q, k, v, attn_mask, is_causal)?
+    let qc = ctx.contiguous(q)?
+    let kc = ctx.contiguous(k)?
+    let vc = ctx.contiguous(v)?
+    let qm = ctx.resolve_meta(qc)?
+    let km = ctx.resolve_meta(kc)?
+    let vm = ctx.resolve_meta(vc)?
+    check_cpu_f32(qm)?
+    check_cpu_f32(km)?
+    check_cpu_f32(vm)?
+    let batch = args[0u64].to_u64()
+    let heads = args[1u64].to_u64()
+    let kv_heads = args[2u64].to_u64()
+    let seq_q = args[3u64].to_u64()
+    let seq_k = args[4u64].to_u64()
+    let head_dim = args[5u64].to_u64()
+    let group_sz = heads / kv_heads
+    let qv = ctx.to_f32_vec(qc)?
+    let kv = ctx.to_f32_vec(kc)?
+    let vv = ctx.to_f32_vec(vc)?
+    let has_mask = attn_mask.is_some()
+    let mask_is_bool = false
+    let mask_f = Vec.new<f32>()
+    let mask_b = Vec.new<u8>()
+    if attn_mask is .Some(mask_t) {
+        let mm = ctx.resolve_meta(mask_t)?
+        mask_is_bool = mm.dtype == DType.Bool
+        if mask_is_bool { mask_b = ctx.to_raw_bytes(mask_t)? } else { mask_f = ctx.to_f32_vec(mask_t)? }
+    }
+    let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * heads * seq_q * head_dim)
+    let scores = Vec.with_capacity<f32>(seq_k)
+    for _j in 0u64..seq_k { scores.push(0.0f32) }
+    for bi in 0u64..batch {
+        for hi in 0u64..heads {
+            let kvh = hi / group_sz
+            for sq in 0u64..seq_q {
+                let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
+                let rmax: f32 = -3.4028235e38f32
+                for sk in 0u64..seq_k {
+                    if (is_causal && sk > sq) || (sk + window_size <= sq) {
+                        scores[sk] = -3.4028235e38f32
+                        continue
+                    }
+                    let k_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                    let dot: f64 = 0.0f64
+                    for d in 0u64..head_dim { dot += qv[q_base + d].to_f64() * kv[k_base + d].to_f64() }
+                    let val = dot.to_f32() * eff_scale
+                    if has_mask {
+                        let m_idx = bi * args[9u64].to_u64() + hi * args[10u64].to_u64() + sq * args[11u64].to_u64() + sk * args[12u64].to_u64()
+                        if mask_is_bool {
+                            if mask_b[m_idx] == 0u8 { val = -3.4028235e38f32 }
+                        } else {
+                            val = val + mask_f[m_idx]
+                        }
+                    }
+                    scores[sk] = val
+                    if val > rmax { rmax = val }
+                }
+                let denom: f64 = 0.0f64
+                for sk in 0u64..seq_k {
+                    let e = if scores[sk] < -1.0e30f32 { 0.0f64 } else { std.f64.exp((scores[sk] - rmax).to_f64()) }
+                    scores[sk] = e.to_f32()
+                    denom += e
+                }
+                let inv_d = if denom > 0.0f64 { (1.0f64 / denom).to_f32() } else { 0.0f32 }
+                for d in 0u64..head_dim {
+                    let acc: f64 = 0.0f64
+                    for sk in 0u64..seq_k {
+                        let v_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                        acc += (scores[sk] * inv_d).to_f64() * vv[v_base + d].to_f64()
+                    }
+                    out_data[q_base + d] = acc.to_f32()
+                }
+            }
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, qm.shape, 4u8, false)
+}
+
 /// Scaled dot-product attention with optional bool or additive float `attn_mask`.
 pub fn Context.sdpa_masked(
     mut ctx: Context,

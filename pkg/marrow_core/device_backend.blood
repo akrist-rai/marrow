@@ -63,6 +63,11 @@ pub const DEV_OP_AFFINE_SCAN_BWD: u16 = 57u16
 pub const DEV_OP_CLASS_COUNT: u16 = 62u16
 pub const DEV_OP_FLAG_NONFINITE: u16 = 63u16
 pub const DEV_OP_ADAMW8BIT_STEP: u16 = 64u16
+pub const DEV_OP_EMPTY_CACHE: u16 = 65u16
+pub const DEV_OP_CAUSAL_CONV1D_FWD: u16 = 66u16
+pub const DEV_OP_CAUSAL_CONV1D_BWD: u16 = 67u16
+pub const DEV_OP_GDN_CHUNK_FWD: u16 = 68u16
+pub const DEV_OP_GDN_CHUNK_BWD: u16 = 69u16
 
 // Unary sub-opcodes (`ints[0]` for `DEV_OP_UNARY` / `DEV_OP_UNARY_BWD`).
 pub const DEV_UNARY_NEG: i64 = 0i64
@@ -858,8 +863,14 @@ pub fn Context.sdpa_args(ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask: Op
     args
 }
 
-pub fn Context.dev_sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
-    let args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+pub fn Context.dev_sdpa_window(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let base_args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+    let args = [
+        base_args[0u64], base_args[1u64], base_args[2u64], base_args[3u64],
+        base_args[4u64], base_args[5u64], base_args[6u64], base_args[7u64],
+        base_args[8u64], base_args[9u64], base_args[10u64], base_args[11u64],
+        base_args[12u64], window_size.to_i64(),
+    ]
     let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(args[5u64].to_f32()) }
     let (qptr, dev, qm) = ctx.dev_ptr_contig(q)?
     let (kptr, _kd, _km) = ctx.dev_ptr_contig(k)?
@@ -875,6 +886,10 @@ pub fn Context.dev_sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_
         .Err(err) => fail err
     }
     (out, lse)
+}
+
+pub fn Context.dev_sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    ctx.dev_sdpa_window(q, k, v, mask_opt, is_causal, 0u64, scale)?
 }
 
 pub fn Context.dev_rope(mut ctx: Context, input: Tensor, seq_len: u64, pos_offset: i64, theta: f32, backward: bool) -> Tensor needs { Backend } fails { MarrowError } {
@@ -1743,4 +1758,13 @@ pub fn Context.dev_valid_label_count(
     let rows = compute_numel(tm.shape, tm.rank)
     let tgt_i64 = if tm.dtype == DType.I64 { targets } else { ctx.dev_cast_dtype(targets, DType.I64)? }
     checked_classes(mut ctx, targets, tgt_i64, rows, vocab, .Some(ignore_index))?
+}
+
+/// Drains deferred device frees and releases idle pooled GPU memory back to the driver/OS.
+pub fn Context.empty_device_cache(mut ctx: Context, device: Device) -> Result<(), MarrowError> needs { Backend } {
+    ctx.drain_external_frees_backend()
+    if !dev_is_gpu(device) {
+        return .Ok(())
+    }
+    Backend.dev_exec(device, DEV_OP_EMPTY_CACHE, DType.F32, [], [], [])
 }

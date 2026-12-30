@@ -4742,20 +4742,40 @@ int32_t marrow_metal_train_init(void) {
     }
 }
 
+static void mdev_release_scratch(void);
+
 int32_t marrow_metal_train_alloc(uint64_t bytes, uint64_t *out_ptr) {
     if (!g_device || !g_queue) { int32_t rc = marrow_metal_device_ready(); if (rc != 0) return rc; }
     uint64_t need = (bytes == 0u) ? 256u : ((bytes + 255u) & ~((uint64_t)255u));
     int32_t best = -1;
+    int32_t empty_idx = -1;
     uint64_t best_sz = UINT64_MAX;
     for (int32_t i = 0; i < g_mt_slot_len; ++i) {
-        if (!g_mt_slots[i].in_use && g_mt_slots[i].bytes >= need && g_mt_slots[i].bytes < best_sz) {
-            best = i; best_sz = g_mt_slots[i].bytes; if (best_sz == need) break;
+        if (!g_mt_slots[i].in_use) {
+            if (!g_mt_slots[i].buf) {
+                if (empty_idx < 0) empty_idx = i;
+                continue;
+            }
+            uint64_t bsz = g_mt_slots[i].bytes;
+            if (bsz >= need && bsz < best_sz && (bsz <= need * 8u || bsz <= (4u * 1024u * 1024u))) {
+                best = i; best_sz = bsz; if (best_sz == need) break;
+            }
         }
     }
     if (best >= 0) {
         g_mt_slots[best].in_use = 1;
         g_mt_live_allocs += 1u;
         *out_ptr = (uint64_t)(best + 1);
+        return 0;
+    }
+    id<MTLBuffer> buf = [g_device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+    if (!buf) return -2;
+    if (empty_idx >= 0) {
+        g_mt_slots[empty_idx].buf = (__bridge_retained void *)buf;
+        g_mt_slots[empty_idx].bytes = need;
+        g_mt_slots[empty_idx].in_use = 1;
+        g_mt_live_allocs += 1u;
+        *out_ptr = (uint64_t)(empty_idx + 1);
         return 0;
     }
     if (g_mt_slot_len >= g_mt_slot_cap) {
@@ -4765,8 +4785,6 @@ int32_t marrow_metal_train_alloc(uint64_t bytes, uint64_t *out_ptr) {
         g_mt_slots = np;
         g_mt_slot_cap = new_cap;
     }
-    id<MTLBuffer> buf = [g_device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
-    if (!buf) return -2;
     g_mt_slots[g_mt_slot_len].buf = (__bridge_retained void *)buf;
     g_mt_slots[g_mt_slot_len].bytes = need;
     g_mt_slots[g_mt_slot_len].in_use = 1;
@@ -4789,6 +4807,35 @@ void marrow_metal_train_free(uint64_t ptr) {
 }
 
 uint64_t marrow_metal_train_live_allocs(void) { return g_mt_live_allocs; }
+
+static int32_t mt_flush_cb(void);
+
+void marrow_metal_train_empty_cache(void) {
+    @autoreleasepool {
+        (void)mt_flush_cb();
+        for (int32_t i = 0; i < g_mt_slot_len; ++i) {
+            if (!g_mt_slots[i].in_use && g_mt_slots[i].buf) {
+                id _old = (__bridge_transfer id)g_mt_slots[i].buf;
+                (void)_old;
+                g_mt_slots[i].buf = NULL;
+                g_mt_slots[i].bytes = 0u;
+            }
+        }
+        g_md_shape = nil;
+        g_md_workspace = nil;
+        mdev_release_scratch();
+    }
+}
+
+uint64_t marrow_metal_train_pool_bytes(void) {
+    uint64_t total = 0u;
+    for (int32_t i = 0; i < g_mt_slot_len; ++i) {
+        if (g_mt_slots[i].buf) {
+            total += g_mt_slots[i].bytes;
+        }
+    }
+    return total;
+}
 
 static double g_mt_cb_t0 = 0.0;
 static int32_t g_mt_cb_used_mpsgraph = 0;

@@ -150,6 +150,10 @@ int32_t marrow_run_gpu_mem_info(uint64_t* out_free, uint64_t* out_total) {
     return 0;
 }
 
+int32_t marrow_run_gpu_sm(void) {
+    return 0;
+}
+
 int32_t marrow_run_kv_create(
     uint64_t depth, uint64_t dim, uint64_t hidden,
     uint64_t heads, uint64_t kv_heads, uint64_t vocab,

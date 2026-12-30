@@ -6,6 +6,12 @@ pub extern service CudaTrainSys {
     fn alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_train_alloc"
     fn free(ptr: u64) = "marrow_cuda_train_free"
     fn live_allocs() -> u64 = "marrow_cuda_train_live_allocs"
+    fn empty_cache() = "marrow_cuda_train_empty_cache"
+    fn pool_bytes() -> u64 = "marrow_cuda_train_pool_bytes"
+    fn graph_begin() -> i32 = "marrow_cuda_train_graph_begin"
+    fn graph_end(mut out_exec: u64) -> i32 = "marrow_cuda_train_graph_end"
+    fn graph_launch(exec: u64) -> i32 = "marrow_cuda_train_graph_launch"
+    fn graph_destroy(exec: u64) -> i32 = "marrow_cuda_train_graph_destroy"
     fn h2d_f32(dst: u64, @ptr src: [f32], numel: u64) -> i32 = "marrow_cuda_train_h2d_f32"
     fn h2d_u32(dst: u64, @ptr src: [u32], numel: u64) -> i32 = "marrow_cuda_train_h2d_u32"
     fn h2d_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_cuda_train_h2d_bytes"
@@ -1036,4 +1042,65 @@ fn enqueue_resnet_step(
         }
     }
     d_loss
+}
+
+/// Reusable CUDA Graph handle captured on the training stream (`g_train.stream`).
+/// Warm up 2 eager steps first so pool slabs, scratch, and cuBLASLt caches are initialized.
+/// Any driver allocation or stream sync during capture returns `-20` / `-21` instead of crashing.
+pub struct CudaTrainGraph {
+    pub exec: u64
+    pub capturing: bool
+}
+
+pub fn CudaTrainGraph.new() -> CudaTrainGraph {
+    CudaTrainGraph { exec: 0u64, capturing: false }
+}
+
+pub fn CudaTrainGraph.begin_capture(mut g: CudaTrainGraph) -> Result<(), marrow_core.MarrowError> needs { CudaTrainSys } {
+    if g.capturing {
+        return .Err(marrow_core.MarrowError.UnsupportedOp { name: "CudaTrainGraph already capturing" })
+    }
+    if g.exec != 0u64 {
+        let _d = CudaTrainSys.graph_destroy(g.exec)
+        g.exec = 0u64
+    }
+    let rc = CudaTrainSys.graph_begin()
+    if rc != 0i32 {
+        return .Err(marrow_core.MarrowError.Io { detail: "CudaTrainGraph begin_capture failed: ${rc}" })
+    }
+    g.capturing = true
+    .Ok(())
+}
+
+pub fn CudaTrainGraph.end_capture(mut g: CudaTrainGraph) -> Result<(), marrow_core.MarrowError> needs { CudaTrainSys } {
+    if !g.capturing {
+        return .Err(marrow_core.MarrowError.UnsupportedOp { name: "CudaTrainGraph not capturing" })
+    }
+    let out_exec: u64 = 0u64
+    let rc = CudaTrainSys.graph_end(mut out_exec)
+    g.capturing = false
+    if rc != 0i32 {
+        return .Err(marrow_core.MarrowError.Io { detail: "CudaTrainGraph end_capture failed: ${rc}" })
+    }
+    g.exec = out_exec
+    .Ok(())
+}
+
+pub fn CudaTrainGraph.replay(g: CudaTrainGraph) -> Result<(), marrow_core.MarrowError> needs { CudaTrainSys } {
+    if g.exec == 0u64 {
+        return .Err(marrow_core.MarrowError.UnsupportedOp { name: "CudaTrainGraph not captured" })
+    }
+    let rc = CudaTrainSys.graph_launch(g.exec)
+    if rc != 0i32 {
+        return .Err(marrow_core.MarrowError.Io { detail: "CudaTrainGraph replay failed: ${rc}" })
+    }
+    .Ok(())
+}
+
+pub fn CudaTrainGraph.destroy(mut g: CudaTrainGraph) needs { CudaTrainSys } {
+    if g.exec != 0u64 {
+        let _d = CudaTrainSys.graph_destroy(g.exec)
+        g.exec = 0u64
+    }
+    g.capturing = false
 }

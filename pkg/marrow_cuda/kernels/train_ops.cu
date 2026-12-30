@@ -445,7 +445,7 @@ __global__ void t_sdpa_fwd(
     float* out, float* lse,
     uint64_t batch, uint64_t heads, uint64_t kv_heads,
     uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
-    int32_t is_causal, float scale
+    int32_t is_causal, float scale, uint64_t window_size
 ) {
     // One 64-thread block per (b, h, sq) row with coalesced reads and online softmax.
     uint64_t gid = (uint64_t)blockIdx.x;
@@ -461,7 +461,8 @@ __global__ void t_sdpa_fwd(
     uint64_t kv_h = h / group;
     uint64_t q_base = gid * head_dim;
     uint64_t kv_base = (b * kv_heads + kv_h) * seq_k * head_dim;
-    uint64_t max_sk = (is_causal != 0 && (sq + 1) < seq_k) ? (sq + 1) : seq_k;
+    uint64_t min_sk = (window_size > 0u && (sq + 1u) > window_size) ? (sq + 1u - window_size) : 0u;
+    uint64_t max_sk = (is_causal != 0 && (sq + 1u) < seq_k) ? (sq + 1u) : seq_k;
 
     float q_reg0 = (tid < head_dim) ? q[q_base + tid] : 0.0f;
     float o_reg0 = 0.0f;
@@ -474,7 +475,7 @@ __global__ void t_sdpa_fwd(
 
     float row_max = -3.4028235e38f;
     float denom = 0.0f;
-    for (uint64_t sk = 0; sk < max_sk; ++sk) {
+    for (uint64_t sk = min_sk; sk < max_sk; ++sk) {
         uint64_t k_row = kv_base + sk * head_dim;
         float dot = 0.0f;
         if (fast_d128) {
@@ -529,7 +530,7 @@ __global__ void t_sdpa_bwd_dq(
     const float* lse, const float* delta, float* dq,
     uint64_t batch, uint64_t heads, uint64_t kv_heads,
     uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
-    int32_t is_causal, float scale
+    int32_t is_causal, float scale, uint64_t window_size
 ) {
     uint64_t gid = (uint64_t)blockIdx.x;
     uint64_t total = batch * heads * seq_q;
@@ -547,7 +548,8 @@ __global__ void t_sdpa_bwd_dq(
     uint64_t kv_h = h / group;
     uint64_t q_base = gid * head_dim;
     uint64_t kv_base = (b * kv_heads + kv_h) * seq_k * head_dim;
-    uint64_t max_sk = (is_causal != 0 && (sq + 1) < seq_k) ? (sq + 1) : seq_k;
+    uint64_t min_sk = (window_size > 0u && (sq + 1u) > window_size) ? (sq + 1u - window_size) : 0u;
+    uint64_t max_sk = (is_causal != 0 && (sq + 1u) < seq_k) ? (sq + 1u) : seq_k;
     float row_lse = lse[gid];
     float row_d = delta[gid];
 
@@ -562,7 +564,7 @@ __global__ void t_sdpa_bwd_dq(
         for (uint64_t d = tid; d < head_dim; d += blockDim.x) dq[q_base + d] = 0.0f;
     }
 
-    for (uint64_t sk = 0; sk < max_sk; ++sk) {
+    for (uint64_t sk = min_sk; sk < max_sk; ++sk) {
         uint64_t k_row = kv_base + sk * head_dim;
         float dot_qk = 0.0f;
         float dot_dv = 0.0f;
@@ -613,7 +615,7 @@ __global__ void t_sdpa_bwd_dkv(
     const float* lse, const float* delta, float* dk, float* dv,
     uint64_t batch, uint64_t heads, uint64_t kv_heads,
     uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
-    int32_t is_causal, float scale
+    int32_t is_causal, float scale, uint64_t window_size
 ) {
     uint64_t gid = (uint64_t)blockIdx.x;
     uint64_t total = batch * kv_heads * seq_k;
@@ -629,7 +631,8 @@ __global__ void t_sdpa_bwd_dkv(
     uint64_t b = bkv / kv_heads;
     uint64_t group = heads / kv_heads;
     uint64_t kv_row = gid * head_dim;
-    uint64_t min_sq = (is_causal != 0) ? sk : 0;
+    uint64_t min_sq = (is_causal != 0) ? sk : 0u;
+    uint64_t max_sq = (window_size > 0u && sk + window_size < seq_q) ? (sk + window_size) : seq_q;
 
     int fast_d128 = (head_dim <= 128u);
     float k0 = (tid < head_dim) ? k[kv_row + tid] : 0.0f;
@@ -648,7 +651,7 @@ __global__ void t_sdpa_bwd_dkv(
     for (uint64_t g = 0; g < group; ++g) {
         uint64_t h = kv_h * group + g;
         uint64_t q_head = (b * heads + h) * seq_q;
-        for (uint64_t sq = min_sq; sq < seq_q; ++sq) {
+        for (uint64_t sq = min_sq; sq < max_sq; ++sq) {
             uint64_t q_gid = q_head + sq;
             uint64_t q_row = q_gid * head_dim;
             float dot_qk = 0.0f;
@@ -4184,6 +4187,7 @@ __global__ void t_kv_gqa_sdpa_devpos_i8(
 
 #include "device_ops.inc.cu"
 #include "affine_scan.inc.cu"
+#include "linear_attn.inc.cu"
 
 } // extern "C"
 

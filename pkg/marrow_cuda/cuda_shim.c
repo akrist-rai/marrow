@@ -494,6 +494,28 @@ MARROW_API int32_t marrow_cuda_graph_destroy(uint64_t exec) {
     return p_cuGraphExecDestroy((CUgraphExec)(uintptr_t)exec);
 }
 
+static int32_t tr_ensure_stream(void);
+static int32_t marrow_cuda_train_graph_begin_impl(void);
+static int32_t marrow_cuda_train_graph_end_impl(uint64_t* out_exec);
+static int32_t marrow_cuda_train_graph_launch_impl(uint64_t exec);
+static int32_t marrow_cuda_train_graph_destroy_impl(uint64_t exec);
+
+MARROW_API int32_t marrow_cuda_train_graph_begin(void) {
+    return marrow_cuda_train_graph_begin_impl();
+}
+
+MARROW_API int32_t marrow_cuda_train_graph_end(uint64_t* out_exec) {
+    return marrow_cuda_train_graph_end_impl(out_exec);
+}
+
+MARROW_API int32_t marrow_cuda_train_graph_launch(uint64_t exec) {
+    return marrow_cuda_train_graph_launch_impl(exec);
+}
+
+MARROW_API int32_t marrow_cuda_train_graph_destroy(uint64_t exec) {
+    return marrow_cuda_train_graph_destroy_impl(exec);
+}
+
 static uint16_t f32_to_bf16(float value) {
     uint32_t bits = 0;
     memcpy(&bits, &value, 4);
@@ -3349,6 +3371,7 @@ static const size_t g_tr_ws_bytes = 32u * 1024u * 1024u;
 
 typedef struct {
     int ready;
+    int32_t graph_capturing;
     CUstream stream;
     CUmodule mod;
     CUdeviceptr ws;
@@ -3590,6 +3613,7 @@ static int32_t tr_load_fn(CUfunction* dst, const char* name) {
 static int32_t tr_ensure_tmp(CUdeviceptr* ptr, size_t* cap, size_t need) {
     if (need == 0) return 0;
     if (*cap >= need && *ptr != 0) return 0;
+    if (g_train.graph_capturing) return -20;
     if (*ptr != 0) p_cuMemFree_v2(*ptr);
     size_t alloc_sz = (need + 4095u) & ~((size_t)4095u);
     if (p_cuMemAlloc_v2(ptr, alloc_sz) != 0) return -1;
@@ -3642,7 +3666,19 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     if (got != (size_t)sz) { free(data); return -7; }
     CUresult mr = p_cuModuleLoadData(&g_train.mod, data);
     free(data);
-    if (mr != 0) { log_cu_err("cuModuleLoadData(train)", mr); g_train.mod = NULL; return -8; }
+    if (mr != 0) {
+        if (mr == 209) {
+            int sm_maj = 0, sm_min = 0;
+            if (p_cuDeviceGetAttribute) {
+                p_cuDeviceGetAttribute(&sm_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, g_devs[g_active_dev_idx]);
+                p_cuDeviceGetAttribute(&sm_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, g_devs[g_active_dev_idx]);
+            }
+            fprintf(stderr, "marrow_cuda: cubin/fatbin has no binary for this GPU (sm_%d%d). Rebuild with: uv run --no-project python tools/build_cuda_train.py --all --arch fatbin\n", sm_maj, sm_min);
+        }
+        log_cu_err("cuModuleLoadData(train)", mr);
+        g_train.mod = NULL;
+        return -8;
+    }
 
     int32_t lr = 0;
     lr |= tr_load_fn(&g_train.fn_zero, "t_zero_f32");
@@ -3801,26 +3837,63 @@ static void tr_pool_push(uint64_t ptr, uint64_t bytes, uint64_t base_ptr, uint64
     g_train.pool_len += 1;
 }
 
-static void tr_pool_flush_free_slabs(void) {
-    if (g_train.pool_len <= 0) return;
-    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
-    int32_t write_idx = 0;
+static void dev_release_scratch(void);
+
+static void tr_release_aux_buffers(void) {
+    if (g_train.a16 != 0) { p_cuMemFree_v2(g_train.a16); g_train.a16 = 0; g_train.a16_bytes = 0; }
+    if (g_train.b16 != 0) { p_cuMemFree_v2(g_train.b16); g_train.b16 = 0; g_train.b16_bytes = 0; }
+    if (g_train.c16 != 0) { p_cuMemFree_v2(g_train.c16); g_train.c16 = 0; g_train.c16_bytes = 0; }
+    if (g_train.bn_part != 0) { p_cuMemFree_v2(g_train.bn_part); g_train.bn_part = 0; g_train.bn_part_cap = 0; }
+    dev_release_scratch();
+}
+
+static int32_t tr_pool_has_free_slab(void) {
     for (int32_t i = 0; i < g_train.pool_len; ++i) {
-        uint64_t bp = g_train.pool[i].base_ptr;
-        int32_t busy = 0;
-        for (int32_t j = 0; j < g_train.pool_len; ++j) {
-            if (g_train.pool[j].base_ptr == bp && g_train.pool[j].in_use) {
-                busy = 1;
-                break;
-            }
-        }
-        if (busy) {
-            g_train.pool[write_idx++] = g_train.pool[i];
-        } else if (g_train.pool[i].ptr == bp) {
-            p_cuMemFree_v2((CUdeviceptr)bp);
+        if (!g_train.pool[i].in_use && g_train.pool[i].ptr == g_train.pool[i].base_ptr && g_train.pool[i].bytes == g_train.pool[i].base_bytes) {
+            return 1;
         }
     }
-    g_train.pool_len = write_idx;
+    return 0;
+}
+
+static void tr_pool_flush_free_slabs(void) {
+    if (g_train.graph_capturing) return;
+    if (g_train.stream) p_cuStreamSynchronize(g_train.stream);
+    if (g_train.pool_len > 0) {
+        int32_t write_idx = 0;
+        for (int32_t i = 0; i < g_train.pool_len; ++i) {
+            uint64_t bp = g_train.pool[i].base_ptr;
+            int32_t busy = 0;
+            for (int32_t j = 0; j < g_train.pool_len; ++j) {
+                if (g_train.pool[j].base_ptr == bp && g_train.pool[j].in_use) {
+                    busy = 1;
+                    break;
+                }
+            }
+            if (busy) {
+                g_train.pool[write_idx++] = g_train.pool[i];
+            } else if (g_train.pool[i].ptr == bp) {
+                p_cuMemFree_v2((CUdeviceptr)bp);
+            }
+        }
+        g_train.pool_len = write_idx;
+    }
+    tr_release_aux_buffers();
+}
+
+MARROW_API void marrow_cuda_train_empty_cache(void) {
+    if (g_train.graph_capturing) return;
+    tr_pool_flush_free_slabs();
+}
+
+MARROW_API uint64_t marrow_cuda_train_pool_bytes(void) {
+    uint64_t total = 0u;
+    for (int32_t i = 0; i < g_train.pool_len; ++i) {
+        if (g_train.pool[i].ptr == g_train.pool[i].base_ptr) {
+            total += g_train.pool[i].base_bytes;
+        }
+    }
+    return total;
 }
 
 MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
@@ -3832,10 +3905,14 @@ MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
     int32_t best = -1;
     uint64_t best_sz = UINT64_MAX;
     for (int32_t i = 0; i < g_train.pool_len; ++i) {
-        if (!g_train.pool[i].in_use && g_train.pool[i].bytes >= need && g_train.pool[i].bytes < best_sz) {
-            best = i;
-            best_sz = g_train.pool[i].bytes;
-            if (best_sz == need) break;
+        uint64_t bsz = g_train.pool[i].bytes;
+        if (!g_train.pool[i].in_use && bsz >= need && bsz < best_sz) {
+            /* Prevent a tiny tensor from splitting and pinning a huge free slab. */
+            if (bsz <= need * 8u || bsz <= (4u * 1024u * 1024u)) {
+                best = i;
+                best_sz = bsz;
+                if (best_sz == need) break;
+            }
         }
     }
     if (best >= 0) {
@@ -3852,6 +3929,15 @@ MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
         tr_record_allocation(g_train.pool[best].bytes);
         *out_ptr = ptr;
         return 0;
+    }
+    if (g_train.graph_capturing) return -20;
+    if (g_train.pool_len > 0 && p_cuMemGetInfo_v2 && tr_pool_has_free_slab()) {
+        size_t free_vram = 0, total_vram = 0;
+        if (p_cuMemGetInfo_v2(&free_vram, &total_vram) == 0) {
+            if (free_vram < (size_t)need + (256u * 1024u * 1024u) || need >= (16u * 1024u * 1024u)) {
+                tr_pool_flush_free_slabs();
+            }
+        }
     }
     CUdeviceptr dptr = 0;
     CUresult cr = p_cuMemAlloc_v2(&dptr, (size_t)need);
@@ -3976,8 +4062,50 @@ MARROW_API int32_t marrow_cuda_train_d2d(uint64_t dst, uint64_t src, uint64_t by
 }
 
 MARROW_API int32_t marrow_cuda_train_sync(void) {
+    if (g_train.graph_capturing) return -21;
     if (!g_train.stream) return 0;
     return p_cuStreamSynchronize(g_train.stream);
+}
+
+static int32_t marrow_cuda_train_graph_begin_impl(void) {
+    int32_t rc = tr_ensure_stream();
+    if (rc != 0) return rc;
+    if (!p_cuStreamBeginCapture_v2 || !p_cuStreamEndCapture || !p_cuGraphInstantiateWithFlags || !p_cuGraphLaunch) return -10;
+    if (g_train.graph_capturing) return -22;
+    CUresult sr = p_cuStreamSynchronize(g_train.stream);
+    if (sr != 0) return sr;
+    CUresult cr = p_cuStreamBeginCapture_v2(g_train.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (cr != 0) return cr;
+    g_train.graph_capturing = 1;
+    return 0;
+}
+
+static int32_t marrow_cuda_train_graph_end_impl(uint64_t* out_exec) {
+    if (!out_exec) return -1;
+    *out_exec = 0u;
+    if (!g_train.graph_capturing) return -23;
+    g_train.graph_capturing = 0;
+    CUgraph graph = NULL;
+    CUresult cr = p_cuStreamEndCapture(g_train.stream, &graph);
+    if (cr != 0) return cr;
+    CUgraphExec exec = NULL;
+    cr = p_cuGraphInstantiateWithFlags(&exec, graph, 0);
+    p_cuGraphDestroy(graph);
+    if (cr != 0) return cr;
+    *out_exec = (uint64_t)(uintptr_t)exec;
+    return 0;
+}
+
+static int32_t marrow_cuda_train_graph_launch_impl(uint64_t exec) {
+    if (!exec) return -1;
+    if (!g_train.stream) return -2;
+    if (g_train.graph_capturing) return -22;
+    return p_cuGraphLaunch((CUgraphExec)(uintptr_t)exec, g_train.stream);
+}
+
+static int32_t marrow_cuda_train_graph_destroy_impl(uint64_t exec) {
+    if (!exec) return 0;
+    return p_cuGraphExecDestroy((CUgraphExec)(uintptr_t)exec);
 }
 
 MARROW_API int32_t marrow_cuda_train_event_ms(uint64_t* out_ev) {
@@ -4471,21 +4599,29 @@ MARROW_API void marrow_cuda_train_rope_bwd(uint64_t dy, uint64_t dx, uint64_t to
     tr_launch_1d(g_train.fn_rope_bwd, total_rows * half, p);
 }
 
-MARROW_API void marrow_cuda_train_sdpa_fwd(uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
+MARROW_API void marrow_cuda_train_sdpa_fwd_win(uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale, uint64_t window_size) {
     uint64_t q_rows = batch * heads * seq_q;
-    void* p[13] = { &q, &k, &v, &out, &lse, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
+    void* p[14] = { &q, &k, &v, &out, &lse, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale, &window_size };
     p_cuLaunchKernel(g_train.fn_sdpa_fwd, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_train.stream, p, NULL);
 }
 
-MARROW_API void marrow_cuda_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
+MARROW_API void marrow_cuda_train_sdpa_fwd(uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
+    marrow_cuda_train_sdpa_fwd_win(q, k, v, out, lse, batch, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, 0u);
+}
+
+MARROW_API void marrow_cuda_train_sdpa_bwd_win(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale, uint64_t window_size) {
     uint64_t q_rows = batch * heads * seq_q;
     uint64_t kv_rows = batch * kv_heads * seq_k;
     void* pd[5] = { &dout, &out, &delta, &q_rows, &head_dim };
     tr_launch_1d(g_train.fn_sdpa_bwd_delta, q_rows, pd);
-    void* pq2[15] = { &dout, &q, &k, &v, &lse, &delta, &dq, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
+    void* pq2[16] = { &dout, &q, &k, &v, &lse, &delta, &dq, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale, &window_size };
     p_cuLaunchKernel(g_train.fn_sdpa_bwd_dq, (unsigned int)q_rows, 1, 1, 64, 1, 1, 0, g_train.stream, pq2, NULL);
-    void* pkv[16] = { &dout, &q, &k, &v, &lse, &delta, &dk, &dv, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale };
+    void* pkv[17] = { &dout, &q, &k, &v, &lse, &delta, &dk, &dv, &batch, &heads, &kv_heads, &seq_q, &seq_k, &head_dim, &is_causal, &scale, &window_size };
     p_cuLaunchKernel(g_train.fn_sdpa_bwd_dkv, (unsigned int)kv_rows, 1, 1, 64, 1, 1, 0, g_train.stream, pkv, NULL);
+}
+
+MARROW_API void marrow_cuda_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim, int32_t is_causal, float scale) {
+    marrow_cuda_train_sdpa_bwd_win(dout, out, q, k, v, lse, delta, dq, dk, dv, batch, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, 0u);
 }
 
 MARROW_API void marrow_cuda_train_qkv_split(uint64_t inp, uint64_t out, uint64_t batch, uint64_t seq_len, uint64_t heads, uint64_t head_dim) {

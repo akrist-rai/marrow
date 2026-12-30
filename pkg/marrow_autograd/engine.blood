@@ -82,6 +82,22 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
             push_if_valid(mut stack, decay.meta.grad_node_idx)
             push_if_valid(mut stack, drive.meta.grad_node_idx)
         }
+        GradNode.CausalConv1d { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.GdnChunk { q, k, v, log_g, beta, init_state, .. } => {
+            push_if_valid(mut stack, q.meta.grad_node_idx)
+            push_if_valid(mut stack, k.meta.grad_node_idx)
+            push_if_valid(mut stack, v.meta.grad_node_idx)
+            push_if_valid(mut stack, log_g.meta.grad_node_idx)
+            push_if_valid(mut stack, beta.meta.grad_node_idx)
+            if init_state is .Some(s0) { push_if_valid(mut stack, s0.meta.grad_node_idx) }
+        }
+        GradNode.GdnChunkFinal { out_node } => {
+            push_if_valid(mut stack, out_node)
+        }
         GradNode.Sdpa { q, k, v, .. } => {
             push_if_valid(mut stack, q.meta.grad_node_idx)
             push_if_valid(mut stack, k.meta.grad_node_idx)
@@ -376,7 +392,17 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
     while ready.len() > 0u64 {
         let cur = ready.pop() catch { NotFound => break }
         let g_raw = node_grads[cur]
-        if g_raw == marrow_core.NO_GRAD_NODE {
+        let is_gdn_final_only = if g_raw == marrow_core.NO_GRAD_NODE {
+            match tape.nodes.get_view(cur) {
+                .Some(GradNode.GdnChunk { final_node, .. }) => {
+                    final_node != marrow_core.NO_GRAD_NODE && final_node < n_nodes && node_grads[final_node] != marrow_core.NO_GRAD_NODE
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if g_raw == marrow_core.NO_GRAD_NODE && !is_gdn_final_only {
             // Unused checkpoint inputs have no gradient. Their parents can
             // still receive contributions through another branch.
             parents_buf.clear()
@@ -399,7 +425,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             std.Vec.replace(mut tape.nodes, cur, GradNode.Released) catch { NotFound => GradNode.Released }
         }
         // Apply non-leaf tensor hooks before dispatching op backward (AccumulateGrad applies leaf hooks itself).
-        if !(node is GradNode.AccumulateGrad { .. }) && !(node is GradNode.Released) {
+        if g_raw != marrow_core.NO_GRAD_NODE && !(node is GradNode.AccumulateGrad { .. }) && !(node is GradNode.Released) {
             for nh_i in 0u64..tape.node_hooks.len() {
                 let nh = tape.node_hooks[nh_i]
                 if nh.node_idx == cur && nh.hook_id != 0u32 {
@@ -1095,11 +1121,45 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, drive.meta.grad_node_idx, db)?
                 }
             }
-            GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, scale } => {
+            GradNode.CausalConv1d { input, weight, bias, silu } => {
+                let (dx, dw, db_opt) = backward_causal_conv1d(mut ctx, input, weight, bias, silu, g)?
+                if input.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+                if weight.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)?
+                }
+                if bias is .Some(bs) && db_opt is .Some(dbt) {
+                    if bs.meta.requires_grad {
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, dbt)?
+                    }
+                }
+            }
+            GradNode.GdnChunkFinal { out_node } => {
+                finish_edge(mut deps, mut ready, out_node)
+            }
+            GradNode.GdnChunk { q, k, v, log_g, beta, init_state, ckpts, shift_key, final_node } => {
+                let g_out_opt: Option<marrow_core.Tensor> = if g_raw != marrow_core.NO_GRAD_NODE { .Some(g) } else { .None }
+                let g_fin_opt: Option<marrow_core.Tensor> = if final_node != marrow_core.NO_GRAD_NODE && final_node < n_nodes && node_grads[final_node] != marrow_core.NO_GRAD_NODE {
+                    .Some(marrow_core.Tensor { key_raw: node_grads[final_node] })
+                } else {
+                    .None
+                }
+                let (dq, dk, dv, dlg, dbt, dinit_opt) = backward_gdn_chunk(mut ctx, q, k, v, log_g, beta, init_state, ckpts, shift_key, g_out_opt, g_fin_opt)?
+                if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
+                if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
+                if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }
+                if log_g.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, log_g.meta.grad_node_idx, dlg)? }
+                if beta.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, beta.meta.grad_node_idx, dbt)? }
+                if init_state is .Some(s0) && dinit_opt is .Some(di) {
+                    if s0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, s0.meta.grad_node_idx, di)? }
+                }
+            }
+            GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, window_size, scale } => {
                 ctx.check_version(q.meta)?
                 ctx.check_version(k.meta)?
                 ctx.check_version(v.meta)?
-                let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, out, lse, is_causal, scale, g)?
+                let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, out, lse, is_causal, window_size, scale, g)?
                 if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
                 if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
                 if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }

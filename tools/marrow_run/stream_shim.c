@@ -145,7 +145,11 @@ MARROW_API int32_t marrow_run_gpu_init(int32_t kind) {
             char cand[1200];
             snprintf(cand, sizeof(cand), "%s\\marrow_cuda_train_ops.cubin", exe);
             if (run_try_cubin(cand) == 0) return 0;
+            snprintf(cand, sizeof(cand), "%s\\marrow_cuda_train_ops.fatbin", exe);
+            if (run_try_cubin(cand) == 0) return 0;
             snprintf(cand, sizeof(cand), "%s\\..\\build\\marrow_cuda_train_ops.cubin", exe);
+            if (run_try_cubin(cand) == 0) return 0;
+            snprintf(cand, sizeof(cand), "%s\\..\\build\\marrow_cuda_train_ops.fatbin", exe);
             if (run_try_cubin(cand) == 0) return 0;
         }
     }
@@ -159,14 +163,28 @@ MARROW_API int32_t marrow_run_gpu_init(int32_t kind) {
             char cand[1200];
             snprintf(cand, sizeof(cand), "%s/marrow_cuda_train_ops.cubin", exe);
             if (run_try_cubin(cand) == 0) return 0;
+            snprintf(cand, sizeof(cand), "%s/marrow_cuda_train_ops.fatbin", exe);
+            if (run_try_cubin(cand) == 0) return 0;
             snprintf(cand, sizeof(cand), "%s/../build/marrow_cuda_train_ops.cubin", exe);
+            if (run_try_cubin(cand) == 0) return 0;
+            snprintf(cand, sizeof(cand), "%s/../build/marrow_cuda_train_ops.fatbin", exe);
             if (run_try_cubin(cand) == 0) return 0;
         }
     }
 #endif
     if (run_try_cubin("build/marrow_cuda_train_ops.cubin") == 0) return 0;
+    if (run_try_cubin("build/marrow_cuda_train_ops.fatbin") == 0) return 0;
     if (run_try_cubin("../build/marrow_cuda_train_ops.cubin") == 0) return 0;
+    if (run_try_cubin("../build/marrow_cuda_train_ops.fatbin") == 0) return 0;
     return -3;
+}
+
+MARROW_API int32_t marrow_run_gpu_sm(void) {
+    if (marrow_cuda_init() != 0 || !p_cuDeviceGetAttribute) return 0;
+    int maj = 0, min = 0;
+    if (p_cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, g_devs[g_active_dev_idx]) != 0) return 0;
+    if (p_cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, g_devs[g_active_dev_idx]) != 0) return 0;
+    return maj * 10 + min;
 }
 
 MARROW_API int32_t marrow_run_has_packed_gguf(void) {

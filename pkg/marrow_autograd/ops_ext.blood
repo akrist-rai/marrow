@@ -61,7 +61,7 @@ pub fn ag_softplus(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.
     wrap_act_ext(mut ctx, mut tape, x, out, ActExtKind.Softplus { beta: beta, threshold: threshold })?
 }
 
-pub fn ag_sdpa(
+pub fn ag_sdpa_window(
     mut ctx: marrow_core.Context,
     mut tape: Tape,
     q: marrow_core.Tensor,
@@ -69,14 +69,17 @@ pub fn ag_sdpa(
     v: marrow_core.Tensor,
     attn_mask: Option<marrow_core.Tensor>,
     is_causal: bool,
+    window_size: u64,
     scale: f32,
 ) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let qm = ctx.resolve_meta(q)?
     let need_grad = tape.grad_enabled && needs_grad_any(ctx, [q, k, v])?
     let on_cuda_masked = attn_mask.is_some() && qm.device is marrow_core.Device.Cuda { .. }
     let (out, saved_out, saved_lse): (marrow_core.Tensor, Option<SavedTensor>, Option<SavedTensor>) = if need_grad && marrow_core.dev_is_gpu(qm.device) && !on_cuda_masked {
-        let (o, lse) = ctx.dev_sdpa(q, k, v, attn_mask, is_causal, scale)?
+        let (o, lse) = ctx.dev_sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?
         (o, .Some(save_tensor(ctx, o)?), .Some(save_tensor(ctx, lse)?))
+    } else if window_size > 0u64 {
+        (ctx.sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?, .None, .None)
     } else {
         (ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?, .None, .None)
     }
@@ -93,8 +96,22 @@ pub fn ag_sdpa(
         out: saved_out,
         lse: saved_lse,
         is_causal: is_causal,
+        window_size: window_size,
         scale: scale,
     })?
+}
+
+pub fn ag_sdpa(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    q: marrow_core.Tensor,
+    k: marrow_core.Tensor,
+    v: marrow_core.Tensor,
+    attn_mask: Option<marrow_core.Tensor>,
+    is_causal: bool,
+    scale: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ag_sdpa_window(mut ctx, mut tape, q, k, v, attn_mask, is_causal, 0u64, scale)?
 }
 
 pub fn ag_rope_offset(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.Tensor, theta: f32, pos_offset: u64) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
