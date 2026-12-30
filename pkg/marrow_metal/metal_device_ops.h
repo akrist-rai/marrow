@@ -56,6 +56,8 @@ static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f32_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa32_f16_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa64_f16_slot = nil;
 static id<MTLComputePipelineState> g_mpso_sdpa_bwd_dkv_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_vjp_ds_slot = nil;
+static id<MTLComputePipelineState> g_mpso_sdpa_vjp_tile_slot = nil;
 static id<MTLComputePipelineState> g_mpso_conv2d_fwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_conv2d_bwd_slot = nil;
 static id<MTLComputePipelineState> g_mpso_conv_tr2d_fwd_slot = nil;
@@ -1507,6 +1509,40 @@ static NSString *const kMarrowDevOpsMsl = @
 "    sum = simd_sum(sum); if (lane == 0u) sm[sg] = sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (sg == 0u) { float tv = (lane < 4u) ? sm[lane] : 0.0f; tv = simd_sum(tv); if (lane == 0u) da[row] = tv; }\n"
 "}\n"
+"struct VjpDsP { ulong bh, bq, bk, sq, sk, i0, j0; int causal, dt, pad0, pad1; };\n"
+"kernel void md_sdpa_vjp_ds(device const void* S [[buffer(0)]], device const void* dP [[buffer(1)]], device const float* lse [[buffer(2)]], device const float* odo [[buffer(3)]], device void* dS_out [[buffer(4)]], device void* P_out [[buffer(5)]], constant VjpDsP& p [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {\n"
+"    ulong col = ulong(gid.x); ulong row = ulong(gid.y); ulong bh = ulong(gid.z);\n"
+"    if (col >= p.bk || row >= p.bq || bh >= p.bh) return;\n"
+"    ulong sq_i = p.i0 + row; ulong sk_j = p.j0 + col;\n"
+"    ulong idx = (bh * p.bq + row) * p.bk + col;\n"
+"    if (sq_i >= p.sq || sk_j >= p.sk) { d_store_f(dS_out, idx, 0.0f, p.dt); d_store_f(P_out, idx, 0.0f, p.dt); return; }\n"
+"    ulong qi = bh * p.sq + sq_i;\n"
+"    float l = lse[qi];\n"
+"    bool dead = (l < 0.0f) && (isinf(l) || l < -3.0e38f);\n"
+"    bool masked = dead || (p.causal != 0 && sk_j > sq_i);\n"
+"    float pv = masked ? 0.0f : fast::exp2((d_load_f(S, idx, p.dt) - l) * 1.4426950408889634f);\n"
+"    float dsv = pv * (d_load_f(dP, idx, p.dt) - odo[qi]);\n"
+"    d_store_f(dS_out, idx, dsv, p.dt);\n"
+"    d_store_f(P_out, idx, pv, p.dt);\n"
+"}\n"
+"struct VjpTileP { ulong n_batch, tile_rows, full_rows, row_off, hd; int mode, accum, dt; };\n"
+"kernel void md_sdpa_vjp_tile(device void* full_buf [[buffer(0)]], device void* tile_buf [[buffer(1)]], constant VjpTileP& p [[buffer(2)]], uint3 gid [[thread_position_in_grid]]) {\n"
+"    ulong c = ulong(gid.x); ulong r = ulong(gid.y); ulong b = ulong(gid.z);\n"
+"    if (c >= p.hd || r >= p.tile_rows || b >= p.n_batch) return;\n"
+"    ulong fi = (b * p.full_rows + p.row_off + r) * p.hd + c;\n"
+"    ulong ti = (b * p.tile_rows + r) * p.hd + c;\n"
+"    if (p.mode == 0) {\n"
+"        if (p.dt == 0) ((device float*)tile_buf)[ti] = ((device const float*)full_buf)[fi];\n"
+"        else ((device half*)tile_buf)[ti] = ((device const half*)full_buf)[fi];\n"
+"    } else if (p.mode == 1) {\n"
+"        if (p.dt == 0) ((device float*)full_buf)[fi] = ((device const float*)tile_buf)[ti];\n"
+"        else ((device half*)full_buf)[fi] = ((device const half*)tile_buf)[ti];\n"
+"    } else {\n"
+"        float v = d_load_f(tile_buf, ti, p.dt);\n"
+"        if (p.accum != 0) v += d_load_f(full_buf, fi, p.dt);\n"
+"        d_store_f(full_buf, fi, v, p.dt);\n"
+"    }\n"
+"}\n"
 "struct FlagP { ulong n; int dt; int pad; };\n"
 "kernel void md_flag_nonfinite(device const void* src [[buffer(0)]], device atomic_uint* flag [[buffer(1)]], constant FlagP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "    if (ulong(gid) < p.n && !isfinite(d_load_any(src, ulong(gid), p.dt))) atomic_exchange_explicit(flag, 0x3f800000u, memory_order_relaxed);\n"
@@ -1589,6 +1625,8 @@ static int32_t mdev_ensure_init(void) {
 #define g_mpso_sdpa_bwd_dkv_fa32_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa32_f16_slot, "md_sdpa_bwd_dkv_fa32_f16")
 #define g_mpso_sdpa_bwd_dkv_fa64_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa64_f16_slot, "md_sdpa_bwd_dkv_fa64_f16")
 #define g_mpso_sdpa_bwd_dkv_fa128_f16 mdev_lazy(&g_mpso_sdpa_bwd_dkv_fa128_f16_slot, "md_sdpa_bwd_dkv_fa128_f16")
+#define g_mpso_sdpa_vjp_ds mdev_lazy(&g_mpso_sdpa_vjp_ds_slot, "md_sdpa_vjp_ds")
+#define g_mpso_sdpa_vjp_tile mdev_lazy(&g_mpso_sdpa_vjp_tile_slot, "md_sdpa_vjp_tile")
 #define g_mpso_conv2d_fwd mdev_lazy(&g_mpso_conv2d_fwd_slot, "md_conv2d_fwd")
 #define g_mpso_conv2d_bwd mdev_lazy(&g_mpso_conv2d_bwd_slot, "md_conv2d_bwd")
 #define g_mpso_conv_tr2d_fwd mdev_lazy(&g_mpso_conv_tr2d_fwd_slot, "md_conv_tr2d_fwd")
@@ -1706,6 +1744,44 @@ static void mdev_mps_gemm_offset(
     MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:buf_c offset:off_c descriptor:(__bridge MPSMatrixDescriptor *)ge->dc];
     [(__bridge MPSMatrixMultiplication *)ge->mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
 }
+
+static void mdev_mps_bmm_strided(
+    id<MTLBuffer> buf_a, NSUInteger off_a, NSUInteger row_bytes_a, NSUInteger mat_bytes_a,
+    id<MTLBuffer> buf_b, NSUInteger off_b, NSUInteger row_bytes_b, NSUInteger mat_bytes_b,
+    id<MTLBuffer> buf_c, NSUInteger off_c, NSUInteger row_bytes_c, NSUInteger mat_bytes_c,
+    NSUInteger batches, int32_t ta, int32_t tb,
+    NSUInteger m, NSUInteger n, NSUInteger k,
+    float alpha, float beta, int32_t is_f16
+) {
+    MPSDataType dt = is_f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+    NSUInteger ar = ta ? k : m, ac = ta ? m : k;
+    NSUInteger br = tb ? n : k, bc = tb ? k : n;
+    if (batches > 1 && (mat_bytes_a != ar * row_bytes_a || mat_bytes_b != br * row_bytes_b || mat_bytes_c != m * row_bytes_c)) {
+        MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:row_bytes_a dataType:dt];
+        MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc rowBytes:row_bytes_b dataType:dt];
+        MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:row_bytes_c dataType:dt];
+        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_device transposeLeft:(ta!=0) transposeRight:(tb!=0) resultRows:m resultColumns:n interiorColumns:k alpha:alpha beta:beta];
+        for (NSUInteger bi = 0; bi < batches; ++bi) {
+            MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:buf_a offset:off_a + bi * mat_bytes_a descriptor:da];
+            MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:buf_b offset:off_b + bi * mat_bytes_b descriptor:db];
+            MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:buf_c offset:off_c + bi * mat_bytes_c descriptor:dc];
+            [mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+        }
+        return;
+    }
+    MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac matrices:batches rowBytes:row_bytes_a matrixBytes:mat_bytes_a dataType:dt];
+    MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc matrices:batches rowBytes:row_bytes_b matrixBytes:mat_bytes_b dataType:dt];
+    MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n matrices:batches rowBytes:row_bytes_c matrixBytes:mat_bytes_c dataType:dt];
+    MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:buf_a offset:off_a descriptor:da];
+    MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:buf_b offset:off_b descriptor:db];
+    MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:buf_c offset:off_c descriptor:dc];
+    MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_device transposeLeft:(ta!=0) transposeRight:(tb!=0) resultRows:m resultColumns:n interiorColumns:k alpha:alpha beta:beta];
+    mm.batchStart = 0;
+    mm.batchSize = batches;
+    [mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+}
+
+#include "metal_sdpa_nax.h"
 
 static id<MTLBuffer> mdev_ensure_cb(void) {
     if (!g_mt_cb) g_mt_cb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
@@ -2171,9 +2247,25 @@ int32_t marrow_metal_dev_exec(
                 return 0;
             }
             case 28: { /* SDPA_FWD */
-                id<MTLComputeCommandEncoder> e = mt_enc();
                 MDevSdpaP p = mdev_sdpa_params(ints, n_ints, dtype_code, floats[0], ptrs[5] ? 1 : 0);
                 id<MTLBuffer> lse_b = ptrs[5] ? mt_buf(ptrs[5]) : mdev_scratch_ensure(p.batch * p.heads * p.sq * 4u + 256u);
+                if (p.has_mask == 0 && (p.sq >= 16u || p.sk >= 16u)) {
+                    id<MTLComputePipelineState> nax_pso = mdev_pick_nax_sdpa_fwd(dtype_code, p.hd);
+                    if (nax_pso) {
+                        id<MTLComputeCommandEncoder> e = mt_enc();
+                        [e setComputePipelineState:nax_pso];
+                        [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                        [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                        [e setBuffer:mt_buf(ptrs[2]) offset:0 atIndex:2];
+                        [e setBuffer:mt_buf(ptrs[4]) offset:0 atIndex:3];
+                        [e setBuffer:lse_b offset:0 atIndex:4];
+                        [e setBytes:&p length:sizeof(p) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((p.sq + 63u) / 64u), (NSUInteger)(p.batch * p.heads), 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        return 0;
+                    }
+                }
+                id<MTLComputeCommandEncoder> e = mt_enc();
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(ptrs[2]) offset:0 atIndex:2];
@@ -2209,7 +2301,18 @@ int32_t marrow_metal_dev_exec(
                 uint64_t b=(uint64_t)ints[0], h=(uint64_t)ints[1], kvh=(uint64_t)ints[2], sq=(uint64_t)ints[3], sk=(uint64_t)ints[4], hd=(uint64_t)ints[5];
                 uint64_t q_rows = b*h*sq, kv_rows = b*kvh*sk;
                 uint64_t qn = q_rows*hd, kvn = kv_rows*hd;
-                id<MTLBuffer> sc_buf = mdev_scratch_ensure(q_rows * 4u + 1024u);
+                uint64_t bh = b * h, bkvh = b * kvh, group = h / kvh;
+                int use_vjp = ((dtype_code == 0 || dtype_code == 1) && !p.has_mask && sq >= 32u && sk >= 32u && hd >= 32u) ? 1 : 0;
+                uint64_t vjp_bq = (sq < 256u) ? sq : 256u;
+                uint64_t vjp_bk = (sk < 256u) ? sk : 256u;
+                int vjp_tiled = (vjp_bq < sq || vjp_bk < sk) ? 1 : 0;
+                size_t vjp_esz = (dtype_code == 1) ? 2u : 4u;
+                size_t vjp_mat_b = use_vjp ? (size_t)(bh * vjp_bq * vjp_bk) * vjp_esz : 0u;
+                size_t vjp_qt_b = (use_vjp && vjp_tiled) ? (size_t)(bh * vjp_bq * hd) * vjp_esz : 0u;
+                size_t vjp_kvt_b = (use_vjp && vjp_tiled) ? (size_t)(bkvh * vjp_bk * hd) * vjp_esz : 0u;
+                size_t base_need = (size_t)(q_rows * 4u + 2048u) + (ptrs[6] ? 0u : (size_t)(qn * vjp_esz)) + (ptrs[7] ? 0u : (size_t)(kvn * vjp_esz)) + (ptrs[8] ? 0u : (size_t)(kvn * vjp_esz));
+                size_t total_need = base_need + (use_vjp ? (4u * ((vjp_mat_b + 255u) & ~((size_t)255u)) + 3u * ((vjp_qt_b + 255u) & ~((size_t)255u)) + 4u * ((vjp_kvt_b + 255u) & ~((size_t)255u))) : 0u);
+                id<MTLBuffer> sc_buf = mdev_scratch_ensure(total_need);
                 size_t odel = mdev_scratch_alloc(q_rows * 4u);
                 size_t odq = 0, odk = 0, odv = 0;
                 if (!ptrs[6]) { odq = mdev_scratch_alloc(qn * (dtype_code == 0 ? 4u : 2u)); }
@@ -2222,6 +2325,168 @@ int32_t marrow_metal_dev_exec(
                 [e setBuffer:sc_buf offset:odel atIndex:2];
                 [e setBytes:&p length:sizeof(p) atIndex:3];
                 [e dispatchThreadgroups:MTLSizeMake((NSUInteger)q_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (use_vjp) {
+                    int32_t is_f16 = (dtype_code == 1) ? 1 : 0;
+                    size_t esz = vjp_esz;
+                    uint64_t bq = vjp_bq, bk = vjp_bk;
+                    size_t o_s = mdev_scratch_alloc(vjp_mat_b);
+                    size_t o_dp = mdev_scratch_alloc(vjp_mat_b);
+                    size_t o_ds = mdev_scratch_alloc(vjp_mat_b);
+                    size_t o_p = mdev_scratch_alloc(vjp_mat_b);
+                    size_t o_qt = vjp_tiled ? mdev_scratch_alloc(vjp_qt_b) : 0u;
+                    size_t o_dot = vjp_tiled ? mdev_scratch_alloc(vjp_qt_b) : 0u;
+                    size_t o_dqt = vjp_tiled ? mdev_scratch_alloc(vjp_qt_b) : 0u;
+                    size_t o_kt = vjp_tiled ? mdev_scratch_alloc(vjp_kvt_b) : 0u;
+                    size_t o_vt = vjp_tiled ? mdev_scratch_alloc(vjp_kvt_b) : 0u;
+                    size_t o_dkt = vjp_tiled ? mdev_scratch_alloc(vjp_kvt_b) : 0u;
+                    size_t o_dvt = vjp_tiled ? mdev_scratch_alloc(vjp_kvt_b) : 0u;
+                    id<MTLBuffer> b_do = mt_buf(ptrs[0]);
+                    id<MTLBuffer> b_q = mt_buf(ptrs[2]);
+                    id<MTLBuffer> b_k = mt_buf(ptrs[3]);
+                    id<MTLBuffer> b_v = mt_buf(ptrs[4]);
+                    id<MTLBuffer> b_lse = mt_buf(ptrs[5]);
+                    id<MTLBuffer> b_dq = ptrs[6] ? mt_buf(ptrs[6]) : sc_buf;
+                    size_t off_dq0 = ptrs[6] ? 0u : odq;
+                    id<MTLBuffer> b_dk = ptrs[7] ? mt_buf(ptrs[7]) : sc_buf;
+                    size_t off_dk0 = ptrs[7] ? 0u : odk;
+                    id<MTLBuffer> b_dv = ptrs[8] ? mt_buf(ptrs[8]) : sc_buf;
+                    size_t off_dv0 = ptrs[8] ? 0u : odv;
+                    NSUInteger rb_q = (NSUInteger)(hd * esz);
+                    MTLSize tg_t = MTLSizeMake((NSUInteger)((hd >= 32u) ? 32u : hd), 8, 1);
+                    mt_end_enc();
+                    for (uint64_t i0 = 0; i0 < sq; i0 += bq) {
+                        uint64_t cur_bq = (i0 + bq <= sq) ? bq : (sq - i0);
+                        NSUInteger gsq = (NSUInteger)(group * cur_bq);
+                        NSUInteger gmb_q = (NSUInteger)(gsq * hd * esz);
+                        if (vjp_tiled) {
+                            id<MTLComputeCommandEncoder> ep = mt_enc();
+                            struct { uint64_t n_batch, tile_rows, full_rows, row_off, hd; int32_t mode, accum, dt; } tp = {
+                                bh, cur_bq, sq, i0, hd, 0, 0, dtype_code
+                            };
+                            [ep setComputePipelineState:g_mpso_sdpa_vjp_tile];
+                            [ep setBytes:&tp length:sizeof(tp) atIndex:2];
+                            [ep setBuffer:b_q offset:0 atIndex:0];
+                            [ep setBuffer:sc_buf offset:o_qt atIndex:1];
+                            [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bq, (NSUInteger)bh) threadsPerThreadgroup:tg_t];
+                            [ep setBuffer:b_do offset:0 atIndex:0];
+                            [ep setBuffer:sc_buf offset:o_dot atIndex:1];
+                            [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bq, (NSUInteger)bh) threadsPerThreadgroup:tg_t];
+                            mt_end_enc();
+                        }
+                        id<MTLBuffer> q_src = vjp_tiled ? sc_buf : b_q;
+                        size_t q_off = vjp_tiled ? o_qt : 0u;
+                        id<MTLBuffer> do_src = vjp_tiled ? sc_buf : b_do;
+                        size_t do_off = vjp_tiled ? o_dot : 0u;
+                        id<MTLBuffer> dq_dst = vjp_tiled ? sc_buf : b_dq;
+                        size_t dq_off = vjp_tiled ? o_dqt : off_dq0;
+                        int first_j = 1;
+                        for (uint64_t j0 = 0; j0 < sk; j0 += bk) {
+                            if (p.causal && j0 >= i0 + cur_bq) break;
+                            uint64_t cur_bk = (j0 + bk <= sk) ? bk : (sk - j0);
+                            int first_i = p.causal ? ((i0 == 0) || (j0 >= i0)) : (i0 == 0);
+                            NSUInteger rbs = (NSUInteger)(cur_bk * esz);
+                            NSUInteger gmb_s = (NSUInteger)(gsq * cur_bk * esz);
+                            NSUInteger mb_kv_t = (NSUInteger)(cur_bk * hd * esz);
+                            if (vjp_tiled) {
+                                id<MTLComputeCommandEncoder> ep = mt_enc();
+                                struct { uint64_t n_batch, tile_rows, full_rows, row_off, hd; int32_t mode, accum, dt; } tp = {
+                                    bkvh, cur_bk, sk, j0, hd, 0, 0, dtype_code
+                                };
+                                [ep setComputePipelineState:g_mpso_sdpa_vjp_tile];
+                                [ep setBytes:&tp length:sizeof(tp) atIndex:2];
+                                [ep setBuffer:b_k offset:0 atIndex:0];
+                                [ep setBuffer:sc_buf offset:o_kt atIndex:1];
+                                [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bk, (NSUInteger)bkvh) threadsPerThreadgroup:tg_t];
+                                [ep setBuffer:b_v offset:0 atIndex:0];
+                                [ep setBuffer:sc_buf offset:o_vt atIndex:1];
+                                [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bk, (NSUInteger)bkvh) threadsPerThreadgroup:tg_t];
+                                mt_end_enc();
+                            }
+                            id<MTLBuffer> k_src = vjp_tiled ? sc_buf : b_k;
+                            size_t k_off = vjp_tiled ? o_kt : 0u;
+                            id<MTLBuffer> v_src = vjp_tiled ? sc_buf : b_v;
+                            size_t v_off = vjp_tiled ? o_vt : 0u;
+                            id<MTLBuffer> dk_dst = vjp_tiled ? sc_buf : b_dk;
+                            size_t dk_off = vjp_tiled ? o_dkt : off_dk0;
+                            id<MTLBuffer> dv_dst = vjp_tiled ? sc_buf : b_dv;
+                            size_t dv_off = vjp_tiled ? o_dvt : off_dv0;
+                            mdev_mps_bmm_strided(
+                                q_src, q_off, rb_q, gmb_q,
+                                k_src, k_off, rb_q, mb_kv_t,
+                                sc_buf, o_s, rbs, gmb_s,
+                                (NSUInteger)bkvh, 0, 1, gsq, (NSUInteger)cur_bk, (NSUInteger)hd,
+                                p.scale, 0.0f, is_f16);
+                            mdev_mps_bmm_strided(
+                                do_src, do_off, rb_q, gmb_q,
+                                v_src, v_off, rb_q, mb_kv_t,
+                                sc_buf, o_dp, rbs, gmb_s,
+                                (NSUInteger)bkvh, 0, 1, gsq, (NSUInteger)cur_bk, (NSUInteger)hd,
+                                1.0f, 0.0f, is_f16);
+                            id<MTLComputeCommandEncoder> eds = mt_enc();
+                            struct { uint64_t bh, bq, bk, sq, sk, i0, j0; int32_t causal, dt, pad0, pad1; } dp = {
+                                bh, cur_bq, cur_bk, sq, sk, i0, j0, p.causal, dtype_code, 0, 0
+                            };
+                            [eds setComputePipelineState:g_mpso_sdpa_vjp_ds];
+                            [eds setBuffer:sc_buf offset:o_s atIndex:0];
+                            [eds setBuffer:sc_buf offset:o_dp atIndex:1];
+                            [eds setBuffer:b_lse offset:0 atIndex:2];
+                            [eds setBuffer:sc_buf offset:odel atIndex:3];
+                            [eds setBuffer:sc_buf offset:o_ds atIndex:4];
+                            [eds setBuffer:sc_buf offset:o_p atIndex:5];
+                            [eds setBytes:&dp length:sizeof(dp) atIndex:6];
+                            [eds dispatchThreads:MTLSizeMake((NSUInteger)cur_bk, (NSUInteger)cur_bq, (NSUInteger)bh)
+                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)((cur_bk >= 32u) ? 32u : cur_bk), 8, 1)];
+                            mt_end_enc();
+                            mdev_mps_bmm_strided(
+                                sc_buf, o_ds, rbs, gmb_s,
+                                k_src, k_off, rb_q, mb_kv_t,
+                                dq_dst, dq_off, rb_q, gmb_q,
+                                (NSUInteger)bkvh, 0, 0, gsq, (NSUInteger)hd, (NSUInteger)cur_bk,
+                                p.scale, first_j ? 0.0f : 1.0f, is_f16);
+                            mdev_mps_bmm_strided(
+                                sc_buf, o_p, rbs, gmb_s,
+                                do_src, do_off, rb_q, gmb_q,
+                                dv_dst, dv_off, rb_q, mb_kv_t,
+                                (NSUInteger)bkvh, 1, 0, (NSUInteger)cur_bk, (NSUInteger)hd, gsq,
+                                1.0f, (vjp_tiled || first_i) ? 0.0f : 1.0f, is_f16);
+                            mdev_mps_bmm_strided(
+                                sc_buf, o_ds, rbs, gmb_s,
+                                q_src, q_off, rb_q, gmb_q,
+                                dk_dst, dk_off, rb_q, mb_kv_t,
+                                (NSUInteger)bkvh, 1, 0, (NSUInteger)cur_bk, (NSUInteger)hd, gsq,
+                                p.scale, (vjp_tiled || first_i) ? 0.0f : 1.0f, is_f16);
+                            if (vjp_tiled) {
+                                id<MTLComputeCommandEncoder> ep = mt_enc();
+                                struct { uint64_t n_batch, tile_rows, full_rows, row_off, hd; int32_t mode, accum, dt; } tp = {
+                                    bkvh, cur_bk, sk, j0, hd, 2, first_i ? 0 : 1, dtype_code
+                                };
+                                [ep setComputePipelineState:g_mpso_sdpa_vjp_tile];
+                                [ep setBytes:&tp length:sizeof(tp) atIndex:2];
+                                [ep setBuffer:b_dv offset:off_dv0 atIndex:0];
+                                [ep setBuffer:sc_buf offset:o_dvt atIndex:1];
+                                [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bk, (NSUInteger)bkvh) threadsPerThreadgroup:tg_t];
+                                [ep setBuffer:b_dk offset:off_dk0 atIndex:0];
+                                [ep setBuffer:sc_buf offset:o_dkt atIndex:1];
+                                [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bk, (NSUInteger)bkvh) threadsPerThreadgroup:tg_t];
+                                mt_end_enc();
+                            }
+                            first_j = 0;
+                        }
+                        if (vjp_tiled) {
+                            id<MTLComputeCommandEncoder> ep = mt_enc();
+                            struct { uint64_t n_batch, tile_rows, full_rows, row_off, hd; int32_t mode, accum, dt; } tp = {
+                                bh, cur_bq, sq, i0, hd, 1, 0, dtype_code
+                            };
+                            [ep setComputePipelineState:g_mpso_sdpa_vjp_tile];
+                            [ep setBytes:&tp length:sizeof(tp) atIndex:2];
+                            [ep setBuffer:b_dq offset:off_dq0 atIndex:0];
+                            [ep setBuffer:sc_buf offset:o_dqt atIndex:1];
+                            [ep dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)cur_bq, (NSUInteger)bh) threadsPerThreadgroup:tg_t];
+                            mt_end_enc();
+                        }
+                    }
+                    return 0;
+                }
                 id<MTLComputePipelineState> dq_pso = nil, dkv_pso = nil;
                 uint64_t dq_br = 32u, dq_ntg = 128u, dkv_bc = 32u, dkv_ntg = 128u;
                 if (sq >= 16u || sk >= 16u) {
