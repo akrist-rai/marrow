@@ -93,7 +93,7 @@ fn ViT.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fa
 struct UNetConfig { in_channels, base_channels, out_channels }
 fn UNet.new(mut ctx, mut reg, move name: str, cfg: UNetConfig) -> UNet needs { Backend } fails { MarrowError }
 fn UNet.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fails { MarrowError }
-struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head }
+struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head, unit_offset_norm }
 fn CausalLMConfig.{llama, qwen3, gemma}(...) -> CausalLMConfig
 fn CausalLM.new(mut ctx, mut reg, move name: str, cfg: CausalLMConfig) -> CausalLM needs { Backend } fails { MarrowError }
 fn CausalLM.forward(lm, mut ctx, mut tape, input_ids: Tensor) -> Tensor needs { Backend } fails { MarrowError }

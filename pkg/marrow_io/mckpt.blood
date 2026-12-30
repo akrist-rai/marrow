@@ -215,6 +215,9 @@ pub fn write_mckpt_bytes_backend(
     if weights_bytes.len() > MAX_MCKPT_ENTRY_BYTES || optim_bytes.len() > MAX_MCKPT_ENTRY_BYTES || meta_bytes.len() > MAX_MCKPT_ENTRY_BYTES {
         fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt entry exceeds 1 GiB limit" }
     }
+    if weights_bytes.len() + optim_bytes.len() + meta_bytes.len() > MAX_MCKPT_ARCHIVE_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt archive exceeds 4 GiB limit" }
+    }
     let archive = zip.Archive.new()
     archive.put("weights.safetensors", weights_bytes.view_of(), zip.Method.Stored) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack weights.safetensors" }
@@ -225,7 +228,11 @@ pub fn write_mckpt_bytes_backend(
     archive.put("meta.json", meta_bytes.view_of(), zip.Method.Stored) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack meta.json" }
     }
-    archive.to_bytes()
+    let out_bytes = archive.to_bytes()
+    if out_bytes.len() > MAX_MCKPT_ARCHIVE_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt archive exceeds 4 GiB limit" }
+    }
+    out_bytes
 }
 
 /// Directory-backed `.mckpt` v2 bundle (no ZIP32 1 GiB/4 GiB limits, GPU-safe).
@@ -288,5 +295,33 @@ pub fn encode_mckpt_v2_backend(
         optim_shards: move o_shards,
         optim_index_json: move optim_index,
         meta_json: move meta_json,
+    }
+}
+
+/// Pure-Blood (`caps: []`) `.mckpt` v2 bundle reader from preloaded shards and `meta.json`.
+pub fn read_mckpt_v2_bundle(
+    mut ctx: marrow_core.Context,
+    bundle: MckptV2Bundle,
+    pinned: bool,
+) -> MckptBundle fails { marrow_core.MarrowError } {
+    let meta = parse_checkpoint_metadata(std.bytes.of_str(bundle.meta_json), false)?
+    let weights = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..bundle.weight_shards.len() {
+        let shard = read_safetensors(mut ctx, bundle.weight_shards[i].1.view_of(), pinned)?
+        for (k, v) in shard {
+            weights.insert(k, v)
+        }
+    }
+    let optim_state = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..bundle.optim_shards.len() {
+        let shard = read_safetensors(mut ctx, bundle.optim_shards[i].1.view_of(), pinned)?
+        for (k, v) in shard {
+            optim_state.insert(k, v)
+        }
+    }
+    MckptBundle {
+        weights: weights,
+        optim_state: optim_state,
+        meta: meta,
     }
 }

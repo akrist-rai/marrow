@@ -198,14 +198,39 @@ static void ms_emit(MsScanBuf* sb, const char* fmt_kind, uint64_t bytes, const c
     }
 }
 
+static int ms_contains_ci(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle), hlen = strlen(hay);
+    if (nlen > hlen) return 0;
+    for (size_t i = 0; i <= hlen - nlen; ++i) {
+        size_t j = 0;
+        for (; j < nlen; ++j) {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
 static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth) {
     if (!dir || !dir[0] || depth > max_depth) return;
-    char st_path[1024], cfg_path[1024];
+    char st_path[1024], idx_path[1024], cfg_path[1024];
     snprintf(st_path, sizeof(st_path), "%s/model.safetensors", dir);
+    snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", dir);
-    if (ms_file_exists(st_path) && ms_file_exists(cfg_path)) {
-        uint64_t sz = ms_file_size_path(st_path);
-        if (sz > 1048576u) {
+    if (ms_file_exists(cfg_path)) {
+        if (ms_file_exists(st_path)) {
+            uint64_t sz = ms_file_size_path(st_path);
+            if (sz > 1048576u) {
+                ms_emit(sb, "hf", sz, dir, 1);
+                return;
+            }
+        }
+        if (ms_file_exists(idx_path)) {
+            uint64_t sz = ms_file_size_path(idx_path);
             ms_emit(sb, "hf", sz, dir, 1);
             return;
         }
@@ -225,7 +250,7 @@ static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth
         snprintf(child, sizeof(child), "%s\\%s", dir, name);
         if (fd.dwFileAttributes & MS_FILE_ATTR_DIR) {
             if (depth < max_depth) ms_scan_dir(sb, child, depth + 1, max_depth);
-        } else if (ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-")) {
+        } else if (ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-") && !ms_contains_ci(name, "-mmproj")) {
             uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
             if (sz > 1048576u) ms_emit(sb, "gguf", sz, child, 0);
         }
@@ -246,7 +271,7 @@ static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth
         if (stat(child, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             if (depth < max_depth) ms_scan_dir(sb, child, depth + 1, max_depth);
-        } else if (S_ISREG(st.st_mode) && ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-")) {
+        } else if (S_ISREG(st.st_mode) && ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-") && !ms_contains_ci(name, "-mmproj")) {
             if ((uint64_t)st.st_size > 1048576u) ms_emit(sb, "gguf", (uint64_t)st.st_size, child, 0);
         }
     }

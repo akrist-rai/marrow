@@ -183,7 +183,19 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
     let cd_entries = std.bytes.load_u16_le(tail.view_of(), eocd_rel + 10u64).to_u64()
     let cd_size = std.bytes.load_u32_le(tail.view_of(), eocd_rel + 12u64).to_u64()
     let cd_off = std.bytes.load_u32_le(tail.view_of(), eocd_rel + 16u64).to_u64()
-    if cd_entries > max_entries || cd_off + cd_size > fsize {
+    if (cd_entries == 0xFFFFu64 || cd_size == 0xFFFFFFFFu64 || cd_off == 0xFFFFFFFFu64) && eocd_rel >= 20u64 {
+        let loc_rel = eocd_rel - 20u64
+        if std.bytes.load_u32_le(tail.view_of(), loc_rel) == 0x07064b50u32 {
+            let z64_off = std.bytes.load_u64_le(tail.view_of(), loc_rel + 8u64)
+            let z64_buf = [0u8; 56]
+            if z64_off + 56u64 <= fsize && ByteSource.pread_bytes(file_path, z64_off, mut z64_buf) && std.bytes.load_u32_le(z64_buf, 0u64) == 0x06064b50u32 {
+                cd_entries = std.bytes.load_u64_le(z64_buf, 32u64)
+                cd_size = std.bytes.load_u64_le(z64_buf, 40u64)
+                cd_off = std.bytes.load_u64_le(z64_buf, 48u64)
+            }
+        }
+    }
+    if cd_entries > max_entries || cd_off > fsize || cd_size > fsize - cd_off {
         fail marrow_core.MarrowError.InvalidArchive { detail: "cd out of bounds" }
     }
     let cd_buf = Vec.with_capacity<u8>(cd_size)
@@ -207,6 +219,32 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
         let extra_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 30u64).to_u64()
         let comment_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 32u64).to_u64()
         let local_off = std.bytes.load_u32_le(cd_buf.view_of(), pos + 42u64).to_u64()
+        if uncomp_size == 0xFFFFFFFFu64 || comp_size == 0xFFFFFFFFu64 || local_off == 0xFFFFFFFFu64 {
+            let ep = pos + 46u64 + name_len
+            let ep_end = ep + extra_len
+            while ep + 4u64 <= ep_end {
+                let hdr_id = std.bytes.load_u16_le(cd_buf.view_of(), ep)
+                let blk_sz = std.bytes.load_u16_le(cd_buf.view_of(), ep + 2u64).to_u64()
+                ep += 4u64
+                if ep + blk_sz > ep_end { break }
+                if hdr_id == 0x0001u16 {
+                    let cur = ep
+                    if uncomp_size == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        uncomp_size = std.bytes.load_u64_le(cd_buf.view_of(), cur)
+                        cur += 8u64
+                    }
+                    if comp_size == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        comp_size = std.bytes.load_u64_le(cd_buf.view_of(), cur)
+                        cur += 8u64
+                    }
+                    if local_off == 0xFFFFFFFFu64 && cur + 8u64 <= ep + blk_sz {
+                        local_off = std.bytes.load_u64_le(cd_buf.view_of(), cur)
+                    }
+                    break
+                }
+                ep += blk_sz
+            }
+        }
         if method != 0u16 { has_compressed = true }
         let name_slice = cd_buf.view_of()[(pos + 46u64)..(pos + 46u64 + name_len)]
         let entry_path = std.text.from_utf8_slice(name_slice) catch {

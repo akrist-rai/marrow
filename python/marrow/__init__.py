@@ -68,10 +68,14 @@ def fit_estimate_bytes(
     max_seq: int,
     weight_bytes_per_elem: int = 2,
     kv_bytes_per_elem: int = 2,
+    heads: int | None = None,
+    tied_lm_head: bool = False,
 ) -> int:
+    q_dim = dim if heads is None else heads * head_dim
     kv_dim = kv_heads * head_dim
-    layer_elems = dim * dim + 2 * dim * kv_dim + dim * dim + 3 * dim * hidden
-    total_params = 2 * vocab * dim + depth * layer_elems
+    layer_elems = dim * q_dim + 2 * dim * kv_dim + q_dim * dim + 3 * dim * hidden
+    emb_mult = 1 if tied_lm_head else 2
+    total_params = emb_mult * vocab * dim + depth * layer_elems
     weight_bytes = total_params * weight_bytes_per_elem
     kv_bytes = 2 * depth * kv_heads * max_seq * head_dim * kv_bytes_per_elem
     return weight_bytes + kv_bytes

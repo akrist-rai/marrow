@@ -250,6 +250,20 @@ test "token bytes preserve split UTF-8, complete scalars and invalid bytes" {
     assert(zero.view_of() == [0u8])
 }
 
+test "tiktoken reconstructs BPE merges and WordPiece counts UTF-8 chars" {
+    // "a"=0, "b"=1, "c"=2, "ab"=3, "abc"=4 -> encoding "abc" must merge to [4]!
+    let tk = std.bytes.of_str("YQ== 0\nYg== 1\nYw== 2\nYWI= 3\nYWJj 4\n")
+    let ttok = Tokenizer.from_tiktoken_bytes(tk.view_of())
+    let ids = ttok.encode("abc", false)
+    assert(ids.len() == 1u64 && ids[0u64] == 4u32)
+
+    // 2 Vietnamese chars (4 UTF-8 bytes) must fit wp_max_chars = 2.
+    let wp_json = "{\"pre_tokenizer\":{\"type\":\"Whitespace\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false},\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"max_input_chars_per_word\":2,\"vocab\":{\"[UNK]\":0,\"éé\":1}}}"
+    let wtok = Tokenizer.from_json_bytes(std.bytes.of_str(wp_json).view_of()) catch { _ => { assert(false); return } }
+    let wids = wtok.encode("éé", false)
+    assert(wids.len() == 1u64 && wids[0u64] == 1u32)
+}
+
 test "token bytes preserve byte fallback and spaces between SentencePiece words" {
     let vocab = ["▁hi", "▁there", "<0xE1>", "<0xBB>", "<0xA7>"]
     let tok = Tokenizer.from_gguf_vocab(vocab, [], [], "llama", -1i64, -1i64)

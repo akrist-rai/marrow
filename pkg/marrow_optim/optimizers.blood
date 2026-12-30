@@ -174,7 +174,6 @@ pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.
                     }
                     let p_cast = ctx.dev_cast_dtype(master_t, meta.dtype)?
                     ctx.dev_copy_into_inplace(p, p_cast)?
-                    ctx.bump_version(p)?
                     continue
                 }
                 match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SGD_STEP, meta.dtype, [p_ptr, g_ptr, v_ptr], [numel.to_i64(), had_vel, nest_i], [p_lr, opt.momentum, opt.dampening, p_wd]) {
@@ -1337,7 +1336,6 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
                     }
                     let p_cast = ctx.dev_cast_dtype(master_t, meta.dtype)?
                     ctx.dev_copy_into_inplace(p, p_cast)?
-                    ctx.bump_version(p)?
                     continue
                 }
                 if meta.rank == 2u8 {

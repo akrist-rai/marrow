@@ -659,8 +659,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 return 2u8
             }
             let dv = args[idx + 1u64].clone()
-            if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" {
-                emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda|metal|accelerate)")
+            let cuda_idx_ok = dv.starts_with("cuda:") && dv.len() > 5u64
+            if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" && !cuda_idx_ok {
+                emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda[:N]|metal|accelerate)")
                 return 2u8
             }
             device_req = dv

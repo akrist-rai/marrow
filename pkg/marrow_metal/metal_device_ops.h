@@ -88,6 +88,7 @@ static id<MTLComputePipelineState> g_mpso_affine_scan_fwd = nil;
 static id<MTLComputePipelineState> g_mpso_affine_scan_bwd = nil;
 static id<MTLComputePipelineState> g_mpso_affine_scan_reduce = nil;
 static id<MTLComputePipelineState> g_mpso_flag_nonfinite = nil;
+static id<MTLComputePipelineState> g_mpso_class_count = nil;
 
 static NSString *const kMarrowDevOpsMsl = @
 "#include <metal_stdlib>\n"
@@ -1420,6 +1421,35 @@ static NSString *const kMarrowDevOpsMsl = @
 "        o_bh[j] = o;\n"
 "    }\n"
 "}\n"
+"kernel void md_class_count(device const long* ids [[buffer(0)]], device long* out [[buffer(1)]], constant long& count [[buffer(2)]], constant long& vocab [[buffer(3)]], constant long& skip [[buffer(4)]], constant long& enabled [[buffer(5)]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+"    threadgroup uint sg_ok[8];\n"
+"    threadgroup long sg_bad_pos[8];\n"
+"    threadgroup long sg_bad_val[8];\n"
+"    uint local_ok = 0u;\n"
+"    long local_bad_pos = -1;\n"
+"    long local_bad_val = 0;\n"
+"    for (long i = long(tid); i < count; i += 256) {\n"
+"        long t = ids[i];\n"
+"        if (enabled != 0 && t == skip) continue;\n"
+"        if (t < 0 || t >= vocab) {\n"
+"            if (local_bad_pos < 0 || i < local_bad_pos) { local_bad_pos = i; local_bad_val = t; }\n"
+"        } else {\n"
+"            local_ok += 1u;\n"
+"        }\n"
+"    }\n"
+"    local_ok = simd_sum(local_ok);\n"
+"    if (lane == 0u) { sg_ok[sg] = local_ok; sg_bad_pos[sg] = local_bad_pos; sg_bad_val[sg] = local_bad_val; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (tid == 0u) {\n"
+"        long total = 0, bad_pos = -1, bad_val = 0;\n"
+"        for (uint s = 0u; s < 8u; ++s) {\n"
+"            total += long(sg_ok[s]);\n"
+"            if (sg_bad_pos[s] >= 0 && (bad_pos < 0 || sg_bad_pos[s] < bad_pos)) { bad_pos = sg_bad_pos[s]; bad_val = sg_bad_val[s]; }\n"
+"        }\n"
+"        if (bad_pos >= 0) { out[0] = -1; out[1] = bad_val; }\n"
+"        else { out[0] = total; out[1] = 0; }\n"
+"    }\n"
+"}\n"
 "struct ScanP { ulong lanes; ulong rows; ulong time; ulong width; ulong stride; };\n"
 "kernel void md_affine_scan_f32(device const float* decay [[buffer(0)]], device const float* drive [[buffer(1)]], device float* state [[buffer(2)]], constant ScanP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
 "    ulong lane = ulong(gid); if (lane >= p.lanes) return;\n"
@@ -1557,6 +1587,7 @@ static int32_t mdev_ensure_init(void) {
     g_mpso_affine_scan_bwd = mdev_pso("md_affine_scan_bwd_f32");
     g_mpso_affine_scan_reduce = mdev_pso("md_affine_scan_reduce_f32");
     g_mpso_flag_nonfinite = mdev_pso("md_flag_nonfinite");
+    g_mpso_class_count = mdev_pso("md_class_count");
     if (!g_mpso_fill || !g_mpso_gemm_typed || !g_mpso_conv2d_bwd || !g_mpso_sdpa_bwd_delta || !g_mpso_sdpa_bwd_dq || !g_mpso_sdpa_bwd_dkv || !g_mpso_adamw) {
         return -11;
     }
@@ -2126,11 +2157,11 @@ int32_t marrow_metal_dev_exec(
                 id<MTLComputePipelineState> fa_pso = nil;
                 uint64_t br = 32u, ntg = 128u;
                 if (p.sq >= 16u || p.sk >= 16u) {
-                    if (dtype_code == 0) {
+                    if (dtype_code == 0 || dtype_code == 2) {
                         if (p.hd == 32u) fa_pso = g_mpso_sdpa_fwd_fa32_f32;
                         else if (p.hd == 64u) fa_pso = g_mpso_sdpa_fwd_fa64_f32;
                         else if (p.hd == 128u) { fa_pso = g_mpso_sdpa_fwd_fa128_f32; br = 16u; ntg = 64u; }
-                    } else if (dtype_code == 1 || dtype_code == 2) {
+                    } else if (dtype_code == 1) {
                         if (p.hd == 32u) fa_pso = g_mpso_sdpa_fwd_fa32_f16;
                         else if (p.hd == 64u) fa_pso = g_mpso_sdpa_fwd_fa64_f16;
                         else if (p.hd == 128u) fa_pso = g_mpso_sdpa_fwd_fa128_f16;
@@ -2167,11 +2198,11 @@ int32_t marrow_metal_dev_exec(
                 id<MTLComputePipelineState> dq_pso = nil, dkv_pso = nil;
                 uint64_t dq_br = 32u, dq_ntg = 128u, dkv_bc = 32u, dkv_ntg = 128u;
                 if (sq >= 16u || sk >= 16u) {
-                    if (dtype_code == 0) {
+                    if (dtype_code == 0 || dtype_code == 2) {
                         if (hd == 32u) { dq_pso = g_mpso_sdpa_bwd_dq_fa32_f32; dkv_pso = g_mpso_sdpa_bwd_dkv_fa32_f32; }
                         else if (hd == 64u) { dq_pso = g_mpso_sdpa_bwd_dq_fa64_f32; dkv_pso = g_mpso_sdpa_bwd_dkv_fa64_f32; dq_br = 16u; dq_ntg = 64u; }
                         else if (hd == 128u) { dq_pso = g_mpso_sdpa_bwd_dq_fa128_f32; dkv_pso = g_mpso_sdpa_bwd_dkv_fa128_f32; dq_br = 16u; dq_ntg = 64u; dkv_bc = 16u; dkv_ntg = 64u; }
-                    } else if (dtype_code == 1 || dtype_code == 2) {
+                    } else if (dtype_code == 1) {
                         if (hd == 32u) { dq_pso = g_mpso_sdpa_bwd_dq_fa32_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa32_f16; }
                         else if (hd == 64u) { dq_pso = g_mpso_sdpa_bwd_dq_fa64_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa64_f16; }
                         else if (hd == 128u) { dq_pso = g_mpso_sdpa_bwd_dq_fa128_f16; dkv_pso = g_mpso_sdpa_bwd_dkv_fa128_f16; dq_br = 16u; dq_ntg = 64u; dkv_bc = 16u; dkv_ntg = 64u; }
@@ -2607,6 +2638,20 @@ int32_t marrow_metal_dev_exec(
                     [e setBytes:&sp length:sizeof(sp) atIndex:3];
                     mdev_disp_tg(e, g_mpso_affine_scan_reduce, rows);
                 }
+                return 0;
+            }
+            case 62: { /* CLASS_COUNT */
+                if (!g_mpso_class_count || n_ptrs != 2u || n_ints != 4u || ints[0] < 0 || ints[1] < 0) return -1;
+                int64_t count = ints[0], vocab = ints[1], skip = ints[2], enabled = ints[3];
+                id<MTLComputeCommandEncoder> e = mt_enc();
+                [e setComputePipelineState:g_mpso_class_count];
+                [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
+                [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
+                [e setBytes:&count length:sizeof(count) atIndex:2];
+                [e setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                [e setBytes:&skip length:sizeof(skip) atIndex:4];
+                [e setBytes:&enabled length:sizeof(enabled) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 return 0;
             }
             case 63: { /* FLAG_NONFINITE */

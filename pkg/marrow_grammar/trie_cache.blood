@@ -12,6 +12,7 @@ pub struct CompiledVocabMask {
     pub n_words: u64
     // Precomputed bitset of tokens valid inside an unconstrained JSON string.
     pub pure_str_bits: Vec<u64>
+    pub pure_str_count: u64
     // Small (~5-10%) list of tokens containing '"', '\', or control bytes < 32.
     pub str_special_ids: Vec<u32>
     // First-byte inverted index: bucket[b] holds token IDs starting with byte b (0..255).
@@ -61,38 +62,98 @@ fn hash_mix(h: u64, x: u64) -> u64 {
     v.wrapping_mul(1099511628211u64)
 }
 
-fn state_fingerprint(st: view GrammarState) -> u64 {
+fn frame_kind_code(k: FrameKind) -> u64 {
+    match k {
+        FrameKind.ExpectValue => 1u64
+        FrameKind.InObjectStart => 2u64
+        FrameKind.InObjectNextKey => 3u64
+        FrameKind.InObjectKey => 4u64
+        FrameKind.InObjectKeyEscape => 24u64
+        FrameKind.InObjectKeyUnicode => 25u64
+        FrameKind.InObjectAfterKey => 5u64
+        FrameKind.InObjectColon => 6u64
+        FrameKind.InObjectAfterValue => 7u64
+        FrameKind.InArrayStart => 8u64
+        FrameKind.InArrayAfterValue => 9u64
+        FrameKind.InString => 10u64
+        FrameKind.InStringEscape => 11u64
+        FrameKind.InStringUnicode => 12u64
+        FrameKind.InEnumString => 13u64
+        FrameKind.InNumberSign => 14u64
+        FrameKind.InNumberInt0 => 15u64
+        FrameKind.InNumberInt => 16u64
+        FrameKind.InNumberFracStart => 17u64
+        FrameKind.InNumberFrac => 18u64
+        FrameKind.InNumberExpStart => 19u64
+        FrameKind.InNumberExpSign => 20u64
+        FrameKind.InNumberExp => 21u64
+        FrameKind.InLiteral => 22u64
+        FrameKind.Done => 23u64
+    }
+}
+
+fn hash_bytes(h: u64, s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let out = hash_mix(h, bs.len())
+    for i in 0u64..bs.len() { out = hash_mix(out, bs[i].to_u64()) }
+    out
+}
+
+fn schema_fingerprint(schema: view GrammarSchema) -> u64 {
+    let h: u64 = 2166136261u64
+    h = hash_mix(h, schema.root)
+    h = hash_mix(h, schema.nodes.len())
+    for i in 0u64..schema.nodes.len() {
+        let nd = schema.nodes[i]
+        let kc = match nd.kind {
+            SchemaKind.Any => 1u64
+            SchemaKind.Null => 2u64
+            SchemaKind.Bool => 3u64
+            SchemaKind.Integer => 4u64
+            SchemaKind.Number => 5u64
+            SchemaKind.String => 6u64
+            SchemaKind.EnumStr => 7u64
+            SchemaKind.Array => 8u64
+            SchemaKind.Object => 9u64
+            SchemaKind.Union => 10u64
+        }
+        h = hash_mix(h, kc)
+        h = hash_mix(h, nd.item_idx)
+        h = hash_mix(h, if nd.allow_additional { 1u64 } else { 0u64 })
+        h = hash_mix(h, nd.min_len.to_u64())
+        h = hash_mix(h, nd.max_len.to_u64())
+        h = hash_mix(h, nd.min_items.to_u64())
+        h = hash_mix(h, nd.max_items.to_u64())
+        h = hash_mix(h, if nd.has_min_num { nd.min_num.to_bits() } else { 0xCAFEu64 })
+        h = hash_mix(h, if nd.has_max_num { nd.max_num.to_bits() } else { 0xBEEFu64 })
+        h = hash_bytes(h, nd.pattern)
+        h = hash_mix(h, nd.props.len())
+        for pi in 0u64..nd.props.len() {
+            let pr = nd.props[pi]
+            h = hash_bytes(h, pr.name)
+            h = hash_mix(h, pr.schema_idx)
+            h = hash_mix(h, if pr.required { 1u64 } else { 0u64 })
+        }
+        h = hash_mix(h, nd.enum_values.len())
+        for ei in 0u64..nd.enum_values.len() {
+            h = hash_bytes(h, nd.enum_values[ei])
+        }
+        h = hash_mix(h, nd.union_branches.len())
+        for bi in 0u64..nd.union_branches.len() {
+            h = hash_mix(h, nd.union_branches[bi])
+        }
+    }
+    h
+}
+
+fn state_fingerprint(st: view GrammarState, schema: view GrammarSchema) -> u64 {
     let h: u64 = 14695981039346656037u64
+    h = hash_mix(h, schema_fingerprint(schema))
     h = hash_mix(h, if st.failed { 1u64 } else { 0u64 })
     h = hash_mix(h, if st.union_active { 3u64 } else { 0u64 })
     for i in 0u64..st.stack.len() {
         let f = st.stack[i]
-        let kc = match f.kind {
-            FrameKind.ExpectValue => 1u64
-            FrameKind.InObjectStart => 2u64
-            FrameKind.InObjectNextKey => 3u64
-            FrameKind.InObjectKey => 4u64
-            FrameKind.InObjectAfterKey => 5u64
-            FrameKind.InObjectColon => 6u64
-            FrameKind.InObjectAfterValue => 7u64
-            FrameKind.InArrayStart => 8u64
-            FrameKind.InArrayAfterValue => 9u64
-            FrameKind.InString => 10u64
-            FrameKind.InStringEscape => 11u64
-            FrameKind.InStringUnicode => 12u64
-            FrameKind.InEnumString => 13u64
-            FrameKind.InNumberSign => 14u64
-            FrameKind.InNumberInt0 => 15u64
-            FrameKind.InNumberInt => 16u64
-            FrameKind.InNumberFracStart => 17u64
-            FrameKind.InNumberFrac => 18u64
-            FrameKind.InNumberExpStart => 19u64
-            FrameKind.InNumberExpSign => 20u64
-            FrameKind.InNumberExp => 21u64
-            FrameKind.InLiteral => 22u64
-            FrameKind.Done => 23u64
-        }
-        h = hash_mix(h, kc)
+        h = hash_mix(h, frame_kind_code(f.kind))
         h = hash_mix(h, f.schema_idx)
         h = hash_mix(h, f.lit_kind.to_u64())
         h = hash_mix(h, f.lit_pos.to_u64())
@@ -113,9 +174,18 @@ fn state_fingerprint(st: view GrammarState) -> u64 {
         h = hash_mix(h, bi + 77u64)
         for fi in 0u64..st.branches[bi].stack.len() {
             let bf = st.branches[bi].stack[fi]
+            h = hash_mix(h, frame_kind_code(bf.kind))
             h = hash_mix(h, bf.schema_idx)
-            h = hash_mix(h, bf.seen_bits[0u64])
+            h = hash_mix(h, bf.lit_kind.to_u64())
+            h = hash_mix(h, bf.lit_pos.to_u64())
             h = hash_mix(h, bf.active_prop.to_u64())
+            h = hash_mix(h, if bf.is_integer { 1u64 } else { 0u64 })
+            h = hash_mix(h, bf.seen_bits[0u64])
+            h = hash_mix(h, bf.seen_bits[1u64])
+            h = hash_mix(h, bf.seen_bits[2u64])
+            h = hash_mix(h, bf.seen_bits[3u64])
+            h = hash_mix(h, bf.str_len)
+            h = hash_mix(h, bf.arr_count)
         }
         for ki in 0u64..st.branches[bi].key_buf.len() {
             h = hash_mix(h, st.branches[bi].key_buf[ki].to_u64())
@@ -144,12 +214,14 @@ pub fn CompiledVocabMask.build(pieces: [str]) -> CompiledVocabMask {
         tok_ids: Vec.new<u32>(),
     })
 
+    let pure_str_count: u64 = 0u64
     for i in 0u64..n {
         let pb = std.bytes.of_str(pieces[i])
         if pb.is_empty() { continue }
         first_byte_toks[pb[0u64].to_u64()].push(i.to_u32())
         if is_pure_json_str_bytes(pb) {
             bit_set(mut pure_str_bits.view_of_mut(), i)
+            pure_str_count += 1u64
         } else {
             str_special_ids.push(i.to_u32())
         }
@@ -222,6 +294,7 @@ pub fn CompiledVocabMask.build(pieces: [str]) -> CompiledVocabMask {
         vocab_size: n,
         n_words: n_words,
         pure_str_bits: move pure_str_bits,
+        pure_str_count: pure_str_count,
         str_special_ids: move str_special_ids,
         first_byte_toks: move first_byte_toks,
         node_edge_start: move node_edge_start,
@@ -314,7 +387,7 @@ pub fn mask_logits_fast(
     let n = if vm.vocab_size < logits.len() { vm.vocab_size } else { logits.len() }
     if n == 0u64 || st.failed { return 0u64 }
     vm.clock += 1u64
-    let key = state_fingerprint(st)
+    let key = state_fingerprint(st, schema)
 
     // 1. O(1) LRU cache lookup.
     for ci in 0u64..vm.cache_keys.len() {
@@ -343,10 +416,7 @@ pub fn mask_logits_fast(
         for w in 0u64..vm.n_words {
             vm.scratch_bits[w] = vm.pure_str_bits[w]
         }
-        // Count pure string tokens via popcount-like loop.
-        for i in 0u64..vm.vocab_size {
-            if bit_get(vm.pure_str_bits.view_of(), i) { allowed += 1u64 }
-        }
+        allowed = vm.pure_str_count
         for si in 0u64..vm.str_special_ids.len() {
             let tid = vm.str_special_ids[si].to_u64()
             if tid >= n { continue }

@@ -308,3 +308,25 @@ test "serve_text_completion_req_and_sse_formatting" {
     assert(str_has(fin, "\"finish_reason\":\"length\""))
     assert(str_has(fin, "\"total_tokens\":14,\"cached_tokens\":2"))
 }
+
+test "serve_router_auth_completions_and_sse_role_chunk" {
+    let role_chunk = format_sse_role_chunk_for("chatcmpl-r", "m")
+    assert(str_has(role_chunk, "\"delta\":{\"role\":\"assistant\"}"))
+    assert(str_has(role_chunk, "\"finish_reason\":null"))
+
+    provide { MockServeEngine } {
+        let body = "{\"model\":\"mock-qwen3\",\"prompt\":\"Hi\",\"max_tokens\":8,\"repeat_last_n\":32}"
+        let treq = parse_text_completion_req(body)?
+        assert(treq.repeat_last_n == 32u64)
+        let raw_unauth = "POST /v1/completions HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\n\r\n${body}"
+        let req_unauth = parse_http_request(std.bytes.of_str(raw_unauth)).get()?
+        let resp_401 = dispatch_http_with_auth(req_unauth, "topsecret")
+        assert(str_has(resp_401, "401 Unauthorized"))
+
+        let raw_ok = "POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer topsecret\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\n\r\n${body}"
+        let req_ok = parse_http_request(std.bytes.of_str(raw_ok)).get()?
+        let resp_200 = dispatch_http_with_auth(req_ok, "topsecret")
+        assert(str_has(resp_200, "200 OK"))
+        assert(str_has(resp_200, "\"object\":\"text_completion\""))
+    }
+}

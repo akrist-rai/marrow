@@ -163,3 +163,64 @@ test "compile_json_schema_rejects_invalid" {
     let _ = compile_json_schema_str("{} trailing") catch { _ => { bad_tail = true; GrammarSchema.any_json() } }
     assert(bad_tail)
 }
+
+test "grammar_cross_schema_cache_isolation" {
+    let s1 = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"alpha\":{\"type\":\"string\"}},\"required\":[\"alpha\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let s2 = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"beta\":{\"type\":\"string\"}},\"required\":[\"beta\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let pieces = ["alpha", "beta", "gamma"]
+    let vm = CompiledVocabMask.build(pieces)
+
+    let st1 = GrammarState.new(s1)
+    assert(st1.accept_bytes(s1, std.bytes.of_str("{\"")))
+    let l1 = [0.0f32, 0.0f32, 0.0f32]
+    let k1 = mask_logits_fast(mut vm, s1, st1, pieces, mut l1)
+    assert(k1 == 1u64 && l1[0u64] > -1.0e20f32 && l1[1u64] < -1.0e20f32)
+
+    let st2 = GrammarState.new(s2)
+    assert(st2.accept_bytes(s2, std.bytes.of_str("{\"")))
+    let l2 = [0.0f32, 0.0f32, 0.0f32]
+    let k2 = mask_logits_fast(mut vm, s2, st2, pieces, mut l2)
+    assert(k2 == 1u64 && l2[1u64] > -1.0e20f32 && l2[0u64] < -1.0e20f32)
+}
+
+test "grammar_array_of_unions_and_number_bounds" {
+    let s_union = compile_json_schema_str(
+        "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"string\"},{\"anyOf\":[{\"type\":\"integer\",\"minimum\":10,\"maximum\":20},{\"type\":\"boolean\"}]}]}}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok = GrammarState.new(s_union)
+    assert(ok.accept_bytes(s_union, std.bytes.of_str("[\"hi\",15,true]")))
+    assert(ok.is_complete(s_union))
+
+    let low = GrammarState.new(s_union)
+    assert(!low.accept_bytes(s_union, std.bytes.of_str("[5]")))
+
+    let high = GrammarState.new(s_union)
+    assert(!high.accept_bytes(s_union, std.bytes.of_str("[25]")))
+}
+
+test "grammar_tools_parameters_defs_ref" {
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"$$defs\":{\"tag\":{\"type\":\"string\",\"minLength\":2}},\"type\":\"object\",\"properties\":{\"t\":{\"$$ref\":\"#/$$defs/tag\"}},\"required\":[\"t\"]}}}]"
+    let schema = compile_openai_tools_json(std.bytes.of_str(tools_json)) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok = GrammarState.new(schema)
+    assert(ok.accept_bytes(schema, std.bytes.of_str("{\"name\":\"search\",\"arguments\":{\"t\":\"ab\"}}")))
+    assert(ok.is_complete(schema))
+    let bad = GrammarState.new(schema)
+    assert(!bad.accept_bytes(schema, std.bytes.of_str("{\"name\":\"search\",\"arguments\":{\"t\":\"a\"}}")))
+}
+
+test "grammar_object_key_escapes_additional_properties" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"additionalProperties\":true,\"properties\":{\"A\":{\"type\":\"integer\"}}}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let ok = GrammarState.new(schema)
+    assert(ok.accept_bytes(schema, std.bytes.of_str("{\"a\\\"b\":1,\"c\\\\d\":2,\"\\u0042\":3}")))
+    assert(ok.is_complete(schema))
+    let bad_esc = GrammarState.new(schema)
+    assert(!bad_esc.accept_bytes(schema, std.bytes.of_str("{\"a\\q\":1}")))
+    let dup = GrammarState.new(schema)
+    assert(!dup.accept_bytes(schema, std.bytes.of_str("{\"A\":1,\"\\u0041\":2}")))
+}

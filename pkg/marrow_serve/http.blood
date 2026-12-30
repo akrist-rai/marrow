@@ -227,6 +227,8 @@ pub fn request_total_len(raw: [u8]) -> Option<u64> {
         return .Some(end_pos)
     }
     let cl = parse_content_length(raw, body_start)
+    if cl > MAX_HTTP_BODY_BYTES { return .Some(raw.len()) }
+    if cl > 0xFFFF_FFFF_FFFF_FFFFu64 - body_start { return .Some(raw.len()) }
     let need = body_start + cl
     if raw.len() >= need { .Some(need) } else { .None }
 }

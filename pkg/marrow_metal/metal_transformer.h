@@ -46,7 +46,19 @@ static MPSGraphTensor *mmg_attention(MPSGraph *graph, MmgOp *op, MPSGraphTensor 
             descriptor:desc name:nil];
     }
 #endif
-    return nil;
+    {
+        NSUInteger seq = (NSUInteger)u[2];
+        MPSDataType dt = q.dataType;
+        MPSGraphTensor *rowIdx = [graph coordinateAlongAxis:2 withShape:@[@1, @1, @(seq), @(seq)] name:nil];
+        MPSGraphTensor *colIdx = [graph coordinateAlongAxis:3 withShape:@[@1, @1, @(seq), @(seq)] name:nil];
+        MPSGraphTensor *future = [graph greaterThanWithPrimaryTensor:colIdx secondaryTensor:rowIdx name:nil];
+        double negVal = (dt == MPSDataTypeFloat16) ? -1.0e4 : -1.0e9;
+        MPSGraphTensor *zeroT = [graph constantWithScalar:0.0 dataType:dt];
+        MPSGraphTensor *negT = [graph constantWithScalar:negVal dataType:dt];
+        MPSGraphTensor *mask = [graph selectWithPredicateTensor:future truePredicateTensor:negT falsePredicateTensor:zeroT name:nil];
+        return [graph scaledDotProductAttentionWithQueryTensor:q keyTensor:k valueTensor:v
+            maskTensor:mask scale:op->f[0] name:nil];
+    }
 }
 
 // Recognize three bias-free projections from the same activation, each followed
@@ -296,7 +308,24 @@ static void mmg_prepare_transformer(MarrowMetalGraph *g) API_AVAILABLE(macos(15.
                 }
                 default: return;
             }
-            if (!y || mmg_buf_idx(output) != mmg_buf_idx(arena)) return;
+            if (!y || mmg_buf_idx(output) != mmg_buf_idx(arena)) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+                if (@available(macOS 26.0, *)) {
+                    if (mp_prepare(g, start, end) || mi_prepare(g, start, end)) {
+                        mmg_keep_obj(g, constants);
+                        g->stack_constants = (__bridge void *)constants;
+                        g->stack_begin = start;
+                        g->stack_end = end;
+                        g->stack_result = result;
+                        if (getenv("MARROW_METAL_REPORT_PATH")) {
+                            fprintf(stderr, "marrow_metal_%s=mpp\n", g->prefill_plan ? "prefill" : "encoder");
+                        }
+                        return;
+                    }
+                }
+#endif
+                return;
+            }
             // The arena allocator may reuse a subrange while its former handle still exists.
             NSUInteger lo = mmg_buf_off(output), len = mmg_elements(y.shape);
             if (!len || lo > capacity || len > (capacity-lo)/elemBytes) return;

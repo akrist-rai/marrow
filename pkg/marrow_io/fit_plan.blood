@@ -134,6 +134,9 @@ pub fn packed_gguf_storage(header: [u8], file_size: u64, tied: bool) -> (u64, u6
             n / 256u64 * 176u64
         } else if ty == GGML_TYPE_Q6_K {
             n / 256u64 * 210u64
+        } else if ty == GGML_TYPE_Q2_K || ty == GGML_TYPE_Q3_K || ty == GGML_TYPE_IQ4_NL || ty == GGML_TYPE_IQ4_XS || ty == GGML_TYPE_MXFP4 {
+            // Currently decoded to F32 on load until native packed kernels land.
+            n * 4u64
         } else if !tied && name == "token_embd.weight" {
             n * 4u64
         } else {

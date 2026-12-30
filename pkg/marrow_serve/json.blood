@@ -26,7 +26,9 @@ pub struct ChatCompletionReq {
     pub presence_penalty: f32
     pub frequency_penalty: f32
     pub repetition_penalty: f32
+    pub repeat_last_n: u64
     pub tool_choice: str
+    pub tool_choice_name: str
     pub json_schema: str
     pub tools_json: str
 }
@@ -55,6 +57,7 @@ pub struct TextCompletionReq {
     pub presence_penalty: f32
     pub frequency_penalty: f32
     pub repetition_penalty: f32
+    pub repeat_last_n: u64
 }
 
 pub struct BatchDecodeReq {
@@ -105,6 +108,24 @@ fn peek(c: view Cursor) -> Option<u8> {
     if c.pos < c.data.len() { .Some(c.data[c.pos]) } else { .None }
 }
 
+fn hex4_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
+    -1i32
+}
+
+fn parse_hex4(c: Cursor) -> Option<u32> {
+    if c.pos + 4u64 > c.data.len() { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..4u64 {
+        let d = hex4_val(c.data[c.pos + i])
+        if d < 0i32 { return .None }
+        v = (v << 4u32) | d.to_u32()
+    }
+    .Some(v)
+}
+
 fn parse_str(mut c: Cursor) -> str fails { marrow_core.MarrowError } {
     skip_ws(mut c)
     if !expect(mut c, 34u8) {
@@ -121,9 +142,30 @@ fn parse_str(mut c: Cursor) -> str fails { marrow_core.MarrowError } {
             if e == 34u8 { out.push_byte(34u8) }
             else if e == 92u8 { out.push_byte(92u8) }
             else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
             else if e == 110u8 { out.push_byte(10u8) }
             else if e == 114u8 { out.push_byte(13u8) }
             else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 117u8 {
+                if parse_hex4(c) is .Some(cp1) {
+                    c.pos += 4u64
+                    if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 && c.pos + 6u64 <= c.data.len() && c.data[c.pos] == 92u8 && c.data[c.pos + 1u64] == 117u8 {
+                        let tmp = Cursor { data: c.data, pos: c.pos + 2u64 }
+                        if parse_hex4(tmp) is .Some(cp2) {
+                            if cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32 {
+                                c.pos += 6u64
+                                let full = 0x10000u32 + ((cp1 - 0xD800u32) << 10u32) + (cp2 - 0xDC00u32)
+                                let _w = out.push_scalar(full)
+                                continue
+                            }
+                        }
+                    }
+                    let _w = out.push_scalar(cp1)
+                } else {
+                    out.push_byte(e)
+                }
+            }
             else { out.push_byte(e) }
         } else {
             out.push_byte(b)
@@ -292,7 +334,9 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
         presence_penalty: 0.0f32,
         frequency_penalty: 0.0f32,
         repetition_penalty: 1.0f32,
+        repeat_last_n: 64u64,
         tool_choice: "",
+        tool_choice_name: "",
         json_schema: "",
         tools_json: "",
     }
@@ -337,10 +381,24 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
             req.frequency_penalty = parse_number_f64(mut c)?.to_f32()
         } else if key == "repetition_penalty" {
             req.repetition_penalty = parse_number_f64(mut c)?.to_f32()
+        } else if key == "repeat_last_n" {
+            let v = parse_number_f64(mut c)?
+            if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
         } else if key == "tool_choice" {
             skip_ws(mut c)
             if peek(c) is .Some(34u8) { req.tool_choice = parse_str(mut c)? }
-            else { req.tool_choice = parse_raw_slice(mut c)? }
+            else {
+                let raw_tc = parse_raw_slice(mut c)?
+                req.tool_choice = raw_tc.clone()
+                let tdoc = std.json.Doc.parse_bytes(std.bytes.of_str(raw_tc)) catch { _ => std.json.Doc.parse_bytes(std.bytes.of_str("{}")) catch { _ => { continue } } }
+                if tdoc.root().get("function") is .Some(fn_obj) {
+                    if fn_obj.get("name") is .Some(fn_name) {
+                        if fn_name.as_str() is .Some(ns) {
+                            req.tool_choice_name = ns
+                        }
+                    }
+                }
+            }
         } else if key == "stream" {
             if match_lit(mut c, "true") { req.stream = true }
             else if match_lit(mut c, "false") { req.stream = false }
@@ -389,6 +447,24 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
                             else if mk == "content" {
                                 skip_ws(mut c)
                                 if peek(c) is .Some(34u8) { mcontent = parse_str(mut c)? }
+                                else if expect(mut c, 91u8) {
+                                    let cb = std.bytes.Bytes.new()
+                                    skip_ws(mut c)
+                                    if !expect(mut c, 93u8) {
+                                        while true {
+                                            skip_ws(mut c)
+                                            let part_raw = parse_raw_slice(mut c)?
+                                            let pdoc = std.json.Doc.parse_bytes(std.bytes.of_str(part_raw)) catch { _ => { if expect(mut c, 44u8) { continue }; if expect(mut c, 93u8) { break }; break } }
+                                            if pdoc.root().get("text") is .Some(tn) {
+                                                if tn.as_str() is .Some(ts) { cb.push_str(ts) }
+                                            }
+                                            if expect(mut c, 44u8) { continue }
+                                            if expect(mut c, 93u8) { break }
+                                            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid content parts array" }
+                                        }
+                                    }
+                                    mcontent = std.bytes.Bytes.into_str_lossy(move cb)
+                                }
                                 else { skip_value(mut c)? }
                             } else if mk == "tool_call_id" {
                                 mtc_id = parse_str(mut c)?
@@ -489,6 +565,7 @@ pub fn parse_text_completion_req(body: str) -> TextCompletionReq fails { marrow_
         presence_penalty: 0.0f32,
         frequency_penalty: 0.0f32,
         repetition_penalty: 1.0f32,
+        repeat_last_n: 64u64,
     }
     let has_prompt = false
     if !expect(mut c, 123u8) {
@@ -561,6 +638,9 @@ pub fn parse_text_completion_req(body: str) -> TextCompletionReq fails { marrow_
             req.frequency_penalty = parse_number_f64(mut c)?.to_f32()
         } else if key == "repetition_penalty" {
             req.repetition_penalty = parse_number_f64(mut c)?.to_f32()
+        } else if key == "repeat_last_n" {
+            let v = parse_number_f64(mut c)?
+            if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
         } else if key == "stream" {
             if match_lit(mut c, "true") { req.stream = true }
             else if match_lit(mut c, "false") { req.stream = false }

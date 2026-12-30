@@ -7,6 +7,8 @@ pub enum FrameKind {
     InObjectStart
     InObjectNextKey
     InObjectKey
+    InObjectKeyEscape
+    InObjectKeyUnicode
     InObjectAfterKey
     InObjectColon
     InObjectAfterValue
@@ -481,6 +483,14 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
                 mask_add_str_chars(mut m)
             }
         }
+        FrameKind.InObjectKeyEscape => {
+            mask_set_byte(mut m, 34u8); mask_set_byte(mut m, 92u8); mask_set_byte(mut m, 47u8)
+            mask_set_byte(mut m, 98u8); mask_set_byte(mut m, 102u8); mask_set_byte(mut m, 110u8)
+            mask_set_byte(mut m, 114u8); mask_set_byte(mut m, 116u8); mask_set_byte(mut m, 117u8)
+        }
+        FrameKind.InObjectKeyUnicode => {
+            mask_add_hex(mut m)
+        }
         FrameKind.InObjectAfterKey => { mask_set_byte(mut m, 58u8) }
         FrameKind.InObjectColon => {
             if top.active_prop >= 0i64 {
@@ -669,18 +679,24 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
                 return true
             }
             if b == 45u8 && (allow_num || allow_int) {
+                key_buf.clear()
+                key_buf.push(b)
                 let f = make_frame(FrameKind.InNumberSign, top.schema_idx)
                 f.is_integer = allow_int
                 stack[top_idx] = f
                 return true
             }
             if b == 48u8 && (allow_num || allow_int) {
+                key_buf.clear()
+                key_buf.push(b)
                 let f = make_frame(FrameKind.InNumberInt0, top.schema_idx)
                 f.is_integer = allow_int
                 stack[top_idx] = f
                 return true
             }
             if b >= 49u8 && b <= 57u8 && (allow_num || allow_int) {
+                key_buf.clear()
+                key_buf.push(b)
                 let f = make_frame(FrameKind.InNumberInt, top.schema_idx)
                 f.is_integer = allow_int
                 stack[top_idx] = f
@@ -747,8 +763,67 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
                 key_buf.clear()
                 return true
             }
+            if b == 92u8 && node.allow_additional {
+                let f = make_frame(FrameKind.InObjectKeyEscape, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                stack[top_idx] = f
+                return true
+            }
             if b < 32u8 { return false }
             key_buf.push(b)
+            return true
+        }
+        FrameKind.InObjectKeyEscape => {
+            if b == 117u8 {
+                let f = make_frame(FrameKind.InObjectKeyUnicode, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                f.lit_pos = 0u8
+                stack[top_idx] = f
+                return true
+            }
+            let unesc: u8 = if b == 34u8 { 34u8 }
+                else if b == 92u8 { 92u8 }
+                else if b == 47u8 { 47u8 }
+                else if b == 98u8 { 8u8 }
+                else if b == 102u8 { 12u8 }
+                else if b == 110u8 { 10u8 }
+                else if b == 114u8 { 13u8 }
+                else if b == 116u8 { 9u8 }
+                else { return false }
+            key_buf.push(unesc)
+            let f = make_frame(FrameKind.InObjectKey, top.schema_idx)
+            f.seen_bits = top.seen_bits
+            stack[top_idx] = f
+            return true
+        }
+        FrameKind.InObjectKeyUnicode => {
+            if !is_hex_byte(b) { return false }
+            key_buf.push(b)
+            let np = top.lit_pos + 1u8
+            if np >= 4u8 {
+                let klen = key_buf.len()
+                if klen >= 4u64 {
+                    let code: u32 = 0u32
+                    for hi in (klen - 4u64)..klen {
+                        let nib = parse_hex_nibble(key_buf[hi]) ?? 0u32
+                        code = (code << 4u32) | nib
+                    }
+                    for _pi in 0u64..4u64 {
+                        try { let _ = key_buf.pop()? } catch { _ => {} }
+                    }
+                    let tmp = std.bytes.Bytes.with_capacity(4u64)
+                    let _w = tmp.push_scalar(code)
+                    let tv = tmp.view_of()
+                    for ti in 0u64..tv.len() { key_buf.push(tv[ti]) }
+                }
+                let f = make_frame(FrameKind.InObjectKey, top.schema_idx)
+                f.seen_bits = top.seen_bits
+                stack[top_idx] = f
+            } else {
+                let f = top
+                f.lit_pos = np
+                stack[top_idx] = f
+            }
             return true
         }
         FrameKind.InObjectAfterKey => {
@@ -849,7 +924,7 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
                 if !pattern_matches(node.pattern, key_buf.view_of(), true) { return false }
             }
             let f = top
-            f.str_len = top.str_len + 1u64
+            if (b & 0xC0u8) != 0x80u8 { f.str_len = top.str_len + 1u64 }
             stack[top_idx] = f
             return true
         }
@@ -908,52 +983,84 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
         }
         FrameKind.InNumberSign => {
             if b == 48u8 {
+                key_buf.push(b)
                 let f = make_frame(FrameKind.InNumberInt0, top.schema_idx); f.is_integer = top.is_integer
                 stack[top_idx] = f; return true
             }
             if b >= 49u8 && b <= 57u8 {
+                key_buf.push(b)
                 let f = make_frame(FrameKind.InNumberInt, top.schema_idx); f.is_integer = top.is_integer
                 stack[top_idx] = f; return true
             }
             return false
         }
         FrameKind.InNumberInt0 => {
-            if !top.is_integer && b == 46u8 { stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
-            if !top.is_integer && (b == 101u8 || b == 69u8) { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if !top.is_integer && b == 46u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
+            if !top.is_integer && (b == 101u8 || b == 69u8) { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if !check_number_bounds(node, key_buf.view_of()) { return false }
+            key_buf.clear()
             let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
             return step_raw(schema, mut stack, mut key_buf, b)
         }
         FrameKind.InNumberInt => {
-            if b >= 48u8 && b <= 57u8 { return true }
-            if !top.is_integer && b == 46u8 { stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
-            if !top.is_integer && (b == 101u8 || b == 69u8) { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); return true }
+            if !top.is_integer && b == 46u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberFracStart, top.schema_idx); return true }
+            if !top.is_integer && (b == 101u8 || b == 69u8) { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if !check_number_bounds(node, key_buf.view_of()) { return false }
+            key_buf.clear()
             let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
             return step_raw(schema, mut stack, mut key_buf, b)
         }
         FrameKind.InNumberFracStart => {
-            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberFrac, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberFrac, top.schema_idx); return true }
             return false
         }
         FrameKind.InNumberFrac => {
-            if b >= 48u8 && b <= 57u8 { return true }
-            if b == 101u8 || b == 69u8 { stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); return true }
+            if b == 101u8 || b == 69u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExpStart, top.schema_idx); return true }
+            if !check_number_bounds(node, key_buf.view_of()) { return false }
+            key_buf.clear()
             let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
             return step_raw(schema, mut stack, mut key_buf, b)
         }
         FrameKind.InNumberExpStart => {
-            if b == 43u8 || b == 45u8 { stack[top_idx] = make_frame(FrameKind.InNumberExpSign, top.schema_idx); return true }
-            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
+            if b == 43u8 || b == 45u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExpSign, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
             return false
         }
         FrameKind.InNumberExpSign => {
-            if b >= 48u8 && b <= 57u8 { stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); stack[top_idx] = make_frame(FrameKind.InNumberExp, top.schema_idx); return true }
             return false
         }
         FrameKind.InNumberExp => {
-            if b >= 48u8 && b <= 57u8 { return true }
+            if b >= 48u8 && b <= 57u8 { key_buf.push(b); return true }
+            if !check_number_bounds(node, key_buf.view_of()) { return false }
+            key_buf.clear()
             let _ = stack.pop() catch { _ => make_frame(FrameKind.Done, 0u64) }
             return step_raw(schema, mut stack, mut key_buf, b)
         }
+    }
+}
+
+fn check_number_bounds(node: view SchemaNode, num_bytes: [u8]) -> bool {
+    if !node.has_min_num && !node.has_max_num { return true }
+    if num_bytes.is_empty() { return true }
+    let c = JsonCursor { data: num_bytes, pos: 0u64 }
+    let val = parse_json_number_f64(mut c) catch { _ => return false }
+    if node.has_min_num && val < node.min_num { return false }
+    if node.has_max_num && val > node.max_num { return false }
+    true
+}
+
+fn flatten_union_branches(schema: view GrammarSchema, idx: u64, mut out: Vec<u64>, depth: u64) {
+    if depth >= 8u64 || idx >= schema.nodes.len() { return }
+    let nd = schema.nodes[idx]
+    if nd.kind == SchemaKind.Union && !nd.union_branches.is_empty() {
+        for i in 0u64..nd.union_branches.len() {
+            flatten_union_branches(schema, nd.union_branches[i], mut out, depth + 1u64)
+        }
+    } else {
+        out.push(idx)
     }
 }
 
@@ -965,10 +1072,12 @@ fn try_expand_union_at_top(schema: view GrammarSchema, stack: [GrammarFrame], ke
         let node = schema.nodes[top.schema_idx]
         if node.kind == SchemaKind.Union && !node.union_branches.is_empty() {
             if is_ws(b) { return (false, move empty) }
-            let bs = Vec.with_capacity<SingleBranch>(node.union_branches.len())
-            for bi in 0u64..node.union_branches.len() {
+            let flat = Vec.new<u64>()
+            flatten_union_branches(schema, top.schema_idx, mut flat, 0u64)
+            let bs = Vec.with_capacity<SingleBranch>(flat.len())
+            for bi in 0u64..flat.len() {
                 let bstack = clone_frames(stack)
-                bstack[bstack.len() - 1u64] = make_frame(FrameKind.ExpectValue, node.union_branches[bi])
+                bstack[bstack.len() - 1u64] = make_frame(FrameKind.ExpectValue, flat[bi])
                 let bkey = clone_bytes(key_buf)
                 let alive = step_raw(schema, mut bstack, mut bkey, b)
                 if alive {
@@ -983,14 +1092,37 @@ fn try_expand_union_at_top(schema: view GrammarSchema, stack: [GrammarFrame], ke
         let val_idx = if top.active_prop >= 0i64 { node.props[top.active_prop.to_u64()].schema_idx } else { node.item_idx }
         let vnode = schema.nodes[val_idx]
         if vnode.kind == SchemaKind.Union && !vnode.union_branches.is_empty() && !is_ws(b) {
-            let bs = Vec.with_capacity<SingleBranch>(vnode.union_branches.len())
+            let flat = Vec.new<u64>()
+            flatten_union_branches(schema, val_idx, mut flat, 0u64)
+            let bs = Vec.with_capacity<SingleBranch>(flat.len())
             let new_seen = if top.active_prop >= 0i64 { seen_set(top.seen_bits, top.active_prop.to_u64()) } else { top.seen_bits }
-            for bi in 0u64..vnode.union_branches.len() {
+            for bi in 0u64..flat.len() {
                 let bstack = clone_frames(stack)
                 let pn = make_frame(FrameKind.InObjectAfterValue, top.schema_idx)
                 pn.seen_bits = new_seen
                 bstack[bstack.len() - 1u64] = pn
-                bstack.push(make_frame(FrameKind.ExpectValue, vnode.union_branches[bi]))
+                bstack.push(make_frame(FrameKind.ExpectValue, flat[bi]))
+                let bkey = clone_bytes(key_buf)
+                if step_raw(schema, mut bstack, mut bkey, b) {
+                    bs.push(SingleBranch { stack: move bstack, key_buf: move bkey, alive: true })
+                }
+            }
+            return (true, move bs)
+        }
+    }
+    if top.kind == FrameKind.InArrayStart {
+        let node = schema.nodes[top.schema_idx]
+        let vnode = schema.nodes[node.item_idx]
+        if vnode.kind == SchemaKind.Union && !vnode.union_branches.is_empty() && !is_ws(b) && b != 93u8 && node.max_items != 0i64 {
+            let flat = Vec.new<u64>()
+            flatten_union_branches(schema, node.item_idx, mut flat, 0u64)
+            let bs = Vec.with_capacity<SingleBranch>(flat.len())
+            for bi in 0u64..flat.len() {
+                let bstack = clone_frames(stack)
+                let f = make_frame(FrameKind.InArrayAfterValue, top.schema_idx)
+                f.arr_count = 1u64
+                bstack[bstack.len() - 1u64] = f
+                bstack.push(make_frame(FrameKind.ExpectValue, flat[bi]))
                 let bkey = clone_bytes(key_buf)
                 if step_raw(schema, mut bstack, mut bkey, b) {
                     bs.push(SingleBranch { stack: move bstack, key_buf: move bkey, alive: true })

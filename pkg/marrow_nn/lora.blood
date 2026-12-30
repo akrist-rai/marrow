@@ -51,6 +51,7 @@ pub struct LoraLinear {
     pub out_features: u64
     pub rank: u64
     pub scale: f32
+    pub dropout: f32
     pub is_quantized: bool
     pub is_nf4: bool
     pub group_size: u64
@@ -195,6 +196,7 @@ pub fn LoraLinear.from_f32_weight(
         out_features: rows,
         rank: cfg.rank,
         scale: scale,
+        dropout: cfg.dropout,
         is_quantized: is_q,
         is_nf4: cfg.qlora_nf4,
         group_size: cfg.qlora_group_size,
@@ -290,7 +292,12 @@ pub fn LoraLinear.forward(
     } else {
         x
     }
-    let h = marrow_autograd.ag_linear(mut ctx, mut tape, x_f32, a, .None)?
+    let x_lora = if layer.dropout > 0.0f32 && tape.grad_enabled {
+        marrow_autograd.ag_dropout(mut ctx, mut tape, x_f32, layer.dropout, true)?
+    } else {
+        x_f32
+    }
+    let h = marrow_autograd.ag_linear(mut ctx, mut tape, x_lora, a, .None)?
     let d = marrow_autograd.ag_linear(mut ctx, mut tape, h, b, .None)?
     let sd = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, d, layer.scale)?
     let sd_match = if marrow_core.dev_is_gpu(xm.device) && xm.dtype != marrow_core.DType.F32 {
@@ -569,7 +576,7 @@ pub fn LoraCausalLM.from_causal_lm(
         blocks.push(LoraTransformerBlock {
             mod_id: b_id,
             heads: cfg.heads, kv_heads: cfg.kv_heads, head_dim: cfg.head_dim,
-            eps: cfg.eps, theta: cfg.theta, use_gelu: cfg.use_gelu, unit_offset_norm: false,
+            eps: cfg.eps, theta: cfg.theta, use_gelu: cfg.use_gelu, unit_offset_norm: cfg.unit_offset_norm,
             norm1_w: norm1_w, norm2_w: norm2_w, q_norm_w: qn_w, k_norm_w: kn_w,
             q_proj: move qp, k_proj: move kp, v_proj: move vp, o_proj: move op,
             gate_proj: move gp, up_proj: move up, down_proj: move dp,
@@ -593,7 +600,7 @@ pub fn LoraCausalLM.from_causal_lm(
     }
 
     LoraCausalLM {
-        mod_id: mod_id, cfg: cfg, lora_cfg: lora_cfg, unit_offset_norm: false,
+        mod_id: mod_id, cfg: cfg, lora_cfg: lora_cfg, unit_offset_norm: cfg.unit_offset_norm,
         tok_emb: tok_emb, blocks: move blocks, norm_w: norm_w, lm_head_w: lm_head_w,
     }
 }

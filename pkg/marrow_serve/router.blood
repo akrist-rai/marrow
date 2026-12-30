@@ -120,7 +120,7 @@ pub fn format_tool_calls_array(raw_json: str, call_id: str) -> Option<str> {
         }
     }
     let out = std.bytes.Bytes.new()
-    out.push_str("[{\"id\":")
+    out.push_str("[{\"index\":0,\"id\":")
     push_json_string(mut out, call_id)
     out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
     push_json_string(mut out, fname)
@@ -181,6 +181,16 @@ fn sse_choice(id: str, model: str, delta: str, finish: str) -> str {
         push_json_string(mut out, finish)
     }
     out.push_str("}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_sse_role_chunk_for(id: str, model: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -321,12 +331,33 @@ fn send_all(fd: std.os.Fd, text: str) needs { std.sys.Net } {
 
 fn noop_delta(_d: str) -> bool { true }
 
-/// Dispatch one parsed HTTP request and return the raw HTTP response string (non-streaming).
-pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
+fn format_text_completion_json(model: str, req: view TextCompletionReq, res: view CompletionResult) -> str {
+    let (text, stopped) = completion_delta(res.text, 0u64, req.stop.view_of(), true)
+    let reason = if !stopped && res.completion_tokens >= req.max_tokens { "length" } else { "stop" }
+    let out = std.bytes.Bytes.new()
+    let ttft_s = ""; std.text.push_f64(mut ttft_s, res.ttft_ms, 2u8)
+    let tps_s = ""; std.text.push_f64(mut tps_s, res.decode_tok_s, 2u8)
+    let total = res.prompt_tokens + res.completion_tokens
+    let request_id = std.perf.now_ns()
+    out.push_str("{\"id\":\"cmpl-${request_id}\",\"object\":\"text_completion\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_string(mut out, text)
+    out.push_str(",\"finish_reason\":")
+    push_json_string(mut out, reason)
+    out.push_str("}],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${total},\"cached_tokens\":${res.cached_tokens}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Dispatch one parsed HTTP request with optional Bearer auth check.
+pub fn dispatch_http_with_auth(req: view HttpRequest, api_key: str) -> str needs { ServeEngine } {
     let mid = ServeEngine.model_id()
     let ka = req.keep_alive
     if req.method == "OPTIONS" {
         return build_http_response_ka(204u32, "No Content", "text/plain", "", ka)
+    }
+    if !check_bearer_auth(req.authorization.clone(), api_key) {
+        return build_http_response_ka(401u32, "Unauthorized", "application/json", format_error_json("unauthorized"), false)
     }
     if req.method == "GET" && req.path == "/health" {
         let hits = ServeEngine.prefix_cache_hits()
@@ -354,6 +385,44 @@ pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
         }
         return build_http_response_ka(200u32, "OK", "application/json", format_chat_completion_json(mid, creq, res), ka)
     }
+    if req.method == "POST" && req.path == "/v1/completions" {
+        let treq = parse_text_completion_req(req.body.clone()) catch {
+            err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        let msgs = Vec.new<ChatReqMessage>()
+        msgs.push(ChatReqMessage { role: "user", content: treq.prompt.clone(), tool_call_id: "", tool_calls_json: "" })
+        let stops = Vec.new<str>()
+        for si in 0u64..treq.stop.len() { stops.push(treq.stop[si].clone()) }
+        let syn = ChatCompletionReq {
+            model: treq.model.clone(),
+            messages: move msgs,
+            max_tokens: treq.max_tokens,
+            temperature: treq.temperature,
+            top_p: treq.top_p,
+            top_k: treq.top_k,
+            min_p: treq.min_p,
+            stream: treq.stream,
+            include_usage: treq.include_usage,
+            stop: move stops,
+            seed: treq.seed,
+            logprobs: treq.logprobs,
+            top_logprobs: treq.top_logprobs,
+            n: treq.n,
+            presence_penalty: treq.presence_penalty,
+            frequency_penalty: treq.frequency_penalty,
+            repetition_penalty: treq.repetition_penalty,
+            repeat_last_n: treq.repeat_last_n,
+            tool_choice: "",
+            tool_choice_name: "",
+            json_schema: "",
+            tools_json: "",
+        }
+        let res = match ServeEngine.complete(syn, noop_delta) {
+            .Ok(r) => r
+            .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+        }
+        return build_http_response_ka(200u32, "OK", "application/json", format_text_completion_json(mid, treq, res), ka)
+    }
     if req.method == "POST" && req.path == "/v1/embeddings" {
         let ereq = parse_embeddings_req(req.body.clone()) catch {
             err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
@@ -379,6 +448,11 @@ pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
         return build_http_response_ka(200u32, "OK", "application/json", format_batch_json(bres), ka)
     }
     build_http_response_ka(404u32, "Not Found", "application/json", format_error_json("route not found"), ka)
+}
+
+/// Dispatch one parsed HTTP request and return the raw HTTP response string (non-streaming).
+pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
+    dispatch_http_with_auth(req, "")
 }
 
 fn handle_client(move conn: std.os.Fd) needs { std.sys.Net, ServeEngine } {

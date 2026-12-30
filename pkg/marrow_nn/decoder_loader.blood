@@ -642,6 +642,12 @@ pub fn load_gguf_generator_bytes(
                 upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 3u32, "blk.${layer_idx}.attn_k.bias")?
                 upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 4u32, "blk.${layer_idx}.attn_v.bias")?
             }
+            if gguf.find_tensor(bytes, info, "blk.${layer_idx}.post_attention_norm.weight").is_some() {
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 5u32, "blk.${layer_idx}.post_attention_norm.weight")?
+            }
+            if gguf.find_tensor(bytes, info, "blk.${layer_idx}.post_ffw_norm.weight").is_some() {
+                upload_gguf_aux_slot(g, bytes, info, meta, layer_idx, 6u32, "blk.${layer_idx}.post_ffw_norm.weight")?
+            }
         }
         let last_norm = 1u64 + 9u64 * meta.depth
         upload_gguf_tensor_slot(g, bytes, info, meta, last_norm, "output_norm.weight", false)?

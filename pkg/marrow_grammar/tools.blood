@@ -127,7 +127,27 @@ pub fn compile_openai_tools_json(tools_json: [u8]) -> GrammarSchema fails { marr
                 let args_idx = any_idx
                 if find_raw_field_span(tools_json, fn_start, "parameters") is .Some((ps, pe)) {
                     let pbytes = tools_json[ps..pe]
-                    args_idx = parse_schema_node(pbytes, mut nodes)?
+                    let pdefs = Vec.new<DefEntry>()
+                    let pre = JsonCursor { data: pbytes, pos: 0u64 }
+                    if expect_byte(mut pre, 123u8) {
+                        skip_ws(mut pre)
+                        if !expect_byte(mut pre, 125u8) {
+                            while true {
+                                let pk = parse_json_string(mut pre) catch { _ => break }
+                                if !expect_byte(mut pre, 58u8) { break }
+                                if pk == "$$defs" || pk == "definitions" {
+                                    collect_defs_object(mut pre, mut pdefs) catch { _ => {} }
+                                } else {
+                                    skip_json_value(mut pre) catch { _ => break }
+                                }
+                                skip_ws(mut pre)
+                                if expect_byte(mut pre, 44u8) { continue }
+                                break
+                            }
+                        }
+                    }
+                    let pc = JsonCursor { data: pbytes, pos: 0u64 }
+                    args_idx = parse_schema_node_ext(mut pc, mut nodes, mut pdefs, 0u64)?
                     nodes[args_idx].allow_additional = false
                 }
                 let root_props = Vec.new<SchemaProp>()

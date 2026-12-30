@@ -332,6 +332,7 @@ pub fn backward_batch_norm(
     if !training {
         let orig_dev = xm.device
         let is_gpu = marrow_core.dev_is_gpu(orig_dev)
+        if is_gpu { ctx.dev_fallback_check("backward_batch_norm_eval", orig_dev)? }
         let xv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(input.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(input.tensor)? }
         let gv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(g, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(g)? }
         let mv = if is_gpu { ctx.to_f32_vec(ctx.to_device_backend(mean.tensor, marrow_core.Device.Cpu)?)? } else { ctx.to_f32_vec(mean.tensor)? }
@@ -614,6 +615,7 @@ pub fn backward_loss_ext(
         let n_f = marrow_core.compute_numel(am.shape, am.rank).to_f32()
         match kind {
             LossExtKind.Nll { ignore_index } => {
+                if marrow_core.dev_is_gpu(am.device) { ctx.dev_fallback_check("backward_nll_loss", am.device)? }
                 let n = am.shape[0u64]
                 let cols = am.shape[1u64]
                 let tv = ctx.to_i64_vec(ctx.to_device_backend(b.tensor, marrow_core.Device.Cpu)?)?

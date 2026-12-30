@@ -288,8 +288,21 @@ fn contains_str(haystack: str, needle: str) -> bool {
 
 fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net } {
     let f = std.os.from_raw(raw_fd)
+    let bs = std.bytes.of_str(text)
+    let retries: u64 = 0u64
     let ok = true
-    std.sys.Net.send(f, std.bytes.of_str(text)) catch { _ => { ok = false } }
+    while true {
+        let sent_ok = true
+        std.sys.Net.send(f, bs) catch {
+            err => {
+                sent_ok = false
+                if !(err.kind is .WouldBlock) { ok = false; break }
+                retries += 1u64
+                if retries > 64u64 { ok = false; break }
+            }
+        }
+        if sent_ok { break }
+    }
     let _ = std.os.into_raw(move f)
     ok
 }
@@ -484,6 +497,57 @@ fn ensure_vocab_grammar_cache(
         vocab_mask_opt = .Some(marrow_grammar.CompiledVocabMask.build(vocab_pieces.view_of()))
     }
     (move vocab_pieces, move vocab_mask_opt)
+}
+
+fn filter_single_tool_json(tools_json: str, target_name: str) -> Option<str> {
+    let raw = std.bytes.of_str(tools_json)
+    let p: u64 = 0u64
+    while p < raw.len() && (raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8) { p += 1u64 }
+    if p >= raw.len() || raw[p] != 91u8 { return .None }
+    p += 1u64
+    while p < raw.len() {
+        while p < raw.len() && (raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8) { p += 1u64 }
+        if p >= raw.len() || raw[p] == 93u8 { break }
+        if raw[p] != 123u8 { return .None }
+        let start = p
+        let depth: i64 = 0i64
+        let in_s = false
+        let esc = false
+        while p < raw.len() {
+            let ch = raw[p]
+            if in_s {
+                if esc { esc = false }
+                else if ch == 92u8 { esc = true }
+                else if ch == 34u8 { in_s = false }
+            } else {
+                if ch == 34u8 { in_s = true }
+                else if ch == 123u8 { depth += 1i64 }
+                else if ch == 125u8 {
+                    depth -= 1i64
+                    if depth == 0i64 { p += 1u64; break }
+                }
+            }
+            p += 1u64
+        }
+        let item_b = std.bytes.Bytes.new()
+        for k in start..p { item_b.push_byte(raw[k]) }
+        let item_s = std.bytes.Bytes.into_str_lossy(move item_b)
+        let idoc = std.json.Doc.parse_bytes(std.bytes.of_str(item_s.clone())) catch { _ => return .None }
+        let root = idoc.root()
+        let found_name = if root.get("function") is .Some(fobj) {
+            if fobj.get("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        } else if root.get("name") is .Some(nv) {
+            nv.as_str() ?? ""
+        } else {
+            ""
+        }
+        if found_name == target_name {
+            return .Some("[${item_s}]")
+        }
+        while p < raw.len() && (raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8) { p += 1u64 }
+        if p < raw.len() && raw[p] == 44u8 { p += 1u64 }
+    }
+    .None
 }
 
 fn count_active(gens: [ActiveGen]) -> u64 {
@@ -1127,8 +1191,18 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                             _ => { schema_err = "invalid json_schema"; marrow_grammar.GrammarSchema.any_json() }
                                         }
                                     } else if force_tool_grammar {
-                                        schema = marrow_grammar.compile_openai_tools_json(std.bytes.of_str(creq.tools_json.clone())) catch {
-                                            _ => { schema_err = "invalid tools schema"; marrow_grammar.GrammarSchema.any_json() }
+                                        let tools_src = if !creq.tool_choice_name.is_empty() {
+                                            match filter_single_tool_json(creq.tools_json.clone(), creq.tool_choice_name.clone()) {
+                                                .Some(one) => move one
+                                                .None => { schema_err = "tool_choice function not found in tools"; "" }
+                                            }
+                                        } else {
+                                            creq.tools_json.clone()
+                                        }
+                                        if schema_err.is_empty() {
+                                            schema = marrow_grammar.compile_openai_tools_json(std.bytes.of_str(tools_src)) catch {
+                                                _ => { schema_err = "invalid tools schema"; marrow_grammar.GrammarSchema.any_json() }
+                                            }
                                         }
                                     }
                                     if !schema_err.is_empty() {
@@ -1151,6 +1225,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gcfg.top_k = creq.top_k
                                     gcfg.min_p = creq.min_p
                                     gcfg.repetition_penalty = creq.repetition_penalty
+                                    gcfg.repeat_last_n = creq.repeat_last_n
                                     gcfg.presence_penalty = creq.presence_penalty
                                     gcfg.frequency_penalty = creq.frequency_penalty
                                     for ei in 0u64..eos_all.len() {
@@ -1160,14 +1235,16 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     let eff_seed: u64 = if creq.seed >= 0i64 { creq.seed.to_u64() } else { 42u64 + handled }
                                     let history = Vec.with_capacity<i64>(p_u.len() + gcfg.max_new_tokens)
                                     for hi in 0u64..p_u.len() { history.push(p_u[hi].to_i64()) }
+                                    call_seq += 1u64
+                                    let req_id = "chatcmpl-${server_id}-${call_seq}"
                                     if creq.stream {
                                         let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_headers())
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_sse_role_chunk_for(req_id.clone(), model_id.clone())))
                                     }
                                     let stops = Vec.new<str>()
                                     for si in 0u64..creq.stop.len() { stops.push(creq.stop[si].clone()) }
-                                    call_seq += 1u64
                                     gens.push(ActiveGen {
-                                        request_id: "chatcmpl-${server_id}-${call_seq}",
+                                        request_id: move req_id,
                                         active: true,
                                         slot: slot,
                                         raw_fd: fd_raw,
@@ -1235,6 +1312,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gcfg.top_k = treq.top_k
                                     gcfg.min_p = treq.min_p
                                     gcfg.repetition_penalty = treq.repetition_penalty
+                                    gcfg.repeat_last_n = treq.repeat_last_n
                                     gcfg.presence_penalty = treq.presence_penalty
                                     gcfg.frequency_penalty = treq.frequency_penalty
                                     for ei in 0u64..eos_all.len() {

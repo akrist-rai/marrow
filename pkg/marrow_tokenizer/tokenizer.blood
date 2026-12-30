@@ -1244,6 +1244,11 @@ fn encode_bpe_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>) {
         syms.push(str_sub(piece, pos, pos + width))
         pos += width
     }
+    if !tokenizer.bpe_continuing_prefix.is_empty() && syms.len() > 1u64 {
+        for si in 1u64..syms.len() {
+            syms[si] = "${tokenizer.bpe_continuing_prefix}${syms[si]}"
+        }
+    }
     if !tokenizer.bpe_end_suffix.is_empty() && !syms.is_empty() {
         let last_idx = syms.len() - 1u64
         syms[last_idx] = "${syms[last_idx]}${tokenizer.bpe_end_suffix}"
@@ -1336,7 +1341,11 @@ fn encode_wordpiece_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32
         .Some(unk) => tokenizer.vocab.lookup(unk.clone())
         .None => .None
     }
-    if piece.len() > tokenizer.wp_max_chars {
+    let char_count: u64 = 0u64
+    for ci in 0u64..piece.len() {
+        if (std.text.byte(piece, ci) & 0xC0u8) != 0x80u8 { char_count += 1u64 }
+    }
+    if char_count > tokenizer.wp_max_chars {
         if unk_id is .Some(uid) { out_ids.push(uid) }
         return ()
     }
@@ -1392,10 +1401,12 @@ fn encode_unigram_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>)
     let best_score = Vec.with_capacity<f64>(num_chars + 1u64)
     let best_prev = Vec.with_capacity<u64>(num_chars + 1u64)
     let best_id = Vec.with_capacity<u32>(num_chars + 1u64)
+    let best_is_unk = Vec.with_capacity<bool>(num_chars + 1u64)
     for _i in 0u64..(num_chars + 1u64) {
         best_score.push(neg_inf)
         best_prev.push(0u64)
         best_id.push(tokenizer.unigram_unk_id)
+        best_is_unk.push(true)
     }
     best_score[0u64] = 0.0f64
 
@@ -1419,6 +1430,7 @@ fn encode_unigram_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>)
                     best_score[j] = cand
                     best_prev[j] = i
                     best_id[j] = pid
+                    best_is_unk[j] = false
                 }
                 if j == i + 1u64 {
                     found_any = true
@@ -1431,20 +1443,52 @@ fn encode_unigram_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>)
                 best_score[i + 1u64] = cand_unk
                 best_prev[i + 1u64] = i
                 best_id[i + 1u64] = tokenizer.unigram_unk_id
+                best_is_unk[i + 1u64] = true
             }
         }
     }
 
     let rev_ids = Vec.new<u32>()
+    let rev_is_unk = Vec.new<bool>()
     let cur = num_chars
     while cur > 0u64 {
-        rev_ids.push(best_id[cur])
-        cur = best_prev[cur]
+        let prev = best_prev[cur]
+        let tid = best_id[cur]
+        let is_unk = best_is_unk[cur]
+        if is_unk && tokenizer.bpe_byte_fallback {
+            let bs = boundaries[prev]
+            let be = boundaries[cur]
+            let bi = be
+            while bi > bs {
+                bi -= 1u64
+                let btok = byte_fallback_str(std.text.byte(piece, bi))
+                if tokenizer.vocab.lookup(btok) is .Some(bid) {
+                    rev_ids.push(bid)
+                    rev_is_unk.push(false)
+                } else {
+                    rev_ids.push(tid)
+                    rev_is_unk.push(true)
+                }
+            }
+        } else {
+            rev_ids.push(tid)
+            rev_is_unk.push(is_unk)
+        }
+        cur = prev
     }
+    let prev_was_unk = false
     let idx = rev_ids.len()
     while idx > 0u64 {
         idx -= 1u64
-        out_ids.push(rev_ids[idx])
+        let tid = rev_ids[idx]
+        let is_unk = rev_is_unk[idx]
+        if !tokenizer.bpe_byte_fallback && is_unk {
+            if prev_was_unk { continue }
+            prev_was_unk = true
+        } else {
+            prev_was_unk = false
+        }
+        out_ids.push(tid)
     }
 }
 
@@ -1770,6 +1814,8 @@ pub fn Tokenizer.from_tiktoken_bytes(bytes: [u8]) -> Tokenizer {
     let id_to_token_vec = Vec.new<str>()
     let id_is_special = Vec.new<bool>()
     let bpe_merges = Map.new<str, u32>()
+    let raw_toks = Vec.new<Vec<u8>>()
+    let raw_ranks = Vec.new<u32>()
     let line_start: u64 = 0u64
     let n = bytes.len()
     while line_start <= n {
@@ -1790,12 +1836,52 @@ pub fn Tokenizer.from_tiktoken_bytes(bytes: [u8]) -> Tokenizer {
                         let _w = tb.push_scalar(b2u[raw_tok[bi].to_u64()])
                     }
                     let tok_s = std.bytes.Bytes.into_str_lossy(move tb)
-                    vocab.insert(tok_s.clone(), rank.to_u32())
-                    ensure_id_slot(mut id_to_token_vec, mut id_is_special, rank.to_u32(), tok_s, false)
+                    let r32 = rank.to_u32()
+                    vocab.insert(tok_s.clone(), r32)
+                    ensure_id_slot(mut id_to_token_vec, mut id_is_special, r32, tok_s, false)
+                    if raw_tok.len() >= 2u64 {
+                        raw_toks.push(move raw_tok)
+                        raw_ranks.push(r32)
+                    }
                 }
             }
         }
         line_start = line_end + 1u64
+    }
+    // Reconstruct exact BPE merge pairs from the tiktoken rank table.
+    for ti in 0u64..raw_toks.len() {
+        let rt = raw_toks[ti].view_of()
+        let tr = raw_ranks[ti]
+        let parts = Vec.with_capacity<str>(rt.len())
+        for bi in 0u64..rt.len() {
+            let pb = std.bytes.Bytes.with_capacity(2u64)
+            let _w = pb.push_scalar(b2u[rt[bi].to_u64()])
+            parts.push(std.bytes.Bytes.into_str_lossy(move pb))
+        }
+        while parts.len() > 2u64 {
+            let best_i: u64 = 0u64
+            let best_r: u32 = tr
+            let found = false
+            for pi in 0u64..(parts.len() - 1u64) {
+                let merged = "${parts[pi]}${parts[pi + 1u64]}"
+                if vocab.lookup(merged) is .Some(mr) {
+                    if mr < best_r {
+                        best_r = mr
+                        best_i = pi
+                        found = true
+                    }
+                }
+            }
+            if !found { break }
+            parts[best_i] = "${parts[best_i]}${parts[best_i + 1u64]}"
+            try { let _ = parts.remove(best_i + 1u64)? } catch { _ => break }
+        }
+        if parts.len() == 2u64 {
+            let mk = merge_key(parts[0u64].clone(), parts[1u64].clone())
+            if !bpe_merges.contains(mk.clone()) {
+                bpe_merges.insert(mk, tr)
+            }
+        }
     }
     let pre_tokenizers = Vec.new<PreTokenizerStep>()
     pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: true })

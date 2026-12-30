@@ -11,6 +11,7 @@ pub const K_DL_FLOAT: u8 = 2u8
 pub const K_DL_BFLOAT: u8 = 4u8
 pub const K_DL_COMPLEX: u8 = 5u8
 pub const K_DL_BOOL: u8 = 6u8
+pub const K_DL_FLOAT8_E4M3FN: u8 = 10u8
 
 @derive(Copy, Eq)
 @repr(C)
@@ -63,7 +64,7 @@ pub fn dtype_to_dlpack(dt: marrow_core.DType) -> DLDataType {
         marrow_core.DType.U64 => DLDataType { code: K_DL_UINT, bits: 64u8, lanes: 1u16 }
         marrow_core.DType.Bool => DLDataType { code: K_DL_BOOL, bits: 8u8, lanes: 1u16 }
         marrow_core.DType.C64 => DLDataType { code: K_DL_COMPLEX, bits: 64u8, lanes: 1u16 }
-        marrow_core.DType.F8E4M3 => DLDataType { code: K_DL_FLOAT, bits: 8u8, lanes: 1u16 }
+        marrow_core.DType.F8E4M3 => DLDataType { code: K_DL_FLOAT8_E4M3FN, bits: 8u8, lanes: 1u16 }
     }
 }
 
@@ -85,7 +86,7 @@ pub fn dlpack_to_dtype(dl: DLDataType) -> Option<marrow_core.DType> {
     if dl.code == K_DL_UINT && dl.bits == 64u8 { return .Some(marrow_core.DType.U64) }
     if dl.code == K_DL_BOOL && dl.bits == 8u8 { return .Some(marrow_core.DType.Bool) }
     if dl.code == K_DL_COMPLEX && dl.bits == 64u8 { return .Some(marrow_core.DType.C64) }
-    if dl.code == K_DL_FLOAT && dl.bits == 8u8 { return .Some(marrow_core.DType.F8E4M3) }
+    if dl.code == K_DL_FLOAT8_E4M3FN && dl.bits == 8u8 { return .Some(marrow_core.DType.F8E4M3) }
     .None
 }
 

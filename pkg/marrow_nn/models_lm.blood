@@ -16,18 +16,19 @@ pub struct CausalLMConfig {
     pub qk_norm: bool
     pub use_gelu: bool
     pub tied_lm_head: bool
+    pub unit_offset_norm: bool
 }
 
 pub fn CausalLMConfig.llama(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64) -> CausalLMConfig {
-    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: dim / heads, eps: 1.0e-5f32, theta: 10000.0f32, qkv_bias: false, qk_norm: false, use_gelu: false, tied_lm_head: false }
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: dim / heads, eps: 1.0e-5f32, theta: 10000.0f32, qkv_bias: false, qk_norm: false, use_gelu: false, tied_lm_head: false, unit_offset_norm: false }
 }
 
 pub fn CausalLMConfig.qwen3(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64, head_dim: u64) -> CausalLMConfig {
-    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 1000000.0f32, qkv_bias: false, qk_norm: true, use_gelu: false, tied_lm_head: true }
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 1000000.0f32, qkv_bias: false, qk_norm: true, use_gelu: false, tied_lm_head: true, unit_offset_norm: false }
 }
 
 pub fn CausalLMConfig.gemma(vocab: u64, dim: u64, hidden: u64, depth: u64, heads: u64, kv_heads: u64, head_dim: u64) -> CausalLMConfig {
-    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 10000.0f32, qkv_bias: false, qk_norm: true, use_gelu: true, tied_lm_head: true }
+    CausalLMConfig { vocab: vocab, dim: dim, hidden: hidden, depth: depth, heads: heads, kv_heads: kv_heads, head_dim: head_dim, eps: 1.0e-6f32, theta: 10000.0f32, qkv_bias: false, qk_norm: true, use_gelu: true, tied_lm_head: true, unit_offset_norm: true }
 }
 
 pub struct CausalLM {

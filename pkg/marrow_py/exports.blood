@@ -453,7 +453,7 @@ pub fn marrow_tokenize_decode_json(
 /// Returns packed marrow version code `major*10000 + minor*100 + patch`.
 @export("marrow_version_code")
 pub fn marrow_version_code() -> u32 {
-    201u32
+    305u32
 }
 
 /// Estimate total decoder weight + KV memory in bytes (F32/FP16/INT8/INT4 modes).
@@ -472,6 +472,31 @@ pub fn marrow_fit_estimate_bytes(
     let kv_dim = kv_heads * head_dim
     let layer_elems = dim * dim + 2u64 * dim * kv_dim + dim * dim + 3u64 * dim * hidden
     let total_params = 2u64 * vocab * dim + depth * layer_elems
+    let w_bytes = total_params * weight_bytes_per_elem
+    let kv_bytes = 2u64 * depth * kv_heads * max_seq * head_dim * kv_bytes_per_elem
+    w_bytes + kv_bytes
+}
+
+/// Exact decoder VRAM estimate supporting distinct `q_dim` (`heads * head_dim`) and tied embeddings.
+@export("marrow_fit_estimate_bytes_ex")
+pub fn marrow_fit_estimate_bytes_ex(
+    depth: u64,
+    dim: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    vocab: u64,
+    max_seq: u64,
+    tied_lm_head: u32,
+    weight_bytes_per_elem: u64,
+    kv_bytes_per_elem: u64,
+) -> u64 {
+    let q_dim = heads * head_dim
+    let kv_dim = kv_heads * head_dim
+    let layer_elems = dim * q_dim + 2u64 * dim * kv_dim + q_dim * dim + 3u64 * dim * hidden
+    let emb_mult = if tied_lm_head != 0u32 { 1u64 } else { 2u64 }
+    let total_params = emb_mult * vocab * dim + depth * layer_elems
     let w_bytes = total_params * weight_bytes_per_elem
     let kv_bytes = 2u64 * depth * kv_heads * max_seq * head_dim * kv_bytes_per_elem
     w_bytes + kv_bytes

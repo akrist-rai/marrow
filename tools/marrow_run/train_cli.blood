@@ -147,6 +147,7 @@ fn load_hf_lora_model(
         qk_norm: hcfg.has_qk_norm,
         use_gelu: hcfg.ffn_act == 1u8,
         tied_lm_head: hcfg.tie_word_embeddings,
+        unit_offset_norm: hcfg.rmsnorm_unit_offset,
     }
     let mod_id = reg.add_module("hf_lora")
     let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())

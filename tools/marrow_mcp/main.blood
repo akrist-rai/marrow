@@ -196,15 +196,29 @@ fn tool_marrow_info() -> str needs { McpGpuSys } {
     "{\"version\":\"0.3.5\",\"blood\":\"0.0.25\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
 }
 
-fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { std.sys.Fs, McpGpuSys } {
+fn mcp_file_size(path: str) -> u64 needs { McpDiskFs } {
+    let pb = std.bytes.of_str(path)
+    McpDiskFs.file_size(pb.view_of(), pb.len())
+}
+
+fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { std.sys.Fs, McpDiskFs, McpGpuSys } {
     let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
     let weights = 0u64
     let scratch = 0u64
     let fshape: marrow_io.FitShape = if is_gguf {
-        let gb = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading GGUF") }
-        let gm = marrow_io.read_gguf_metadata(gb.view_of()) catch { _ => return .Err("failed parsing GGUF") }
+        let gsz = mcp_file_size(model_path.clone())
+        let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { McpByteSource } {
+            try {
+                let (h, _sz) = marrow_io.read_gguf_header_streaming(model_path.clone())?
+                .Ok(move h)
+            } catch {
+                err => .Err(err)
+            }
+        }
+        let hdr = match hdr_res { .Ok(h) => move h, .Err(_) => return .Err("failed reading GGUF header") }
+        let gm = marrow_io.read_gguf_metadata(hdr.view_of()) catch { _ => return .Err("failed parsing GGUF") }
         if McpGpuSys.has_packed_gguf() != 0i32 {
-            let (wb, ws) = marrow_io.packed_gguf_storage(gb.view_of(), gb.len(), gm.tied_lm_head)
+            let (wb, ws) = marrow_io.packed_gguf_storage(hdr.view_of(), gsz, gm.tied_lm_head)
             weights = wb
             scratch = ws
         }
@@ -233,10 +247,18 @@ fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { st
     .Ok("{\"status\":\"ok\",\"fits\":${rec.fits},\"weight_mode\":\"${wm}\",\"kv_dtype\":\"${kv}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"total_bytes\":${rec.report.total_bytes}}")
 }
 
-fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs } {
+fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, McpDiskFs } {
     if ends_with_ci(model_path.clone(), ".gguf") {
-        let gb = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading GGUF") }
-        let gm = marrow_io.read_gguf_metadata(gb.view_of()) catch { _ => return .Err("failed parsing GGUF") }
+        let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { McpByteSource } {
+            try {
+                let (h, _sz) = marrow_io.read_gguf_header_streaming(model_path.clone())?
+                .Ok(move h)
+            } catch {
+                err => .Err(err)
+            }
+        }
+        let hdr = match hdr_res { .Ok(h) => move h, .Err(_) => return .Err("failed reading GGUF header") }
+        let gm = marrow_io.read_gguf_metadata(hdr.view_of()) catch { _ => return .Err("failed parsing GGUF") }
         return .Ok("{\"status\":\"ok\",\"format\":\"gguf\",\"arch\":\"${gm.arch}\",\"depth\":${gm.depth},\"dim\":${gm.dim},\"vocab\":${gm.vocab}}")
     }
     if ends_with_ci(model_path.clone(), ".onnx") {
@@ -317,8 +339,47 @@ fn tool_marrow_generate(
     let cache_hit = cache.loaded && cache.model_path == model_path && cache.tok_path == tok_path && cache.max_seq >= target_seq
     if !cache_hit {
         close_mcp_cache(mut cache)
-        let tb = std.sys.Fs.read(tok_path.clone()) catch { _ => return .Err("failed reading tokenizer") }
-        let tok_new = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch { _ => return .Err("failed parsing tokenizer") }
+        let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
+        let tok_res: Result<marrow_tokenizer.Tokenizer, str> = if !tok_path.is_empty() {
+            let tb = std.sys.Fs.read(tok_path.clone()) catch { _ => return .Err("failed reading tokenizer") }
+            try {
+                let t = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of())?
+                .Ok(move t)
+            } catch {
+                _ => .Err("failed parsing tokenizer")
+            }
+        } else if is_gguf {
+            let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { McpByteSource } {
+                try {
+                    let (hdr, _fsize) = marrow_io.read_gguf_header_streaming(model_path.clone())?
+                    .Ok(move hdr)
+                } catch {
+                    err => .Err(err)
+                }
+            }
+            match hdr_res {
+                .Ok(hdr) => try {
+                    let gt = marrow_io.read_gguf_tokenizer_full(hdr.view_of())?
+                    if !gt.tokens.is_empty() {
+                        .Ok(marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+                            gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
+                            gt.tokenizer_kind(hdr.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+                        ))
+                    } else {
+                        .Err("GGUF has no embedded tokenizer")
+                    }
+                } catch {
+                    _ => .Err("failed parsing embedded GGUF tokenizer")
+                }
+                .Err(_) => .Err("failed reading GGUF header for tokenizer")
+            }
+        } else {
+            .Err("missing tokenizer_path")
+        }
+        let tok_new = match tok_res {
+            .Ok(t) => move t
+            .Err(msg) => return .Err(msg)
+        }
         let cuda_status = McpGpuSys.gpu_init(1i32)
         let has_cuda = cuda_status == 0i32
         if !has_cuda && McpGpuSys.gpu_init(2i32) != 0i32 {
@@ -422,8 +483,8 @@ fn tool_marrow_generate(
             hist.push(nxt)
             gen_u.push(nxt.to_u32())
             if use_schema {
-                let d = tok.decode([nxt.to_u32()], false)
-                let _ = gs.accept_bytes(schema, std.bytes.of_str(d))
+                let raw_tok = tok.decode_token_bytes(nxt.to_u32(), gen_u.len() == 1u64)
+                let _ = gs.accept_bytes(schema, raw_tok.view_of())
                 if gs.is_complete(schema) { break }
             }
         }
@@ -465,7 +526,11 @@ fn contains_ci(hay: str, needle: str) -> bool {
     false
 }
 
-fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_size: u64) -> Result<str, str> needs { std.sys.Fs } {
+fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_size: u64) -> Result<str, str> needs { std.sys.Fs, McpDiskFs } {
+    let fsize = mcp_file_size(model_path.clone())
+    if fsize > 4294967296u64 {
+        return .Err("model exceeds 4 GiB in-memory quantize limit; use marrow_run quantize for streaming quantization")
+    }
     let in_bytes = std.sys.Fs.read(model_path.clone()) catch {
         _ => return .Err("failed reading model")
     }
@@ -559,7 +624,7 @@ fn call_tool(mut cache: McpModelCache, name: str, args: std.json.DocNode) -> Res
     }
     if name == "marrow_generate" {
         let .Some(tok) = text_arg(args, "tokenizer_path", "") else { return .Err("tokenizer_path must be a string") }
-        if tok.is_empty() { return .Err("missing tokenizer_path") }
+        if tok.is_empty() && !ends_with_ci(path.clone(), ".gguf") { return .Err("missing tokenizer_path") }
         let .Some(prompt) = text_arg(args, "prompt", "") else { return .Err("prompt must be a string") }
         if prompt.is_empty() { return .Err("missing prompt") }
         let .Some(ms) = positive_arg(args, "max_seq", 4096u64) else { return .Err("max_seq must be a positive integer") }

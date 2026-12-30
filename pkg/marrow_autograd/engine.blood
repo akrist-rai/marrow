@@ -1556,9 +1556,31 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 let total_valid: u64 = 0u64
                 for r in 0u64..rows {
                     let tv = t_cpu[r]
-                    if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { total_valid += 1u64 }
+                    if tv != ignore_index {
+                        if tv < 0i64 || tv.to_u64() >= vocab {
+                            fail marrow_core.MarrowError.OutOfBounds { index: tv, size: vocab }
+                        }
+                        total_valid += 1u64
+                    }
                 }
-                if total_valid > 0u64 && marrow_core.dev_is_gpu(hm.device) {
+                if total_valid == 0u64 {
+                    if hidden.meta.requires_grad {
+                        let zh = if marrow_core.dev_is_gpu(hm.device) {
+                            ctx.full_on_device(hm.shape[0u64..hm.rank.to_u64()], 0.0f32, hm.dtype, hm.device, false)?
+                        } else {
+                            ctx.zeros(hm.shape[0u64..hm.rank.to_u64()], hm.dtype, false)?
+                        }
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, hidden.meta.grad_node_idx, zh)?
+                    }
+                    if lm_head.meta.requires_grad {
+                        let zw = if marrow_core.dev_is_gpu(wm.device) {
+                            ctx.full_on_device([vocab, dim], 0.0f32, wm.dtype, wm.device, false)?
+                        } else {
+                            ctx.zeros([vocab, dim], wm.dtype, false)?
+                        }
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, zw)?
+                    }
+                } else if marrow_core.dev_is_gpu(hm.device) {
                     let h_flat = ctx.view(ctx.dev_ensure_contiguous(hidden.tensor)?, [rows, dim])?
                     let t_flat = ctx.view(ctx.dev_ensure_contiguous(targets.tensor)?, [rows])?
                     let w_f32 = if wm.dtype == marrow_core.DType.F32 { lm_head.tensor } else { ctx.dev_cast_dtype(lm_head.tensor, marrow_core.DType.F32)? }
@@ -1622,7 +1644,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                         ctx.drain_external_frees_backend()
                         add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_out)?
                     }
-                } else if total_valid > 0u64 {
+                } else {
                     let hv = ctx.to_f32_vec(hidden.tensor)?
                     let wv = ctx.to_f32_vec(lm_head.tensor)?
                     let dh_vec = Vec.with_capacity<f32>(rows * dim)

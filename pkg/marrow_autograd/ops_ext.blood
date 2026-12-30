@@ -593,6 +593,7 @@ pub fn ag_nll_loss(mut ctx: marrow_core.Context, mut tape: Tape, log_probs: marr
     if lp_m.rank != 2u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "nll_loss expects 2D [N, C] log_probs" }
     }
+    if marrow_core.dev_is_gpu(lp_m.device) { ctx.dev_fallback_check("nll_loss", lp_m.device)? }
     let lp_v = if marrow_core.dev_is_gpu(lp_m.device) {
         ctx.to_f32_vec(ctx.to_device_backend(log_probs, marrow_core.Device.Cpu)?)?
     } else {
@@ -983,7 +984,12 @@ pub fn ag_chunked_cross_entropy(
     let total_valid: u64 = 0u64
     for r in 0u64..rows {
         let tv = t_cpu[r]
-        if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { total_valid += 1u64 }
+        if tv != ignore_index {
+            if tv < 0i64 || tv.to_u64() >= vocab {
+                fail marrow_core.MarrowError.OutOfBounds { index: tv, size: vocab }
+            }
+            total_valid += 1u64
+        }
     }
     let out = if total_valid == 0u64 {
         if marrow_core.dev_is_gpu(hm.device) {

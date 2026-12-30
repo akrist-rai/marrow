@@ -6,14 +6,14 @@ fn check_index_type(m: TensorMeta) fails { MarrowError } {
     }
 }
 
-/// CUDA checks every index on the same stream and returns two scalars, never the label tensor.
+/// GPU checks every index on the same stream and returns two scalars, never the label tensor.
 fn checked_classes(
     mut ctx: Context, original: Tensor, ids: Tensor, n: u64, vocab: u64,
     ignore: Option<i64>,
 ) -> u64 needs { Backend } fails { MarrowError } {
     if n == 0u64 { return 0u64 }
     let dev = ctx.resolve_meta(original)?.device
-    if dev is Device.Cuda { .. } {
+    if dev_is_gpu(dev) {
         let (ptr, device, _meta) = ctx.dev_ptr_contig(ids)?
         let result = ctx.alloc_device_tensor([2u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64], 1u8, DType.I64, device, false)?
         let out = (ctx.dev_tensor_ptr(result)?).0
