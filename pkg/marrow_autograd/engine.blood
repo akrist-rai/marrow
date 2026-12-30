@@ -98,6 +98,19 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
         GradNode.GdnChunkFinal { out_node } => {
             push_if_valid(mut stack, out_node)
         }
+        GradNode.MomGdnChunk { q, k, v, log_g, beta, theta, init_s, init_m, .. } => {
+            push_if_valid(mut stack, q.meta.grad_node_idx)
+            push_if_valid(mut stack, k.meta.grad_node_idx)
+            push_if_valid(mut stack, v.meta.grad_node_idx)
+            push_if_valid(mut stack, log_g.meta.grad_node_idx)
+            push_if_valid(mut stack, beta.meta.grad_node_idx)
+            push_if_valid(mut stack, theta.meta.grad_node_idx)
+            if init_s is .Some(s0) { push_if_valid(mut stack, s0.meta.grad_node_idx) }
+            if init_m is .Some(m0) { push_if_valid(mut stack, m0.meta.grad_node_idx) }
+        }
+        GradNode.MomGdnChunkFinal { out_node } => {
+            push_if_valid(mut stack, out_node)
+        }
         GradNode.Sdpa { q, k, v, .. } => {
             push_if_valid(mut stack, q.meta.grad_node_idx)
             push_if_valid(mut stack, k.meta.grad_node_idx)
@@ -396,6 +409,11 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
             match tape.nodes.get_view(cur) {
                 .Some(GradNode.GdnChunk { final_node, .. }) => {
                     final_node != marrow_core.NO_GRAD_NODE && final_node < n_nodes && node_grads[final_node] != marrow_core.NO_GRAD_NODE
+                }
+                .Some(GradNode.MomGdnChunk { final_s_node, final_m_node, .. }) => {
+                    let hs = final_s_node != marrow_core.NO_GRAD_NODE && final_s_node < n_nodes && node_grads[final_s_node] != marrow_core.NO_GRAD_NODE
+                    let hm = final_m_node != marrow_core.NO_GRAD_NODE && final_m_node < n_nodes && node_grads[final_m_node] != marrow_core.NO_GRAD_NODE
+                    hs || hm
                 }
                 _ => false,
             }
@@ -1153,6 +1171,37 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 if beta.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, beta.meta.grad_node_idx, dbt)? }
                 if init_state is .Some(s0) && dinit_opt is .Some(di) {
                     if s0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, s0.meta.grad_node_idx, di)? }
+                }
+            }
+            GradNode.MomGdnChunkFinal { out_node } => {
+                finish_edge(mut deps, mut ready, out_node)
+            }
+            GradNode.MomGdnChunk { q, k, v, log_g, beta, theta, init_s, init_m, s_ckpts, m_ckpts, shift_key, final_s_node, final_m_node } => {
+                let g_out_opt: Option<marrow_core.Tensor> = if g_raw != marrow_core.NO_GRAD_NODE { .Some(g) } else { .None }
+                let g_fs_opt: Option<marrow_core.Tensor> = if final_s_node != marrow_core.NO_GRAD_NODE && final_s_node < n_nodes && node_grads[final_s_node] != marrow_core.NO_GRAD_NODE {
+                    .Some(marrow_core.Tensor { key_raw: node_grads[final_s_node] })
+                } else {
+                    .None
+                }
+                let g_fm_opt: Option<marrow_core.Tensor> = if final_m_node != marrow_core.NO_GRAD_NODE && final_m_node < n_nodes && node_grads[final_m_node] != marrow_core.NO_GRAD_NODE {
+                    .Some(marrow_core.Tensor { key_raw: node_grads[final_m_node] })
+                } else {
+                    .None
+                }
+                let (dq, dk, dv, dlg, dbt, dth, dis_opt, dim_opt) = backward_mom_gdn_chunk(
+                    mut ctx, q, k, v, log_g, beta, theta, init_s, init_m, s_ckpts, m_ckpts, shift_key, g_out_opt, g_fs_opt, g_fm_opt,
+                )?
+                if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
+                if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
+                if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }
+                if log_g.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, log_g.meta.grad_node_idx, dlg)? }
+                if beta.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, beta.meta.grad_node_idx, dbt)? }
+                if theta.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, theta.meta.grad_node_idx, dth)? }
+                if init_s is .Some(s0) && dis_opt is .Some(di) {
+                    if s0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, s0.meta.grad_node_idx, di)? }
+                }
+                if init_m is .Some(m0) && dim_opt is .Some(dm) {
+                    if m0.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, m0.meta.grad_node_idx, dm)? }
                 }
             }
             GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, window_size, scale } => {
