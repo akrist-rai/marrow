@@ -1,17 +1,16 @@
 # Changelog
 
-- Fixed double averaging during gradient accumulation in `marrow_run train` and `finetune`. The trainer now averages gradients once before clipping.
+This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
+
+## [Unreleased]
 
 ### Installation and benchmarks
 
 - Added verified download commands for Windows, Linux and macOS. The [quickstart](README.md#quickstart) trains and resumes a checkpoint on CPU.
 - Linked the [agent skill](skill/SKILL.md) to the project CLI, model recipes and MCP tool schemas. Updated CLI help for GGUF and KV cache options.
 - Fixed `marrow_bench --help` writing a file instead of showing usage.
-- Published [T4 latency and M5 operation tables](docs/benchmarks.md). The M5 diagnostic shows three of four isolated attention kernels below MLX operation times. The dispatch comparison remains 13 of 16.
-
-This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
-
-## [Unreleased]
+- Published [T4 latency and M5 operation tables](docs/benchmarks.md). The [T4 chart](README.md#qwen3-06b-on-one-nvidia-t4) separates time to first token from total time for 16 tokens.
+- Corrected the M5 diagnostic. Three of four isolated attention kernels took less time than the corresponding MLX operations. The dispatch comparison remains 13 of 16.
 
 ### Toolchain and packaging
 
@@ -31,6 +30,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ### Training, precision, and quantization
 
+- Fixed double averaging during gradient accumulation in `marrow_run train` and `finetune`. The trainer now averages gradients once before clipping.
 - Added `DType.F8E5M2`, `dtype_code_i64` FP8 codes, `dev_moe_topk_router`/`dev_fp8_gemv`/`dev_ssm_step` wrappers, NF4 SIMD GEMM, NF4 double-quant scales, and fake-quant STE helpers.
 - Added `ag_linear_cross_entropy_fwd_bwd` (online LSE, softcap, gradient filtering, Kahan `dW`) with a GPU-resident chunked Cut CE fast path, fused GPU `AdamW8bit` step kernel (`DEV_OP_ADAMW8BIT_STEP = 64`) with pinned device-resident moments/quant maps on Metal and CUDA, `ag_tiled_mlp`, `ag_affine_scan_with_state`, `ag_gated_delta_rule`, `MultiStep4`/`CosineWarmRestarts`/`OneCycle` schedulers, `selective_log_softmax`, `grpo_loss`, `dpo_loss`, `rsLoRA`, and `UnifiedTrainer.finish_micro_step_adamw8bit`.
 - Extended GGUF decoding to `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `TQ1_0`, `TQ2_0`, repacked `Q4_0`, IQ byte-len metadata, and multiplication-free `ternary_lut15_gemv_f32`. Added safetensors adapters for GPTQ, AWQ, bitsandbytes NF4, and FP8 blockwise scaling.
