@@ -1,56 +1,77 @@
 ---
 name: marrow
-description: Build, train, inspect, quantize, chat, serve, and run zero-capability ML models and LLMs with marrow (Blood v0.0.28).
+description: "Use Marrow to install tools, train or fine-tune models, run LLMs and graphs, serve APIs, debug Blood or compare benchmarks. Dùng khi cài Marrow, huấn luyện, lượng tử hóa hoặc chạy mô hình."
+license: MIT
 ---
 
-# marrow
+# Marrow
 
-AI-agent-native ML and inference runtime in Blood (`v0.0.28`): zero CPython, `0 unsafe` in `.blood` code, and `caps: []` across all 7 pure core packages.
+## Choose the installation
 
-## Daily Commands
+1. Run `marrow_run --info` and `marrow_run doctor --json`. Check formats, commands, backend and available memory.
+2. If the runner is missing, follow [installation](../docs/getting-started.md). Use the two release binaries for native training, inference and Hub access.
+3. Build [current source](../docs/getting-started.md#build-from-source) for CUDA kernels, the project CLI, HTTP, MCP or the CPU benchmark. Keep the checkout and put its `build` directory first on PATH.
+4. Check `marrow_run COMMAND --help` for the installed flags. Source and release can report the same version. Confirm the executable path before relying on new options.
+
+Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. The project launcher uses Python. The five native tools run independently.
+
+## Verify the setup without weights
+
+Run in a fresh writable directory. Expect step 1, a checkpoint with `can_generate: false`, then step 2. The demo trains on synthetic data.
+
+```sh
+marrow_run train --demo --device cpu --steps 1 --save-ckpt first-run --json
+marrow_run inspect first-run --json
+marrow_run train --demo --device cpu --steps 1 --resume first-run --json
+```
+
+For text generation, [train the birds example](../docs/project-cli.md#try-a-byte-model) or load compatible weights and a tokenizer. A resume persists changes only when you supply `--save-ckpt` or use the project launcher.
+
+## Choose a task
+
+Read the linked section for the requested task. Run commands from the checkout root unless the guide names a project directory.
+
+| Task | Start here |
+| --- | --- |
+| Create a project, resume, export, register a model, compare checkpoints | [Project CLI](../docs/project-cli.md) and [dashboard](../docs/dashboard.md) |
+| Train from JSONL, use LoRA or QLoRA, evaluate and merge | [Training recipes](recipes/custom-models-and-training.md) |
+| Use `ModelCtx`, `GraphBuilder`, `CheckpointRunner` or custom gradients | [API signatures](marrow.sig), [model API](../docs/model-api.md), [custom training](../docs/custom-training.md) and [debugging](../docs/debug-training.md) |
+| Build vision, sequence, transformer, MoE or multimodal models | [Architectures](../docs/architectures.md), [paired media](../docs/paired-media.md) and [examples](../examples/README.md) |
+| Select a backend, train on GPU, shard or distribute | [Backends](../docs/gpu-and-backends.md), [decoder training](../examples/decoder_gpu/README.md), [DDP](../examples/ddp/README.md) and [Hybrid 25M](../examples/hybrid25/README.md) |
+| Download or inspect weights, resolve model names | [Hub](../docs/model-hub.md) and [local models](../docs/getting-started.md#find-and-run-a-model) |
+| Chat, generate, constrain output, quantize, run hybrid GGUF, serve HTTP or connect MCP | [Inference and serving](recipes/inference-hybrid-and-serving.md) and [agent guide](../docs/agent-quickstart.md) |
+| Import PyTorch or Keras, run ONNX or `.pt2`, generate Blood | [Migration](../docs/pytorch-migration.md), [Keras](../docs/keras.md) and [graph recipes](recipes/inference-hybrid-and-serving.md) |
+| Export to browsers, C or Android | [WebGPU](../examples/webgpu/README.md) and [edge targets](../examples/edge/README.md) |
+| Compare speed and verify precision | [Protocol](../docs/benchmark-methodology.md), [results](../docs/benchmarks.md) and [checks](../docs/verification.md) |
+| Resolve compiler, CUDA or Metal problems | [Setup and Blood idioms](recipes/troubleshooting-and-blood-idioms.md) |
+
+## Native command reference
+
+Replace uppercase placeholders with local paths or values. Check exit status before parsing JSON. Preserve the original checkpoint until the resumed run passes inspection.
 
 | Goal | Command |
 | --- | --- |
-| Check GPU, VRAM, models, sandbox | `marrow_run doctor` (add `--json` for agents) |
-| List locally cached models | `marrow_run models` (alias `ls`, `--json`) |
-| Interactive multi-turn chat | `marrow_run chat qwen3.5-35b-a3b --no-think` |
-| Single-turn streaming generate | `marrow_run generate qwen3.5-9b --prompt "..." --no-think` |
-| Direct Qwen3.5/MoE DeltaNet CLI | `marrow_run hybrid qwen3.5-9b --bench --json` |
-| Check VRAM fit plan | `marrow_run fit <name\|path> --json` |
-| Fine-tune with GPU QLoRA | `marrow_run finetune <hf_dir> --data sft.jsonl --out adapter --qlora --pack --bf16` |
-| Merge LoRA adapter | `marrow_run merge-lora <base_hf_dir> --adapter adapter --out merged` |
-| Evaluate perplexity / quantize | `marrow_run perplexity <model> --file eval.txt --json` / `marrow_run quantize <model> --out out.safetensors --mode i8\|i4 --json` |
-| Serve OpenAI HTTP/SSE | `marrow_serve <model> --host 127.0.0.1 --port 8080 --kv-dtype fp16` |
-| Start zero-Python MCP server | `marrow_mcp` |
+| Discover weights and estimate memory | `marrow_run models --json`, then `marrow_run fit MODEL --json` |
+| Generate or chat | `marrow_run generate MODEL --prompt "Hello" --max-tokens 32 --json` or `marrow_run chat MODEL` |
+| Run Qwen3.5 GGUF on CUDA | `marrow_run hybrid MODEL --prompt "Hello" --bench --json` |
+| Train and export | `marrow_run train --data train.jsonl --steps 20 --save-ckpt run --json`, then `marrow_run export run --out weights.safetensors --json` |
+| Fine-tune | `marrow_run finetune HF_DIR --data sft.jsonl --out adapter --qlora --pack --bf16` |
+| Evaluate, then merge | `marrow_run eval HF_DIR --data val.jsonl --adapter adapter --json`, then `marrow_run merge-lora HF_DIR --adapter adapter --out merged` |
+| Score text | `marrow_run perplexity MODEL --file eval.txt --json` |
+| Quantize weights | `marrow_run quantize MODEL --mode i4 --out weights.safetensors --json` |
+| Inspect a graph | `marrow_run model.onnx --inspect` or `marrow_run model.pt2 --inspect` |
+| Read weight metadata | `marrow_hub inspect weights.safetensors` |
+| Serve locally | `marrow_serve MODEL --host 127.0.0.1 --port 8080 --kv-dtype fp16` |
+| Connect an MCP client | Launch `marrow_mcp` over stdio, initialize and call `tools/list` |
+| Measure CPU operations | `marrow_bench timings.json --host-tag local` in a fresh directory |
 
-Short names resolve automatically against `MARROW_MODEL_DIR`, `~/.cache/models`, `~/.cache/marrow_hf`, and `~/.cache/huggingface/hub`. `generate` and `chat` auto-route `qwen35` and `qwen35moe` GGUFs to the native CUDA DeltaNet + AVX2 multithreaded MoE engine.
+## Editing the workspace
 
-## Modular Recipes
-
-Read only the recipe matching your task:
-
-- **Custom models, Model Zoo, GPU training & QLoRA** (`ModelCtx`, `GraphBuilder`, `CheckpointRunner`, `ResNet`, `ConvNeXt`, `ViT`, `UNet`, `CausalLM`, `MoELM`): [recipes/custom-models-and-training.md](recipes/custom-models-and-training.md)
-- **Daily inference, Qwen3.5 hybrid/MoE, serving, MCP & AOT**: [recipes/inference-hybrid-and-serving.md](recipes/inference-hybrid-and-serving.md)
-- **Blood v0.0.28 idioms, build/cubin commands, Mac offload & debugging**: [recipes/troubleshooting-and-blood-idioms.md](recipes/troubleshooting-and-blood-idioms.md)
-- **Compact API signatures**: [marrow.sig](marrow.sig)
-
-## Capability Sandbox Map
-
-| Package | `caps` | Role |
-| --- | --- | --- |
-| `marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar` | `[]` | Pure tensor, autograd, layers, DSL, Model Zoo, parsers, BPE tokenizer, grammar |
-| `marrow_cpu_mt` | `[.Scheduler]` | Multi-threaded CPU execution (`--threads N`) |
-| `marrow_cblas`, `marrow_cuda`, `marrow_metal`, `marrow_py` | opt-in FFI | Hardware acceleration, CUDA DeltaNet/dp4a, Metal 4 NAX, DLPack C ABI |
-| `marrow_serve` / `tools/marrow_serve` | `[.Net, .Fs, .Stdio, .Env, .Scheduler]` | OpenAI HTTP/SSE, CoW paged KV fork, `tools` grammar |
-| `marrow_hub` / `tools/marrow_hub` | `[.Fs, .Env, .Process]` | `hf://org/repo:file` cached downloads |
-| `tools/marrow_mcp` | `[.Stdio, .Fs, .Env, .Scheduler]` | Zero-Python JSON-RPC 2.0 MCP server (no `.Net`, no `.Process`) |
-
-## Workspace Verification
+Keep the pure packages in [AGENTS.md](../AGENTS.md) and `marrow_grammar` at `caps: []` with zero unsafe code. Keep FFI in backend packages. Use `marrow_hub` for downloads, `marrow_serve` for networking and `marrow_mcp` for local stdio. Check each package manifest before adding a capability.
 
 ```sh
-blood check --all-errors
-blood test
+blood check --frozen --all-errors
+blood test --frozen
 uv run --no-project python tests/regression_guard.py
+uv run --no-project --with numpy python tests/test_benchmark_fairness.py
 ```
-
-On Windows, set `BLOOD_CC` to `clang.exe`, put LLVM `bin` on `PATH`, and install global binaries + CUDA cubins with `scripts/install.ps1 -Global`.

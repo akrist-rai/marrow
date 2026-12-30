@@ -1,5 +1,14 @@
 # Changelog
 
+- Fixed double averaging during gradient accumulation in `marrow_run train` and `finetune`. The trainer now averages gradients once before clipping.
+
+### Installation and benchmarks
+
+- Added verified download commands for Windows, Linux and macOS. The [quickstart](README.md#quickstart) trains and resumes a checkpoint on CPU.
+- Linked the [agent skill](skill/SKILL.md) to the project CLI, model recipes and MCP tool schemas. Updated CLI help for GGUF and KV cache options.
+- Fixed `marrow_bench --help` writing a file instead of showing usage.
+- Published [T4 latency and M5 operation tables](docs/benchmarks.md). The M5 diagnostic shows three of four isolated attention kernels below MLX operation times. The dispatch comparison remains 13 of 16.
+
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
 ## [Unreleased]

@@ -1,4 +1,4 @@
-// Compact API signature sheet for AI coding agents (marrow 0.3.5, Blood v0.0.28)
+// Compact API signature sheet for AI coding agents (source checkout, Blood v0.0.28)
 
 // Hardware Backend Selection
 //   CPU SIMD:  provide { marrow_core.Backend.CpuSimd } { ... }
@@ -217,6 +217,8 @@ struct RadixPrefixCache
 // Continuous-batching HTTP/1.1 keep-alive server routes (CUDA & Metal paged KV, max_batch=32):
 //   OPTIONS *, GET /health, GET /metrics, GET /v1/models
 //   POST /v1/chat/completions (SSE, seed, logprobs, penalties, stop, tools, structured grammar, bearer auth)
+//   POST /v1/completions, /v1/messages, /v1/responses
+//   POST /v1/tokenize, /v1/detokenize
 //   POST /v1/embeddings (L2-normalized [dim], preserves prefix cache)
 //   POST /v1/batch_decode, POST /v1/batch_fork, POST /v1/batch_reset
 
@@ -273,7 +275,10 @@ fn parse_chat_format(name: str) -> Option<ChatFormat>
 fn detect_chat_format(model_type: str, template_hint: str) -> ChatFormat
 
 // Daily CLI & native hybrid engine (CUDA Qwen3.5 / Qwen3.5-MoE Gated DeltaNet + batched m=2..8 dp4a + Q4_K/Q8_0 embed + AVX2 MT CPU+GPU MoE + MTP draft/rollback):
+//   marrow_run --info
 //   marrow_run doctor [--json]
+//   marrow_run generate <model> --prompt TEXT [--kv-dtype f32|fp16|int8|q4_0] [--kv-quant-start N]
+//   marrow_run quantize <model> --out <file.gguf> --mode q8_0|q4_0|q4_k|iq4_xs [--imatrix PATH]
 //   marrow_run models [--json]                  // alias: ls
 //   marrow_run chat <name|path> [--system <text>] [--no-think] [--temp F] [--top-k K] [--top-p P] [--seed N]
 //   marrow_run generate <name|path> [--prompt <text>] [--no-think] [--max-tokens N] [--temp F] [--json]

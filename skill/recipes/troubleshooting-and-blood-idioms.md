@@ -15,18 +15,16 @@
 
 ## 2. Windows Setup and Global Install
 
-Put Blood and LLVM on `PATH` and set `BLOOD_CC`:
+Install Blood 0.0.28, LLVM and uv as described in [Getting Started](../../docs/getting-started.md#build-from-source). In PowerShell, resolve Clang from PATH before running the installer.
 
 ```powershell
-$env:PATH = "D:\tools\blood-0.0.28\bin;D:\tools\llvm-21.1.8\bin;$env:PATH"
-$env:BLOOD_CC = "D:\tools\llvm-21.1.8\bin\clang.exe"
+$env:BLOOD_CC = (Get-Command clang.exe -ErrorAction Stop).Source
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+$env:Path = "$PWD\build;$env:Path"
+marrow_run doctor --json
 ```
 
-Build and install all five CLIs and CUDA cubins to `~/.local/bin`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
-```
+Use `-CpuOnly` to skip CUDA compilation or `-Global` to copy the build to the install directory. Keep the checkout for the project launcher.
 
 Keep `marrow_cuda_*.cubin` beside `marrow_run.exe` (or set `MARROW_CUDA_CUBIN` / `MARROW_CUDA_HYBRID_CUBIN`).
 
@@ -43,12 +41,10 @@ When compiling standalone C++ unit tests with Clang 21 against VS 2026 STL heade
 ## 4. Verification Gates and Guards
 
 ```sh
-blood check --all-errors
-blood test
+blood check --frozen --all-errors
+blood test --frozen
 uv run --no-project python tests/regression_guard.py
-uv run --no-project python tests/phase_hybrid_backlog_gate.py --out results/hybrid_backlog_pc.json
-uv run --no-project python tests/phase_e5_scaling_ecosystem_gate.py
-uv run --no-project python tests/demo_wow1_runner.py
+uv run --no-project --with numpy python tests/test_benchmark_fairness.py
 ```
 
 Common `regression_guard.py` failures:
@@ -58,12 +54,10 @@ Common `regression_guard.py` failures:
 
 ## 5. macOS on Apple Silicon
 
-In a macOS checkout with Blood and Xcode Command Line Tools on your path, run
+Use Blood 0.0.28, Xcode Command Line Tools and Python 3.10 or later. Check `python3 --version` first. In the checkout, run the installer and verify the Metal backend.
 
 ```bash
-blood pkg fetch
-blood check --all-errors
-blood test
-blood build --release marrow_run.main -o marrow_run
-./marrow_run doctor --json
+./scripts/install.sh
+export PATH="$PWD/build:$PATH"
+marrow_run doctor --json
 ```

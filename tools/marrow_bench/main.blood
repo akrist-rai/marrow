@@ -401,10 +401,24 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let host_tag = "host"
     let idx: u64 = 0u64
     while idx < args.len() {
-        if args[idx] == "--host-tag" && idx + 1u64 < args.len() {
+        if args[idx] == "--help" || args[idx] == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_bench [OUTPUT.json] [--host-tag NAME]\nRun CPU microbenchmarks. The default output is results/phase1-bench-aa.json.\n") catch {
+                _ => { return 3u8 }
+            }
+            return 0u8
+        }
+        if args[idx] == "--host-tag" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for --host-tag. Run marrow_bench --help.")
+                return 2u8
+            }
             host_tag = args[idx + 1u64].clone()
             idx += 2u64
         } else {
+            if std.text.starts_with(args[idx], "-") {
+                std.sys.Stdio.eprintln("Unknown option. Run marrow_bench --help.")
+                return 2u8
+            }
             out_path = args[idx].clone()
             idx += 1u64
         }

@@ -1,8 +1,10 @@
 # Project Guidance: marrow
 
+- Start with [skill/SKILL.md](skill/SKILL.md) for setup, CLI commands, training, inference, serving and evaluation. Use [skill/marrow.sig](skill/marrow.sig) for Blood APIs.
+
 - Keep `marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, and `marrow_tokenizer` at `caps: []` with `0 unsafe`.
 - Isolate all FFI and host capabilities in opt-in packages (`marrow_cblas`, `marrow_cuda`, `marrow_metal`, `marrow_data`, `marrow_py`).
-- On Windows, run Blood from `D:\tools\blood-0.0.28\bin\blood.exe` with `D:\tools\llvm-21.1.8\bin` on `PATH` and `BLOOD_CC=D:\tools\llvm-21.1.8\bin\clang.exe`.
+- On Windows, use Blood `0.0.28` with LLVM `21.1.8` on `PATH` and set `BLOOD_CC` to the matching `clang.exe`.
 - Run Python scripts through `uv run --no-project` with UTF-8 stdout reconfiguration on Windows.
 - Follow the locked contracts in `specs/README.md` (`specs/01..04`) and the phase gates in `ROADMAP.md`.
 - Log experimental pivots, benchmark outcomes, and architectural decisions in `decisions.tsv` using `~/.agents/skills/decision-log/scripts/log.py`.

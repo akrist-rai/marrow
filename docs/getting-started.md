@@ -23,24 +23,70 @@ Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct d
 
 ## Run a prebuilt executable
 
-The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
+The [v0.3.5 binaries](https://github.com/codepawl/marrow/releases/tag/v0.3.5) run without Blood, Python or Clang. Use a new directory and run the block for your system. Both blocks verify SHA-256 before adding the tools to this shell.
 
-1. Download your platform's executable and its matching `.sha256` file from [v0.3.5](https://github.com/codepawl/marrow/releases/tag/v0.3.5).
-2. Verify the SHA-256 digest before running the executable.
-3. On macOS or Linux, mark the file executable with `chmod +x`.
-4. Rename the executable to `marrow_run` or `marrow_hub`. Keep the `.exe` suffix on Windows.
-5. Run it with `--version`. It prints `marrow_run 0.3.5` or `marrow_hub 0.3.5`.
+### Windows x64 (PowerShell)
 
-Use [Hub](model-hub.md) to download a pinned checkpoint or inspect a local safetensors file.
-Use `marrow_run` v0.3.5 or later for Hybrid 25M inference on CPU. Version 0.3.4 can silently use attention in place of SSD layers. Build from source for the project command, dashboard, CUDA kernels, HTTP server, MCP or benchmarking.
+```powershell
+$base = "https://github.com/codepawl/marrow/releases/download/v0.3.5"
+$dir = New-Item -ItemType Directory -Path ./marrow-0.3.5 -ErrorAction Stop
+foreach ($tool in "marrow_run", "marrow_hub") {
+    $file = "$tool-windows-x86_64.exe"
+    $path = Join-Path $dir.FullName $file
+    foreach ($suffix in "", ".sha256") {
+        curl.exe --max-time 120 -fsSL "$base/$file$suffix" -o "$path$suffix"
+        if ($LASTEXITCODE) { throw "Download failed for $file$suffix" }
+    }
+    $expected = ((Get-Content -Raw "$path.sha256").Trim() -split '\s+')[0]
+    if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $expected) {
+        throw "Checksum mismatch for $file"
+    }
+    Rename-Item -LiteralPath $path -NewName "$tool.exe" -ErrorAction Stop
+}
+$env:Path = "$($dir.FullName);$env:Path"
+marrow_run --version
+marrow_hub --version
+```
+
+### macOS arm64 and Linux x64 (Bash)
+
+```bash
+(
+  set -eu
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) target=macos-arm64 ;;
+    Linux-x86_64) target=linux-x86_64 ;;
+    *) echo "Use the source installer for this platform." >&2; exit 1 ;;
+  esac
+  mkdir marrow-0.3.5
+  cd marrow-0.3.5
+  base=https://github.com/codepawl/marrow/releases/download/v0.3.5
+  for tool in marrow_run marrow_hub; do
+    file="$tool-$target"
+    curl -fsSLO "$base/$file"
+    curl -fsSLO "$base/$file.sha256"
+    if command -v sha256sum >/dev/null; then
+      sha256sum -c "$file.sha256"
+    else
+      shasum -a 256 -c "$file.sha256"
+    fi
+    chmod +x "$file"
+    mv "$file" "$tool"
+  done
+) && export PATH="$PWD/marrow-0.3.5:$PATH" && marrow_run --version && marrow_hub --version
+```
+
+Both commands should print version `0.3.5`. Keep the folder and add it to your shell profile for future sessions. The Linux binary targets Ubuntu 24.04 on x86-64.
+
+Use [Hub](model-hub.md) for downloads and weight inspection. Use v0.3.5 or later for Hybrid 25M on CPU. Version 0.3.4 can silently use attention in place of SSD layers. [Build from source](#build-from-source) for the project CLI, dashboard, CUDA kernels, HTTP server, MCP or benchmarking.
 
 ### Try a training checkpoint
 
-1. Run `marrow_run train --demo --steps 1 --save-ckpt first-run` in a fresh directory.
+1. Run `marrow_run train --demo --device cpu --steps 1 --save-ckpt first-run` in a fresh directory.
 2. Inspect the saved weights with `marrow_hub inspect first-run/model-1-of-1.safetensors`.
-3. Run `marrow_run train --demo --steps 1 --resume first-run`. The trainer reaches step 2.
+3. Run `marrow_run train --demo --device cpu --steps 1 --resume first-run`. The trainer reaches step 2.
 
-The demo saves training state. Text generation needs a supported language model with a compatible tokenizer.
+The demo uses synthetic data. For text generation, [train a byte model](project-cli.md#try-a-byte-model) or load a supported model and tokenizer.
 
 ## Build from source
 
@@ -57,12 +103,14 @@ macOS / Linux:
 
 ```bash
 ./scripts/install.sh
+export PATH="$PWD/build:$PATH"
 ```
 
 Windows (PowerShell 5.1+):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+$env:Path = "$PWD\build;$env:Path"
 ```
 
 On Windows, each `nvcc` process uses its own working directory for temporary files. Your shell keeps its original `TEMP` and `TMP` values.
@@ -81,7 +129,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood `0.0.28` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
+Run the generator from the same checkout you built with Blood `0.0.28`. Use the bundled manifests and lockfile together.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -175,7 +223,7 @@ Use `--mode i8` for per-channel INT8. A local directory must contain one unshard
 
 ### Run an exported graph
 
-The runner accepts `.pt2` models and a subset of ONNX on CPU. Use `--inspect` to check a graph and its input order.
+The runner accepts `.pt2` models and a subset of ONNX on CPU. Use `--inspect` to check a graph and its input order. The current source build also accepts `--device cuda` or `--device metal` for supported ONNX graphs.
 
 ```text
 marrow_run <model.pt2|model.onnx> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]

@@ -960,6 +960,62 @@ class BalancedReportTests(unittest.TestCase):
 
 
 class PublishedRowsTests(unittest.TestCase):
+    def test_dispatched_operations_and_isolated_kernels_have_separate_counts(self):
+        root = Path(__file__).resolve().parents[1]
+        data = json.loads((root / "results/frontier-ops-macos.json").read_text(encoding="utf-8"))
+        ops = data["ops"]
+        self.assertEqual(len(ops), 16)
+        isolated = data["isolated_sdpa_fwd_kernel_gpu_ms"]
+        self.assertEqual(set(isolated), {name for name in ops if "_fwd:" in name})
+        self.assertEqual(len(isolated), 4)
+        for name, ms in isolated.items():
+            self.assertEqual(ms, ops[name]["kernel_only_ms"])
+        counts = {}
+        for peer in ("torch_mps", "mlx"):
+            lower = 0
+            for row in ops.values():
+                ms = row[peer + "_ms"]
+                lower += row["marrow_ms"] < ms
+                self.assertAlmostEqual(row["speedup_vs_" + peer], ms / row["marrow_ms"], places=3)
+            counts[peer] = f"{lower}/{len(ops)}"
+            self.assertEqual(data["wins_vs_" + peer], counts[peer])
+        below = sum(ms < ops[key]["mlx_ms"] for key, ms in isolated.items())
+        diagnostic = f"{below}/{len(isolated)}"
+        self.assertEqual(data["isolated_sdpa_fwd_below_mlx_op"], diagnostic)
+        for path in ("README.md", "docs/benchmarks.md", "docs/verification.md"):
+            page = (root / path).read_text(encoding="utf-8")
+            self.assertIn(f'**{counts["torch_mps"]}**', page)
+            self.assertIn(f'**{counts["mlx"]}**', page)
+            if path != "README.md":
+                self.assertIn(f"**{diagnostic}**", page)
+
+    def test_t4_total_latency_per_prompt_and_clock(self):
+        root = Path(__file__).resolve().parents[1]
+        data = json.loads((root / "results/t4-prefill-900mhz.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["batch"], data["generated_tokens"], data["decode_steps"]), (1, 16, 15))
+        self.assertEqual((data["dtype"], data["warmup_passes"], data["measured_passes"]), ("float16", 3, 8))
+        for clock in ("default_clock", "locked_900mhz"):
+            engines = ["marrow_f2f2", "torch_gqa", "torch_sdpa", "llama_cpp"]
+            if clock == "default_clock":
+                engines.append("vllm")
+            expected = []
+            for length in ("512", "1024", "2048", "4096"):
+                runs = [data[clock][engine][length] for engine in engines]
+                self.assertTrue(all(row["n"] == data["measured_passes"] for row in runs))
+                times = [row["total_ms"] for row in runs]
+                self.assertLess(times[0], min(times[1:]))
+                expected.append([length, "FP16", *(f"{ms:.3f}" for ms in times)])
+            for page in ("docs/benchmarks.md", "README.md"):
+                if clock == "locked_900mhz" and page == "README.md":
+                    continue
+                markdown = (root / page).read_text(encoding="utf-8")
+                if page == "docs/benchmarks.md":
+                    heading = "### Default clocks" if clock == "default_clock" else "### Fixed clock"
+                    markdown = markdown.split(heading, 1)[1]
+                table = markdown.split("| Input tokens |", 1)[1].split("\n\n", 1)[0]
+                rows = [[c.strip() for c in line.strip("|").split("|")] for line in table.splitlines()[2:]]
+                self.assertEqual(rows, expected)
+
     def test_readme_times_match_current_validated_measurements(self):
         root = Path(__file__).resolve().parents[1]
         markdown = (root / "README.md").read_text(encoding="utf-8")

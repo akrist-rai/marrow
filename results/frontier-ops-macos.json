@@ -10,12 +10,13 @@
     "sdpa_hd64_fwd:fp16": 0.0583,
     "sdpa_hd128_fwd:fp16": 0.122
   },
-  "notes": "On isolated batched GPU kernel time, all 4 SDPA_FWD kernels beat MLX 0.33.0 (16/16). Through marrow_metal_dev_exec per-call Objective-C encoding, 3 SDPA_FWD ops trail MLX by 0.0037 to 0.0103 ms (13/16 strict wins). sdpa_hd64_fwdbwd:fp16 MLX spiked to 6.1694 ms (prior clean MLX baseline 2.1503 ms, vs Marrow 0.9781 ms = 2.20x win).",
+  "notes": "Three of four isolated Marrow SDPA forward kernels took less time than the recorded MLX operations. These timings exclude Marrow dispatch and do not count toward operation wins. At head width 64 in F32, the kernel took 0.0904 ms versus MLX at 0.0869 ms. The MLX FP16 width-64 forward and backward result rose from 2.1503 to 6.1694 ms. Treat this ratio as unstable.",
   "peers": {
     "mlx": "0.33.0",
     "torch_mps": "2.16.0"
   },
-  "wins_vs_mlx": "13/16 via dev_exec (16/16 isolated GPU kernel time for SDPA_FWD)",
+  "wins_vs_mlx": "13/16",
+  "isolated_sdpa_fwd_below_mlx_op": "3/4",
   "wins_vs_torch_mps": "16/16",
   "ops": {
     "sdpa_hd64_fwd:f32": {
@@ -132,7 +133,7 @@
       "mlx_ms": 19.2735,
       "torch_mps_ms": 6.0888,
       "speedup_vs_mlx": 5.095,
-      "speedup_vs_torch_mps": 1.609
+      "speedup_vs_torch_mps": 1.610
     }
   }
 }

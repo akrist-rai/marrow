@@ -80,7 +80,7 @@ fn command_usage(cmd: str) -> str {
         out.push("\n")
         out.push("Decoder options (model dependent)\n")
         out.push("  --tokenizer PATH    --max-seq N     --quant auto|f32|f16|i8|i4\n")
-        out.push("  --kv-dtype f32|fp16|int8             --gpu-layers N|auto\n")
+        out.push("  --kv-dtype f32|fp16|int8|q4_0   --kv-quant-start N   --gpu-layers N|auto\n")
         out.push("  --speculative ngram                 --bench   --stream\n")
         out.push("  --chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain\n")
         out.push("  --no-think          --system TEXT   --stop STR (repeatable)\n")
@@ -113,12 +113,14 @@ fn command_usage(cmd: str) -> str {
     if cmd == "perplexity" {
         out.push("usage: marrow_run perplexity MODEL --file TEXT [options]\n")
         out.push("  --tokenizer PATH   --stride N   --max-tokens N\n")
-        out.push("  --kv-dtype f32|fp16|int8   --json\n")
+        out.push("  --kv-dtype f32|fp16|int8|q4_0   --kv-quant-start N   --json\n")
         return out
     }
     if cmd == "quantize" {
-        out.push("usage: marrow_run quantize MODEL --out FILE.safetensors [options]\n")
-        out.push("  --mode i8|i4   --group-size N   --json\n")
+        out.push("usage: marrow_run quantize MODEL --out FILE [options]\n")
+        out.push("  --mode i8|i4                   Write FILE.safetensors\n")
+        out.push("  --mode q8_0|q4_0|q4_k|iq4_xs  Write FILE.gguf\n")
+        out.push("  --imatrix PATH   --group-size N   --json\n")
         return out
     }
     if cmd == "finetune" {

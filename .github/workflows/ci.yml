@@ -100,6 +100,10 @@ jobs:
           "$HUB" --help >/dev/null
           PYTHON=python3
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
+          blood build marrow_bench.main --frozen --release -o "build/marrow_bench$EXT"
+          blood build marrow_mcp.main --frozen --release -o "build/marrow_mcp$EXT"
+          "$PYTHON" tests/agent_quickstart.py "build"
+          "$PYTHON" tests/mcp_client_regression.py "build/marrow_mcp$EXT"
           "$PYTHON" tests/train_cli_regression.py "$OUT"
           "$PYTHON" tests/train_flow.py "$OUT"
           "$PYTHON" tests/ssd_route.py --runner "$OUT"
@@ -124,6 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0
+          python tests/test_benchmark_fairness.py
           python tests/onnx_axis_gate.py --runner build/marrow_run
 
       - name: Compile CUDA with spaces in Windows temporary paths

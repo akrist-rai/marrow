@@ -1,0 +1,58 @@
+"""Exercise the published quickstart and check skill coverage against live CLIs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(build: Path, work: Path) -> None:
+    def invoke(tool, *args, expected=0):
+        binary = build / (tool + (".exe" if os.name == "nt" else ""))
+        proc = subprocess.run([binary, *args], cwd=work, capture_output=True, encoding="utf-8", timeout=60)
+        assert proc.returncode == expected, (tool, args, proc.returncode, proc.stderr)
+        return proc.stdout
+
+    def run(*args):
+        return json.loads(invoke("marrow_run", *args))
+
+    skill = ROOT / "skill/SKILL.md"
+    guide = skill.read_text(encoding="utf-8")
+    assert len(guide.splitlines()) <= 100 and len(guide.encode()) <= 8000
+    for dest in re.findall(r"\]\(([^)#]+)", guide):
+        assert (skill.parent / dest).is_file(), dest
+    for command in run("--info")["commands"]:
+        assert f"marrow_run {command} " in guide, command
+    for command in ("generate", "perplexity"):
+        usage = invoke("marrow_run", command, "--help")
+        assert "--kv-quant-start" in usage and "q4_0" in usage
+    quant = invoke("marrow_run", "quantize", "--help")
+    assert "--imatrix" in quant and "iq4_xs" in quant
+    for flag in ("--help", "-h"):
+        assert "usage: marrow_bench" in invoke("marrow_bench", flag)
+    for flag in ("--unknown", "--host-tag"):
+        invoke("marrow_bench", flag, expected=2)
+    assert not list(work.iterdir()), "CLI help or bad flags created files"
+
+    assert run("doctor", "--json")["status"] == "ok"
+    train = ("train", "--demo", "--device", "cpu", "--steps", "1")
+    assert run(*train, "--save-ckpt", "first-run", "--json")["step"] == 1
+    info = run("inspect", "first-run", "--json")
+    assert info["step"] == 1 and info["can_generate"] is False
+    weights = "first-run/model-1-of-1.safetensors"
+    assert json.loads(invoke("marrow_hub", "inspect", weights))["tensor_count"] > 0
+    assert run(*train, "--resume", "first-run", "--json")["step"] == 2
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    with tempfile.TemporaryDirectory() as temp:
+        check(parser.parse_args().build.resolve(), Path(temp))
+    print("OK: native command coverage, help, CPU training, inspection and resume")

@@ -1,6 +1,49 @@
 # Benchmarks and verification
 
-The [RTX 3060 session](../results/audit-pc.json) and [M5 session](../results/audit-macos.json) use [protocol 2](benchmark-methodology.md). The [README](../README.md#benchmarks) identifies the source of each table.
+The [protocol](benchmark-methodology.md) defines timing boundaries, model checks and comparison rules. Each section links to its own results. Separate runs can differ in launch order, devices and software versions.
+
+## Qwen3-0.6B on Tesla T4
+
+The [development run](../results/t4-prefill-900mhz.json) used one resident FP16 model and one request at a time. The file records the model revision and binary hashes. The [v0.3.5 measurements](../results/t4-035.json) cover a different build.
+
+Each pass rotated through four prompt lengths. After three warmup passes the benchmark recorded eight passes per engine. Each cell shows median total time in milliseconds through token 16, including prefill and 15 decode steps. Model loading and tokenization are outside the timing window. vLLM includes scheduling and llama.cpp uses server timings without HTTP. This test measures single-stream latency. It does not measure throughput under concurrent load.
+
+### Default clocks
+
+| Input tokens | Precision | Marrow | torch.compile GQA | torch.compile SDPA | llama.cpp | vLLM |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 512 | FP16 | 111.818 | 154.162 | 166.935 | 209.228 | 214.896 |
+| 1024 | FP16 | 141.877 | 209.558 | 226.325 | 269.983 | 399.376 |
+| 2048 | FP16 | 224.052 | 333.883 | 358.725 | 416.454 | 1017.946 |
+| 4096 | FP16 | 427.771 | 630.212 | 682.442 | 795.206 | 3278.326 |
+
+At 512 tokens, prefill took 22.715 ms in Marrow, 22.385 ms with compiled GQA and 22.486 ms with expanded SDPA. Faster decode gave Marrow the lowest total median at all four lengths. At 4,096 tokens, Marrow decoded 130.31 tokens/s after the first token.
+
+### Fixed clock at 900 MHz
+
+| Input tokens | Precision | Marrow | torch.compile GQA | torch.compile SDPA | llama.cpp |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 512 | FP16 | 121.770 | 163.347 | 171.690 | 220.255 |
+| 1024 | FP16 | 157.227 | 223.328 | 236.064 | 281.022 |
+| 2048 | FP16 | 255.469 | 365.080 | 384.509 | 431.467 |
+| 4096 | FP16 | 494.304 | 695.754 | 739.819 | 808.438 |
+
+The fixed-clock run did not include vLLM. At 512 tokens, prefill was effectively tied with GQA (28.265 vs 28.266 ms). In a separate uninterrupted test at default clocks, Marrow lost all 24 prefill pairs against each PyTorch variant immediately after a 4,096-token prompt. Marrow started the short prompt at lower GPU clocks. See [timing boundaries and reproduction steps](benchmark-methodology.md#comparing-resident-cuda-engines).
+
+## Apple M5 operation timings
+
+The [Metal results](../results/frontier-ops-macos.json) cover eight operations at two precisions. Each warm median uses seven trials with multiple operations per synchronization. Through `marrow_metal_dev_exec`, Marrow recorded lower medians than PyTorch 2.16.0 MPS in **16/16** cases and MLX 0.33.0 in **13/16**. The count describes this run. The file contains no trial distribution or exact build revision.
+
+MLX led three of the four attention forward cases. These times are milliseconds per operation. The last column excludes Marrow dispatch and serves only as a kernel diagnostic.
+
+| Head width | Precision | Marrow operation | MLX operation | PyTorch MPS operation | Marrow kernel only |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | F32 | 0.0946 | 0.0869 | 0.3204 | 0.0904 |
+| 128 | F32 | 0.2563 | 0.2921 | 0.7019 | 0.2559 |
+| 64 | FP16 | 0.0630 | 0.0593 | 0.1182 | 0.0583 |
+| 128 | FP16 | 0.1355 | 0.1252 | 0.2541 | 0.1220 |
+
+Only **3/4** isolated kernels fell below the MLX operation time. The F32 kernel at width 64 took 0.0904 ms versus 0.0869 ms. In the separate FP16 forward and backward test at width 64, MLX rose from 2.1503 to 6.1694 ms. Treat that ratio as unstable. For full steps, see [training and inference](#apple-m5-training-and-inference).
 
 ## GPU-resident KV-cache and quantized decode
 
@@ -8,14 +51,14 @@ The resident decoder preallocates static `[kv_heads, max_seq, head_dim]` buffers
 
 ### F32 and FP16 decode versus PyTorch
 
-Each run prefills 64 tokens and generates 128 greedy tokens (127 decode steps) after warmup ([RTX 3060](../results/gpu-kv-decode-pc.json), [Apple M5](../results/gpu-kv-decode-macos.json)). Both hosts passed exact token parity (`tokens_exact=True`, `max_logit_diff=0.0000002` against PyTorch F32) and zero-leak checks (`live_allocs=0`).
+Each run prefills 64 tokens and generates 128 greedy tokens (127 decode steps) after warmup ([RTX 3060](../results/gpu-kv-decode-pc.json), [Apple M5](../results/gpu-kv-decode-macos.json)). The 32-token reference checks matched PyTorch F32 token IDs exactly on both hosts. Maximum logit differences stayed below `0.0000003` and both reported `live_allocs=0`.
 
 | Host | Model | Precision | marrow (tok/s) | PyTorch eager (tok/s) | marrow decode (ms) | Weight memory (MB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| RTX 3060 | Llama 4L d512 | F32 | 2727.87 | 410.82 | 46.56 | 61.10 |
-| RTX 3060 | Llama 4L d512 | FP16 | 3502.26 | 389.92 | 36.26 | 34.75 |
-| RTX 3060 | Llama 8L d768 | F32 | 962.26 | 231.25 | 131.98 | 251.71 |
-| RTX 3060 | Llama 8L d768 | FP16 | 1400.12 | 213.55 | 90.71 | 138.46 |
+| RTX 3060 | Llama 4L d512 | F32 | 2691.05 | 411.47 | 47.19 | 61.10 |
+| RTX 3060 | Llama 4L d512 | FP16 | 3595.72 | 340.05 | 35.32 | 34.75 |
+| RTX 3060 | Llama 8L d768 | F32 | 957.42 | 196.80 | 132.65 | 251.71 |
+| RTX 3060 | Llama 8L d768 | FP16 | 1435.57 | 214.21 | 88.47 | 138.46 |
 | Apple M5 | Llama 4L d512 | F32 | 1247.53 | 1246.16 | 101.80 | 61.10 |
 | Apple M5 | Llama 4L d512 | FP16 | 1727.69 | 1427.18 | 73.51 | 34.75 |
 | Apple M5 | Llama 8L d768 | F32 | 434.48 | 423.02 | 292.30 | 251.71 |
@@ -23,43 +66,43 @@ Each run prefills 64 tokens and generates 128 greedy tokens (127 decode steps) a
 
 ### Weight-only INT8 and INT4 decode versus FP16
 
-Standalone quantized GEMM matched pure-Blood CPU SIMD within `0.0000019` on CUDA and `0.0000014` on Metal ([RTX 3060](../results/quant-decode-pc.json), [Apple M5](../results/quant-decode-macos.json)). End-to-end INT8 and INT4 (`group_size=32` and `64`) decode and direct quantized `safetensors` loading matched exact CPU dequantized token sequences (`max_diff <= 0.0000004`, `live_allocs=0`). Against original F32 logits, cosine similarity was `0.999990` for INT8 (`rel_l2=0.004397`) and `0.998029` for INT4 (`rel_l2=0.063184`).
+Standalone quantized GEMM matched pure-Blood CPU SIMD within `0.0000019` on CUDA and `0.0000014` on Metal ([RTX 3060](../results/quant-decode-pc.json), [Apple M5](../results/quant-decode-macos.json)). The recorded INT4 relative L2 errors against F32 were 0.063196 on CUDA and 0.063222 on Metal. Quantized models can produce different token sequences.
 
 | Host | Model | Mode | Decode (tok/s) | Speed vs FP16 | Weight memory (MB) | Memory vs FP16 | Prefill (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| RTX 3060 | Llama 8L d768 | F32 | 926.19 | 0.65x | 251.71 | 1.82x | 2.52 |
-| RTX 3060 | Llama 8L d768 | FP16 | 1415.88 | 1.00x | 138.46 | 1.00x | 1.73 |
-| RTX 3060 | Llama 8L d768 | INT8 | 1789.39 | 1.26x | 82.10 | 0.59x | 3.41 |
-| RTX 3060 | Llama 8L d768 | INT4 g64 | 1862.12 | 1.32x | 60.61 | 0.44x | 3.46 |
-| RTX 3060 | Llama 12L d1024 | F32 | 436.93 | 0.63x | 608.28 | 1.90x | 4.83 |
-| RTX 3060 | Llama 12L d1024 | FP16 | 698.51 | 1.00x | 320.97 | 1.00x | 2.95 |
-| RTX 3060 | Llama 12L d1024 | INT8 | 966.29 | 1.38x | 177.79 | 0.55x | 7.46 |
-| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1091.41 | 1.56x | 123.44 | 0.38x | 7.04 |
-| Apple M5 | Llama 8L d768 | F32 | 428.78 | 0.63x | 251.71 | 1.82x | 5.96 |
-| Apple M5 | Llama 8L d768 | FP16 | 684.18 | 1.00x | 138.46 | 1.00x | 6.09 |
-| Apple M5 | Llama 8L d768 | INT8 | 965.03 | 1.41x | 82.10 | 0.59x | 5.96 |
-| Apple M5 | Llama 8L d768 | INT4 g64 | 1053.77 | 1.54x | 60.61 | 0.44x | 8.97 |
-| Apple M5 | Llama 12L d1024 | F32 | 193.07 | 0.57x | 608.28 | 1.90x | 14.21 |
-| Apple M5 | Llama 12L d1024 | FP16 | 338.56 | 1.00x | 320.97 | 1.00x | 14.60 |
-| Apple M5 | Llama 12L d1024 | INT8 | 519.10 | 1.53x | 177.79 | 0.55x | 14.68 |
-| Apple M5 | Llama 12L d1024 | INT4 g64 | 613.50 | 1.81x | 123.44 | 0.38x | 24.25 |
+| RTX 3060 | Llama 8L d768 | F32 | 968.63 | 0.66x | 251.71 | 1.82x | 2.33 |
+| RTX 3060 | Llama 8L d768 | FP16 | 1468.07 | 1.00x | 138.46 | 1.00x | 1.56 |
+| RTX 3060 | Llama 8L d768 | INT8 | 1771.31 | 1.21x | 82.10 | 0.59x | 2.03 |
+| RTX 3060 | Llama 8L d768 | INT4 g64 | 1991.08 | 1.36x | 60.61 | 0.44x | 2.01 |
+| RTX 3060 | Llama 12L d1024 | F32 | 435.56 | 0.60x | 608.28 | 1.90x | 4.65 |
+| RTX 3060 | Llama 12L d1024 | FP16 | 727.70 | 1.00x | 320.97 | 1.00x | 2.64 |
+| RTX 3060 | Llama 12L d1024 | INT8 | 1020.35 | 1.40x | 177.79 | 0.55x | 4.13 |
+| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1083.70 | 1.49x | 123.44 | 0.38x | 4.21 |
+| Apple M5 | Llama 8L d768 | F32 | 425.92 | 0.60x | 251.71 | 1.82x | 5.67 |
+| Apple M5 | Llama 8L d768 | FP16 | 709.41 | 1.00x | 138.46 | 1.00x | 2.51 |
+| Apple M5 | Llama 8L d768 | INT8 | 1030.09 | 1.45x | 82.10 | 0.59x | 2.53 |
+| Apple M5 | Llama 8L d768 | INT4 g64 | 1237.94 | 1.75x | 57.07 | 0.41x | 2.98 |
+| Apple M5 | Llama 12L d1024 | F32 | 178.30 | 0.53x | 608.28 | 1.90x | 13.59 |
+| Apple M5 | Llama 12L d1024 | FP16 | 337.03 | 1.00x | 320.97 | 1.00x | 5.18 |
+| Apple M5 | Llama 12L d1024 | INT8 | 520.79 | 1.55x | 177.79 | 0.55x | 4.90 |
+| Apple M5 | Llama 12L d1024 | INT4 g64 | 706.32 | 2.10x | 114.46 | 0.36x | 5.88 |
 
 ### Rival decode comparison (PyTorch CUDAGraph and MLX)
 
-`tools/bench_decode_rivals.py` benchmarks the same three decoder shapes against rival runtimes. It compares PyTorch `CUDAGraph` FP16 on the RTX 3060 ([receipt](../results/decode-rivals-pc.json)) and PyTorch MPS plus MLX `v0.33.0` on the Apple M5 ([receipt](../results/decode-rivals-macos.json)).
+`tools/bench_decode_rivals.py` recorded PyTorch CUDA Graph on the [RTX 3060](../results/decode-rivals-pc.json) and MPS plus MLX on the [M5](../results/decode-rivals-macos.json). The Marrow column uses the four-layer KV run and the larger quantization runs above. These are separate sessions. MLX uses group size 64 for INT8 while Marrow uses per-channel scales.
 
 | Host | Model | Mode | marrow (tok/s) | PyTorch Graph/MPS (tok/s) | MLX (tok/s) |
 | --- | --- | --- | ---: | ---: | ---: |
-| RTX 3060 | Llama 4L d512 | FP16 | 3502.26 | 1753.73 | n/a |
-| RTX 3060 | Llama 8L d768 | FP16 | 1415.88 | 760.25 | n/a |
-| RTX 3060 | Llama 12L d1024 | FP16 | 698.51 | 439.86 | n/a |
+| RTX 3060 | Llama 4L d512 | FP16 | 3595.72 | 1753.73 | n/a |
+| RTX 3060 | Llama 8L d768 | FP16 | 1468.07 | 760.25 | n/a |
+| RTX 3060 | Llama 12L d1024 | FP16 | 727.70 | 439.86 | n/a |
 | Apple M5 | Llama 4L d512 | FP16 | 1727.69 | 1437.14 | 1936.85 |
-| Apple M5 | Llama 8L d768 | FP16 | 684.18 | 646.32 | 763.66 |
-| Apple M5 | Llama 8L d768 | INT8 | 965.03 | n/a | 1103.47 |
-| Apple M5 | Llama 8L d768 | INT4 g64 | 1053.77 | n/a | 1433.93 |
-| Apple M5 | Llama 12L d1024 | FP16 | 338.56 | 327.47 | 360.66 |
-| Apple M5 | Llama 12L d1024 | INT8 | 519.10 | n/a | 575.74 |
-| Apple M5 | Llama 12L d1024 | INT4 g64 | 613.50 | n/a | 833.89 |
+| Apple M5 | Llama 8L d768 | FP16 | 709.41 | 646.32 | 763.66 |
+| Apple M5 | Llama 8L d768 | INT8 | 1030.09 | n/a | 1103.47 |
+| Apple M5 | Llama 8L d768 | INT4 g64 | 1237.94 | n/a | 1433.93 |
+| Apple M5 | Llama 12L d1024 | FP16 | 337.03 | 327.47 | 360.66 |
+| Apple M5 | Llama 12L d1024 | INT8 | 520.79 | n/a | 575.74 |
+| Apple M5 | Llama 12L d1024 | INT4 g64 | 706.32 | n/a | 833.89 |
 
 ### Native `.pt2` cold-start latency and Peak RSS
 

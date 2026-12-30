@@ -1,10 +1,36 @@
 # Agent and Developer Quickstart
 
-This guide helps developers and AI coding agents inspect hardware, run models, and verify changes in `marrow` with machine-readable JSON output.
+Use the [skill](../skill/SKILL.md) as the task index. The paths below assume the checkout root. On Windows, append `.exe` to native executable paths.
 
-## Inspect hardware and toolchain
+## Check the native tools
 
-Run the unified CLI to check your OS, Blood compiler, GPU backend, and compiled binaries.
+1. Run `marrow_run --info` to discover the available commands, graph formats and flags.
+2. Run `marrow_run doctor --json` to read `recommended_backend`, `free_vram_bytes` and `cached_models`.
+3. Use `marrow_run models --json` and `marrow_run fit MODEL --json` before loading local weights. A memory estimate does not guarantee model support.
+
+The [release](getting-started.md#run-a-prebuilt-executable) supplies `marrow_run` and `marrow_hub`. Use the [source installer](getting-started.md#build-from-source) for the project CLI, CUDA, MCP, HTTP and CPU microbenchmarks. Use the executable from that checkout if another version is on PATH.
+
+## Connect an MCP client
+
+1. Configure a stdio server with the absolute path to `build/marrow_mcp` as its command and no arguments.
+2. Send `initialize` and `notifications/initialized`, then call `tools/list` for the running server's input schemas.
+3. Call `marrow_info` with `{}` to verify the connection before loading weights.
+
+| Tool | Input |
+| --- | --- |
+| `marrow_info` | No arguments |
+| `marrow_inspect` | `model_path` |
+| `marrow_fit` | `model_path`, optional `max_seq` |
+| `marrow_generate` | `model_path`, `tokenizer_path`, `prompt`. Pass `json_schema` as a JSON string. |
+| `marrow_quantize` | `model_path`, `out_path`, optional `mode` and `group_size` |
+
+Check JSON-RPC `error` first and then `result.isError`. Parse JSON from `result.content[0].text`. The server works with local files. Use [Hub](model-hub.md) separately to download weights. Training, evaluation and serving use the [CLI recipes](../skill/SKILL.md#native-command-reference).
+
+From source, run `uv run --no-project python tests/mcp_client_regression.py build/marrow_mcp` to exercise error recovery and a Unicode path in one session.
+
+## Inspect the source toolchain
+
+Run the Python diagnostic from the checkout to check the compiler, GPU backend and local builds.
 
 ```sh
 uv run --no-project python tools/marrow_cli.py doctor --json
@@ -22,7 +48,7 @@ The command prints one JSON object with `blood_bin`, `cuda_gpu`, `metal_gpu`, `m
 ./build/marrow_run --info
 ```
 
-It prints one JSON object containing `version`, `backend`, `core_caps`, `core_unsafe`, `formats`, and `flags`.
+The result includes `version`, `backend`, `core_caps`, `core_unsafe`, `formats`, and `flags`.
 
 2. Inspect a `.pt2` model without loading weight tensors.
 
@@ -63,11 +89,12 @@ uv run --no-project python tools/marrow_cli.py decode --verify --json
 uv run --no-project python tools/marrow_cli.py quant --verify --json
 ```
 
-3. Run full throughput benchmarks against PyTorch and MLX.
+3. Measure resident decode and quantization. Run the rival script with a GPU-enabled PyTorch environment. On Apple Silicon, include MLX in that environment.
 
 ```sh
 uv run --no-project python tools/marrow_cli.py decode --out build/gpu-kv-decode.json
 uv run --no-project python tools/marrow_cli.py quant --out build/quant-decode.json
+python tools/bench_decode_rivals.py --out build/decode-rivals.json
 ```
 
 ## Save and load quantized decoders directly on GPU
@@ -102,4 +129,4 @@ uv run --no-project python tools/marrow_cli.py check --json
 - Keep platform FFI packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`) outside root `workspace.blood`.
 - Pass read-only Blood parameters by default view instead of `mut`, and wrap intentional integer hashes with modulo or `@overflow(wrap)`.
 - Call `gen.close()?` or `ctx.end_scope_device(mark)` before exiting so GPU `live_allocs()` returns to zero.
-- Run `tests/regression_guard.py` and `tests/test_benchmark_fairness.py` after any kernel, CLI, or benchmark doc edit.
+- Run `tests/regression_guard.py` and `uv run --no-project --with numpy python tests/test_benchmark_fairness.py` after any kernel, CLI, or benchmark doc edit.
