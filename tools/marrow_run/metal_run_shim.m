@@ -171,8 +171,18 @@ int32_t marrow_run_kv_set_tied_lm_head(uint64_t handle, int32_t tied) {
     return marrow_metal_kv_set_tied_lm_head(handle, tied);
 }
 
+static uint64_t g_marrow_run_kv_quant_start = 0u;
+
+void marrow_run_kv_set_default_quant_start(uint64_t quant_start) {
+    g_marrow_run_kv_quant_start = quant_start;
+}
+
 int32_t marrow_run_kv_set_kv_dtype(uint64_t handle, int32_t kv_dtype) {
-    return marrow_metal_kv_set_kv_dtype(handle, kv_dtype);
+    int32_t rc = marrow_metal_kv_set_kv_dtype(handle, kv_dtype);
+    if (rc == 0 && g_marrow_run_kv_quant_start > 0u) {
+        rc = marrow_metal_kv_set_quant_start(handle, g_marrow_run_kv_quant_start);
+    }
+    return rc;
 }
 
 int32_t marrow_run_kv_set_arch_flags(

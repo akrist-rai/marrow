@@ -554,7 +554,6 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     let c_out = wm.shape[0u64]
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
-    let g_u = groups.to_u64()
     let h_out = out_shape[2]
     let w_out = out_shape[3]
     let cfg = [n.to_i64(), c_in.to_i64(), h_in.to_i64(), w_in.to_i64(), c_out.to_i64(), kh.to_i64(), kw.to_i64(), stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups]

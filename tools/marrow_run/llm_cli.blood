@@ -1013,6 +1013,11 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-dtype"); return 2u8 }
             kv_dtype_req = args[idx + 1u64].clone()
             idx += 2u64
+        } else if arg == "--kv-quant-start" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-quant-start"); return 2u8 }
+            let .Some(qs) = parse_u64_strict(args[idx + 1u64].clone()) else { emit_error(json_mode, 2u8, "invalid --kv-quant-start"); return 2u8 }
+            kv_quant_start = qs
+            idx += 2u64
         } else if arg == "--json" {
             json_mode = true
             idx += 1u64
@@ -1097,6 +1102,7 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         emit_error(json_mode, 2u8, "invalid --kv-dtype")
         return 2u8
     }
+    RunGpuSys.kv_set_default_quant_start(kv_quant_start)
     let load_res = provide { DiskByteSource, RunKvInferBackend, RunPackedUpload } {
         if is_gguf {
             marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, marrow_nn.DecodeMode.Fp16, true, kv_dt) catch {
@@ -1659,6 +1665,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return 2u8
     }
 
+    RunGpuSys.kv_set_default_quant_start(kv_quant_start)
     let t_load0 = std.perf.now_ns()
     let load_res = provide { DiskByteSource, RunKvInferBackend, RunPackedUpload } {
         if is_gguf {

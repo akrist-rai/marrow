@@ -22,6 +22,7 @@ extern service ServeGpuSys {
     fn kv_set_head_dim(handle: u64, head_dim: u64) -> i32 = "marrow_run_kv_set_head_dim"
     fn kv_set_tied_lm_head(handle: u64, tied: i32) -> i32 = "marrow_run_kv_set_tied_lm_head"
     fn kv_set_kv_dtype(handle: u64, kv_dtype: i32) -> i32 = "marrow_run_kv_set_kv_dtype"
+    fn kv_set_default_quant_start(quant_start: u64) = "marrow_run_kv_set_default_quant_start"
     fn kv_set_arch_flags(
         handle: u64, ffn_act: i32, rmsnorm_unit_offset: i32,
         attn_logit_softcap: f32, final_logit_softcap: f32,
@@ -944,6 +945,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         .None
     }
 
+    ServeGpuSys.kv_set_default_quant_start(kv_quant_start)
     let load_res = provide { DiskByteSource, ServeKvBackend, ServePackedUpload } {
         if is_gguf {
             marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, dmode, true, kv_dt) catch {
