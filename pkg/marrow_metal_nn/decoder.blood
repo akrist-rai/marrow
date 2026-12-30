@@ -51,9 +51,9 @@ pub layer Decoder: marrow_nn.DecoderBackend needs { marrow_metal.MetalTrainSys }
         }
         let prec = if opt.fp16 { 2i32 } else { 0i32 }
         provide { marrow_metal.MetalTransfer } {
-            let (loss, _norm, overflow, _elapsed) = marrow_metal.mt_llama_gpu_train_step(
+            let (loss, _norm, overflow, _elapsed) = marrow_metal.mt_llama_gpu_train_step_ckpt(
                 mut ctx, mut model, tokens, targets, prec, opt.lr, opt.beta1, opt.beta2, opt.eps,
-                opt.weight_decay, opt.loss_scale, false, true) catch { e => { return .Err(e) } }
+                opt.weight_decay, opt.loss_scale, false, true, true, opt.grad_checkpoint) catch { e => { return .Err(e) } }
             return .Ok((loss, overflow))
         }
     }

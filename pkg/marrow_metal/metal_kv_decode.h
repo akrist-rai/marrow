@@ -3245,9 +3245,12 @@ static void mt_kv_weight_dims(const MetalKvSession *s, uint64_t idx, uint64_t *r
     }
 }
 
+static void mp_close_session_aux_pools(uint64_t sidx);
+
 void marrow_metal_kv_close(uint64_t handle) {
     MetalKvSession *s = mt_kv_get(handle);
     if (!s) return;
+    mp_close_session_aux_pools((uint64_t)(s - g_mt_kv_sessions));
     if (s->weights) {
         for (uint64_t i = 0; i < s->n_weights; ++i) mt_kv_free_weight(&s->weights[i]);
         free(s->weights);

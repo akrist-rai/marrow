@@ -60,6 +60,7 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
     let mark = ctx.begin_scope()
     defer ctx.end_scope_backend(mark)
     let total_norm: f64 = 0.0f64
+    let gpu_acc_opt: Option<marrow_core.Tensor> = .None
     if norm_type >= 1.0e30f32 {
         for i in 0u64..params.len() {
             if ctx.get_grad(params[i])? is .Some(g) {
@@ -68,8 +69,12 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
                     let ag = ctx.abs(g)?
                     let flat = ctx.view(ctx.dev_ensure_contiguous(ag)?, [marrow_core.compute_numel(gm.shape, gm.rank)])?
                     let (mx, _mxi) = ctx.dev_minmax_dim(flat, 0i64, false, true)?
-                    let av = (ctx.to_f32_vec(ctx.to_device_backend(mx, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
-                    if av > total_norm { total_norm = av }
+                    let mx_f = if gm.dtype == marrow_core.DType.F32 { mx } else { ctx.dev_cast_dtype(mx, marrow_core.DType.F32)? }
+                    let mx_s = ctx.view(mx_f, [])?
+                    gpu_acc_opt = match gpu_acc_opt {
+                        .Some(acc) => .Some(ctx.maximum(acc, mx_s)?)
+                        .None => .Some(mx_s)
+                    }
                 } else {
                     let gv = ctx.to_f32_vec(g)?
                     for j in 0u64..gv.len() {
@@ -79,13 +84,21 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
                 }
             }
         }
+        if gpu_acc_opt is .Some(gacc) {
+            let av = (ctx.to_f32_vec(ctx.to_device_backend(gacc, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
+            if av > total_norm { total_norm = av }
+        }
     } else if norm_type == 1.0f32 {
         for i in 0u64..params.len() {
             if ctx.get_grad(params[i])? is .Some(g) {
                 let gm = ctx.resolve_meta(g)?
                 if marrow_core.dev_is_gpu(gm.device) {
                     let s = ctx.sum_all(ctx.abs(g)?)?
-                    total_norm += (ctx.to_f32_vec(ctx.to_device_backend(s, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
+                    let sf = if gm.dtype == marrow_core.DType.F32 { s } else { ctx.dev_cast_dtype(s, marrow_core.DType.F32)? }
+                    gpu_acc_opt = match gpu_acc_opt {
+                        .Some(acc) => .Some(ctx.add(acc, sf)?)
+                        .None => .Some(sf)
+                    }
                 } else {
                     let gv = ctx.to_f32_vec(g)?
                     for j in 0u64..gv.len() {
@@ -93,6 +106,9 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
                     }
                 }
             }
+        }
+        if gpu_acc_opt is .Some(gacc) {
+            total_norm += (ctx.to_f32_vec(ctx.to_device_backend(gacc, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
         }
     } else {
         let p = norm_type.to_f64()
@@ -103,7 +119,11 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
                 if marrow_core.dev_is_gpu(gm.device) {
                     let term = if p == 2.0f64 { ctx.mul(g, g)? } else { ctx.pow_scalar(ctx.abs(g)?, norm_type)? }
                     let s = ctx.sum_all(term)?
-                    acc += (ctx.to_f32_vec(ctx.to_device_backend(s, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
+                    let sf = if gm.dtype == marrow_core.DType.F32 { s } else { ctx.dev_cast_dtype(s, marrow_core.DType.F32)? }
+                    gpu_acc_opt = match gpu_acc_opt {
+                        .Some(gacc) => .Some(ctx.add(gacc, sf)?)
+                        .None => .Some(sf)
+                    }
                 } else {
                     let gv = ctx.to_f32_vec(g)?
                     for j in 0u64..gv.len() {
@@ -112,6 +132,9 @@ pub fn clip_grad_norm_p_(mut ctx: marrow_core.Context, params: [marrow_core.Tens
                     }
                 }
             }
+        }
+        if gpu_acc_opt is .Some(gacc) {
+            acc += (ctx.to_f32_vec(ctx.to_device_backend(gacc, marrow_core.Device.Cpu)?)?)[0u64].to_f64()
         }
         total_norm = if p == 2.0f64 { std.f64.sqrt(acc) } else { std.f64.pow(acc, 1.0f64 / p) }
     }

@@ -8,6 +8,7 @@
 #define METAL_KV_PAGE_TOKENS 16u
 #define METAL_KV_MAX_BATCH 32u
 #define METAL_KV_MAX_PAGED_POOLS 8
+#define METAL_KV_PREFILL_CHUNK 128u
 
 static NSString *const kMarrowMetalPagedMsl = @R"MSL(
 #include <metal_stdlib>
@@ -121,7 +122,45 @@ kernel void mp_linear_any(
     if (bm >= p.m || row >= p.n) return;
     device const float *xr = x + bm * p.k;
     float acc = 0.0f;
-    if (p.kind == 1u) {
+    if ((p.k & 3u) == 0u) {
+        uint64_t k4 = p.k >> 2;
+        device const float4 *x4 = (device const float4 *)xr;
+        if (p.kind == 1u) {
+            device const half4 *w4 = (device const half4 *)(((device const half *)w) + row * p.k);
+            for (uint64_t j = (uint64_t)lane; j < k4; j += 32u) acc += dot(x4[j], float4(w4[j]));
+        } else if (p.kind == 2u) {
+            device const char4 *w4 = (device const char4 *)(((device const char *)w) + row * p.k);
+            float sc = ((device const float *)scales)[row];
+            for (uint64_t j = (uint64_t)lane; j < k4; j += 32u) acc += dot(x4[j], float4(w4[j]));
+            acc *= sc;
+        } else if (p.kind == 3u && (p.group_size & 3u) == 0u) {
+            uint64_t groups = p.k / p.group_size;
+            uint64_t gs4 = p.group_size >> 2;
+            device const uchar2 *w2 = (device const uchar2 *)(((device const uchar *)w) + row * (p.k >> 1));
+            device const half *sr = ((device const half *)scales) + row * groups;
+            device const half *zr = ((device const half *)zeros) + row * groups;
+            for (uint64_t j = (uint64_t)lane; j < k4; j += 32u) {
+                uint64_t g = j / gs4;
+                uchar2 bv = w2[j];
+                float4 wv = float4((float)(bv.x & 0xFu), (float)(bv.x >> 4), (float)(bv.y & 0xFu), (float)(bv.y >> 4));
+                acc += dot(x4[j], wv * (float)sr[g] + (float)zr[g]);
+            }
+        } else if (p.kind == 3u) {
+            uint64_t groups = p.k / p.group_size;
+            device const uchar *wr = ((device const uchar *)w) + row * (p.k >> 1);
+            device const half *sr = ((device const half *)scales) + row * groups;
+            device const half *zr = ((device const half *)zeros) + row * groups;
+            for (uint64_t j = (uint64_t)lane; j < p.k; j += 32u) {
+                uint64_t g = j / p.group_size;
+                uchar bv = wr[j >> 1];
+                float qv = (float)(((j & 1u) == 0u) ? (bv & 0xFu) : (bv >> 4));
+                acc += xr[j] * (qv * (float)sr[g] + (float)zr[g]);
+            }
+        } else {
+            device const float4 *w4 = (device const float4 *)(((device const float *)w) + row * p.k);
+            for (uint64_t j = (uint64_t)lane; j < k4; j += 32u) acc += dot(x4[j], w4[j]);
+        }
+    } else if (p.kind == 1u) {
         device const half *wr = ((device const half *)w) + row * p.k;
         for (uint64_t j = (uint64_t)lane; j < p.k; j += 32u) acc += xr[j] * (float)wr[j];
     } else if (p.kind == 2u) {
@@ -382,6 +421,208 @@ kernel void mp_paged_gqa_sdpa(
     if (d0 < p.head_dim) o[d0] = acc0 * inv_l;
     if (d1 < p.head_dim) o[d1] = acc1 * inv_l;
 }
+
+struct MpChunkRopeP {
+    uint64_t seq_q; uint64_t pos0; uint64_t heads; uint64_t kv_heads; uint64_t head_dim;
+    float mscale; uint32_t kv_dtype;
+};
+kernel void mp_paged_rope_q_chunk(
+    device const float *q_in [[buffer(0)]],
+    device float *q_rot [[buffer(1)]],
+    device const float *inv_freq [[buffer(2)]],
+    constant MpChunkRopeP &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint64_t half_d = p.head_dim >> 1;
+    uint64_t total = p.seq_q * p.heads * half_d;
+    if ((uint64_t)gid >= total) return;
+    uint64_t j = (uint64_t)gid % half_d;
+    uint64_t tmp = (uint64_t)gid / half_d;
+    uint64_t h = tmp % p.heads;
+    uint64_t t = tmp / p.heads;
+    float ang = (float)(p.pos0 + t) * inv_freq[j];
+    float cs = cos(ang) * p.mscale;
+    float sn = sin(ang) * p.mscale;
+    uint64_t off = (t * p.heads + h) * p.head_dim;
+    float q0 = q_in[off + j];
+    float q1 = q_in[off + j + half_d];
+    q_rot[off + j] = q0 * cs - q1 * sn;
+    q_rot[off + j + half_d] = q0 * sn + q1 * cs;
+}
+
+kernel void mp_paged_kv_append_chunk(
+    device const float *k_in [[buffer(0)]],
+    device const float *v_in [[buffer(1)]],
+    device void *k_pool [[buffer(2)]],
+    device void *v_pool [[buffer(3)]],
+    device float *k_scale_pool [[buffer(4)]],
+    device float *v_scale_pool [[buffer(5)]],
+    device const int *slot_blocks [[buffer(6)]],
+    device const float *inv_freq [[buffer(7)]],
+    constant MpChunkRopeP &p [[buffer(8)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if ((uint64_t)bid >= p.seq_q * p.kv_heads) return;
+    uint64_t t = (uint64_t)bid / p.kv_heads;
+    uint64_t kh = (uint64_t)bid % p.kv_heads;
+    uint64_t pos = p.pos0 + t;
+    int pb = slot_blocks[pos / MP_PAGE_TOKENS];
+    if (pb < 0) return;
+    uint64_t pit = pos % MP_PAGE_TOKENS;
+    uint64_t half_d = p.head_dim >> 1;
+    uint64_t koff = (t * p.kv_heads + kh) * p.head_dim;
+    uint64_t soff = ((uint64_t)pb * p.kv_heads + kh) * MP_PAGE_TOKENS + pit;
+    uint64_t poff = soff * p.head_dim;
+    if (p.kv_dtype != 2u) {
+        for (uint64_t j = tid; j < half_d; j += 128u) {
+            float ang = (float)pos * inv_freq[j];
+            float cs = cos(ang) * p.mscale;
+            float sn = sin(ang) * p.mscale;
+            float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
+            float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
+            float v0 = v_in[koff + j], v1 = v_in[koff + j + half_d];
+            if (p.kv_dtype == 1u) {
+                ((device half *)k_pool)[poff + j] = (half)rk0;
+                ((device half *)k_pool)[poff + j + half_d] = (half)rk1;
+                ((device half *)v_pool)[poff + j] = (half)v0;
+                ((device half *)v_pool)[poff + j + half_d] = (half)v1;
+            } else {
+                ((device float *)k_pool)[poff + j] = rk0;
+                ((device float *)k_pool)[poff + j + half_d] = rk1;
+                ((device float *)v_pool)[poff + j] = v0;
+                ((device float *)v_pool)[poff + j + half_d] = v1;
+            }
+        }
+        return;
+    }
+    threadgroup float sm[8];
+    threadgroup float sk[256];
+    threadgroup float sv[256];
+    float kmax = 0.0f, vmax = 0.0f;
+    for (uint64_t j = tid; j < half_d; j += 128u) {
+        float ang = (float)pos * inv_freq[j];
+        float cs = cos(ang) * p.mscale;
+        float sn = sin(ang) * p.mscale;
+        float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
+        float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
+        float v0 = v_in[koff + j], v1 = v_in[koff + j + half_d];
+        if (j < 128u) { sk[j] = rk0; sk[j + half_d] = rk1; sv[j] = v0; sv[j + half_d] = v1; }
+        kmax = max(kmax, max(fabs(rk0), fabs(rk1)));
+        vmax = max(vmax, max(fabs(v0), fabs(v1)));
+    }
+    kmax = simd_max(kmax);
+    vmax = simd_max(vmax);
+    if (lane == 0u) { sm[sg] = kmax; sm[sg + 4u] = vmax; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float km = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        float vm = max(max(sm[4], sm[5]), max(sm[6], sm[7]));
+        float ks = (km > 1e-12f) ? (km / 127.0f) : 1.0f;
+        float vs = (vm > 1e-12f) ? (vm / 127.0f) : 1.0f;
+        k_scale_pool[soff] = ks; v_scale_pool[soff] = vs;
+        sm[0] = ks; sm[1] = vs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ik = 1.0f / sm[0];
+    float iv = 1.0f / sm[1];
+    for (uint64_t d = tid; d < p.head_dim; d += 128u) {
+        float rk = (d < 256u) ? sk[d] : 0.0f;
+        float rv = (d < 256u) ? sv[d] : v_in[koff + d];
+        ((device char *)k_pool)[poff + d] = (char)clamp((int)rint(rk * ik), -127, 127);
+        ((device char *)v_pool)[poff + d] = (char)clamp((int)rint(rv * iv), -127, 127);
+    }
+}
+
+struct MpChunkSdpaP {
+    uint64_t seq_q; uint64_t pos0; uint64_t heads; uint64_t kv_heads; uint64_t head_dim;
+    uint64_t sliding_window; float scale; float softcap; uint32_t kv_dtype; uint32_t _pad;
+};
+kernel void mp_paged_causal_sdpa_chunk(
+    device const float *q_rot [[buffer(0)]],
+    device const void *k_pool [[buffer(1)]],
+    device const void *v_pool [[buffer(2)]],
+    device const float *k_scale_pool [[buffer(3)]],
+    device const float *v_scale_pool [[buffer(4)]],
+    device const int *slot_blocks [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    constant MpChunkSdpaP &p [[buffer(7)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if ((uint64_t)bid >= p.seq_q * p.heads) return;
+    uint64_t q_idx = (uint64_t)bid / p.heads;
+    uint64_t h = (uint64_t)bid % p.heads;
+    uint64_t kh = h / (p.heads / p.kv_heads);
+    uint64_t kv_len = p.pos0 + q_idx + 1u;
+    uint64_t start = (p.sliding_window > 0u && kv_len > p.sliding_window) ? (kv_len - p.sliding_window) : 0u;
+    device const float *q = q_rot + (q_idx * p.heads + h) * p.head_dim;
+    device float *o = out + (q_idx * p.heads + h) * p.head_dim;
+
+    threadgroup float sm[8];
+    uint64_t d0 = tid;
+    uint64_t d1 = tid + 128u;
+    float q0 = (d0 < p.head_dim) ? q[d0] : 0.0f;
+    float q1 = (d1 < p.head_dim) ? q[d1] : 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    float m = -1.0e30f, l = 0.0f;
+
+    for (uint64_t t = start; t < kv_len; ++t) {
+        int pb = slot_blocks[t / MP_PAGE_TOKENS];
+        if (pb < 0) continue;
+        uint64_t soff = ((uint64_t)pb * p.kv_heads + kh) * MP_PAGE_TOKENS + (t % MP_PAGE_TOKENS);
+        uint64_t poff = soff * p.head_dim;
+        float ks = (p.kv_dtype == 2u) ? k_scale_pool[soff] : 1.0f;
+        float vs = (p.kv_dtype == 2u) ? v_scale_pool[soff] : 1.0f;
+        float k0 = 0.0f, k1 = 0.0f;
+        if (d0 < p.head_dim) {
+            if (p.kv_dtype == 1u) k0 = (float)((device const half *)k_pool)[poff + d0];
+            else if (p.kv_dtype == 2u) k0 = (float)((device const char *)k_pool)[poff + d0] * ks;
+            else k0 = ((device const float *)k_pool)[poff + d0];
+        }
+        if (d1 < p.head_dim) {
+            if (p.kv_dtype == 1u) k1 = (float)((device const half *)k_pool)[poff + d1];
+            else if (p.kv_dtype == 2u) k1 = (float)((device const char *)k_pool)[poff + d1] * ks;
+            else k1 = ((device const float *)k_pool)[poff + d1];
+        }
+        float dot = q0 * k0 + q1 * k1;
+        dot = simd_sum(dot);
+        if (lane == 0u) sm[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 4u) ? sm[lane] : 0.0f;
+            v = simd_sum(v);
+            if (lane == 0u) sm[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float score = mp_softcap(sm[0] * p.scale, p.softcap);
+        float m_new = max(m, score);
+        float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+        float pr = exp(score - m_new);
+        l = l * alpha + pr;
+        m = m_new;
+        if (d0 < p.head_dim) {
+            float v0 = (p.kv_dtype == 1u) ? (float)((device const half *)v_pool)[poff + d0] :
+                       (p.kv_dtype == 2u) ? ((float)((device const char *)v_pool)[poff + d0] * vs) :
+                       ((device const float *)v_pool)[poff + d0];
+            acc0 = acc0 * alpha + pr * v0;
+        }
+        if (d1 < p.head_dim) {
+            float v1 = (p.kv_dtype == 1u) ? (float)((device const half *)v_pool)[poff + d1] :
+                       (p.kv_dtype == 2u) ? ((float)((device const char *)v_pool)[poff + d1] * vs) :
+                       ((device const float *)v_pool)[poff + d1];
+            acc1 = acc1 * alpha + pr * v1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    if (d0 < p.head_dim) o[d0] = acc0 * inv_l;
+    if (d1 < p.head_dim) o[d1] = acc1 * inv_l;
+}
 )MSL";
 
 static int g_mp_ready = 0;
@@ -395,6 +636,9 @@ static id<MTLComputePipelineState> g_mp_softcap = nil;
 static id<MTLComputePipelineState> g_mp_rope_q = nil;
 static id<MTLComputePipelineState> g_mp_kv_append = nil;
 static id<MTLComputePipelineState> g_mp_sdpa = nil;
+static id<MTLComputePipelineState> g_mp_rope_q_chunk = nil;
+static id<MTLComputePipelineState> g_mp_kv_append_chunk = nil;
+static id<MTLComputePipelineState> g_mp_sdpa_chunk = nil;
 
 static int32_t mp_ensure_init(void) {
     if (g_mp_ready) return 0;
@@ -421,7 +665,11 @@ static int32_t mp_ensure_init(void) {
     g_mp_rope_q = make_pso(@"mp_paged_rope_q");
     g_mp_kv_append = make_pso(@"mp_paged_kv_append");
     g_mp_sdpa = make_pso(@"mp_paged_gqa_sdpa");
-    if (!g_mp_emb || !g_mp_rms || !g_mp_lin || !g_mp_rope_q || !g_mp_kv_append || !g_mp_sdpa) return -11;
+    g_mp_rope_q_chunk = make_pso(@"mp_paged_rope_q_chunk");
+    g_mp_kv_append_chunk = make_pso(@"mp_paged_kv_append_chunk");
+    g_mp_sdpa_chunk = make_pso(@"mp_paged_causal_sdpa_chunk");
+    if (!g_mp_emb || !g_mp_rms || !g_mp_lin || !g_mp_rope_q || !g_mp_kv_append || !g_mp_sdpa ||
+        !g_mp_rope_q_chunk || !g_mp_kv_append_chunk || !g_mp_sdpa_chunk) return -11;
     g_mp_ready = 1;
     return 0;
 }
@@ -462,9 +710,23 @@ typedef struct {
     uint64_t d_up;
     uint64_t d_logits;
     uint64_t d_dummy;
+    uint64_t chunk_cap;
+    uint64_t c_tokens;
+    uint64_t c_x;
+    uint64_t c_h;
+    uint64_t c_q_in;
+    uint64_t c_k_in;
+    uint64_t c_v_in;
+    uint64_t c_q_rot;
+    uint64_t c_attn_out;
+    uint64_t c_gate;
+    uint64_t c_up;
 } MetalKvPagedPool;
 
 static MetalKvPagedPool g_mt_kv_paged[METAL_KV_MAX_PAGED_POOLS];
+static uint64_t g_mt_embed_pools[METAL_KV_MAX_SESSIONS];
+static uint64_t g_mt_arch_pools[METAL_KV_MAX_SESSIONS];
+static uint64_t g_mt_raw_pools[METAL_KV_MAX_SESSIONS];
 
 static MetalKvPagedPool *mp_get_pool(uint64_t h) {
     if (h == 0u || h > (uint64_t)METAL_KV_MAX_PAGED_POOLS) return NULL;
@@ -531,7 +793,24 @@ void marrow_metal_kv_batch_close(uint64_t pool_handle) {
     if (p->d_up) marrow_metal_train_free(p->d_up);
     if (p->d_logits) marrow_metal_train_free(p->d_logits);
     if (p->d_dummy) marrow_metal_train_free(p->d_dummy);
+    if (p->c_tokens) marrow_metal_train_free(p->c_tokens);
+    if (p->c_x) marrow_metal_train_free(p->c_x);
+    if (p->c_h) marrow_metal_train_free(p->c_h);
+    if (p->c_q_in) marrow_metal_train_free(p->c_q_in);
+    if (p->c_k_in) marrow_metal_train_free(p->c_k_in);
+    if (p->c_v_in) marrow_metal_train_free(p->c_v_in);
+    if (p->c_q_rot) marrow_metal_train_free(p->c_q_rot);
+    if (p->c_attn_out) marrow_metal_train_free(p->c_attn_out);
+    if (p->c_gate) marrow_metal_train_free(p->c_gate);
+    if (p->c_up) marrow_metal_train_free(p->c_up);
     memset(p, 0, sizeof(MetalKvPagedPool));
+}
+
+static void mp_close_session_aux_pools(uint64_t sidx) {
+    if (sidx >= (uint64_t)METAL_KV_MAX_SESSIONS) return;
+    if (g_mt_embed_pools[sidx]) { marrow_metal_kv_batch_close(g_mt_embed_pools[sidx]); g_mt_embed_pools[sidx] = 0u; }
+    if (g_mt_arch_pools[sidx]) { marrow_metal_kv_batch_close(g_mt_arch_pools[sidx]); g_mt_arch_pools[sidx] = 0u; }
+    if (g_mt_raw_pools[sidx]) { marrow_metal_kv_batch_close(g_mt_raw_pools[sidx]); g_mt_raw_pools[sidx] = 0u; }
 }
 
 int32_t marrow_metal_kv_batch_create(
@@ -860,47 +1139,62 @@ int32_t marrow_metal_kv_batch_decode_step(
     }
 }
 
+int32_t marrow_metal_kv_batch_prefill_slot(
+    uint64_t pool_handle, uint64_t slot, const uint32_t *tokens, uint64_t seq_q
+);
+
 int32_t marrow_metal_kv_forward_hidden(
     uint64_t handle, const uint32_t *tokens, uint64_t seq_q, float *hidden_out
 ) {
     @autoreleasepool {
         MetalKvSession *s = mt_kv_get(handle);
         if (!s || !s->finalized || !tokens || !hidden_out || seq_q == 0u || seq_q > s->max_seq) return -1;
-        uint64_t tmp_pool = 0u;
-        int32_t rc = marrow_metal_kv_batch_create(handle, 1u, seq_q + 1u, (seq_q + METAL_KV_PAGE_TOKENS) / METAL_KV_PAGE_TOKENS + 1u, &tmp_pool);
+        if (mp_ensure_init() != 0) return -2;
+        uint64_t sidx = (uint64_t)(s - g_mt_kv_sessions);
+        if (sidx >= (uint64_t)METAL_KV_MAX_SESSIONS) return -3;
+        uint64_t embed_pool = g_mt_embed_pools[sidx];
+        if (embed_pool) {
+            MetalKvPagedPool *existing = mp_get_pool(embed_pool);
+            if (!existing || existing->session_handle != (sidx + 1u) || existing->max_seq < s->max_seq) {
+                marrow_metal_kv_batch_close(embed_pool);
+                embed_pool = 0u;
+                g_mt_embed_pools[sidx] = 0u;
+            }
+        }
+        int32_t rc = 0;
+        if (!embed_pool) {
+            uint64_t nblocks = (s->max_seq + METAL_KV_PAGE_TOKENS - 1u) / METAL_KV_PAGE_TOKENS;
+            rc = marrow_metal_kv_batch_create(sidx + 1u, 1u, s->max_seq, nblocks + 2u, &embed_pool);
+            if (rc != 0) return rc;
+            g_mt_embed_pools[sidx] = embed_pool;
+        }
+        marrow_metal_kv_batch_reset_slot(embed_pool, 0u);
+        rc = marrow_metal_kv_batch_prefill_slot(embed_pool, 0u, tokens, seq_q);
         if (rc != 0) return rc;
-        MetalKvPagedPool *p = mp_get_pool(tmp_pool);
-        for (uint64_t t = 0u; t < seq_q; ++t) {
-            uint64_t lblk = t / METAL_KV_PAGE_TOKENS;
-            if (p->h_block_table[lblk] < 0) {
-                int32_t np = mp_alloc_page(p);
-                if (np < 0) { rc = -6; break; }
-                p->h_block_table[lblk] = np;
-            }
-            uint32_t pos = (uint32_t)t;
-            memcpy([mt_buf(p->d_block_table) contents], p->h_block_table, (size_t)(p->max_blocks_per_seq * sizeof(int32_t)));
-            memcpy([mt_buf(p->d_slot_pos) contents], &pos, sizeof(uint32_t));
-            memcpy([mt_buf(p->d_tokens) contents], &tokens[t], sizeof(uint32_t));
-            id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-            mp_encode_batch_body(e, p, s, 1u, 1);
-            [e endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) { rc = -5; break; }
-            p->h_slot_pos[0] = (uint32_t)(t + 1u);
+        MetalKvPagedPool *p = mp_get_pool(embed_pool);
+        if (!p) return -4;
+        /* Final RMSNorm on last token hidden state (stored in p->d_x after prefill). */
+        struct { uint64_t rows, cols; float eps; int32_t uoff; } rpf = { 1u, s->dim, s->eps, s->rmsnorm_unit_offset };
+        id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:g_mp_rms];
+        [e setBuffer:mt_buf(p->d_x) offset:0 atIndex:0];
+        [e setBuffer:mt_buf(s->weights[s->n_weights - 2u].d_f32) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->d_h) offset:0 atIndex:2];
+        [e setBytes:&rpf length:sizeof(rpf) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        memcpy(hidden_out, [mt_buf(p->d_h) contents], (size_t)(s->dim * sizeof(float)));
+        double norm_sq = 0.0;
+        for (uint64_t i = 0u; i < s->dim; ++i) norm_sq += (double)hidden_out[i] * (double)hidden_out[i];
+        if (norm_sq > 1e-18) {
+            float inv = (float)(1.0 / sqrt(norm_sq));
+            for (uint64_t i = 0u; i < s->dim; ++i) hidden_out[i] *= inv;
         }
-        if (rc == 0) {
-            memcpy(hidden_out, [mt_buf(p->d_h) contents], (size_t)(s->dim * sizeof(float)));
-            double norm_sq = 0.0;
-            for (uint64_t i = 0u; i < s->dim; ++i) norm_sq += (double)hidden_out[i] * (double)hidden_out[i];
-            if (norm_sq > 1e-18) {
-                float inv = (float)(1.0 / sqrt(norm_sq));
-                for (uint64_t i = 0u; i < s->dim; ++i) hidden_out[i] *= inv;
-            }
-        }
-        marrow_metal_kv_batch_close(tmp_pool);
-        return rc;
+        return 0;
     }
 }
 
@@ -911,9 +1205,7 @@ static int32_t mp_run_arch_single(MetalKvSession *s, const uint32_t *tokens, uin
         if (mp_ensure_init() != 0) return -2;
         uint64_t arch_pool = 0u;
         int32_t rc = 0;
-        /* Reuse a temporary paged pool sized for s->pos + seq_q, populated from scratch?
-         * For multi-step decode with arch flags, keep a persistent pool per session in g_mt_arch_pools[32]. */
-        static uint64_t g_mt_arch_pools[METAL_KV_MAX_SESSIONS];
+        /* Reuse a persistent pool per session in g_mt_arch_pools[32]. */
         uint64_t sidx = (uint64_t)(s - g_mt_kv_sessions);
         if (sidx >= (uint64_t)METAL_KV_MAX_SESSIONS) return -3;
         arch_pool = g_mt_arch_pools[sidx];
@@ -972,7 +1264,6 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
         MetalKvSession *s = mt_kv_get(handle);
         if (!s || !s->finalized || !tokens || !hidden_out || seq_q == 0u || s->pos + seq_q > s->max_seq) return -1;
         if (mp_ensure_init() != 0) return -2;
-        static uint64_t g_mt_raw_pools[METAL_KV_MAX_SESSIONS];
         uint64_t sidx = (uint64_t)(s - g_mt_kv_sessions);
         if (sidx >= (uint64_t)METAL_KV_MAX_SESSIONS) return -3;
         uint64_t raw_pool = g_mt_raw_pools[sidx];
@@ -1085,15 +1376,232 @@ int32_t marrow_metal_kv_batch_step_no_logits(
     }
 }
 
+static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s, uint64_t need_c) {
+    if (p->chunk_cap >= need_c) return 0;
+    uint64_t cap = METAL_KV_PREFILL_CHUNK;
+    if (need_c > cap) cap = need_c;
+    if (p->c_tokens) { marrow_metal_train_free(p->c_tokens); p->c_tokens = 0u; }
+    if (p->c_x) { marrow_metal_train_free(p->c_x); p->c_x = 0u; }
+    if (p->c_h) { marrow_metal_train_free(p->c_h); p->c_h = 0u; }
+    if (p->c_q_in) { marrow_metal_train_free(p->c_q_in); p->c_q_in = 0u; }
+    if (p->c_k_in) { marrow_metal_train_free(p->c_k_in); p->c_k_in = 0u; }
+    if (p->c_v_in) { marrow_metal_train_free(p->c_v_in); p->c_v_in = 0u; }
+    if (p->c_q_rot) { marrow_metal_train_free(p->c_q_rot); p->c_q_rot = 0u; }
+    if (p->c_attn_out) { marrow_metal_train_free(p->c_attn_out); p->c_attn_out = 0u; }
+    if (p->c_gate) { marrow_metal_train_free(p->c_gate); p->c_gate = 0u; }
+    if (p->c_up) { marrow_metal_train_free(p->c_up); p->c_up = 0u; }
+    p->chunk_cap = 0u;
+    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
+    int32_t rc = 0;
+    rc |= marrow_metal_train_alloc(cap * sizeof(uint32_t), &p->c_tokens);
+    rc |= marrow_metal_train_alloc(cap * s->dim * sizeof(float), &p->c_x);
+    rc |= marrow_metal_train_alloc(cap * s->dim * sizeof(float), &p->c_h);
+    rc |= marrow_metal_train_alloc(cap * qd * sizeof(float), &p->c_q_in);
+    rc |= marrow_metal_train_alloc(cap * s->kv_dim * sizeof(float), &p->c_k_in);
+    rc |= marrow_metal_train_alloc(cap * s->kv_dim * sizeof(float), &p->c_v_in);
+    rc |= marrow_metal_train_alloc(cap * qd * sizeof(float), &p->c_q_rot);
+    rc |= marrow_metal_train_alloc(cap * qd * sizeof(float), &p->c_attn_out);
+    rc |= marrow_metal_train_alloc(cap * s->hidden * sizeof(float), &p->c_gate);
+    rc |= marrow_metal_train_alloc(cap * s->hidden * sizeof(float), &p->c_up);
+    if (rc != 0) return -5;
+    p->chunk_cap = cap;
+    return 0;
+}
+
+static void mp_encode_chunk_linear(
+    id<MTLComputeCommandEncoder> e,
+    const MetalKvWeight *w,
+    uint64_t d_x, uint64_t d_y, uint64_t dummy,
+    uint64_t m, uint64_t n, uint64_t k, int32_t add_to_out
+) {
+    if (m >= 8u && g_mt_kv_lib != nil) {
+        mt_kv_encode_linear(e, w, d_x, 0u, d_y, m, n, k, add_to_out, 0);
+        return;
+    }
+    mp_encode_linear(e, w, d_x, d_y, dummy, m, n, k, add_to_out);
+}
+
+static void mp_encode_chunk_body(
+    id<MTLComputeCommandEncoder> e,
+    MetalKvPagedPool *p, const MetalKvSession *s, uint64_t c, uint64_t pos0
+) {
+    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
+    const MetalKvWeight *we = &s->weights[0];
+    id<MTLBuffer> bwe = (we->kind == 1) ? mt_buf(we->d_f16) : (we->kind >= 2) ? mt_buf(we->d_q) : mt_buf(we->d_f32);
+    id<MTLBuffer> bse = (we->kind >= 2 && we->d_scales) ? mt_buf(we->d_scales) : mt_buf(p->d_dummy);
+    id<MTLBuffer> bze = (we->kind == 3 && we->d_zeros) ? mt_buf(we->d_zeros) : mt_buf(p->d_dummy);
+    struct { uint64_t n_ids, dim, gs; uint32_t kind, pad; } ep = { c, s->dim, we->group_size ? we->group_size : 1u, (uint32_t)we->kind, 0u };
+    [e setComputePipelineState:g_mp_emb];
+    [e setBuffer:bwe offset:0 atIndex:0]; [e setBuffer:bse offset:0 atIndex:1]; [e setBuffer:bze offset:0 atIndex:2];
+    [e setBuffer:mt_buf(p->c_tokens) offset:0 atIndex:3]; [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:4];
+    [e setBytes:&ep length:sizeof(ep) atIndex:5];
+    [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    float scale = 1.0f / sqrtf((float)s->head_dim);
+    struct { uint64_t sq, p0, h, kvh, hd; float ms; uint32_t dt; } rqp = {
+        c, pos0, s->heads, s->kv_heads, s->head_dim, s->rope_mscale, (uint32_t)p->kv_dtype
+    };
+    for (uint64_t l = 0u; l < s->depth; ++l) {
+        uint64_t bw = 1u + l * 9u;
+        struct { uint64_t rows, cols; float eps; int32_t uoff; } rp = { c, s->dim, s->eps, s->rmsnorm_unit_offset };
+        [e setComputePipelineState:g_mp_rms];
+        [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->weights[bw].d_f32) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:2]; [e setBytes:&rp length:sizeof(rp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        mp_encode_chunk_linear(e, &s->weights[bw + 1u], p->c_h, p->c_q_in, p->d_dummy, c, qd, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 2u], p->c_h, p->c_k_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 3u], p->c_h, p->c_v_in, p->d_dummy, c, s->kv_dim, s->dim, 0);
+
+        if (s->d_q_bias[l]) {
+            struct { uint64_t r, c; } bp = { c, qd };
+            [e setComputePipelineState:g_mp_bias]; [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_q_bias[l]) offset:0 atIndex:1]; [e setBytes:&bp length:sizeof(bp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)(c * qd), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (s->d_k_bias[l]) {
+            struct { uint64_t r, c; } bp = { c, s->kv_dim };
+            [e setComputePipelineState:g_mp_bias]; [e setBuffer:mt_buf(p->c_k_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_k_bias[l]) offset:0 atIndex:1]; [e setBytes:&bp length:sizeof(bp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->kv_dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (s->d_v_bias[l]) {
+            struct { uint64_t r, c; } bp = { c, s->kv_dim };
+            [e setComputePipelineState:g_mp_bias]; [e setBuffer:mt_buf(p->c_v_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_v_bias[l]) offset:0 atIndex:1]; [e setBytes:&bp length:sizeof(bp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->kv_dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (s->d_q_norm[l]) {
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } qnp = { c * s->heads, s->head_dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mp_rms]; [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_q_norm[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:2]; [e setBytes:&qnp length:sizeof(qnp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (s->d_k_norm[l]) {
+            struct { uint64_t rows, cols; float eps; int32_t uoff; } knp = { c * s->kv_heads, s->head_dim, s->eps, s->rmsnorm_unit_offset };
+            [e setComputePipelineState:g_mp_rms]; [e setBuffer:mt_buf(p->c_k_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->d_k_norm[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->c_k_in) offset:0 atIndex:2]; [e setBytes:&knp length:sizeof(knp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->kv_heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        [e setComputePipelineState:g_mp_rope_q_chunk];
+        [e setBuffer:mt_buf(p->c_q_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(s->d_inv_freq) offset:0 atIndex:2]; [e setBytes:&rqp length:sizeof(rqp) atIndex:3];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)(c * s->heads * (s->head_dim >> 1)), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        id<MTLBuffer> bks = (p->kv_dtype == 2) ? mt_buf(p->k_scale_pool[l]) : mt_buf(p->d_dummy);
+        id<MTLBuffer> bvs = (p->kv_dtype == 2) ? mt_buf(p->v_scale_pool[l]) : mt_buf(p->d_dummy);
+        [e setComputePipelineState:g_mp_kv_append_chunk];
+        [e setBuffer:mt_buf(p->c_k_in) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->c_v_in) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:2]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:3];
+        [e setBuffer:bks offset:0 atIndex:4]; [e setBuffer:bvs offset:0 atIndex:5];
+        [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:6]; [e setBuffer:mt_buf(s->d_inv_freq) offset:0 atIndex:7];
+        [e setBytes:&rqp length:sizeof(rqp) atIndex:8];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->kv_heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        uint64_t eff_win = 0u;
+        if (s->sliding_window > 0u) {
+            int32_t is_local = (s->swa_pattern == 0u) || ((l % s->swa_pattern) != (s->swa_pattern - 1u));
+            if (is_local) eff_win = s->sliding_window;
+        }
+        struct { uint64_t sq, p0, h, kvh, hd, win; float sc, cap; uint32_t dt, pad; } sp = {
+            c, pos0, s->heads, s->kv_heads, s->head_dim, eff_win, scale, s->attn_logit_softcap, (uint32_t)p->kv_dtype, 0u
+        };
+        [e setComputePipelineState:g_mp_sdpa_chunk];
+        [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
+        [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
+        [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
+        [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
+        [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x, p->d_dummy, c, s->dim, qd, 1);
+
+        [e setComputePipelineState:g_mp_rms];
+        [e setBuffer:mt_buf(p->c_x) offset:0 atIndex:0]; [e setBuffer:mt_buf(s->weights[bw + 5u].d_f32) offset:0 atIndex:1];
+        [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:2]; [e setBytes:&rp length:sizeof(rp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)c, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        mp_encode_chunk_linear(e, &s->weights[bw + 6u], p->c_h, p->c_gate, p->d_dummy, c, s->hidden, s->dim, 0);
+        mp_encode_chunk_linear(e, &s->weights[bw + 7u], p->c_h, p->c_up, p->d_dummy, c, s->hidden, s->dim, 0);
+        struct { uint64_t n; int32_t act, pad; } ap = { c * s->hidden, s->ffn_act, 0 };
+        [e setComputePipelineState:g_mp_act];
+        [e setBuffer:mt_buf(p->c_gate) offset:0 atIndex:0]; [e setBuffer:mt_buf(p->c_up) offset:0 atIndex:1];
+        [e setBytes:&ap length:sizeof(ap) atIndex:2];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)ap.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        mp_encode_chunk_linear(e, &s->weights[bw + 8u], p->c_gate, p->c_x, p->d_dummy, c, s->dim, s->hidden, 1);
+    }
+}
+
 int32_t marrow_metal_kv_batch_prefill_slot(
     uint64_t pool_handle, uint64_t slot, const uint32_t *tokens, uint64_t seq_q
 ) {
-    if (!tokens || seq_q == 0u) return -1;
-    for (uint64_t t = 0u; t < seq_q; ++t) {
-        int32_t rc = marrow_metal_kv_batch_step_no_logits(pool_handle, &tokens[t], &slot, 1u);
-        if (rc != 0) return rc;
+    @autoreleasepool {
+        MetalKvPagedPool *p = mp_get_pool(pool_handle);
+        if (!p || !tokens || seq_q == 0u || slot >= p->max_batch) return -1;
+        MetalKvSession *s = mt_kv_get(p->session_handle);
+        if (!s || !s->finalized) return -2;
+        if ((uint64_t)p->h_slot_pos[slot] + seq_q > p->max_seq) return -5;
+        uint64_t max_c = (seq_q < (uint64_t)METAL_KV_PREFILL_CHUNK) ? seq_q : (uint64_t)METAL_KV_PREFILL_CHUNK;
+        if (max_c == 1u) {
+            return marrow_metal_kv_batch_step_no_logits(pool_handle, tokens, &slot, 1u);
+        }
+        int32_t crc = mp_ensure_chunk_bufs(p, s, max_c);
+        if (crc != 0) return crc;
+        uint64_t eb = mp_elem_bytes(p->kv_dtype);
+        int32_t *row = &p->h_block_table[slot * p->max_blocks_per_seq];
+        uint64_t off = 0u;
+        while (off < seq_q) {
+            uint64_t c = seq_q - off;
+            if (c > (uint64_t)METAL_KV_PREFILL_CHUNK) c = (uint64_t)METAL_KV_PREFILL_CHUNK;
+            uint64_t pos0 = (uint64_t)p->h_slot_pos[slot];
+            for (uint64_t t = 0u; t < c; ++t) {
+                uint64_t lblk = (pos0 + t) / METAL_KV_PAGE_TOKENS;
+                if (row[lblk] < 0) {
+                    int32_t np = mp_alloc_page(p);
+                    if (np < 0) return -6;
+                    row[lblk] = np;
+                } else if (p->h_page_refcount[row[lblk]] > 1u) {
+                    int32_t old_p = row[lblk];
+                    int32_t new_p = mp_alloc_page(p);
+                    if (new_p < 0) return -6;
+                    uint64_t page_bytes = p->kv_heads * METAL_KV_PAGE_TOKENS * p->head_dim * eb;
+                    uint64_t so = (uint64_t)old_p * page_bytes;
+                    uint64_t doff = (uint64_t)new_p * page_bytes;
+                    id<MTLCommandBuffer> bcb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+                    id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+                    for (uint64_t l = 0u; l < p->depth; ++l) {
+                        [blit copyFromBuffer:mt_buf(p->k_pool[l]) sourceOffset:so toBuffer:mt_buf(p->k_pool[l]) destinationOffset:doff size:page_bytes];
+                        [blit copyFromBuffer:mt_buf(p->v_pool[l]) sourceOffset:so toBuffer:mt_buf(p->v_pool[l]) destinationOffset:doff size:page_bytes];
+                        if (p->kv_dtype == 2) {
+                            uint64_t sbytes = p->kv_heads * METAL_KV_PAGE_TOKENS * sizeof(float);
+                            uint64_t sso = (uint64_t)old_p * sbytes;
+                            uint64_t sdo = (uint64_t)new_p * sbytes;
+                            [blit copyFromBuffer:mt_buf(p->k_scale_pool[l]) sourceOffset:sso toBuffer:mt_buf(p->k_scale_pool[l]) destinationOffset:sdo size:sbytes];
+                            [blit copyFromBuffer:mt_buf(p->v_scale_pool[l]) sourceOffset:sso toBuffer:mt_buf(p->v_scale_pool[l]) destinationOffset:sdo size:sbytes];
+                        }
+                    }
+                    [blit endEncoding];
+                    [bcb commit];
+                    [bcb waitUntilCompleted];
+                    p->h_page_refcount[old_p] -= 1u;
+                    row[lblk] = new_p;
+                }
+            }
+            memcpy([mt_buf(p->d_block_table) contents], row, (size_t)(p->max_blocks_per_seq * sizeof(int32_t)));
+            memcpy([mt_buf(p->c_tokens) contents], tokens + off, (size_t)(c * sizeof(uint32_t)));
+            id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            mp_encode_chunk_body(e, p, s, c, pos0);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+            p->h_slot_pos[slot] += (uint32_t)c;
+            off += c;
+            if (off == seq_q) {
+                /* Mirror last token hidden state into p->d_x for embeddings callers. */
+                const float *last_h = ((const float *)[mt_buf(p->c_x) contents]) + (c - 1u) * s->dim;
+                memcpy([mt_buf(p->d_x) contents], last_h, (size_t)(s->dim * sizeof(float)));
+            }
+        }
+        return 0;
     }
-    return 0;
 }
 
 #endif

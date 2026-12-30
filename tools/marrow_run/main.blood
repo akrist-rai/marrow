@@ -607,7 +607,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if args.len() > 0u64 && (args[0u64] == "finetune" || args[0u64] == "train" || args[0u64] == "merge-lora" || args[0u64] == "eval") {
         let sub = args[0u64].clone()
-        return provide { RunGpuSys, DiskFsSys, TrainConsole } { run_train_subcommand(sub, args.view_of()) }
+        return provide { RunGpuSys, DiskFsSys, TrainConsole, std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_train_subcommand(sub, args.view_of()) }
     }
     if args.len() > 0u64 && args[0u64] == "hybrid" {
         return provide { RunGpuSys, DiskFsSys } { run_hybrid_subcommand(args.view_of()) }

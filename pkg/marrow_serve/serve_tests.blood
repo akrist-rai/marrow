@@ -255,3 +255,56 @@ test "serve_radix_cache_options_metrics_chunked_auth_and_tools" {
     assert(str_has(tc_ev, "\"delta\":{\"tool_calls\":[{"))
     assert(str_has(tc_ev, "\"finish_reason\":null"))
 }
+
+test "serve_json_object_usage_max_completion_and_batch_embeddings" {
+    let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":24,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"response_format\":{\"type\":\"json_object\"}}"
+    let creq = parse_chat_completion_req(body)?
+    assert(creq.max_tokens == 24u64)
+    assert(creq.include_usage)
+    assert(creq.json_schema == "{\"type\":\"object\"}")
+    let _compiled = marrow_grammar.compile_json_schema_str(creq.json_schema)?
+
+    let fin = build_sse_finish_with_usage_for("chatcmpl-u", "m", "stop", false, true, 12u64, 5u64, 4u64)
+    assert(str_has(fin, "\"finish_reason\":\"stop\""))
+    assert(str_has(fin, "\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"total_tokens\":17,\"cached_tokens\":4}"))
+    assert(str_has(fin, "data: [DONE]\n\n"))
+
+    let e_single = parse_embeddings_req("{\"model\":\"m\",\"input\":\"one\"}")?
+    assert(e_single.inputs.len() == 1u64 && e_single.input_text == "one")
+    let e_batch = parse_embeddings_req("{\"model\":\"m\",\"input\":[\"alpha\",\"beta\"]}")?
+    assert(e_batch.inputs.len() == 2u64 && e_batch.inputs[0u64] == "alpha" && e_batch.inputs[1u64] == "beta")
+
+    provide { MockServeEngine } {
+        let bb = "{\"model\":\"mock-qwen3\",\"input\":[\"a\",\"b\"]}"
+        let raw = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: ${std.bytes.of_str(bb).len()}\r\n\r\n${bb}"
+        let req = parse_http_request(std.bytes.of_str(raw)).get()?
+        let resp = dispatch_http(req)
+        assert(str_has(resp, "200 OK"))
+        assert(str_has(resp, "\"index\":0"))
+        assert(str_has(resp, "\"index\":1"))
+    }
+}
+
+test "serve_text_completion_req_and_sse_formatting" {
+    let treq = parse_text_completion_req("{\"model\":\"m\",\"prompt\":\"Once\",\"max_tokens\":10,\"temperature\":0.5,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":\"END\"}")?
+    assert(treq.prompt == "Once")
+    assert(treq.max_tokens == 10u64)
+    assert(treq.stream && treq.include_usage)
+    assert(treq.stop.len() == 1u64 && treq.stop[0u64] == "END")
+
+    let tarr = parse_text_completion_req("{\"prompt\":[\"First\",\"Second\"],\"logprobs\":5}")?
+    assert(tarr.prompt == "First" && tarr.logprobs)
+
+    let bad = false
+    let _ = parse_text_completion_req("{\"model\":\"m\"}") catch { _ => { bad = true; parse_text_completion_req("{\"prompt\":\"x\"}")? } }
+    assert(bad)
+
+    let chunk = format_text_sse_chunk_for("cmpl-1", "m", " upon")
+    assert(str_has(chunk, "\"object\":\"text_completion\""))
+    assert(str_has(chunk, "\"text\":\" upon\",\"finish_reason\":null"))
+
+    let fin = build_sse_finish_with_usage_for("cmpl-1", "m", "length", true, true, 4u64, 10u64, 2u64)
+    assert(str_has(fin, "\"object\":\"text_completion\""))
+    assert(str_has(fin, "\"finish_reason\":\"length\""))
+    assert(str_has(fin, "\"total_tokens\":14,\"cached_tokens\":2"))
+}

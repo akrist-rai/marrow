@@ -317,6 +317,26 @@ pub fn mt_llama_gpu_train_step_ex(
     do_adamw: bool,
     check_inf_nan: bool,
 ) -> (f32, f32, bool, f64) needs { MetalTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
+    mt_llama_gpu_train_step_ckpt(mut ctx, mut model, d_tokens, d_targets, prec_mode, lr, beta1, beta2, eps, wd, loss_scale, inject_inf, do_adamw, check_inf_nan, false)?
+}
+
+pub fn mt_llama_gpu_train_step_ckpt(
+    mut ctx: marrow_core.Context,
+    mut model: MtLlamaModelGpu,
+    d_tokens: u64,
+    d_targets: u64,
+    prec_mode: i32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    loss_scale: f32,
+    inject_inf: bool,
+    do_adamw: bool,
+    check_inf_nan: bool,
+    grad_checkpoint: bool,
+) -> (f32, f32, bool, f64) needs { MetalTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
     let mark = ctx.begin_scope()
     let start = MetalTrainSys.begin_step()
     if start != 0i32 {
@@ -324,7 +344,7 @@ pub fn mt_llama_gpu_train_step_ex(
         fail marrow_core.MarrowError.Io { detail: "Metal decoder start failed: ${start}" }
     }
     let result = mt_decoder_step(mut ctx, model, d_tokens, d_targets, prec_mode, lr, beta1, beta2,
-        eps, wd, loss_scale, inject_inf, do_adamw, check_inf_nan) catch {
+        eps, wd, loss_scale, inject_inf, do_adamw, check_inf_nan, grad_checkpoint) catch {
         err => {
             let _sync = MetalTrainSys.sync()
             ctx.end_scope_device(mark)
@@ -339,6 +359,100 @@ pub fn mt_llama_gpu_train_step_ex(
 fn mt_train_check(rc: i32) fails { marrow_core.MarrowError } {
     if rc != 0i32 {
         fail marrow_core.MarrowError.Io { detail: "Metal training operation failed: ${rc}" }
+    }
+}
+
+struct MtLayerActs {
+    xn: u64
+    rstd1: u64
+    qr: u64
+    kr: u64
+    vs: u64
+    ao: u64
+    am: u64
+    lse: u64
+    h_mid: u64
+    hn: u64
+    rstd2: u64
+    gate: u64
+    up: u64
+    sw: u64
+    x_next: u64
+}
+
+fn mt_decoder_layer_fwd(
+    mut ctx: marrow_core.Context,
+    ly: MtLlamaLayerGpu,
+    cfg: MtLlamaTrainConfig,
+    x_cur: u64,
+    prec_mode: i32,
+) -> MtLayerActs needs { MetalTrainSys } fails { marrow_core.MarrowError } {
+    let bsz = cfg.batch
+    let seq = cfg.seq_len
+    let bs = bsz * seq
+    let dim = cfg.dim
+    let q_dim = cfg.heads * cfg.head_dim
+    let kv_dim = cfg.kv_heads * cfg.head_dim
+    let hdim = cfg.hidden_dim
+    let hd = cfg.head_dim
+    let scale_attn = 1.0f32 / std.f32.sqrt(hd.to_f32())
+
+    let xn = mt_alloc_temp(mut ctx, bs * dim)?
+    let rstd1 = mt_alloc_temp(mut ctx, bs)?
+    MetalTrainSys.rmsnorm_fwd(x_cur, ly.rms_att.p, xn, rstd1, bs, dim, cfg.eps)
+
+    let q_lin = mt_alloc_temp(mut ctx, bs * q_dim)?
+    let k_lin = mt_alloc_temp(mut ctx, bs * kv_dim)?
+    let v_lin = mt_alloc_temp(mut ctx, bs * kv_dim)?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, q_dim, dim, 1.0f32, xn, ly.wq.p, 0.0f32, q_lin, prec_mode))?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, kv_dim, dim, 1.0f32, xn, ly.wk.p, 0.0f32, k_lin, prec_mode))?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, kv_dim, dim, 1.0f32, xn, ly.wv.p, 0.0f32, v_lin, prec_mode))?
+
+    let qs = mt_alloc_temp(mut ctx, bs * q_dim)?
+    let ks = mt_alloc_temp(mut ctx, bs * kv_dim)?
+    let vs = mt_alloc_temp(mut ctx, bs * kv_dim)?
+    MetalTrainSys.qkv_split(q_lin, qs, bsz, seq, cfg.heads, hd)
+    MetalTrainSys.qkv_split(k_lin, ks, bsz, seq, cfg.kv_heads, hd)
+    MetalTrainSys.qkv_split(v_lin, vs, bsz, seq, cfg.kv_heads, hd)
+
+    let qr = mt_alloc_temp(mut ctx, bs * q_dim)?
+    let kr = mt_alloc_temp(mut ctx, bs * kv_dim)?
+    MetalTrainSys.rope_fwd(qs, qr, bsz * cfg.heads * seq, seq, hd, cfg.rope_theta)
+    MetalTrainSys.rope_fwd(ks, kr, bsz * cfg.kv_heads * seq, seq, hd, cfg.rope_theta)
+
+    let ao = mt_alloc_temp(mut ctx, bs * q_dim)?
+    let lse = mt_alloc_temp(mut ctx, bsz * cfg.heads * seq)?
+    MetalTrainSys.sdpa_fwd(qr, kr, vs, ao, lse, bsz, cfg.heads, cfg.kv_heads, seq, seq, hd, 1i32, scale_attn)
+
+    let am = mt_alloc_temp(mut ctx, bs * q_dim)?
+    MetalTrainSys.qkv_merge(ao, am, bsz, seq, cfg.heads, hd)
+
+    let o_out = mt_alloc_temp(mut ctx, bs * dim)?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, dim, q_dim, 1.0f32, am, ly.wo.p, 0.0f32, o_out, prec_mode))?
+
+    let h_mid = mt_alloc_temp(mut ctx, bs * dim)?
+    MetalTrainSys.add(x_cur, o_out, h_mid, bs * dim)
+
+    let hn = mt_alloc_temp(mut ctx, bs * dim)?
+    let rstd2 = mt_alloc_temp(mut ctx, bs)?
+    MetalTrainSys.rmsnorm_fwd(h_mid, ly.rms_ffn.p, hn, rstd2, bs, dim, cfg.eps)
+
+    let gate = mt_alloc_temp(mut ctx, bs * hdim)?
+    let up = mt_alloc_temp(mut ctx, bs * hdim)?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, hdim, dim, 1.0f32, hn, ly.w_gate.p, 0.0f32, gate, prec_mode))?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, hdim, dim, 1.0f32, hn, ly.w_up.p, 0.0f32, up, prec_mode))?
+
+    let sw = mt_alloc_temp(mut ctx, bs * hdim)?
+    MetalTrainSys.swiglu_fwd(gate, up, sw, bs * hdim)
+
+    let f_out = mt_alloc_temp(mut ctx, bs * dim)?
+    mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, dim, hdim, 1.0f32, sw, ly.w_down.p, 0.0f32, f_out, prec_mode))?
+
+    let x_next = mt_alloc_temp(mut ctx, bs * dim)?
+    MetalTrainSys.add(h_mid, f_out, x_next, bs * dim)
+    MtLayerActs {
+        xn: xn, rstd1: rstd1, qr: qr, kr: kr, vs: vs, ao: ao, am: am, lse: lse,
+        h_mid: h_mid, hn: hn, rstd2: rstd2, gate: gate, up: up, sw: sw, x_next: x_next,
     }
 }
 
@@ -357,7 +471,8 @@ fn mt_decoder_step(
     inject_inf: bool,
     do_adamw: bool,
     check_inf_nan: bool,
-) -> (f32, f32, bool, f64) needs { MetalTrainSys } fails { marrow_core.MarrowError } {
+    grad_checkpoint: bool,
+) -> (f32, f32, bool, f64) needs { MetalTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
     let cfg = model.cfg
     let bsz = cfg.batch
     let seq = cfg.seq_len
@@ -379,8 +494,12 @@ fn mt_decoder_step(
     }
     // The graph requires 3 + 9 * n_l distinct slots. Its count check routes
     // tied weights to the kernels below, which accumulate shared gradients.
-    let graph = MetalTrainSys.llama_graph(handles[0u64..handles.len()], ps.len(), d_tokens, d_targets, d_loss,
-        n_l, bsz, seq, dim, cfg.heads, cfg.kv_heads, hd, hdim, cfg.vocab, cfg.eps, cfg.rope_theta, prec_mode, loss_scale)
+    let graph = if grad_checkpoint {
+        0i32
+    } else {
+        MetalTrainSys.llama_graph(handles[0u64..handles.len()], ps.len(), d_tokens, d_targets, d_loss,
+            n_l, bsz, seq, dim, cfg.heads, cfg.kv_heads, hd, hdim, cfg.vocab, cfg.eps, cfg.rope_theta, prec_mode, loss_scale)
+    }
     if graph == 0i32 {
         for i in 0u64..ps.len() { MetalTrainSys.zero(ps[i].g, ps[i].n) }
 
@@ -405,76 +524,32 @@ fn mt_decoder_step(
 
         for li in 0u64..n_l {
             let ly = model.layers[li]
-            let xn = mt_alloc_temp(mut ctx, bs * dim)?
-            let rstd1 = mt_alloc_temp(mut ctx, bs)?
-            MetalTrainSys.rmsnorm_fwd(x_cur, ly.rms_att.p, xn, rstd1, bs, dim, cfg.eps)
-
-            let q_lin = mt_alloc_temp(mut ctx, bs * q_dim)?
-            let k_lin = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            let v_lin = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, q_dim, dim, 1.0f32, xn, ly.wq.p, 0.0f32, q_lin, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, kv_dim, dim, 1.0f32, xn, ly.wk.p, 0.0f32, k_lin, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, kv_dim, dim, 1.0f32, xn, ly.wv.p, 0.0f32, v_lin, prec_mode))?
-
-            let qs = mt_alloc_temp(mut ctx, bs * q_dim)?
-            let ks = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            let vs = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            MetalTrainSys.qkv_split(q_lin, qs, bsz, seq, cfg.heads, hd)
-            MetalTrainSys.qkv_split(k_lin, ks, bsz, seq, cfg.kv_heads, hd)
-            MetalTrainSys.qkv_split(v_lin, vs, bsz, seq, cfg.kv_heads, hd)
-
-            let qr = mt_alloc_temp(mut ctx, bs * q_dim)?
-            let kr = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            MetalTrainSys.rope_fwd(qs, qr, bsz * cfg.heads * seq, seq, hd, cfg.rope_theta)
-            MetalTrainSys.rope_fwd(ks, kr, bsz * cfg.kv_heads * seq, seq, hd, cfg.rope_theta)
-
-            let ao = mt_alloc_temp(mut ctx, bs * q_dim)?
-            let lse = mt_alloc_temp(mut ctx, bsz * cfg.heads * seq)?
-            MetalTrainSys.sdpa_fwd(qr, kr, vs, ao, lse, bsz, cfg.heads, cfg.kv_heads, seq, seq, hd, 1i32, scale_attn)
-
-            let am = mt_alloc_temp(mut ctx, bs * q_dim)?
-            MetalTrainSys.qkv_merge(ao, am, bsz, seq, cfg.heads, hd)
-
-            let o_out = mt_alloc_temp(mut ctx, bs * dim)?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, dim, q_dim, 1.0f32, am, ly.wo.p, 0.0f32, o_out, prec_mode))?
-
-            let h_mid = mt_alloc_temp(mut ctx, bs * dim)?
-            MetalTrainSys.add(x_cur, o_out, h_mid, bs * dim)
-
-            let hn = mt_alloc_temp(mut ctx, bs * dim)?
-            let rstd2 = mt_alloc_temp(mut ctx, bs)?
-            MetalTrainSys.rmsnorm_fwd(h_mid, ly.rms_ffn.p, hn, rstd2, bs, dim, cfg.eps)
-
-            let gate = mt_alloc_temp(mut ctx, bs * hdim)?
-            let up = mt_alloc_temp(mut ctx, bs * hdim)?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, hdim, dim, 1.0f32, hn, ly.w_gate.p, 0.0f32, gate, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, hdim, dim, 1.0f32, hn, ly.w_up.p, 0.0f32, up, prec_mode))?
-
-            let sw = mt_alloc_temp(mut ctx, bs * hdim)?
-            MetalTrainSys.swiglu_fwd(gate, up, sw, bs * hdim)
-
-            let f_out = mt_alloc_temp(mut ctx, bs * dim)?
-            mt_train_check(MetalTrainSys.gemm_f32(0i32, 1i32, bs, dim, hdim, 1.0f32, sw, ly.w_down.p, 0.0f32, f_out, prec_mode))?
-
-            let x_next = mt_alloc_temp(mut ctx, bs * dim)?
-            MetalTrainSys.add(h_mid, f_out, x_next, bs * dim)
-
             x_saved.push(x_cur)
-            xn_saved.push(xn)
-            rstd_att_s.push(rstd1)
-            qr_saved.push(qr)
-            kr_saved.push(kr)
-            vs_saved.push(vs)
-            ao_saved.push(ao)
-            am_saved.push(am)
-            lse_saved.push(lse)
-            h_saved.push(h_mid)
-            hn_saved.push(hn)
-            rstd_ffn_s.push(rstd2)
-            g_saved.push(gate)
-            u_saved.push(up)
-            sw_saved.push(sw)
-            x_cur = x_next
+            if grad_checkpoint {
+                let x_next = mt_alloc_temp(mut ctx, bs * dim)?
+                let lmark = ctx.begin_scope()
+                let acts = mt_decoder_layer_fwd(mut ctx, ly, cfg, x_cur, prec_mode)?
+                MetalTrainSys.d2d(x_next, acts.x_next, bs * dim * 4u64)
+                ctx.end_scope_device(lmark)
+                x_cur = x_next
+            } else {
+                let acts = mt_decoder_layer_fwd(mut ctx, ly, cfg, x_cur, prec_mode)?
+                xn_saved.push(acts.xn)
+                rstd_att_s.push(acts.rstd1)
+                qr_saved.push(acts.qr)
+                kr_saved.push(acts.kr)
+                vs_saved.push(acts.vs)
+                ao_saved.push(acts.ao)
+                am_saved.push(acts.am)
+                lse_saved.push(acts.lse)
+                h_saved.push(acts.h_mid)
+                hn_saved.push(acts.hn)
+                rstd_ffn_s.push(acts.rstd2)
+                g_saved.push(acts.gate)
+                u_saved.push(acts.up)
+                sw_saved.push(acts.sw)
+                x_cur = acts.x_next
+            }
         }
 
         let x_final = mt_alloc_temp(mut ctx, bs * dim)?
@@ -497,25 +572,33 @@ fn mt_decoder_step(
         for rev in 0u64..n_l {
             let li = n_l - 1u64 - rev
             let ly = model.layers[li]
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, dim, hdim, bs, 1.0f32, dx_cur, sw_saved[li], 1.0f32, ly.w_down.g, prec_mode))?
+            let dx_prev = mt_alloc_temp(mut ctx, bs * dim)?
+            let bmark = ctx.begin_scope()
+            let (l_xn, l_rs1, l_qr, l_kr, l_vs, l_ao, l_am, l_lse, l_h, l_hn, l_rs2, l_g, l_u, l_sw) = if grad_checkpoint {
+                let ra = mt_decoder_layer_fwd(mut ctx, ly, cfg, x_saved[li], prec_mode)?
+                (ra.xn, ra.rstd1, ra.qr, ra.kr, ra.vs, ra.ao, ra.am, ra.lse, ra.h_mid, ra.hn, ra.rstd2, ra.gate, ra.up, ra.sw)
+            } else {
+                (xn_saved[li], rstd_att_s[li], qr_saved[li], kr_saved[li], vs_saved[li], ao_saved[li], am_saved[li], lse_saved[li], h_saved[li], hn_saved[li], rstd_ffn_s[li], g_saved[li], u_saved[li], sw_saved[li])
+            }
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, dim, hdim, bs, 1.0f32, dx_cur, l_sw, 1.0f32, ly.w_down.g, prec_mode))?
             let dsw = mt_alloc_temp(mut ctx, bs * hdim)?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, hdim, dim, 1.0f32, dx_cur, ly.w_down.p, 0.0f32, dsw, prec_mode))?
 
             let dg = mt_alloc_temp(mut ctx, bs * hdim)?
             let du = mt_alloc_temp(mut ctx, bs * hdim)?
-            MetalTrainSys.swiglu_bwd(dsw, g_saved[li], u_saved[li], dg, du, bs * hdim)
+            MetalTrainSys.swiglu_bwd(dsw, l_g, l_u, dg, du, bs * hdim)
 
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, hdim, dim, bs, 1.0f32, dg, hn_saved[li], 1.0f32, ly.w_gate.g, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, hdim, dim, bs, 1.0f32, du, hn_saved[li], 1.0f32, ly.w_up.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, hdim, dim, bs, 1.0f32, dg, l_hn, 1.0f32, ly.w_gate.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, hdim, dim, bs, 1.0f32, du, l_hn, 1.0f32, ly.w_up.g, prec_mode))?
             let dhn = mt_alloc_temp(mut ctx, bs * dim)?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, dim, hdim, 1.0f32, dg, ly.w_gate.p, 0.0f32, dhn, prec_mode))?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, dim, hdim, 1.0f32, du, ly.w_up.p, 1.0f32, dhn, prec_mode))?
 
             let dh_mid = mt_alloc_temp(mut ctx, bs * dim)?
-            MetalTrainSys.rmsnorm_bwd(dhn, h_saved[li], ly.rms_ffn.p, rstd_ffn_s[li], dh_mid, ly.rms_ffn.g, bs, dim)
+            MetalTrainSys.rmsnorm_bwd(dhn, l_h, ly.rms_ffn.p, l_rs2, dh_mid, ly.rms_ffn.g, bs, dim)
             MetalTrainSys.add_inplace(dh_mid, dx_cur, bs * dim)
 
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, dim, q_dim, bs, 1.0f32, dh_mid, am_saved[li], 1.0f32, ly.wo.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, dim, q_dim, bs, 1.0f32, dh_mid, l_am, 1.0f32, ly.wo.g, prec_mode))?
             let dam = mt_alloc_temp(mut ctx, bs * q_dim)?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, q_dim, dim, 1.0f32, dh_mid, ly.wo.p, 0.0f32, dam, prec_mode))?
 
@@ -526,7 +609,7 @@ fn mt_decoder_step(
             let dqr = mt_alloc_temp(mut ctx, bs * q_dim)?
             let dkr = mt_alloc_temp(mut ctx, bs * kv_dim)?
             let dvs = mt_alloc_temp(mut ctx, bs * kv_dim)?
-            MetalTrainSys.sdpa_bwd(dao, ao_saved[li], qr_saved[li], kr_saved[li], vs_saved[li], lse_saved[li], delta, dqr, dkr, dvs, bsz, cfg.heads, cfg.kv_heads, seq, seq, hd, 1i32, scale_attn)
+            MetalTrainSys.sdpa_bwd(dao, l_ao, l_qr, l_kr, l_vs, l_lse, delta, dqr, dkr, dvs, bsz, cfg.heads, cfg.kv_heads, seq, seq, hd, 1i32, scale_attn)
 
             let dqs = mt_alloc_temp(mut ctx, bs * q_dim)?
             let dks = mt_alloc_temp(mut ctx, bs * kv_dim)?
@@ -540,18 +623,18 @@ fn mt_decoder_step(
             MetalTrainSys.qkv_merge(dks, dk_lin, bsz, seq, cfg.kv_heads, hd)
             MetalTrainSys.qkv_merge(dvs, dv_lin, bsz, seq, cfg.kv_heads, hd)
 
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, q_dim, dim, bs, 1.0f32, dq_lin, xn_saved[li], 1.0f32, ly.wq.g, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, kv_dim, dim, bs, 1.0f32, dk_lin, xn_saved[li], 1.0f32, ly.wk.g, prec_mode))?
-            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, kv_dim, dim, bs, 1.0f32, dv_lin, xn_saved[li], 1.0f32, ly.wv.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, q_dim, dim, bs, 1.0f32, dq_lin, l_xn, 1.0f32, ly.wq.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, kv_dim, dim, bs, 1.0f32, dk_lin, l_xn, 1.0f32, ly.wk.g, prec_mode))?
+            mt_train_check(MetalTrainSys.gemm_f32(1i32, 0i32, kv_dim, dim, bs, 1.0f32, dv_lin, l_xn, 1.0f32, ly.wv.g, prec_mode))?
 
             let dxn = mt_alloc_temp(mut ctx, bs * dim)?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, dim, q_dim, 1.0f32, dq_lin, ly.wq.p, 0.0f32, dxn, prec_mode))?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, dim, kv_dim, 1.0f32, dk_lin, ly.wk.p, 1.0f32, dxn, prec_mode))?
             mt_train_check(MetalTrainSys.gemm_f32(0i32, 0i32, bs, dim, kv_dim, 1.0f32, dv_lin, ly.wv.p, 1.0f32, dxn, prec_mode))?
 
-            let dx_prev = mt_alloc_temp(mut ctx, bs * dim)?
-            MetalTrainSys.rmsnorm_bwd(dxn, x_saved[li], ly.rms_att.p, rstd_att_s[li], dx_prev, ly.rms_att.g, bs, dim)
+            MetalTrainSys.rmsnorm_bwd(dxn, x_saved[li], ly.rms_att.p, l_rs1, dx_prev, ly.rms_att.g, bs, dim)
             MetalTrainSys.add_inplace(dx_prev, dh_mid, bs * dim)
+            if grad_checkpoint { ctx.end_scope_device(bmark) }
             dx_cur = dx_prev
         }
 

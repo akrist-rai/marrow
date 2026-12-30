@@ -19,7 +19,7 @@ uv run --no-project python tests/hybrid25_consumer.py
 uv run --no-project python tests/ddp_processes.py
 ~~~
 
-- [x] Windows ran 392 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
+- [x] Windows ran 394 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
 - [x] A new project built and generated tokens. The standalone [Hybrid 25M example](../examples/hybrid25/README.md) passed its small CPU fixture on Windows and Linux. The fixture checks reload, invalid input, output preservation and unchanged sources.
 - [x] [Distributed training](../examples/ddp/README.md) passed with two and three CPU processes on Windows and Linux. Include the root `workspace.blood` when packaging this test.
 
@@ -195,7 +195,14 @@ The 32-weight regression control isolated the change in relay behavior.
 With the same worker binaries, simultaneous binary exchange increased median throughput from 536 to 1,041 examples per second over three trials per relay.
 The largest error relative to the double-precision reference was below 0.000000052.
 
+## Wave 4 competitor-gap closure (PC + Apple M5 Metal)
+
+- [x] **Wave 4A (Metal paged prefill & persistent aux pools):** Vectorized `mp_linear_any` (`float4`/`half4`/`char4`/`uchar2`), added chunked paged prefill (`128` tok/chunk, single command buffer reusing `mt_kv_encode_linear` NAX/`simdgroup_half8x8` for `m >= 8`), persistent `g_mt_embed_pools` (freed in `marrow_metal_kv_close`), and zero-copy chunk KV append/SDPA in `pkg/marrow_metal/metal_kv_paged.h`. Verified on Apple M5 Metal via `tests/phase_e4_serve_grammar_gate.py` 4/4 PASS (`sse_8_concurrent_ms` dropped from `41.4` to `14.88 ms`, 2.78x faster, `leak=0`) and repeated `/v1/embeddings` bitwise identical.
+- [x] **Wave 4B (Autograd, Metal train parity & MT CPU CLI):** Removed duplicate `dev_linear` + `dev_ce_fwd_bwd` recompute and per-chunk D2H syncs in `ChunkedCrossEntropy`, switched `clip_grad_norm_p_` to a single GPU-to-CPU sync, added Metal MSL `affine_scan` (`case 56`, `57`), `flag_nonfinite` (`case 63`), parallel 128-thread norm/softmax backward, and `grad_checkpoint` in `marrow_metal`/`marrow_metal_nn`, removed redundant `repeat_kv_heads` in `lora.blood`, and enabled `marrow_cpu_mt.CpuMt` in `marrow_run` CPU train/finetune. Verified on PC (`394/394` Blood tests, `blood check --all-errors` clean) and Apple M5 Metal (`gpu_general_autograd_gate.py` 21/21 arch/dtype PASS, live parity probe `affine_scan stride=1 fwd=7.45e-8`, `stride=width fwd=5.96e-8`, `chunked_ce dl=4.77e-7 dh=1.40e-9 dw=6.29e-9`, `clip_grad_norm_p_ diff=0.0`, `grad_checkpoint dl=4.77e-7 max_gd=3.35e-8`).
+- [x] **Wave 4C (OpenAI API parity, fair scheduler & prefix cache reuse):** Added `response_format: {"type":"json_object"}`, `max_completion_tokens`, `stream_options.include_usage`, `POST /v1/completions` (sync + stream), batch `POST /v1/embeddings`, non-blocking `tool_choice: "auto"` SSE streaming, fair prefill/decode interleaving (cap 1 prefill chunk per tick when decoders are active), and multi-turn `prepare_prefix_cache` reuse in `marrow_run chat` and `marrow_mcp`. Verified on PC (`394/394` tests, `mcp_client_regression.py` 23 error cases PASS) and Apple M5 Metal (`phase_e4_serve_grammar_gate.py` 4/4 PASS at `sse_8_concurrent_ms=28.1 ms`, live HTTP smoke PASS for `json_object`, `stream_options.include_usage` with `cached_tokens=5`, `/v1/completions` sync+stream, batch `/v1/embeddings` norm `1.0`, `tool_choice: "auto"` stream, and `marrow_run chat` multi-turn).
+- [ ] Live RTX 3060 timing reruns remain deferred while the desktop GPU is occupied by a live inference server (`9860/12288 MiB` at `95 %` utilization).
+
 ## Open hardware checks
 
-- [ ] Run the modified kernels on Apple hardware. Compare partial gather and scatter, repeated indices, invalid bounds and gradients against CPU. Check allocation counts after teardown. Affine scan currently has CPU and CUDA implementations.
+- [ ] Run the modified partial gather and scatter kernels on Apple hardware. Compare repeated indices, invalid bounds and gradients against CPU. Check allocation counts after teardown. (Metal `affine_scan` is now implemented and verified against CPU on Apple M5 for `stride=1` and `stride=width`, forward and backward.)
 - [ ] On physical Android and iOS devices, run the digit, residual and cancellation fixtures. Save logits, memory use, latency and device details. Keep object compilation and emulation results separate.

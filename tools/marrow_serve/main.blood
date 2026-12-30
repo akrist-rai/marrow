@@ -182,6 +182,10 @@ struct ActiveGen {
     keep_alive: bool
     inbox: std.bytes.Bytes
     stream_sse: bool
+    is_text_completion: bool
+    include_usage: bool
+    buffer_tools: bool
+    tool_stream_decided: bool
     use_grammar: bool
     has_tools: bool
     schema: marrow_grammar.GrammarSchema
@@ -360,6 +364,24 @@ fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":")
     marrow_serve.push_json_string(mut out, ag.request_id.clone())
+    if ag.is_text_completion {
+        out.push_str(",\"object\":\"text_completion\",\"model\":")
+        marrow_serve.push_json_string(mut out, model)
+        out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+        marrow_serve.push_json_string(mut out, text_out)
+        out.push_str(",\"finish_reason\":")
+        marrow_serve.push_json_string(mut out, ag.finish_reason.clone())
+        if ag.want_logprobs {
+            out.push_str(",\"logprobs\":{\"content\":[")
+            for li in 0u64..ag.logprobs_entries.len() {
+                if li > 0u64 { out.push_str(",") }
+                out.push_str(ag.logprobs_entries[li].clone())
+            }
+            out.push_str("]}")
+        }
+        out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${ag.cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
     out.push_str(",\"object\":\"chat.completion\",\"model\":")
     marrow_serve.push_json_string(mut out, model)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"")
@@ -728,6 +750,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let tokens_generated_total: u64 = 0u64
     let server_id = std.perf.now_ns()
     let call_seq: u64 = 0u64
+    let sched_cursor: u64 = 0u64
 
     std.sys.Stdio.write_out("marrow_serve ready http://${host}:${port} model=${model_id} paged_batch=${have_batch} max_batch=${max_batch}\n") catch { _ => {} }
 
@@ -772,13 +795,15 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     if req_opt is .Some(req) {
                         let authorized = marrow_serve.check_bearer_auth(req.authorization.clone(), api_key.clone())
                         let is_chat = authorized && req.method == "POST" && req.path == "/v1/chat/completions"
-                        let free_slot: Option<u64> = if is_chat && have_batch {
+                        let is_text_comp = authorized && req.method == "POST" && req.path == "/v1/completions"
+                        let needs_slot = is_chat || is_text_comp
+                        let free_slot: Option<u64> = if needs_slot && have_batch {
                             alloc_free_slot(gens.view_of(), max_batch, radix)
                         } else {
                             .None
                         }
                         // Leave the complete request queued until admission.
-                        if is_chat && have_batch && free_slot.is_none() {
+                        if needs_slot && have_batch && free_slot.is_none() {
                             idles[ii].waiting = true
                             ii += 1u64
                             continue
@@ -824,28 +849,42 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             if !ka { drop_conn = true }
                         } else if req.method == "POST" && req.path == "/v1/embeddings" {
                             let ereq = marrow_serve.parse_embeddings_req(req.body.clone()) catch {
-                                _ => marrow_serve.EmbeddingsReq { model: model_id.clone(), input_text: "" }
+                                err => {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    handled += 1u64
+                                    if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                    continue
+                                }
                             }
-                            let eu = tok.encode(ereq.input_text, false)
-                            if eu.is_empty() { eu.push(0u32) }
-                            let e_ids = eu.view_of()
+                            let eout = std.bytes.Bytes.new()
+                            eout.push_str("{\"object\":\"list\",\"model\":")
+                            marrow_serve.push_json_string(mut eout, model_id.clone())
+                            eout.push_str(",\"data\":[")
+                            let total_toks: u64 = 0u64
+                            let emb_err: i32 = 0i32
                             let hid = Vec.with_capacity<f32>(dim_n)
                             for _z in 0u64..dim_n { hid.push(0.0f32) }
-                            // Uses isolated temporary KV path -> NEVER wipes session or radix prefix cache!
-                            let hrc = ServeGpuSys.kv_forward_hidden(g.session, e_ids, e_ids.len(), mut hid.view_of_mut())
-                            if hrc != 0i32 {
-                                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(500u32, "Internal Server Error", "application/json", "{\"error\":\"embeddings failed: ${hrc}\"}", ka))
-                            } else {
-                                let eout = std.bytes.Bytes.new()
-                                eout.push_str("{\"object\":\"list\",\"model\":")
-                                marrow_serve.push_json_string(mut eout, model_id.clone())
-                                eout.push_str(",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[")
+                            for ei_idx in 0u64..ereq.inputs.len() {
+                                let eu = tok.encode(ereq.inputs[ei_idx].clone(), false)
+                                if eu.is_empty() { eu.push(0u32) }
+                                let e_ids = eu.view_of()
+                                total_toks += e_ids.len()
+                                // Uses isolated persistent aux pool -> NEVER wipes session or radix prefix cache!
+                                let hrc = ServeGpuSys.kv_forward_hidden(g.session, e_ids, e_ids.len(), mut hid.view_of_mut())
+                                if hrc != 0i32 { emb_err = hrc; break }
+                                if ei_idx > 0u64 { eout.push_str(",") }
+                                eout.push_str("{\"object\":\"embedding\",\"index\":${ei_idx},\"embedding\":[")
                                 for ei in 0u64..dim_n {
                                     if ei > 0u64 { eout.push_str(",") }
                                     let vs = ""; std.text.push_f64(mut vs, hid[ei].to_f64(), 6u8)
                                     eout.push_str(vs)
                                 }
-                                eout.push_str("]}],\"usage\":{\"prompt_tokens\":${e_ids.len()},\"total_tokens\":${e_ids.len()}}}")
+                                eout.push_str("]}")
+                            }
+                            if emb_err != 0i32 {
+                                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(500u32, "Internal Server Error", "application/json", "{\"error\":\"embeddings failed: ${emb_err}\"}", ka))
+                            } else {
+                                eout.push_str("],\"usage\":{\"prompt_tokens\":${total_toks},\"total_tokens\":${total_toks}}}")
                                 let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", std.bytes.Bytes.into_str_lossy(move eout), ka))
                             }
                             handled += 1u64
@@ -1035,6 +1074,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         keep_alive: ka && !creq.stream,
                                         inbox: std.mem.replace(mut idles[ii].inbox, std.bytes.Bytes.new()),
                                         stream_sse: creq.stream,
+                                        is_text_completion: false,
+                                        include_usage: creq.include_usage,
+                                        buffer_tools: force_tool_grammar,
+                                        tool_stream_decided: !has_tools || force_tool_grammar,
                                         use_grammar: use_grammar,
                                         has_tools: has_tools,
                                         schema: move schema,
@@ -1047,6 +1090,83 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gen_u: Vec.new<u32>(),
                                         stop_strs: move stops,
                                         want_logprobs: creq.logprobs,
+                                        logprobs_entries: Vec.new<str>(),
+                                        emitted_bytes: 0u64,
+                                        grammar_bytes: 0u64,
+                                        cached_n: cached_n,
+                                        ttft_ms: 0.0f64,
+                                        start_ns: std.perf.now_ns(),
+                                        first_tok_ns: 0u64,
+                                        finish_reason: "length",
+                                    })
+                                    move_to_gen = true
+                                }
+                            } else {
+                                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(503u32, "Service Unavailable", "application/json", "{\"error\":\"paged batch pool unavailable\"}", false))
+                                handled += 1u64
+                                drop_conn = true
+                            }
+                        } else if is_text_comp {
+                            if free_slot is .Some(fallback) {
+                                let treq = marrow_serve.parse_text_completion_req(req.body.clone()) catch { err => {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    handled += 1u64
+                                    if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                    continue
+                                } }
+                                let p_u = tok.encode(treq.prompt.clone(), false)
+                                if p_u.is_empty() { p_u.push(0u32) }
+                                if p_u.len() >= max_seq {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq\"}", ka))
+                                    handled += 1u64
+                                    if !ka { drop_conn = true }
+                                } else {
+                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
+                                    let gcfg = marrow_nn.GenerateConfig.default(treq.max_tokens)
+                                    if p_u.len() + gcfg.max_new_tokens > max_seq { gcfg.max_new_tokens = max_seq - p_u.len() }
+                                    gcfg.temperature = treq.temperature
+                                    gcfg.top_p = treq.top_p
+                                    gcfg.top_k = treq.top_k
+                                    gcfg.repetition_penalty = treq.repetition_penalty
+                                    gcfg.presence_penalty = treq.presence_penalty
+                                    gcfg.frequency_penalty = treq.frequency_penalty
+                                    for ei in 0u64..eos_all.len() {
+                                        if gcfg.eos_token_id < 0i64 { gcfg.eos_token_id = eos_all[ei] }
+                                        else { gcfg.stop_token_ids.push(eos_all[ei]) }
+                                    }
+                                    let eff_seed: u64 = if treq.seed >= 0i64 { treq.seed.to_u64() } else { 42u64 + handled }
+                                    let history = Vec.with_capacity<i64>(p_u.len() + gcfg.max_new_tokens)
+                                    for hi in 0u64..p_u.len() { history.push(p_u[hi].to_i64()) }
+                                    if treq.stream {
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_headers())
+                                    }
+                                    let stops = Vec.new<str>()
+                                    for si in 0u64..treq.stop.len() { stops.push(treq.stop[si].clone()) }
+                                    call_seq += 1u64
+                                    gens.push(ActiveGen {
+                                        request_id: "cmpl-${server_id}-${call_seq}",
+                                        active: true,
+                                        slot: slot,
+                                        raw_fd: fd_raw,
+                                        keep_alive: ka && !treq.stream,
+                                        inbox: std.mem.replace(mut idles[ii].inbox, std.bytes.Bytes.new()),
+                                        stream_sse: treq.stream,
+                                        is_text_completion: true,
+                                        include_usage: treq.include_usage,
+                                        buffer_tools: false,
+                                        tool_stream_decided: true,
+                                        use_grammar: false,
+                                        has_tools: false,
+                                        schema: marrow_grammar.GrammarSchema.any_json(),
+                                        gstate: marrow_grammar.GrammarState.new(marrow_grammar.GrammarSchema.any_json()),
+                                        gcfg: move gcfg,
+                                        rng: marrow_core.PhiloxState { seed: eff_seed, offset: 0u64 },
+                                        prompt_ids: move p_u,
+                                        prefill_idx: cached_n,
+                                        history: move history,
+                                        gen_u: Vec.new<u32>(),
+                                        stop_strs: move stops,
+                                        want_logprobs: treq.logprobs,
                                         logprobs_entries: Vec.new<str>(),
                                         emitted_bytes: 0u64,
                                         grammar_bytes: 0u64,
@@ -1085,13 +1205,22 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 }
             }
 
-            // 3. Chunked paged prefill (no LM-head or D2H logits), then batched decode step.
+            // 3. Fair chunked paged prefill (cap 1 chunk/tick when decoders are active), then batched decode step.
             let b_toks = Vec.with_capacity<u32>(max_batch)
             let b_slots = Vec.with_capacity<u64>(max_batch)
             let b_gidx = Vec.with_capacity<u64>(max_batch)
             let did_prefill = false
-
-            for gi in 0u64..gens.len() {
+            let has_decoders = false
+            for di in 0u64..gens.len() {
+                if gens[di].active && gens[di].prefill_idx + 1u64 >= gens[di].prompt_ids.len() {
+                    has_decoders = true
+                    break
+                }
+            }
+            let prefill_chunks: u64 = 0u64
+            let glen = gens.len()
+            for step_i in 0u64..glen {
+                let gi = (sched_cursor + step_i) % glen
                 if !gens[gi].active { continue }
                 let fd_raw = gens[gi].raw_fd
                 if read_inbox(fd_raw, mut gens[gi].inbox) is .Failed {
@@ -1103,6 +1232,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 }
                 let pid_len = gens[gi].prompt_ids.len()
                 if gens[gi].prefill_idx + 1u64 < pid_len {
+                    if has_decoders && prefill_chunks >= 1u64 { continue }
                     let rem = pid_len - 1u64 - gens[gi].prefill_idx
                     let chunk = if rem > 128u64 { 128u64 } else { rem }
                     let pslice = gens[gi].prompt_ids.view_of()[gens[gi].prefill_idx..(gens[gi].prefill_idx + chunk)]
@@ -1118,6 +1248,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         continue
                     }
                     gens[gi].prefill_idx += chunk
+                    prefill_chunks += 1u64
                     did_prefill = true
                     if gens[gi].prefill_idx + 1u64 < pid_len { continue }
                 }
@@ -1132,6 +1263,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     b_gidx.push(gi)
                 }
             }
+            if glen > 0u64 { sched_cursor = (sched_cursor + 1u64) % glen }
 
             if !b_toks.is_empty() {
                 let bn = b_toks.len()
@@ -1205,15 +1337,29 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     done = true
                                 }
                             }
+                            if gens[gi].stream_sse && gens[gi].has_tools && !gens[gi].tool_stream_decided {
+                                let fb = std.bytes.of_str(full)
+                                for fi in 0u64..fb.len() {
+                                    let b0 = fb[fi]
+                                    if b0 == 32u8 || b0 == 9u8 || b0 == 10u8 || b0 == 13u8 { continue }
+                                    gens[gi].buffer_tools = b0 == 123u8
+                                    gens[gi].tool_stream_decided = true
+                                    break
+                                }
+                            }
                             let (delta, stopped) = marrow_serve.completion_delta(full, gens[gi].emitted_bytes, gens[gi].stop_strs.view_of(), done)
                             if stopped {
                                 gens[gi].finish_reason = "stop"
                                 done = true
                             }
-                            if gens[gi].stream_sse && gens[gi].has_tools {
+                            if gens[gi].stream_sse && (gens[gi].buffer_tools || !gens[gi].tool_stream_decided) {
                                 if done { text_out = delta }
                             } else if gens[gi].stream_sse && !delta.is_empty() {
-                                let chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), delta)
+                                let chunk = if gens[gi].is_text_completion {
+                                    marrow_serve.format_text_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), delta)
+                                } else {
+                                    marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), delta)
+                                }
                                 let ev = marrow_serve.build_sse_event(chunk)
                                 if !send_raw_ok(gens[gi].raw_fd, ev) {
                                     close_raw_fd(gens[gi].raw_fd)
@@ -1231,7 +1377,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         if done {
                             park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                             if gens[gi].stream_sse {
-                                if gens[gi].has_tools && !text_out.is_empty() {
+                                if gens[gi].buffer_tools && !text_out.is_empty() {
                                     if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
                                         let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
                                         let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(tc_chunk))
@@ -1241,7 +1387,16 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
                                     }
                                 }
-                                let terminal = marrow_serve.build_sse_finish_for(gens[gi].request_id.clone(), model_id.clone(), gens[gi].finish_reason.clone())
+                                let terminal = marrow_serve.build_sse_finish_with_usage_for(
+                                    gens[gi].request_id.clone(),
+                                    model_id.clone(),
+                                    gens[gi].finish_reason.clone(),
+                                    gens[gi].is_text_completion,
+                                    gens[gi].include_usage,
+                                    gens[gi].prompt_ids.len(),
+                                    gens[gi].gen_u.len(),
+                                    gens[gi].cached_n,
+                                )
                                 let _ = send_raw_ok(gens[gi].raw_fd, terminal)
                                 close_raw_fd(gens[gi].raw_fd)
                             } else {

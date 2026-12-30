@@ -77,7 +77,7 @@ fn inspect_scaled_gradients(
         let gm = ctx.resolve_meta(g)?
         check_alignment(pm, gm)?
         count += 1u64
-        if gm.device is marrow_core.Device.Cuda { .. } {
+        if gm.device is marrow_core.Device.Cuda { .. } || gm.device is marrow_core.Device.Metal { .. } {
             let flag = gradient_flag(mut ctx, mut flags, gm.device)?
             let local = ctx.begin_scope()
             defer ctx.end_scope_backend(local)

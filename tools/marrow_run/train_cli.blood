@@ -505,7 +505,7 @@ fn run_finetune_body(
     0u8
 }
 
-fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys, marrow_core.Backend } {
     let model_dir = ""
     let data_path = ""
     let out_dir = ""
@@ -603,9 +603,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
             run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, true, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
         }
     } else {
-        provide { marrow_core.Backend.CpuSimd } {
-            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
-        }
+        run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
     }
 }
 
@@ -783,7 +781,7 @@ fn run_train_body(
     0u8
 }
 
-fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys, marrow_core.Backend } {
     let arch = "tiny"
     let data_path = ""
     let save_ckpt = ""
@@ -869,9 +867,7 @@ fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.St
             run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
         }
     } else {
-        provide { marrow_core.Backend.CpuSimd } {
-            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
-        }
+        run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
     }
 }
 
@@ -1192,7 +1188,7 @@ fn run_eval_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     }
 }
 
-pub fn run_train_subcommand(subcmd: str, args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+pub fn run_train_subcommand(subcmd: str, args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys, marrow_core.Backend } {
     let problem = train_args_error(subcmd, args)
     if !problem.is_empty() {
         emit_error_with_fix(wants_json_output(args), 2u8, problem, "Run marrow_run $subcmd --help for accepted options.")

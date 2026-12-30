@@ -450,11 +450,8 @@ pub fn LoraTransformerBlock.forward(
     let rope = RotaryEmbedding.new(blk.head_dim, blk.theta)
     q = rope.apply(mut ctx, mut tape, q, 0u64)?
     k = rope.apply(mut ctx, mut tape, k, 0u64)?
-    let n_rep = blk.heads / blk.kv_heads
-    let k_rep = repeat_kv_heads(mut ctx, mut tape, k, batch, blk.kv_heads, n_rep, seq_q, blk.head_dim)?
-    let v_rep = repeat_kv_heads(mut ctx, mut tape, v, batch, blk.kv_heads, n_rep, seq_q, blk.head_dim)?
     let scale = 1.0f32 / std.f32.sqrt(blk.head_dim.to_f32())
-    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, .None, true, scale)?
+    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k, v, .None, true, scale)?
     let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
     let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq_q, q_dim])?
     let proj_out = blk.o_proj.forward(mut ctx, mut tape, attn_cat)?

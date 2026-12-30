@@ -1590,32 +1590,19 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                             let l_scale = g_scalar * (c_valid.to_f32() / total_valid.to_f32())
                             let (_lc, dl_opt) = ctx.dev_ce_fwd_bwd(logits_ch, t_ch, ignore_index, label_smoothing, true, l_scale)?
                             if dl_opt is .Some(dlogits) {
+                                if dw_acc_opt is .Some(dw_acc) {
+                                    let dw_part = ctx.dev_gemm(dlogits, h_ch_f, true, false, 1.0f32)?
+                                    let next_dw = ctx.add(dw_acc, dw_part)?
+                                    ctx.dev_copy_into_inplace(dw_acc, next_dw)?
+                                }
                                 if hidden.meta.requires_grad {
                                     let dh_ch = ctx.dev_gemm(dlogits, w_f32, false, false, 1.0f32)?
                                     ctx.end_step_keep(cmark, [dh_ch])
                                     ctx.drain_external_frees_backend()
-                                    if dw_acc_opt is .Some(dw_acc) {
-                                        let cmark2 = ctx.begin_scope()
-                                        let h_ch2 = ctx.slice_dim(h_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
-                                        let h_ch2_f = if hm.dtype == marrow_core.DType.F32 { h_ch2 } else { ctx.dev_cast_dtype(h_ch2, marrow_core.DType.F32)? }
-                                        let t_ch2 = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
-                                        let logits_ch2 = ctx.dev_linear(h_ch2_f, w_f32, .None)?
-                                        let (_lc2, dl2_opt) = ctx.dev_ce_fwd_bwd(logits_ch2, t_ch2, ignore_index, label_smoothing, true, l_scale)?
-                                        if dl2_opt is .Some(dl2) {
-                                            let dw_part = ctx.dev_gemm(dl2, h_ch2_f, true, false, 1.0f32)?
-                                            let next_dw = ctx.add(dw_acc, dw_part)?
-                                            ctx.dev_copy_into_inplace(dw_acc, next_dw)?
-                                        }
-                                        ctx.end_scope_backend(cmark2)
-                                    }
                                     dh_chunks.push(dh_ch)
                                 } else {
-                                    if dw_acc_opt is .Some(dw_acc) {
-                                        let dw_part = ctx.dev_gemm(dlogits, h_ch_f, true, false, 1.0f32)?
-                                        let next_dw = ctx.add(dw_acc, dw_part)?
-                                        ctx.dev_copy_into_inplace(dw_acc, next_dw)?
-                                    }
                                     ctx.end_scope_backend(cmark)
+                                    ctx.drain_external_frees_backend()
                                 }
                             } else {
                                 ctx.end_scope_backend(cmark)

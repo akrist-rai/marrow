@@ -51,7 +51,8 @@ fn scan_f32(
     let state = match bm.device {
         marrow_core.Device.Cpu => scan_cpu(mut ctx, decay, drive, am, bm)?
         marrow_core.Device.Cuda { .. } => scan_device(mut ctx, decay, drive, am, bm)?
-        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "affine_scan requires CPU or CUDA" }
+        marrow_core.Device.Metal { .. } => scan_device(mut ctx, decay, drive, am, bm)?
+        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "affine_scan requires CPU, CUDA, or Metal" }
     }
     if !tape.grad_enabled || !(am.requires_grad || bm.requires_grad) { return state }
     let _a = tape.ensure_leaf_node(mut ctx, decay)?

@@ -389,15 +389,17 @@ fn tool_marrow_generate(
     }
     let step_failed = false
     provide { McpKvBackend } {
-        g.reset() catch { _ => {} }
+        let reused_prefix = g.prepare_prefix_cache(pids.view_of()) catch { _ => { g.reset() catch { _ => {} }; 0u64 } }
+        let safe_reused = if reused_prefix < pids.len() { reused_prefix } else if !pids.is_empty() { pids.len() - 1u64 } else { 0u64 }
+        let prefill_slice = pids.view_of()[safe_reused..pids.len()]
         let hist = Vec.new<i64>()
         for i in 0u64..pids.len() { hist.push(pids[i]) }
         for step in 0u64..max_tokens {
             let nxt: i64 = if !use_schema {
-                if step == 0u64 { g.step_greedy(pids.view_of()) catch { _ => { step_failed = true; break } } }
+                if step == 0u64 { g.step_greedy(prefill_slice) catch { _ => { step_failed = true; break } } }
                 else { g.step_greedy([hist[hist.len() - 1u64]]) catch { _ => { step_failed = true; break } } }
             } else {
-                let lv = if step == 0u64 { g.step_logits(pids.view_of()) catch { _ => { step_failed = true; break } } }
+                let lv = if step == 0u64 { g.step_logits(prefill_slice) catch { _ => { step_failed = true; break } } }
                 else { g.step_logits([hist[hist.len() - 1u64]]) catch { _ => { step_failed = true; break } } }
                 match std.mem.replace(mut cache.vocab_mask, .None) {
                     .Some(vm) => {
@@ -425,6 +427,11 @@ fn tool_marrow_generate(
                 let _ = gs.accept_bytes(schema, std.bytes.of_str(d))
                 if gs.is_complete(schema) { break }
             }
+        }
+        if step_failed {
+            g.reset() catch { _ => {} }
+        } else {
+            g.record_cached_tokens(hist.view_of())
         }
     }
     let text_out = tok.decode_prefix(gen_u.view_of(), false)

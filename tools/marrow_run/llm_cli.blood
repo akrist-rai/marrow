@@ -425,6 +425,7 @@ fn generate_turn(
     mut g: marrow_nn.DecoderGenerator,
     tok: view marrow_tokenizer.Tokenizer,
     prompt_ids: [i64],
+    reused_prefix: u64,
     cfg: view marrow_nn.GenerateConfig,
     stop_strings: [str],
     stream_out: bool,
@@ -449,6 +450,8 @@ fn generate_turn(
     }
     let history = Vec.with_capacity<i64>(prompt_ids.len() + cfg.max_new_tokens)
     for i in 0u64..prompt_ids.len() { history.push(prompt_ids[i]) }
+    let safe_reused = if reused_prefix < prompt_ids.len() { reused_prefix } else if !prompt_ids.is_empty() { prompt_ids.len() - 1u64 } else { 0u64 }
+    let prefill_slice = prompt_ids[safe_reused..prompt_ids.len()]
     let gen_ids = Vec.with_capacity<i64>(cfg.max_new_tokens)
     let gen_u = Vec.with_capacity<u32>(cfg.max_new_tokens)
     let rng = marrow_core.PhiloxState { seed: cfg.seed, offset: 0u64 }
@@ -460,7 +463,7 @@ fn generate_turn(
     let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
     if fast_greedy && stop_strings.is_empty() && cfg.max_new_tokens > 1u64 {
         let t0 = std.perf.now_ns()
-        let first_tok = g.step_greedy(prompt_ids)?
+        let first_tok = g.step_greedy(prefill_slice)?
         let t1 = std.perf.now_ns()
         prefill_ms = (t1 - t0).to_f64() / 1.0e6f64
         gen_ids.push(first_tok)
@@ -518,13 +521,13 @@ fn generate_turn(
         let t0 = std.perf.now_ns()
         let next_tok: i64 = if fast_greedy {
             if step == 0u64 {
-                g.step_greedy(prompt_ids)?
+                g.step_greedy(prefill_slice)?
             } else {
                 g.step_greedy([gen_ids[gen_ids.len() - 1u64]])?
             }
         } else {
             let lv = if step == 0u64 {
-                g.step_logits(prompt_ids)?
+                g.step_logits(prefill_slice)?
             } else {
                 g.step_logits([gen_ids[gen_ids.len() - 1u64]])?
             }
@@ -1603,9 +1606,13 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             // A pipe must be able to detect a dropped turn even after recovery.
             if !machine { status = 0u8 }
             gen_cfg.max_new_tokens = limit
-            if chat_mode { g.reset() catch { _ => {} } }
             let p_ids = Vec.with_capacity<i64>(p_u.len())
             for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
+            let reused_prefix: u64 = if chat_mode {
+                g.prepare_prefix_cache(p_ids.view_of()) catch { _ => { g.reset() catch { _ => {} }; 0u64 } }
+            } else {
+                0u64
+            }
             let spec_proposed: u64 = 0u64
             let spec_accepted: u64 = 0u64
             let (gen_ids, text_out, prefill_ms, tps) = if !chat_mode && spec_mode == "ngram" {
@@ -1648,13 +1655,20 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                 let stps = if dt_s > 0.0f64 { sg_ids.len().to_f64() / dt_s } else { 0.0f64 }
                 (sg_ids, stxt, 0.0f64, stps)
             } else {
-                generate_turn(mut g, tok, p_ids.view_of(), gen_cfg, stop_strings.view_of(), (stream_out || chat_mode) && !machine, machine, mut run_gram) catch {
+                let (gi, gt, gpm, gtps) = generate_turn(mut g, tok, p_ids.view_of(), reused_prefix, gen_cfg, stop_strings.view_of(), (stream_out || chat_mode) && !machine, machine, mut run_gram) catch {
                     err => {
                         emit_error(machine, 7u8, "generation failed: ${std.text.show(err)}")
                         g.close() catch { _ => {} }
                         return 7u8
                     }
                 }
+                if chat_mode {
+                    let full_cached = Vec.with_capacity<i64>(p_ids.len() + gi.len())
+                    for ci in 0u64..p_ids.len() { full_cached.push(p_ids[ci]) }
+                    for ci in 0u64..gi.len() { full_cached.push(gi[ci]) }
+                    g.record_cached_tokens(full_cached.view_of())
+                }
+                (gi, gt, gpm, gtps)
             }
             if machine {
                 let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)

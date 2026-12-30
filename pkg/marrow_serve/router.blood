@@ -188,6 +188,65 @@ pub fn format_sse_chunk_for(id: str, model: str, delta: str) -> str {
     sse_choice(id, model, delta, "")
 }
 
+pub fn format_text_sse_chunk_for(id: str, model: str, delta: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_string(mut out, delta)
+    out.push_str(",\"finish_reason\":null}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn text_sse_finish_choice(id: str, model: str, reason: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":")
+    push_json_string(mut out, reason)
+    out.push_str("}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_sse_usage_chunk_for(id: str, model: str, is_text: bool, prompt_tokens: u64, completion_tokens: u64, cached_tokens: u64) -> str {
+    let obj = if is_text { "text_completion" } else { "chat.completion.chunk" }
+    let total = prompt_tokens + completion_tokens
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"${obj}\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${total},\"cached_tokens\":${cached_tokens}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn build_sse_finish_with_usage_for(
+    id: str,
+    model: str,
+    reason: str,
+    is_text: bool,
+    include_usage: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+) -> str {
+    let choice_ev = if is_text {
+        build_sse_event(text_sse_finish_choice(id.clone(), model.clone(), reason))
+    } else {
+        build_sse_event(sse_choice(id.clone(), model.clone(), "", reason))
+    }
+    let done = build_sse_done()
+    if include_usage {
+        let usage_ev = build_sse_event(format_sse_usage_chunk_for(id, model, is_text, prompt_tokens, completion_tokens, cached_tokens))
+        return "${choice_ev}${usage_ev}${done}"
+    }
+    "${choice_ev}${done}"
+}
+
 pub fn format_sse_tool_calls_chunk_for(id: str, model: str, tool_calls_json: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":")
@@ -223,18 +282,24 @@ fn format_error_json(msg: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-fn format_embeddings_json(model: str, emb: [f32]) -> str {
+fn format_embeddings_batch_json(model: str, embs: [Vec<f32>]) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"object\":\"list\",\"model\":")
     push_json_string(mut out, model)
-    out.push_str(",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[")
-    for i in 0u64..emb.len() {
-        if i > 0u64 { out.push_str(",") }
-        let vs = ""
-        std.text.push_f64(mut vs, emb[i].to_f64(), 6u8)
-        out.push_str(vs)
+    out.push_str(",\"data\":[")
+    for idx in 0u64..embs.len() {
+        if idx > 0u64 { out.push_str(",") }
+        out.push_str("{\"object\":\"embedding\",\"index\":${idx},\"embedding\":[")
+        let ev = embs[idx].view_of()
+        for i in 0u64..ev.len() {
+            if i > 0u64 { out.push_str(",") }
+            let vs = ""
+            std.text.push_f64(mut vs, ev[i].to_f64(), 6u8)
+            out.push_str(vs)
+        }
+        out.push_str("]}")
     }
-    out.push_str("]}],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
+    out.push_str("],\"usage\":{\"prompt_tokens\":${embs.len()},\"total_tokens\":${embs.len()}}}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -293,11 +358,15 @@ pub fn dispatch_http(req: view HttpRequest) -> str needs { ServeEngine } {
         let ereq = parse_embeddings_req(req.body.clone()) catch {
             err => return build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka)
         }
-        let emb = match ServeEngine.embed(ereq.input_text) {
-            .Ok(v) => v
-            .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+        let embs = Vec.with_capacity<Vec<f32>>(ereq.inputs.len())
+        for ei in 0u64..ereq.inputs.len() {
+            let emb = match ServeEngine.embed(ereq.inputs[ei].clone()) {
+                .Ok(v) => v
+                .Err(err) => return build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json(std.text.show(err)), ka)
+            }
+            embs.push(move emb)
         }
-        return build_http_response_ka(200u32, "OK", "application/json", format_embeddings_json(mid, emb.view_of()), ka)
+        return build_http_response_ka(200u32, "OK", "application/json", format_embeddings_batch_json(mid, embs.view_of()), ka)
     }
     if req.method == "POST" && req.path == "/v1/batch_decode" {
         let breq = parse_batch_decode_req(req.body.clone()) catch {

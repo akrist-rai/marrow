@@ -996,7 +996,8 @@ pub fn ag_chunked_cross_entropy(
         let h_flat = ctx.view(ctx.dev_ensure_contiguous(hidden)?, [rows, dim])?
         let t_flat = ctx.view(ctx.dev_ensure_contiguous(targets)?, [rows])?
         let w_f32 = if wm.dtype == marrow_core.DType.F32 { lm_head } else { ctx.dev_cast_dtype(lm_head, marrow_core.DType.F32)? }
-        let acc_loss: f64 = 0.0f64
+        let acc_dev = ctx.full_on_device([], 0.0f32, marrow_core.DType.F32, hm.device, false)?
+        let inv_total = 1.0f32 / total_valid.to_f32()
         let start: u64 = 0u64
         while start < rows {
             let stop = if start + cs <= rows { start + cs } else { rows }
@@ -1012,16 +1013,15 @@ pub fn ag_chunked_cross_entropy(
                 let t_ch = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
                 let logits_ch = ctx.dev_linear(h_ch_f, w_f32, .None)?
                 let (loss_ch, _dl) = ctx.dev_ce_fwd_bwd(logits_ch, t_ch, ignore_index, label_smoothing, false, 1.0f32)?
-                let loss_cpu = ctx.to_device_backend(loss_ch, marrow_core.Device.Cpu)?
-                let lv = ctx.to_f32_vec(loss_cpu)?
-                acc_loss += lv[0u64].to_f64() * c_valid.to_f64()
+                let scaled_ch = ctx.mul_scalar(loss_ch, c_valid.to_f32() * inv_total)?
+                let next_acc = ctx.add(acc_dev, scaled_ch)?
+                ctx.dev_copy_into_inplace(acc_dev, next_acc)?
                 ctx.end_scope_backend(cmark)
             }
             start = stop
         }
-        ctx.end_scope_backend(local_f)
-        let mean_l = (acc_loss / total_valid.to_f64()).to_f32()
-        ctx.full_on_device([], mean_l, marrow_core.DType.F32, hm.device, false)?
+        ctx.end_step_keep(local_f, [acc_dev])
+        acc_dev
     } else {
         let hv = ctx.to_f32_vec(hidden)?
         let wv = ctx.to_f32_vec(lm_head)?
