@@ -274,58 +274,43 @@ pub fn Context.min_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> 
     minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
 }
 
-pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
+priv fn arg_extreme(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool, pick_max: bool) -> Tensor needs { Backend } fails { MarrowError } {
     if dim_opt is .Some(dim) {
-        let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, true)?
+        let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, pick_max)?
         return idx_t
     }
     let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, _flags) = reduced_layout(meta.shape, meta.rank, [], keepdim)?
     if dev_is_gpu(meta.device) {
-        let numel = compute_numel(meta.shape, meta.rank)
-        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
-        let (_v, idx_t) = ctx.dev_minmax_dim(flat, 0i64, false, true)?
+        // Reduce one flat axis, retaining trailing singleton axes for keepdim.
+        let flat_shape = out_shape
+        flat_shape[0] = compute_numel(meta.shape, meta.rank)
+        let flat_rank = if out_rank == 0u8 { 1u64 } else { out_rank.to_u64() }
+        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, flat_shape[0..flat_rank])?
+        let (_v, idx_t) = ctx.dev_minmax_dim(flat, 0i64, out_rank != 0u8, pick_max)?
         return idx_t
     }
     let src = ctx.to_f32_vec(a)?
     if src.is_empty() {
-        fail MarrowError.ShapeMismatch { detail: "argmax needs a nonempty tensor" }
+        fail MarrowError.ShapeMismatch { detail: if pick_max { "argmax needs a nonempty tensor" } else { "argmin needs a nonempty tensor" } }
     }
     let best_idx: i64 = 0i64
     let best_val = src[0u64]
     for i in 1u64..src.len() {
-        if src[i] > best_val {
+        if (pick_max && src[i] > best_val) || (!pick_max && src[i] < best_val) {
             best_val = src[i]
             best_idx = i.to_i64()
         }
     }
-    ctx.from_i64_slice([best_idx], [], false)?
+    store_i64_raw(mut ctx, [best_idx], out_shape, out_rank)
+}
+
+pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
+    arg_extreme(mut ctx, a, dim_opt, keepdim, true)?
 }
 
 pub fn Context.argmin(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
-    if dim_opt is .Some(dim) {
-        let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
-        return idx_t
-    }
-    let meta = ctx.resolve_meta(a)?
-    if dev_is_gpu(meta.device) {
-        let numel = compute_numel(meta.shape, meta.rank)
-        let flat = ctx.view(ctx.dev_ensure_contiguous(a)?, [numel])?
-        let (_v, idx_t) = ctx.dev_minmax_dim(flat, 0i64, false, false)?
-        return idx_t
-    }
-    let src = ctx.to_f32_vec(a)?
-    if src.is_empty() {
-        fail MarrowError.ShapeMismatch { detail: "argmin needs a nonempty tensor" }
-    }
-    let best_idx: i64 = 0i64
-    let best_val = src[0u64]
-    for i in 1u64..src.len() {
-        if src[i] < best_val {
-            best_val = src[i]
-            best_idx = i.to_i64()
-        }
-    }
-    ctx.from_i64_slice([best_idx], [], false)?
+    arg_extreme(mut ctx, a, dim_opt, keepdim, false)?
 }
 
 pub fn Context.any_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
