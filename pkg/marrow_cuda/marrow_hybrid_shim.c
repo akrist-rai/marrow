@@ -69,6 +69,7 @@ typedef MhCUresult (*mh_fn_cuMemFree_t)(MhCUdeviceptr);
 typedef MhCUresult (*mh_fn_cuMemcpyHtoD_t)(MhCUdeviceptr, const void*, size_t);
 typedef MhCUresult (*mh_fn_cuMemcpyDtoH_t)(void*, MhCUdeviceptr, size_t);
 typedef MhCUresult (*mh_fn_cuMemcpyDtoD_t)(MhCUdeviceptr, MhCUdeviceptr, size_t);
+typedef MhCUresult (*mh_fn_cuMemcpyDtoDAsync_t)(MhCUdeviceptr, MhCUdeviceptr, size_t, MhCUstream);
 typedef MhCUresult (*mh_fn_cuMemsetD8_t)(MhCUdeviceptr, unsigned char, size_t);
 typedef MhCUresult (*mh_fn_cuLaunchKernel_t)(MhCUfunction, unsigned int, unsigned int, unsigned int,
                                              unsigned int, unsigned int, unsigned int,
@@ -76,6 +77,16 @@ typedef MhCUresult (*mh_fn_cuLaunchKernel_t)(MhCUfunction, unsigned int, unsigne
 typedef MhCUresult (*mh_fn_cuStreamSynchronize_t)(MhCUstream);
 typedef MhCUresult (*mh_fn_cuStreamCreate_t)(MhCUstream*, unsigned int);
 typedef MhCUresult (*mh_fn_cuStreamDestroy_t)(MhCUstream);
+typedef MhCUresult (*mh_fn_cuMemHostAlloc_t)(void**, size_t, unsigned int);
+typedef MhCUresult (*mh_fn_cuMemFreeHost_t)(void*);
+typedef MhCUresult (*mh_fn_cuMemcpyHtoDAsync_t)(MhCUdeviceptr, const void*, size_t, MhCUstream);
+typedef MhCUresult (*mh_fn_cuMemcpyDtoHAsync_t)(void*, MhCUdeviceptr, size_t, MhCUstream);
+typedef MhCUresult (*mh_fn_cuStreamBeginCapture_t)(MhCUstream, unsigned int);
+typedef MhCUresult (*mh_fn_cuStreamEndCapture_t)(MhCUstream, void**);
+typedef MhCUresult (*mh_fn_cuGraphInstantiate_t)(void**, void*, unsigned long long);
+typedef MhCUresult (*mh_fn_cuGraphLaunch_t)(void*, MhCUstream);
+typedef MhCUresult (*mh_fn_cuGraphExecDestroy_t)(void*);
+typedef MhCUresult (*mh_fn_cuGraphDestroy_t)(void*);
 
 typedef MhLtStatus (*mh_fn_ltCreate_t)(MhLtHandle*);
 typedef MhLtStatus (*mh_fn_ltDestroy_t)(MhLtHandle);
@@ -121,11 +132,22 @@ static mh_fn_cuMemFree_t mp_cuMemFree = NULL;
 static mh_fn_cuMemcpyHtoD_t mp_cuH2D = NULL;
 static mh_fn_cuMemcpyDtoH_t mp_cuD2H = NULL;
 static mh_fn_cuMemcpyDtoD_t mp_cuDtoD = NULL;
+static mh_fn_cuMemcpyDtoDAsync_t mp_cuDtoDAsync = NULL;
 static mh_fn_cuMemsetD8_t mp_cuMemsetD8 = NULL;
 static mh_fn_cuLaunchKernel_t mp_cuLaunch = NULL;
 static mh_fn_cuStreamSynchronize_t mp_cuSync = NULL;
 static mh_fn_cuStreamCreate_t mp_cuStreamCreate = NULL;
 static mh_fn_cuStreamDestroy_t mp_cuStreamDestroy = NULL;
+static mh_fn_cuMemHostAlloc_t mp_cuMemHostAlloc = NULL;
+static mh_fn_cuMemFreeHost_t mp_cuMemFreeHost = NULL;
+static mh_fn_cuMemcpyHtoDAsync_t mp_cuH2DAsync = NULL;
+static mh_fn_cuMemcpyDtoHAsync_t mp_cuD2HAsync = NULL;
+static mh_fn_cuStreamBeginCapture_t mp_cuBeginCapture = NULL;
+static mh_fn_cuStreamEndCapture_t mp_cuEndCapture = NULL;
+static mh_fn_cuGraphInstantiate_t mp_cuGraphInstantiate = NULL;
+static mh_fn_cuGraphLaunch_t mp_cuGraphLaunch = NULL;
+static mh_fn_cuGraphExecDestroy_t mp_cuGraphExecDestroy = NULL;
+static mh_fn_cuGraphDestroy_t mp_cuGraphDestroy = NULL;
 
 static mh_fn_ltCreate_t mp_ltCreate = NULL;
 static mh_fn_ltDestroy_t mp_ltDestroy = NULL;
@@ -180,6 +202,10 @@ static MhCUfunction k_argmax = NULL;
 static MhCUfunction k_argmax_s1 = NULL;
 static MhCUfunction k_argmax_s2 = NULL;
 static MhCUfunction k_sig_scale_add = NULL;
+static MhCUfunction k_inc_pos = NULL;
+static MhCUfunction k_rope_devpos = NULL;
+static MhCUfunction k_kv_write_q8_devpos = NULL;
+static MhCUfunction k_kv_attn_q8_devpos = NULL;
 
 static void mh_err(const char* msg) {
     if (!msg) g_mh_err[0] = '\0';
@@ -324,12 +350,23 @@ MH_API int32_t marrow_hybrid_init(void) {
     mp_cuH2D = (mh_fn_cuMemcpyHtoD_t)mh_sym(cu, "cuMemcpyHtoD_v2");
     mp_cuD2H = (mh_fn_cuMemcpyDtoH_t)mh_sym(cu, "cuMemcpyDtoH_v2");
     mp_cuDtoD = (mh_fn_cuMemcpyDtoD_t)mh_sym(cu, "cuMemcpyDtoD_v2");
+    mp_cuDtoDAsync = (mh_fn_cuMemcpyDtoDAsync_t)mh_sym(cu, "cuMemcpyDtoDAsync_v2");
     mp_cuMemsetD8 = (mh_fn_cuMemsetD8_t)mh_sym(cu, "cuMemsetD8_v2");
     mp_cuLaunch = (mh_fn_cuLaunchKernel_t)mh_sym(cu, "cuLaunchKernel");
     mp_cuSync = (mh_fn_cuStreamSynchronize_t)mh_sym(cu, "cuStreamSynchronize");
     mp_cuStreamCreate = (mh_fn_cuStreamCreate_t)mh_sym(cu, "cuStreamCreate");
     mp_cuStreamDestroy = (mh_fn_cuStreamDestroy_t)mh_sym(cu, "cuStreamDestroy_v2");
     if (!mp_cuStreamDestroy) mp_cuStreamDestroy = (mh_fn_cuStreamDestroy_t)mh_sym(cu, "cuStreamDestroy");
+    mp_cuMemHostAlloc = (mh_fn_cuMemHostAlloc_t)mh_sym(cu, "cuMemHostAlloc");
+    mp_cuMemFreeHost = (mh_fn_cuMemFreeHost_t)mh_sym(cu, "cuMemFreeHost");
+    mp_cuH2DAsync = (mh_fn_cuMemcpyHtoDAsync_t)mh_sym(cu, "cuMemcpyHtoDAsync_v2");
+    mp_cuD2HAsync = (mh_fn_cuMemcpyDtoHAsync_t)mh_sym(cu, "cuMemcpyDtoHAsync_v2");
+    mp_cuBeginCapture = (mh_fn_cuStreamBeginCapture_t)mh_sym(cu, "cuStreamBeginCapture_v2");
+    mp_cuEndCapture = (mh_fn_cuStreamEndCapture_t)mh_sym(cu, "cuStreamEndCapture");
+    mp_cuGraphInstantiate = (mh_fn_cuGraphInstantiate_t)mh_sym(cu, "cuGraphInstantiateWithFlags");
+    mp_cuGraphLaunch = (mh_fn_cuGraphLaunch_t)mh_sym(cu, "cuGraphLaunch");
+    mp_cuGraphExecDestroy = (mh_fn_cuGraphExecDestroy_t)mh_sym(cu, "cuGraphExecDestroy");
+    mp_cuGraphDestroy = (mh_fn_cuGraphDestroy_t)mh_sym(cu, "cuGraphDestroy");
 
     mp_ltCreate = (mh_fn_ltCreate_t)mh_sym(lt, "cublasLtCreate");
     mp_ltDestroy = (mh_fn_ltDestroy_t)mh_sym(lt, "cublasLtDestroy");
@@ -413,6 +450,10 @@ MH_API int32_t marrow_hybrid_init(void) {
     lr |= mp_cuModuleGetFunction(&k_argmax_s1, g_mod_hybrid, "h_argmax_stage1_f32");
     lr |= mp_cuModuleGetFunction(&k_argmax_s2, g_mod_hybrid, "h_argmax_stage2_f32");
     lr |= mp_cuModuleGetFunction(&k_sig_scale_add, g_mod_hybrid, "h_sigmoid_scale_add_f32");
+    if (mp_cuModuleGetFunction(&k_inc_pos, g_mod_hybrid, "h_inc_pos_i32") != 0) k_inc_pos = NULL;
+    if (mp_cuModuleGetFunction(&k_rope_devpos, g_mod_hybrid, "h_partial_rope_devpos") != 0) k_rope_devpos = NULL;
+    if (mp_cuModuleGetFunction(&k_kv_write_q8_devpos, g_mod_hybrid, "h_kv_write_q8_devpos") != 0) k_kv_write_q8_devpos = NULL;
+    if (mp_cuModuleGetFunction(&k_kv_attn_q8_devpos, g_mod_hybrid, "h_kv_attn_gated_q8_vec256_devpos") != 0) k_kv_attn_q8_devpos = NULL;
     if (lr != 0) { mh_cleanup_globals(); mh_err("missing one or more cubin kernel functions"); return -6; }
     if (mp_ltCreate(&g_mh_lt) != 0) { mh_cleanup_globals(); mh_err("cublasLtCreate failed"); return -7; }
     g_mh_ready = 1;
@@ -574,7 +615,29 @@ typedef struct {
     float* h_moe_tmp_g;
     float* h_moe_tmp_u;
     float* h_moe_tmp_d;
+    /* CUDA Graph + pinned host staging for single-token decode */
+    MhCUdeviceptr d_pos;
+    int32_t d_pos_dirty;
+    int32_t* h_id_pin;
+    int32_t* h_argmax_pin;
+    void* graph_decode;
+    int32_t graph_decode_warmed;
+    int32_t graph_decode_failed;
+    MhCUdeviceptr graph_a16;
+    MhCUdeviceptr graph_b16;
 } MhSession;
+
+static void mh_invalidate_graph(MhSession* s) {
+    if (!s) return;
+    if (s->graph_decode && mp_cuGraphExecDestroy) {
+        mp_cuGraphExecDestroy(s->graph_decode);
+    }
+    s->graph_decode = NULL;
+    s->graph_decode_warmed = 0;
+    s->graph_a16 = 0;
+    s->graph_b16 = 0;
+    s->d_pos_dirty = 1;
+}
 
 MH_API void marrow_hybrid_close(uint64_t handle);
 
@@ -1174,6 +1237,14 @@ MH_API int32_t marrow_hybrid_create(
     size_t q_dim = (size_t)s->n_heads * (size_t)s->head_dim;
     size_t kv_dim = (size_t)s->n_kv_heads * (size_t)s->head_dim;
     alloc_err |= mh_alloc_zero(&s->d_ids, mt * sizeof(int32_t));
+    alloc_err |= mh_alloc_zero(&s->d_pos, sizeof(int32_t));
+    s->d_pos_dirty = 1;
+    if (mp_cuMemHostAlloc) {
+        void* p_id = NULL;
+        void* p_ag = NULL;
+        if (mp_cuMemHostAlloc(&p_id, sizeof(int32_t), 0u) == 0) s->h_id_pin = (int32_t*)p_id;
+        if (mp_cuMemHostAlloc(&p_ag, sizeof(int32_t), 0u) == 0) s->h_argmax_pin = (int32_t*)p_ag;
+    }
     alloc_err |= mh_alloc_zero(&s->d_x, mt * h * sizeof(float));
     alloc_err |= mh_alloc_zero(&s->d_norm, mt * h * sizeof(float));
     alloc_err |= mh_alloc_zero(&s->d_qkv, mt * conv_dim * sizeof(float));
@@ -1334,6 +1405,7 @@ MH_API int32_t marrow_hybrid_prefill(uint64_t handle, const int32_t* ids, int32_
     if (!handle || !ids || count <= 0) return -1;
     if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
     MhSession* s = (MhSession*)(uintptr_t)handle;
+    mh_invalidate_graph(s);
     if (mh_forward(s, ids, count) != 0) return -2;
     if (mp_cuSync(s->stream) != 0) { mh_err("prefill sync failed"); return -3; }
     if (out_logits) {
@@ -1349,11 +1421,203 @@ MH_API int32_t marrow_hybrid_prefill(uint64_t handle, const int32_t* ids, int32_
     return 0;
 }
 
+static int mh_forward_decode1_devpos_graph(MhSession* s) {
+    int32_t one = 1, unit1 = 1;
+    int32_t h = s->hidden, ff = s->inter;
+    int32_t key_dim = s->lin_k_heads * s->lin_kd;
+    int32_t val_dim = s->lin_v_heads * s->lin_vd;
+    int32_t conv_dim = 2 * key_dim + val_dim;
+    int32_t q_dim = s->n_heads * s->head_dim;
+    int32_t kv_dim = s->n_kv_heads * s->head_dim;
+
+    if (mh_embed_tokens(s, s->d_ids, 1, s->d_x) != 0) return -4;
+
+    for (int li = 0; li < s->layers; ++li) {
+        MhLayer* l = &s->layer_arr[li];
+        void* np[7] = { &s->d_x, &l->in_norm.ptr, &s->d_norm, &one, &h, &s->eps, &unit1 };
+        if (mp_cuLaunch(k_rmsnorm, 1, 1, 1, 256, 1, 1, 0, s->stream, np, NULL) != 0) return -4;
+
+        if (l->is_linear) {
+            int q8_ok = 0;
+            if ((h & 31) == 0 && (l->in_qkv.ggml_type >= 8 || l->in_z.ggml_type >= 8 || l->in_a.ggml_type >= 8 || l->in_b.ggml_type >= 8)) {
+                if (mh_launch_q8_1_batch(s, s->d_norm, 1, h) != 0) return -4;
+                q8_ok = 1;
+            }
+            if (mh_linear(s, &l->in_qkv, 1, s->d_norm, s->d_qkv, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->in_z, 1, s->d_norm, s->d_z, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->in_a, 1, s->d_norm, s->d_a, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->in_b, 1, s->d_norm, s->d_b, q8_ok) != 0) return -2;
+            void* cp[6] = { &s->d_qkv, &l->conv1d.ptr, &l->conv_state, &s->d_qkv_act, &one, &conv_dim };
+            if (mp_cuLaunch(k_conv1d, (unsigned int)((conv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, s->stream, cp, NULL) != 0) return -4;
+            if (s->lin_kd == 128 && s->lin_vd == 128 && k_gdn_seq_opt) {
+                void* gp[10] = { &s->d_qkv_act, &s->d_a, &s->d_b, &l->a_log.ptr, &l->dt_bias.ptr,
+                                 &l->gdn_state, &s->d_y_tmp, &one, &s->lin_k_heads, &s->lin_v_heads };
+                if (mp_cuLaunch(k_gdn_seq_opt, (unsigned int)s->lin_v_heads, 4, 1, 128, 1, 1, 0, s->stream, gp, NULL) != 0) return -4;
+            } else {
+                unsigned int smem = (unsigned int)((2 * s->lin_kd + 64) * sizeof(float));
+                unsigned int bdim = (unsigned int)(((s->lin_vd + 31) / 32) * 32);
+                void* gp[12] = { &s->d_qkv_act, &s->d_a, &s->d_b, &l->a_log.ptr, &l->dt_bias.ptr,
+                                 &l->gdn_state, &s->d_y_tmp, &one, &s->lin_k_heads, &s->lin_v_heads, &s->lin_kd, &s->lin_vd };
+                if (mp_cuLaunch(k_gdn_seq, (unsigned int)s->lin_v_heads, 1, 1, bdim, 1, 1, smem, s->stream, gp, NULL) != 0) return -4;
+            }
+            unsigned int rg_bdim = (unsigned int)(((s->lin_vd + 31) / 32) * 32);
+            void* rgp[7] = { &s->d_y_tmp, &s->d_z, &l->ssm_norm.ptr, &s->d_y_tmp, &s->lin_v_heads, &s->lin_vd, &s->eps };
+            if (mp_cuLaunch(k_rms_gated, 1, (unsigned int)s->lin_v_heads, 1, rg_bdim, 1, 1, 0, s->stream, rgp, NULL) != 0) return -4;
+            if (mh_linear(s, &l->out_proj, 1, s->d_y_tmp, s->d_norm, 0) != 0) return -2;
+        } else {
+            int q8_ok = 0;
+            if ((h & 31) == 0 && (l->q_proj.ggml_type >= 8 || l->k_proj.ggml_type >= 8 || l->v_proj.ggml_type >= 8)) {
+                if (mh_launch_q8_1_batch(s, s->d_norm, 1, h) != 0) return -4;
+                q8_ok = 1;
+            }
+            if (mh_linear(s, &l->q_proj, 1, s->d_norm, s->d_q_raw, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->k_proj, 1, s->d_norm, s->d_k, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->v_proj, 1, s->d_norm, s->d_v, q8_ok) != 0) return -2;
+            size_t q_tot = (size_t)q_dim;
+            void* sqp[6] = { &s->d_q_raw, &s->d_q, &s->d_gate, &one, &s->n_heads, &s->head_dim };
+            if (mp_cuLaunch(k_split_qg, (unsigned int)((q_tot + 255u) / 256u), 1, 1, 256, 1, 1, 0, s->stream, sqp, NULL) != 0) return -4;
+            void* qnp[6] = { &s->d_q, &l->q_norm.ptr, &s->n_heads, &s->head_dim, &s->eps, &unit1 };
+            void* knp[6] = { &s->d_k, &l->k_norm.ptr, &s->n_kv_heads, &s->head_dim, &s->eps, &unit1 };
+            if (mp_cuLaunch(k_rms_head, (unsigned int)s->n_heads, 1, 1, 256, 1, 1, 0, s->stream, qnp, NULL) != 0) return -4;
+            if (mp_cuLaunch(k_rms_head, (unsigned int)s->n_kv_heads, 1, 1, 256, 1, 1, 0, s->stream, knp, NULL) != 0) return -4;
+            void* rqp[7] = { &s->d_q, &s->d_q_rot, &s->rope, &s->d_pos, &s->n_heads, &s->head_dim, &s->rotary_dim };
+            void* rkp[7] = { &s->d_k, &s->d_k_rot, &s->rope, &s->d_pos, &s->n_kv_heads, &s->head_dim, &s->rotary_dim };
+            if (mp_cuLaunch(k_rope_devpos, (unsigned int)((q_tot + 255u) / 256u), 1, 1, 256, 1, 1, 0, s->stream, rqp, NULL) != 0) return -4;
+            size_t kv_tot = (size_t)kv_dim;
+            if (mp_cuLaunch(k_rope_devpos, (unsigned int)((kv_tot + 255u) / 256u), 1, 1, 256, 1, 1, 0, s->stream, rkp, NULL) != 0) return -4;
+            int32_t kw_warps = s->n_kv_heads * (s->head_dim >> 5);
+            void* kwp[10] = { &s->d_k_rot, &s->d_v, &l->k_cache, &l->k_scales, &l->v_cache, &l->v_scales,
+                              &s->d_pos, &s->max_time, &s->n_kv_heads, &s->head_dim };
+            if (mp_cuLaunch(k_kv_write_q8_devpos, (unsigned int)((kw_warps + 7) / 8), 1, 1, 256, 1, 1, 0, s->stream, kwp, NULL) != 0) return -4;
+            void* ap[11] = { &s->d_q_rot, &l->k_cache, &l->k_scales, &l->v_cache, &l->v_scales,
+                             &s->d_gate, &s->d_attn, &s->d_pos, &s->max_time, &s->n_heads, &s->n_kv_heads };
+            if (mp_cuLaunch(k_kv_attn_q8_devpos, 1, (unsigned int)s->n_heads, 1, 256, 1, 1, 0, s->stream, ap, NULL) != 0) return -4;
+            if (mh_linear(s, &l->o_proj, 1, s->d_attn, s->d_norm, 0) != 0) return -2;
+        }
+
+        int64_t n_add = (int64_t)h;
+        void* addp[3] = { &s->d_x, &s->d_norm, &n_add };
+        int q8_post = 0;
+        if (k_add_rms_q8 && (h & 31) == 0 && (l->gate_proj.ggml_type >= 8 || l->up_proj.ggml_type >= 8)) {
+            MhCUdeviceptr null_norm = (l->gate_proj.ggml_type >= 8 && l->up_proj.ggml_type >= 8) ? 0u : s->d_norm;
+            void* fp[8] = { &s->d_x, &s->d_norm, &l->post_norm.ptr, &null_norm, &s->d_q8_1, &h, &s->eps, &unit1 };
+            if (mp_cuLaunch(k_add_rms_q8, 1, 1, 1, 256, 1, 1, 0, s->stream, fp, NULL) != 0) return -4;
+            q8_post = 1;
+        } else {
+            if (mp_cuLaunch(k_add_ip, (unsigned int)(((uint64_t)n_add + 255u) / 256u), 1, 1, 256, 1, 1, 0, s->stream, addp, NULL) != 0) return -4;
+            void* np2[7] = { &s->d_x, &l->post_norm.ptr, &s->d_norm, &one, &h, &s->eps, &unit1 };
+            if (mp_cuLaunch(k_rmsnorm, 1, 1, 1, 256, 1, 1, 0, s->stream, np2, NULL) != 0) return -4;
+        }
+        if (l->gate_proj.ggml_type == 12 && l->up_proj.ggml_type == 12) {
+            if (!q8_post && mh_launch_q8_1_batch(s, s->d_norm, 1, h) != 0) return -4;
+            void* sp[6] = { &l->gate_proj.ptr, &l->up_proj.ptr, &s->d_q8_1, &s->d_mlp_g, &ff, &h };
+            if (mp_cuLaunch(k_gemv_q4k_sw, (unsigned int)ff, 1, 1, 128, 1, 1, 0, s->stream, sp, NULL) != 0) return -4;
+        } else {
+            int q8_ok = q8_post;
+            if (!q8_ok && (h & 31) == 0 && (l->gate_proj.ggml_type >= 8 || l->up_proj.ggml_type >= 8)) {
+                if (mh_launch_q8_1_batch(s, s->d_norm, 1, h) != 0) return -4;
+                q8_ok = 1;
+            }
+            if (mh_linear(s, &l->gate_proj, 1, s->d_norm, s->d_mlp_g, q8_ok) != 0) return -2;
+            if (mh_linear(s, &l->up_proj, 1, s->d_norm, s->d_mlp_u, q8_ok) != 0) return -2;
+            uint64_t nsw = (uint64_t)ff;
+            unsigned int sg = (unsigned int)(((nsw + 3u) / 4u + 255u) / 256u);
+            void* svp[4] = { &s->d_mlp_g, &s->d_mlp_u, &s->d_mlp_g, &nsw };
+            if (mp_cuLaunch(k_swiglu_vec4, sg, 1, 1, 256, 1, 1, 0, s->stream, svp, NULL) != 0) return -4;
+        }
+        if (mh_linear(s, &l->down_proj, 1, s->d_mlp_g, s->d_norm, 0) != 0) return -2;
+        if (mp_cuLaunch(k_add_ip, (unsigned int)(((uint64_t)n_add + 255u) / 256u), 1, 1, 256, 1, 1, 0, s->stream, addp, NULL) != 0) return -4;
+    }
+    {
+        int32_t one = 1, unit1 = 1;
+        if (s->d_last_hidden && mp_cuDtoDAsync) {
+            if (mp_cuDtoDAsync(s->d_last_hidden, s->d_x, (size_t)h * sizeof(float), s->stream) != 0) return -4;
+        }
+        void* fnp[7] = { &s->d_x, &s->final_norm.ptr, &s->d_norm, &one, &h, &s->eps, &unit1 };
+        if (mp_cuLaunch(k_rmsnorm, 1, 1, 1, 256, 1, 1, 0, s->stream, fnp, NULL) != 0) return -4;
+        const MhMat* head = s->tie_emb ? &s->embed : &s->lm_head;
+        if (mh_linear(s, head, 1, s->d_norm, s->d_logits, 0) != 0) return -3;
+    }
+    if (s->vocab > 4096 && k_argmax_s1 && k_argmax_s2) {
+        int32_t parts = MH_ARGMAX_PARTS;
+        void* p1[4] = { &s->d_logits, &s->d_arg_vals, &s->d_arg_ids, &s->vocab };
+        if (mp_cuLaunch(k_argmax_s1, (unsigned int)parts, 1, 1, 256, 1, 1, 0, s->stream, p1, NULL) != 0) return -3;
+        void* p2[4] = { &s->d_arg_vals, &s->d_arg_ids, &s->d_argmax, &parts };
+        if (mp_cuLaunch(k_argmax_s2, 1, 1, 1, 128, 1, 1, 0, s->stream, p2, NULL) != 0) return -3;
+    } else {
+        void* ap[3] = { &s->d_logits, &s->d_argmax, &s->vocab };
+        if (mp_cuLaunch(k_argmax, 1, 1, 1, 256, 1, 1, 0, s->stream, ap, NULL) != 0) return -3;
+    }
+    void* ip[1] = { &s->d_pos };
+    if (mp_cuLaunch(k_inc_pos, 1, 1, 1, 1, 1, 1, 0, s->stream, ip, NULL) != 0) return -3;
+    return 0;
+}
+
 MH_API int32_t marrow_hybrid_decode_greedy(uint64_t handle, int32_t token_id, int32_t* out_next) {
     if (out_next) *out_next = 0;
     if (!handle || !out_next) return -1;
     if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
     MhSession* s = (MhSession*)(uintptr_t)handle;
+    int can_graph = (s->num_experts == 0 && s->d_pos && k_inc_pos && k_rope_devpos &&
+                     k_kv_write_q8_devpos && k_kv_attn_q8_devpos &&
+                     mp_cuH2DAsync && mp_cuD2HAsync && mp_cuBeginCapture &&
+                     mp_cuEndCapture && mp_cuGraphInstantiate && mp_cuGraphLaunch &&
+                     mp_cuGraphExecDestroy && mp_cuGraphDestroy &&
+                     s->kv_len < s->max_time && token_id >= 0 && token_id < s->vocab &&
+                     s->embed.ptr && s->final_norm.ptr);
+    if (can_graph && s->graph_decode && (s->graph_a16 != s->d_a16 || s->graph_b16 != s->d_b16)) {
+        mh_invalidate_graph(s);
+    }
+    if (can_graph) {
+        if (s->h_id_pin) *s->h_id_pin = token_id;
+        if (mp_cuH2DAsync(s->d_ids, s->h_id_pin ? s->h_id_pin : &token_id, sizeof(int32_t), s->stream) != 0) {
+            return -4;
+        }
+        if (s->d_pos_dirty) {
+            int32_t pos = s->kv_len;
+            if (mp_cuH2D(s->d_pos, &pos, sizeof(int32_t)) != 0) return -4;
+            s->d_pos_dirty = 0;
+        }
+        if (s->graph_decode) {
+            if (mp_cuGraphLaunch(s->graph_decode, s->stream) != 0) return -4;
+        } else if (s->graph_decode_warmed && !s->graph_decode_failed) {
+            if (mp_cuBeginCapture(s->stream, 1u) == 0) {
+                int frc = mh_forward_decode1_devpos_graph(s);
+                void* gr = NULL;
+                MhCUresult ec = mp_cuEndCapture(s->stream, &gr);
+                if (frc == 0 && ec == 0 && gr) {
+                    void* exec = NULL;
+                    MhCUresult ir = mp_cuGraphInstantiate(&exec, gr, 0);
+                    mp_cuGraphDestroy(gr);
+                    if (ir == 0 && exec) {
+                        s->graph_decode = exec;
+                        s->graph_a16 = s->d_a16;
+                        s->graph_b16 = s->d_b16;
+                        if (mp_cuGraphLaunch(s->graph_decode, s->stream) != 0) return -4;
+                    } else {
+                        s->graph_decode_failed = 1;
+                        if (mh_forward_decode1_devpos_graph(s) != 0) return -2;
+                    }
+                } else {
+                    if (gr) mp_cuGraphDestroy(gr);
+                    s->graph_decode_failed = 1;
+                    if (mh_forward_decode1_devpos_graph(s) != 0) return -2;
+                }
+            } else {
+                s->graph_decode_failed = 1;
+                if (mh_forward_decode1_devpos_graph(s) != 0) return -2;
+            }
+        } else {
+            if (mh_forward_decode1_devpos_graph(s) != 0) return -2;
+            s->graph_decode_warmed = 1;
+        }
+        int32_t* dst = s->h_argmax_pin ? s->h_argmax_pin : out_next;
+        if (mp_cuD2HAsync(dst, s->d_argmax, sizeof(int32_t), s->stream) != 0) return -4;
+        if (mp_cuSync(s->stream) != 0) return -3;
+        if (s->h_argmax_pin) *out_next = *s->h_argmax_pin;
+        s->kv_len += 1;
+        return 0;
+    }
     if (mh_forward(s, &token_id, 1) != 0) return -2;
     return mh_launch_argmax(s, s->d_logits, out_next);
 }
@@ -1429,6 +1693,7 @@ MH_API int32_t marrow_hybrid_rollback(uint64_t handle, int32_t new_kv_len) {
     if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
     MhSession* s = (MhSession*)(uintptr_t)handle;
     if (!s->has_snap || new_kv_len != s->snap_kv_len) { mh_err("rollback mismatch with snapshot kv_len"); return -2; }
+    mh_invalidate_graph(s);
     return mh_restore_state(s);
 }
 
@@ -1440,6 +1705,7 @@ MH_API int32_t marrow_hybrid_reset(uint64_t handle) {
     if (!handle) return -1;
     if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
     MhSession* s = (MhSession*)(uintptr_t)handle;
+    mh_invalidate_graph(s);
     s->kv_len = 0;
     s->has_snap = 0;
     s->snap_kv_len = 0;
@@ -1461,6 +1727,9 @@ MH_API void marrow_hybrid_close(uint64_t handle) {
     if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
     MhSession* s = (MhSession*)(uintptr_t)handle;
     if (s->stream && mp_cuSync) mp_cuSync(s->stream);
+    mh_invalidate_graph(s);
+    if (s->h_id_pin && mp_cuMemFreeHost) { mp_cuMemFreeHost(s->h_id_pin); s->h_id_pin = NULL; }
+    if (s->h_argmax_pin && mp_cuMemFreeHost) { mp_cuMemFreeHost(s->h_argmax_pin); s->h_argmax_pin = NULL; }
     mh_free_mat(&s->embed); mh_free_mat(&s->final_norm); mh_free_mat(&s->lm_head);
     mh_free_mat(&s->mtp_enorm); mh_free_mat(&s->mtp_hnorm); mh_free_mat(&s->mtp_eh_proj);
     mh_free_mat(&s->mtp_norm); mh_free_mat(&s->mtp_lm_head);
@@ -1489,7 +1758,7 @@ MH_API void marrow_hybrid_close(uint64_t handle) {
         free(s->layer_arr);
     }
     MhCUdeviceptr* ptrs[] = {
-        &s->rope, &s->d_ids, &s->d_x, &s->d_norm, &s->d_qkv, &s->d_qkv_act, &s->d_z,
+        &s->rope, &s->d_ids, &s->d_pos, &s->d_x, &s->d_norm, &s->d_qkv, &s->d_qkv_act, &s->d_z,
         &s->d_a, &s->d_b, &s->d_y_tmp, &s->d_q_raw, &s->d_q, &s->d_q_rot, &s->d_k,
         &s->d_k_rot, &s->d_v, &s->d_gate, &s->d_attn, &s->d_mlp_g, &s->d_mlp_u,
         &s->d_logits, &s->d_argmax, &s->d_arg_vals, &s->d_arg_ids,

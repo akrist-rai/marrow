@@ -236,13 +236,23 @@ MARROW_API int32_t marrow_run_dev_sync(void) {
 
 MARROW_API int32_t marrow_run_graph_begin(void) {
     if (!g_train.stream) return -1;
-    return (int32_t)p_cuStreamBeginCapture_v2(g_train.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    g_train.graph_capturing = 1;
+    CUresult cr = p_cuStreamBeginCapture_v2(g_train.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (cr != 0) {
+        g_train.graph_capturing = 0;
+        return (int32_t)cr;
+    }
+    return 0;
 }
 
 MARROW_API int32_t marrow_run_graph_end(uint64_t* out_exec) {
-    if (!g_train.stream) return -1;
+    if (!g_train.stream) {
+        g_train.graph_capturing = 0;
+        return -1;
+    }
     CUgraph graph = NULL;
     CUresult cr = p_cuStreamEndCapture(g_train.stream, &graph);
+    g_train.graph_capturing = 0;
     if (cr != 0) return (int32_t)cr;
     CUgraphExec exec = NULL;
     cr = p_cuGraphInstantiateWithFlags(&exec, graph, 0);
@@ -313,6 +323,10 @@ static uint64_t g_marrow_run_kv_quant_start = 0u;
 
 MARROW_API void marrow_run_kv_set_default_quant_start(uint64_t quant_start) {
     g_marrow_run_kv_quant_start = quant_start;
+}
+
+MARROW_API void marrow_run_kv_set_default_paged_only(int32_t on) {
+    marrow_cuda_kv_set_default_paged_only(on);
 }
 
 MARROW_API int32_t marrow_run_kv_set_kv_dtype(uint64_t handle, int32_t kv_dtype) {
@@ -405,6 +419,10 @@ MARROW_API int32_t marrow_run_kv_batch_reset_slot(uint64_t pool_handle, uint64_t
 
 MARROW_API int32_t marrow_run_kv_batch_decode_step(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out) {
     return marrow_cuda_kv_batch_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
+}
+
+MARROW_API int32_t marrow_run_kv_batch_decode_greedy(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, uint32_t* out_tokens) {
+    return marrow_cuda_kv_batch_decode_greedy(pool_handle, tokens, slots, batch_n, out_tokens);
 }
 
 MARROW_API int32_t marrow_run_kv_batch_step_no_logits(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n) {

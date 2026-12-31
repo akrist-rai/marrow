@@ -27,6 +27,7 @@ typedef struct {
     int32_t active;
     int32_t finalized;
     int32_t single_prompt;
+    int32_t paged_only;
     CUfunction prompt_projection;
     uint64_t depth;
     uint64_t dim;
@@ -149,6 +150,8 @@ typedef struct {
     CUfunction fn_deq_q5_k_f16;
     CUfunction fn_deq_q6_k_f16;
     CUfunction fn_deq_q8_0_f16;
+    CUfunction fn_deq_iq4_xs_f16;
+    CUfunction fn_gemv_iq4_xs;
     CUfunction fn_swiglu_vec4;
     CUfunction fn_gemm_q4_k_dp4a;
     CUfunction fn_gemm_q5_k_dp4a;
@@ -185,6 +188,8 @@ static void kv_ensure_ggml_fns(void) {
     if (p_cuModuleGetFunction(&g_decode.fn_deq_q5_k_f16, g_train.mod, "t_deq_q5_k_to_f16") != 0) g_decode.fn_deq_q5_k_f16 = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_deq_q6_k_f16, g_train.mod, "t_deq_q6_k_to_f16") != 0) g_decode.fn_deq_q6_k_f16 = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_deq_q8_0_f16, g_train.mod, "t_deq_q8_0_to_f16") != 0) g_decode.fn_deq_q8_0_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_deq_iq4_xs_f16, g_train.mod, "t_deq_iq4_xs_to_f16") != 0) g_decode.fn_deq_iq4_xs_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_gemv_iq4_xs, g_train.mod, "t_gemv_iq4_xs_f32") != 0) g_decode.fn_gemv_iq4_xs = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_swiglu_vec4, g_train.mod, "t_swiglu_fwd_vec4_f32") != 0) g_decode.fn_swiglu_vec4 = NULL;
 }
 
@@ -425,6 +430,63 @@ static int32_t kv_linear_dispatch_s(
         expanded.kind = 1;
         expanded.d_f16 = *b16_slot;
         w = &expanded;
+    }
+
+    if (w->kind == 9 && w->d_q != 0u) {
+        kv_ensure_ggml_fns();
+        if (((int32_t)k & 255) == 0) {
+            if (seq_q == 1u && g_decode.fn_gemv_iq4_xs) {
+                size_t row_need = add_to_out ? ((size_t)n * sizeof(float)) : 0u;
+                if (!add_to_out || (s && kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, row_need) == 0)) {
+                    uint64_t w_ptr = w->d_q;
+                    uint64_t out_ptr = add_to_out ? (uint64_t)s->d_row_tmp : d_y;
+                    int32_t n32 = (int32_t)n;
+                    int32_t k32 = (int32_t)k;
+                    void* gp[5] = { &w_ptr, &d_x, &out_ptr, &n32, &k32 };
+                    if (p_cuLaunchKernel(g_decode.fn_gemv_iq4_xs, (unsigned int)n32, 1, 1, 128, 1, 1, 0, st, gp, NULL) != 0) return -28;
+                    if (add_to_out) {
+                        uint64_t one_n = n;
+                        void* ap[4] = { &d_y, &out_ptr, &d_y, &one_n };
+                        kv_launch_1d_s(g_train.fn_add, one_n, ap, st);
+                    }
+                    return 0;
+                }
+            }
+            if (seq_q >= 2u && n >= 16u && k >= 16u && g_decode.fn_deq_iq4_xs_f16) {
+                uint64_t na = seq_q * k;
+                uint64_t nb = n * k;
+                if ((reuse_a16 || scratch || kv_ensure_tmp_s(a16_slot, a16_cap, (size_t)na * 2u) == 0) &&
+                    kv_ensure_tmp_s(b16_slot, b16_cap, (size_t)nb * 2u) == 0) {
+                    TrGemmCacheEntry* e16 = tr_get_gemm_entry(0, 1, seq_q, n, k, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
+                    if (e16) {
+                        if (!reuse_a16) {
+                            if (s && s->stream) kv_launch_cast_a16_s(s, d_x, na, *a16_slot);
+                            else { void* pa[3] = { &d_x, a16_slot, &na }; kv_launch_1d_s(g_train.fn_f32_to_f16, na, pa, st); }
+                        }
+                        uint64_t w_ptr = w->d_q;
+                        uint64_t b16_ptr = (uint64_t)(*b16_slot);
+                        int32_t n32 = (int32_t)n;
+                        int32_t k32 = (int32_t)k;
+                        uint32_t total_blks = (uint32_t)(n * (k >> 8));
+                        void* dp[4] = { &w_ptr, &b16_ptr, &n32, &k32 };
+                        p_cuLaunchKernel(g_decode.fn_deq_iq4_xs_f16, (total_blks + 3u) / 4u, 1, 1, 128, 1, 1, 0, st, dp, NULL);
+                        float alpha = 1.0f;
+                        float beta = add_to_out ? 1.0f : 0.0f;
+                        cublasStatus_t cst = p_cublasLtMatmul(
+                            g_lt, e16->desc, &alpha,
+                            (const void*)(uintptr_t)(*b16_slot), e16->lb,
+                            (const void*)(uintptr_t)(*a16_slot), e16->la,
+                            &beta,
+                            (const void*)(uintptr_t)d_y, e16->lc,
+                            (void*)(uintptr_t)d_y, e16->lc,
+                            &e16->algo, (void*)(uintptr_t)ws, ws_b, st
+                        );
+                        if (cst == 0) { g_train.f16_hits += 1u; return 0; }
+                    }
+                }
+            }
+        }
+        return -29;
     }
 
     if (w->kind >= 4 && w->kind <= 7 && w->d_q != 0u) {
@@ -982,6 +1044,12 @@ MARROW_API void marrow_cuda_kv_close(uint64_t handle) {
     memset(s, 0, sizeof(CudaKvSession));
 }
 
+static int32_t g_kv_default_paged_only = 0;
+
+MARROW_API void marrow_cuda_kv_set_default_paged_only(int32_t on) {
+    g_kv_default_paged_only = on ? 1 : 0;
+}
+
 MARROW_API int32_t marrow_cuda_kv_create(
     uint64_t depth, uint64_t dim, uint64_t hidden,
     uint64_t heads, uint64_t kv_heads, uint64_t vocab,
@@ -1001,6 +1069,7 @@ MARROW_API int32_t marrow_cuda_kv_create(
     CudaKvSession* s = &g_decode.sessions[slot];
     memset(s, 0, sizeof(CudaKvSession));
     s->active = 1;
+    s->paged_only = g_kv_default_paged_only;
     s->depth = depth;
     s->dim = dim;
     s->hidden = hidden;
@@ -1170,9 +1239,10 @@ static int32_t kv_store_ggml(
             else if (ggml_type == 13 && g_decode.fn_gemv_q5_k_dp4a && g_decode.fn_gemm_q5_k_dp4a && g_decode.fn_deq_q5_k_f16) use_dp4a = 1;
             else if (ggml_type == 14 && g_decode.fn_gemv_q6_k_dp4a && g_decode.fn_gemm_q6_k_dp4a && g_decode.fn_deq_q6_k_f16) use_dp4a = 1;
             else if (ggml_type == 8 && g_decode.fn_gemv_q8_0_dp4a && g_decode.fn_gemm_q8_0_dp4a && g_decode.fn_deq_q8_0_f16) use_dp4a = 1;
+            else if (ggml_type == 23 && g_decode.fn_gemv_iq4_xs && g_decode.fn_deq_iq4_xs_f16) use_dp4a = 1;
         }
         if (!use_dp4a) {
-            if (ggml_type == 12) return -2;
+            if (ggml_type == 12 || ggml_type == 23) return -2;
             if (!g_decode.fn_gguf_gemv || !g_decode.fn_gguf_unpack || !g_decode.fn_gguf_embed) return -2;
         }
     } else if (index == 0u) {
@@ -1187,6 +1257,7 @@ static int32_t kv_store_ggml(
         case 13: kind = 5; blk_elems = 256u; blk_bytes = 176u; break; /* Q5_K */
         case 14: kind = 6; blk_elems = 256u; blk_bytes = 210u; break; /* Q6_K */
         case 8:  kind = 7; blk_elems = 32u;  blk_bytes = 34u;  break; /* Q8_0 */
+        case 23: kind = 9; blk_elems = 256u; blk_bytes = 136u; break; /* IQ4_XS */
         default: return -2;
     }
     uint64_t exp_r = 0u, exp_c = 0u;
@@ -1454,15 +1525,19 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
                             : (s->kv_dtype == 1) ? (kv_elem * 2u)
                             : (s->kv_dtype == 3) ? (kv_elem / 2u)
                             : kv_elem;
-    for (uint64_t l = 0; l < s->depth; ++l) {
-        if (marrow_cuda_train_alloc(kv_layer_bytes, &s->k_cache[l]) != 0) return -3;
-        if (marrow_cuda_train_alloc(kv_layer_bytes, &s->v_cache[l]) != 0) return -3;
-        if (kv_scale_bytes > 0u) {
-            if (marrow_cuda_train_alloc(kv_scale_bytes, &s->k_scale[l]) != 0) return -3;
-            if (marrow_cuda_train_alloc(kv_scale_bytes, &s->v_scale[l]) != 0) return -3;
+    if (s->paged_only) {
+        s->kv_bytes = 0u;
+    } else {
+        for (uint64_t l = 0; l < s->depth; ++l) {
+            if (marrow_cuda_train_alloc(kv_layer_bytes, &s->k_cache[l]) != 0) return -3;
+            if (marrow_cuda_train_alloc(kv_layer_bytes, &s->v_cache[l]) != 0) return -3;
+            if (kv_scale_bytes > 0u) {
+                if (marrow_cuda_train_alloc(kv_scale_bytes, &s->k_scale[l]) != 0) return -3;
+                if (marrow_cuda_train_alloc(kv_scale_bytes, &s->v_scale[l]) != 0) return -3;
+            }
         }
+        s->kv_bytes = s->depth * 2u * (kv_layer_bytes + kv_scale_bytes);
     }
-    s->kv_bytes = s->depth * 2u * (kv_layer_bytes + kv_scale_bytes);
 
     /* Precompute RoPE inverse frequencies (supports none, linear, llama3, yarn, ntk/dynamic). */
     uint64_t half_hd = s->head_dim / 2u;
@@ -1561,7 +1636,7 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
 
     int32_t has_ggml = 0;
     for (uint64_t wi = 0; wi < s->n_weights; ++wi) {
-        if (s->weights[wi].kind >= 4 && s->weights[wi].kind <= 7) { has_ggml = 1; break; }
+        if ((s->weights[wi].kind >= 4 && s->weights[wi].kind <= 7) || s->weights[wi].kind == 9) { has_ggml = 1; break; }
     }
     if (has_ggml) {
         uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
@@ -2379,6 +2454,7 @@ static int32_t kv_prefill_rows(CudaKvSession* s, const uint32_t* tokens, uint64_
 }
 
 static int32_t kv_run_prefill_hidden(CudaKvSession* s, const uint32_t* tokens, uint64_t seq_q) {
+    if (!s || s->paged_only) return -1;
     return kv_prefill_rows(s, tokens, seq_q, 0, NULL);
 }
 
@@ -2434,7 +2510,7 @@ MARROW_API int32_t marrow_cuda_kv_verify_greedy(
 
 MARROW_API int32_t marrow_cuda_kv_forward_logits(uint64_t handle, const uint32_t* tokens, uint64_t seq_q, float* logits_out) {
     CudaKvSession* s = kv_get_session(handle);
-    if (!s || !logits_out || !tokens || seq_q == 0u) return -1;
+    if (!s || s->paged_only || !logits_out || !tokens || seq_q == 0u) return -1;
     CUstream st = kv_stream(s);
     int32_t rc = (seq_q == 1u) ? kv_run_decode_1(s, tokens[0], 0) : kv_run_prefill(s, tokens, seq_q);
     if (rc != 0) return rc;
@@ -2444,7 +2520,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_logits(uint64_t handle, const uint32_t
 
 MARROW_API int32_t marrow_cuda_kv_forward_greedy(uint64_t handle, const uint32_t* tokens, uint64_t seq_q, uint32_t* out_token) {
     CudaKvSession* s = kv_get_session(handle);
-    if (!s || !out_token || !tokens || seq_q == 0u) return -1;
+    if (!s || s->paged_only || !out_token || !tokens || seq_q == 0u) return -1;
     CUstream st = kv_stream(s);
     if (seq_q == 1u) {
         int32_t rc = kv_run_decode_1(s, tokens[0], 1);

@@ -5,38 +5,38 @@
     {
       "dtype": "F32",
       "dim": 1024,
-      "avg_ms": 0.5262,
-      "tflops": 4.08
+      "avg_ms": 0.298,
+      "tflops": 7.21
     },
     {
       "dtype": "F16",
       "dim": 1024,
-      "avg_ms": 0.1769,
-      "tflops": 12.14
+      "avg_ms": 0.126,
+      "tflops": 17.04
     },
     {
       "dtype": "BF16",
       "dim": 1024,
-      "avg_ms": 0.1521,
-      "tflops": 14.12
+      "avg_ms": 0.1236,
+      "tflops": 17.38
     },
     {
       "dtype": "F32",
       "dim": 2048,
-      "avg_ms": 3.3346,
-      "tflops": 5.15
+      "avg_ms": 2.2489,
+      "tflops": 7.64
     },
     {
       "dtype": "F16",
       "dim": 2048,
-      "avg_ms": 1.2439,
-      "tflops": 13.81
+      "avg_ms": 0.7643,
+      "tflops": 22.48
     },
     {
       "dtype": "BF16",
       "dim": 2048,
-      "avg_ms": 1.1143,
-      "tflops": 15.42
+      "avg_ms": 0.7528,
+      "tflops": 22.82
     }
   ],
   "backend": "cublasLt + Blood->NVPTX (SM 8.6)",

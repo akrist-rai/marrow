@@ -23,6 +23,7 @@ extern service ServeGpuSys {
     fn kv_set_tied_lm_head(handle: u64, tied: i32) -> i32 = "marrow_run_kv_set_tied_lm_head"
     fn kv_set_kv_dtype(handle: u64, kv_dtype: i32) -> i32 = "marrow_run_kv_set_kv_dtype"
     fn kv_set_default_quant_start(quant_start: u64) = "marrow_run_kv_set_default_quant_start"
+    fn kv_set_default_paged_only(on: i32) = "marrow_run_kv_set_default_paged_only"
     fn kv_set_arch_flags(
         handle: u64, ffn_act: i32, rmsnorm_unit_offset: i32,
         attn_logit_softcap: f32, final_logit_softcap: f32,
@@ -51,6 +52,7 @@ extern service ServeGpuSys {
     fn kv_batch_reset_slot(pool_handle: u64, slot: u64) -> i32 = "marrow_run_kv_batch_reset_slot"
     fn kv_batch_truncate_slot(pool_handle: u64, slot: u64, keep: u64) -> i32 = "marrow_run_kv_batch_truncate_slot"
     fn kv_batch_decode_step(pool_handle: u64, @ptr tokens: [u32], @ptr slots: [u64], batch_n: u64, @ptr mut logits_out: [f32]) -> i32 = "marrow_run_kv_batch_decode_step"
+    fn kv_batch_decode_greedy(pool_handle: u64, @ptr tokens: [u32], @ptr slots: [u64], batch_n: u64, @ptr mut out_tokens: [u32]) -> i32 = "marrow_run_kv_batch_decode_greedy"
     fn kv_batch_step_no_logits(pool_handle: u64, @ptr tokens: [u32], @ptr slots: [u64], batch_n: u64) -> i32 = "marrow_run_kv_batch_step_no_logits"
     fn kv_batch_prefill_slot(pool_handle: u64, slot: u64, @ptr tokens: [u32], seq_q: u64) -> i32 = "marrow_run_kv_batch_prefill_slot"
     fn kv_batch_stats(pool_handle: u64, mut out_used: u64, mut out_total: u64) = "marrow_run_kv_batch_stats"
@@ -1020,26 +1022,28 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     }
 
     ServeGpuSys.kv_set_default_quant_start(kv_quant_start)
+    ServeGpuSys.kv_set_default_paged_only(1i32)
     let load_res = provide { DiskByteSource, ServeKvBackend, ServePackedUpload } {
         if is_gguf {
             marrow_nn.load_gguf_generator_streaming(model_path.clone(), max_seq, dmode, true, kv_dt) catch {
-                err => { std.sys.Stdio.write_err_bytes("marrow_serve: gguf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
+                err => { ServeGpuSys.kv_set_default_paged_only(0i32); std.sys.Stdio.write_err_bytes("marrow_serve: gguf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
             }
         } else {
             let cb = std.sys.Fs.read("${model_path}/config.json") catch {
-                err => { std.sys.Stdio.write_err_bytes("marrow_serve: config read failed: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
+                err => { ServeGpuSys.kv_set_default_paged_only(0i32); std.sys.Stdio.write_err_bytes("marrow_serve: config read failed: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
             }
             if idx_bytes_opt is .Some(ib) {
                 marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .Some(ib.view_of()), max_seq, dmode, 64u64, kv_dt) catch {
-                    err => { std.sys.Stdio.write_err_bytes("marrow_serve: hf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
+                    err => { ServeGpuSys.kv_set_default_paged_only(0i32); std.sys.Stdio.write_err_bytes("marrow_serve: hf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
                 }
             } else {
                 marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .None, max_seq, dmode, 64u64, kv_dt) catch {
-                    err => { std.sys.Stdio.write_err_bytes("marrow_serve: hf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
+                    err => { ServeGpuSys.kv_set_default_paged_only(0i32); std.sys.Stdio.write_err_bytes("marrow_serve: hf load failed: ${std.text.show(err)}\n") catch { _ => {} }; return 6u8 }
                 }
             }
         }
     }
+    ServeGpuSys.kv_set_default_paged_only(0i32)
     let g = load_res.0
     let meta = load_res.1
     let vocab_n = g.plan.shape.vocab
@@ -1873,7 +1877,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 if gens[gi].prefill_idx + 1u64 < pid_len {
                     if has_decoders && prefill_chunks >= 1u64 { continue }
                     let rem = pid_len - 1u64 - gens[gi].prefill_idx
-                    let chunk = if rem > 128u64 { 128u64 } else { rem }
+                    let chunk = if rem > 512u64 { 512u64 } else { rem }
                     let pslice = gens[gi].prompt_ids.view_of()[gens[gi].prefill_idx..(gens[gi].prefill_idx + chunk)]
                     let prc = ServeGpuSys.kv_batch_prefill_slot(batch_pool, gens[gi].slot, pslice, chunk)
                     if prc != 0i32 {
@@ -1906,7 +1910,38 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
 
             if !b_toks.is_empty() {
                 let bn = b_toks.len()
-                let brc = ServeGpuSys.kv_batch_decode_step(batch_pool, b_toks.view_of(), b_slots.view_of(), bn, mut batch_logits.view_of_mut())
+                let all_greedy = true
+                for bi in 0u64..bn {
+                    let gi = b_gidx[bi]
+                    if gens[gi].use_grammar || gens[gi].want_logprobs ||
+                       !gens[gi].extra_samp.bias_ids.is_empty() ||
+                       gens[gi].extra_samp.dry_mult > 0.0f32 ||
+                       (gens[gi].extra_samp.typical_p > 0.0f32 && gens[gi].extra_samp.typical_p < 1.0f32) ||
+                       gens[gi].extra_samp.xtc_prob > 0.0f32 ||
+                       gens[gi].mirostat_state.is_some() ||
+                       gens[gi].gcfg.temperature > 0.0f32 ||
+                       gens[gi].gcfg.repetition_penalty != 1.0f32 ||
+                       gens[gi].gcfg.presence_penalty != 0.0f32 ||
+                       gens[gi].gcfg.frequency_penalty != 0.0f32 {
+                        all_greedy = false
+                        break
+                    }
+                }
+                let greedy_toks = Vec.with_capacity<u32>(bn)
+                for _z in 0u64..bn { greedy_toks.push(0u32) }
+                let used_gpu_greedy = false
+                let brc: i32 = 0i32
+                if all_greedy {
+                    let grc = ServeGpuSys.kv_batch_decode_greedy(batch_pool, b_toks.view_of(), b_slots.view_of(), bn, mut greedy_toks.view_of_mut())
+                    if grc == 0i32 {
+                        used_gpu_greedy = true
+                        brc = 0i32
+                    } else {
+                        brc = ServeGpuSys.kv_batch_decode_step(batch_pool, b_toks.view_of(), b_slots.view_of(), bn, mut batch_logits.view_of_mut())
+                    }
+                } else {
+                    brc = ServeGpuSys.kv_batch_decode_step(batch_pool, b_toks.view_of(), b_slots.view_of(), bn, mut batch_logits.view_of_mut())
+                }
                 if brc != 0i32 {
                     for bi in 0u64..bn {
                         let gi = b_gidx[bi]
@@ -1928,45 +1963,49 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                             gens[gi].first_tok_ns = now_ns
                             gens[gi].ttft_ms = (now_ns - gens[gi].start_ns).to_f64() / 1.0e6f64
                         }
-                        let off = bi * vocab_n
-                        for vi in 0u64..vocab_n { step_logits[vi] = batch_logits[off + vi] }
-                        if gens[gi].use_grammar {
-                            match move vocab_mask_opt {
-                                .Some(vm) => {
-                                    let _ = marrow_grammar.mask_logits_fast(mut vm, gens[gi].schema, gens[gi].gstate, vocab_pieces.view_of(), mut step_logits.view_of_mut())
-                                    vocab_mask_opt = .Some(move vm)
-                                }
-                                .None => { vocab_mask_opt = .None }
-                            }
-                        }
-                        if !gens[gi].extra_samp.bias_ids.is_empty() {
-                            marrow_nn.apply_logit_bias(mut step_logits.view_of_mut(), gens[gi].extra_samp.bias_ids.view_of(), gens[gi].extra_samp.bias_vals.view_of())
-                        }
-                        if gens[gi].extra_samp.dry_mult > 0.0f32 {
-                            let hu = Vec.with_capacity<u32>(gens[gi].history.len())
-                            for hi in 0u64..gens[gi].history.len() { hu.push(gens[gi].history[hi].to_u32()) }
-                            marrow_nn.apply_dry_penalty(mut step_logits.view_of_mut(), hu.view_of(), gens[gi].extra_samp.dry_mult, gens[gi].extra_samp.dry_base, gens[gi].extra_samp.dry_allowed_len)
-                        }
-                        if gens[gi].extra_samp.typical_p > 0.0f32 && gens[gi].extra_samp.typical_p < 1.0f32 {
-                            marrow_nn.apply_typical_p(mut step_logits.view_of_mut(), gens[gi].extra_samp.typical_p)
-                        }
-                        if gens[gi].extra_samp.xtc_prob > 0.0f32 {
-                            let u_xtc = marrow_core.philox_u32_to_uniform_f32(marrow_core.philox_next_4(mut gens[gi].rng).c0)
-                            marrow_nn.apply_xtc(mut step_logits.view_of_mut(), gens[gi].extra_samp.xtc_threshold, gens[gi].extra_samp.xtc_prob, u_xtc)
-                        }
-                        let next_tok: i64 = if gens[gi].mirostat_state is .Some(mst) {
-                            let mst_mut = mst
-                            let u_m = marrow_core.philox_u32_to_uniform_f32(marrow_core.philox_next_4(mut gens[gi].rng).c0)
-                            let picked = mst_mut.sample(step_logits.view_of(), u_m)
-                            gens[gi].mirostat_state = .Some(mst_mut)
-                            picked.to_i64()
-                        } else if gens[gi].gcfg.temperature <= 0.0f32 && gens[gi].gcfg.repetition_penalty == 1.0f32 && gens[gi].gcfg.presence_penalty == 0.0f32 && gens[gi].gcfg.frequency_penalty == 0.0f32 {
-                            let best_i: u64 = 0u64
-                            let best_v: f32 = -1.0e38f32
-                            for vi in 0u64..vocab_n { if step_logits[vi] > best_v { best_v = step_logits[vi]; best_i = vi } }
-                            best_i.to_i64()
+                        let next_tok: i64 = if used_gpu_greedy {
+                            greedy_toks[bi].to_i64()
                         } else {
-                            marrow_nn.sample_next_token(step_logits.view_of(), gens[gi].history.view_of(), gens[gi].gcfg, mut gens[gi].rng)
+                            let off = bi * vocab_n
+                            for vi in 0u64..vocab_n { step_logits[vi] = batch_logits[off + vi] }
+                            if gens[gi].use_grammar {
+                                match move vocab_mask_opt {
+                                    .Some(vm) => {
+                                        let _ = marrow_grammar.mask_logits_fast(mut vm, gens[gi].schema, gens[gi].gstate, vocab_pieces.view_of(), mut step_logits.view_of_mut())
+                                        vocab_mask_opt = .Some(move vm)
+                                    }
+                                    .None => { vocab_mask_opt = .None }
+                                }
+                            }
+                            if !gens[gi].extra_samp.bias_ids.is_empty() {
+                                marrow_nn.apply_logit_bias(mut step_logits.view_of_mut(), gens[gi].extra_samp.bias_ids.view_of(), gens[gi].extra_samp.bias_vals.view_of())
+                            }
+                            if gens[gi].extra_samp.dry_mult > 0.0f32 {
+                                let hu = Vec.with_capacity<u32>(gens[gi].history.len())
+                                for hi in 0u64..gens[gi].history.len() { hu.push(gens[gi].history[hi].to_u32()) }
+                                marrow_nn.apply_dry_penalty(mut step_logits.view_of_mut(), hu.view_of(), gens[gi].extra_samp.dry_mult, gens[gi].extra_samp.dry_base, gens[gi].extra_samp.dry_allowed_len)
+                            }
+                            if gens[gi].extra_samp.typical_p > 0.0f32 && gens[gi].extra_samp.typical_p < 1.0f32 {
+                                marrow_nn.apply_typical_p(mut step_logits.view_of_mut(), gens[gi].extra_samp.typical_p)
+                            }
+                            if gens[gi].extra_samp.xtc_prob > 0.0f32 {
+                                let u_xtc = marrow_core.philox_u32_to_uniform_f32(marrow_core.philox_next_4(mut gens[gi].rng).c0)
+                                marrow_nn.apply_xtc(mut step_logits.view_of_mut(), gens[gi].extra_samp.xtc_threshold, gens[gi].extra_samp.xtc_prob, u_xtc)
+                            }
+                            if gens[gi].mirostat_state is .Some(mst) {
+                                let mst_mut = mst
+                                let u_m = marrow_core.philox_u32_to_uniform_f32(marrow_core.philox_next_4(mut gens[gi].rng).c0)
+                                let picked = mst_mut.sample(step_logits.view_of(), u_m)
+                                gens[gi].mirostat_state = .Some(mst_mut)
+                                picked.to_i64()
+                            } else if gens[gi].gcfg.temperature <= 0.0f32 && gens[gi].gcfg.repetition_penalty == 1.0f32 && gens[gi].gcfg.presence_penalty == 0.0f32 && gens[gi].gcfg.frequency_penalty == 0.0f32 {
+                                let best_i: u64 = 0u64
+                                let best_v: f32 = -1.0e38f32
+                                for vi in 0u64..vocab_n { if step_logits[vi] > best_v { best_v = step_logits[vi]; best_i = vi } }
+                                best_i.to_i64()
+                            } else {
+                                marrow_nn.sample_next_token(step_logits.view_of(), gens[gi].history.view_of(), gens[gi].gcfg, mut gens[gi].rng)
+                            }
                         }
                         if gens[gi].want_logprobs {
                             let lse = compute_logprobs_lse(step_logits.view_of())

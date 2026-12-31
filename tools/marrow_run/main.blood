@@ -1072,10 +1072,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 let graph_exec: u64 = 0u64
                 if active_dev_name == "cuda" && RunGpuSys.graph_begin() == 0i32 {
+                    let prev_skip = ctx.skip_checked_classes
+                    ctx.skip_checked_classes = true
                     let cap_mark = ctx.begin_scope()
                     let cap_out = program.run(mut ctx, user_inputs.view_of()) catch {
                         _ => Vec.new<marrow_core.Tensor>()
                     }
+                    ctx.skip_checked_classes = prev_skip
                     let rc_end = RunGpuSys.graph_end(mut graph_exec)
                     if rc_end == 0i32 && graph_exec != 0u64 && cap_out.len() == program.output_slots.len() {
                         used_cuda_graph = true

@@ -725,7 +725,9 @@ pub fn Context.dev_embedding(mut ctx: Context, weight: Tensor, indices: Tensor) 
     let vocab = wm.shape[0u64]
     let dim = wm.shape[1u64]
     let n_ids = compute_numel(im.shape, im.rank)
-    let _checked = checked_classes(mut ctx, indices, idx_i64, n_ids, vocab, .None)?
+    if !ctx.skip_checked_classes {
+        let _checked = checked_classes(mut ctx, indices, idx_i64, n_ids, vocab, .None)?
+    }
     let out_shape = zero_shape()
     for d in 0u64..im.rank.to_u64() { out_shape[d] = im.shape[d] }
     out_shape[im.rank.to_u64()] = dim

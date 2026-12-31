@@ -77,6 +77,8 @@ pub struct Context {
     pub strict_device: bool = true
     /// Non-zero unique identifier tagging tensors owned by this `Context` to prevent cross-context handle aliasing.
     pub ctx_id: u64 = 0u64
+    /// When true, skips host-synced `checked_classes` validation inside GPU embedding (used during CUDA Graph capture after checked warmup).
+    pub skip_checked_classes: bool = false
 }
 
 pub fn mix_ctx_id(seed: u64, salt: u64) -> u64 {

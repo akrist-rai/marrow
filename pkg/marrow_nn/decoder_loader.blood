@@ -354,7 +354,8 @@ fn upload_gguf_raw_slot(
         // Preserve the original scales. A single scale per row would round
         // already quantized weights a second time.
         if ti.elem_type == marrow_io.GGML_TYPE_Q8_0 || ti.elem_type == marrow_io.GGML_TYPE_Q5_0 ||
-           ti.elem_type == marrow_io.GGML_TYPE_Q5_K || ti.elem_type == marrow_io.GGML_TYPE_Q6_K {
+           ti.elem_type == marrow_io.GGML_TYPE_Q5_K || ti.elem_type == marrow_io.GGML_TYPE_Q6_K ||
+           ti.elem_type == marrow_io.GGML_TYPE_IQ4_XS {
             let rc = GgufBlockUpload.try_upload(g.session, slot, ti.elem_type.to_i32(), raw, ti.dims[1u64], ti.dims[0u64])
             if rc == 0i32 { return () }
             if rc != -2i32 {

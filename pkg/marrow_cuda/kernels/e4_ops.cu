@@ -956,3 +956,345 @@ extern "C" __global__ void e4_kv_paged_causal_sdpa_i8(
     if (d0 < head_dim) o[d0] = acc0 * inv_l;
     if (d1 < head_dim) o[d1] = acc1 * inv_l;
 }
+
+/* On-GPU batched greedy argmax. Grid=(batch_n), Block=256. Ties break to lowest index. */
+extern "C" __global__ void e4_batched_argmax_f32(
+    const float* logits,
+    uint32_t* out_tokens,
+    uint64_t batch_n,
+    uint64_t vocab
+) {
+    uint64_t b = (uint64_t)blockIdx.x;
+    if (b >= batch_n || vocab == 0u) return;
+    const float* row = logits + b * vocab;
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    for (uint64_t v = (uint64_t)threadIdx.x; v < vocab; v += 256u) {
+        float val = row[v];
+        if (val > best_v || (val == best_v && (uint32_t)v < best_i)) {
+            best_v = val;
+            best_i = (uint32_t)v;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ uint32_t si[8];
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        best_v = (lane < 8) ? sv[lane] : -3.402823466e+38f;
+        best_i = (lane < 8) ? si[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) out_tokens[b] = best_i;
+    }
+}
+
+/* Tiled paged flash prefill: BR=16 queries share each 16-token KV page in smem.
+ * Block=512 (16 warps, 1 warp per query row). Warp-shuffle dot products eliminate
+ * per-token block barriers. Requires head_dim <= 256.
+ */
+template <int DMAX>
+__device__ __forceinline__ void e4_paged_flash_warp_step(
+    uint32_t lane,
+    uint32_t hd,
+    uint64_t q_abs,
+    uint64_t q_start,
+    uint64_t page_base_t,
+    const float* __restrict__ sk,
+    const float* __restrict__ sv,
+    const float q_reg[DMAX],
+    float acc[DMAX],
+    float& m,
+    float& l,
+    float scale,
+    float softcap,
+    int valid_q
+) {
+    if (!valid_q) return;
+    #pragma unroll
+    for (uint32_t pt = 0u; pt < E4_PAGE_TOKENS; ++pt) {
+        uint64_t t_abs = page_base_t + pt;
+        if (t_abs < q_start || t_abs > q_abs) continue;
+        const float* krow = sk + (uint64_t)pt * hd;
+        const float* vrow = sv + (uint64_t)pt * hd;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < DMAX; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) dot = fmaf(q_reg[c], krow[d], dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
+        score = e4_softcap(score, softcap);
+        float m_new = fmaxf(m, score);
+        float alpha = (m > -1.0e29f) ? __expf(m - m_new) : 0.0f;
+        float p = __expf(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        #pragma unroll
+        for (int c = 0; c < DMAX; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) acc[c] = fmaf(p, vrow[d], acc[c] * alpha);
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_f32(
+    const float* q_rot,
+    const float* k_pool,
+    const float* v_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            sk[idx] = k_pool[pbase + idx];
+            sv[idx] = v_pool[pbase + idx];
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_f16(
+    const float* q_rot,
+    const __half* k_pool,
+    const __half* v_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            sk[idx] = __half2float(k_pool[pbase + idx]);
+            sv[idx] = __half2float(v_pool[pbase + idx]);
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_i8(
+    const float* q_rot,
+    const int8_t* k_pool,
+    const int8_t* v_pool,
+    const float* k_scale_pool,
+    const float* v_scale_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+    __shared__ float s_ks[E4_PAGE_TOKENS];
+    __shared__ float s_vs[E4_PAGE_TOKENS];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t sbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS;
+        uint64_t pbase = sbase * head_dim;
+        if (threadIdx.x < E4_PAGE_TOKENS) {
+            s_ks[threadIdx.x] = k_scale_pool[sbase + threadIdx.x];
+            s_vs[threadIdx.x] = v_scale_pool[sbase + threadIdx.x];
+        }
+        __syncthreads();
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            uint32_t pt = idx / hd;
+            sk[idx] = (float)k_pool[pbase + idx] * s_ks[pt];
+            sv[idx] = (float)v_pool[pbase + idx] * s_vs[pt];
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
