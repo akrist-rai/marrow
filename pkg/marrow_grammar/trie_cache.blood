@@ -92,65 +92,13 @@ fn frame_kind_code(k: FrameKind) -> u64 {
     }
 }
 
-fn hash_bytes(h: u64, s: str) -> u64 {
-    let bs = std.bytes.of_str(s)
-    let out = hash_mix(h, bs.len())
-    for i in 0u64..bs.len() { out = hash_mix(out, bs[i].to_u64()) }
-    out
-}
-
-fn schema_fingerprint(schema: view GrammarSchema) -> u64 {
-    let h: u64 = 2166136261u64
-    h = hash_mix(h, schema.root)
-    h = hash_mix(h, schema.nodes.len())
-    for i in 0u64..schema.nodes.len() {
-        let nd = schema.nodes[i]
-        let kc = match nd.kind {
-            SchemaKind.Any => 1u64
-            SchemaKind.Null => 2u64
-            SchemaKind.Bool => 3u64
-            SchemaKind.Integer => 4u64
-            SchemaKind.Number => 5u64
-            SchemaKind.String => 6u64
-            SchemaKind.EnumStr => 7u64
-            SchemaKind.Array => 8u64
-            SchemaKind.Object => 9u64
-            SchemaKind.Union => 10u64
-        }
-        h = hash_mix(h, kc)
-        h = hash_mix(h, nd.item_idx)
-        h = hash_mix(h, if nd.allow_additional { 1u64 } else { 0u64 })
-        h = hash_mix(h, nd.min_len.to_u64())
-        h = hash_mix(h, nd.max_len.to_u64())
-        h = hash_mix(h, nd.min_items.to_u64())
-        h = hash_mix(h, nd.max_items.to_u64())
-        h = hash_mix(h, if nd.has_min_num { nd.min_num.to_bits() } else { 0xCAFEu64 })
-        h = hash_mix(h, if nd.has_max_num { nd.max_num.to_bits() } else { 0xBEEFu64 })
-        h = hash_bytes(h, nd.pattern)
-        h = hash_mix(h, nd.props.len())
-        for pi in 0u64..nd.props.len() {
-            let pr = nd.props[pi]
-            h = hash_bytes(h, pr.name)
-            h = hash_mix(h, pr.schema_idx)
-            h = hash_mix(h, if pr.required { 1u64 } else { 0u64 })
-        }
-        h = hash_mix(h, nd.enum_values.len())
-        for ei in 0u64..nd.enum_values.len() {
-            h = hash_bytes(h, nd.enum_values[ei])
-        }
-        h = hash_mix(h, nd.union_branches.len())
-        for bi in 0u64..nd.union_branches.len() {
-            h = hash_mix(h, nd.union_branches[bi])
-        }
-    }
-    h
-}
-
 fn state_fingerprint(st: view GrammarState, schema: view GrammarSchema) -> u64 {
     let h: u64 = 14695981039346656037u64
-    h = hash_mix(h, schema_fingerprint(schema))
+    let sh = if schema.schema_hash != 0u64 { schema.schema_hash } else { schema_fingerprint(schema) }
+    h = hash_mix(h, sh)
     h = hash_mix(h, if st.failed { 1u64 } else { 0u64 })
     h = hash_mix(h, if st.union_active { 3u64 } else { 0u64 })
+    h = hash_mix(h, st.ws_run.to_u64())
     for i in 0u64..st.stack.len() {
         let f = st.stack[i]
         h = hash_mix(h, frame_kind_code(f.kind))
@@ -340,6 +288,14 @@ fn apply_bitmask_to_logits(bits: [u64], mut logits: [f32], n: u64) {
     }
 }
 
+fn count_allowed_in_range(bits: [u64], n: u64) -> u64 {
+    let cnt: u64 = 0u64
+    for tid in 0u64..n {
+        if bit_get(bits, tid) { cnt += 1u64 }
+    }
+    cnt
+}
+
 fn trie_dfs_fill(
     mut vm: CompiledVocabMask,
     schema: view GrammarSchema,
@@ -357,7 +313,7 @@ fn trie_dfs_fill(
         }
         let child = vm.edge_targets[es + ei].to_u64()
         let next_st = st.clone_state()
-        if !step_byte_internal(schema, mut next_st, b) {
+        if !step_byte_with_ws(schema, mut next_st, b) {
             continue
         }
         // Mark all tokens terminating at this valid child node.
@@ -394,7 +350,11 @@ pub fn mask_logits_fast(
         if vm.cache_valid[ci] && vm.cache_keys[ci] == key {
             vm.cache_hits += 1u64
             vm.cache_ticks[ci] = vm.clock
-            let al = vm.cache_allowed[ci]
+            let al = if n < vm.vocab_size {
+                count_allowed_in_range(vm.cache_bits[ci].view_of(), n)
+            } else {
+                vm.cache_allowed[ci]
+            }
             if al > 0u64 { apply_bitmask_to_logits(vm.cache_bits[ci].view_of(), mut logits, n) }
             return al
         }
@@ -419,7 +379,7 @@ pub fn mask_logits_fast(
         allowed = vm.pure_str_count
         for si in 0u64..vm.str_special_ids.len() {
             let tid = vm.str_special_ids[si].to_u64()
-            if tid >= n { continue }
+            if tid >= vm.vocab_size { continue }
             let pb = std.bytes.of_str(pieces[tid])
             if can_accept_piece_scratch(mut vm.probe, schema, st, pb) {
                 bit_set(mut vm.scratch_bits.view_of_mut(), tid)
@@ -449,10 +409,15 @@ pub fn mask_logits_fast(
     vm.cache_ticks[evict] = vm.clock
     vm.cache_bits[evict] = move saved
 
-    if allowed > 0u64 {
+    let out_allowed = if n < vm.vocab_size {
+        count_allowed_in_range(vm.scratch_bits.view_of(), n)
+    } else {
+        allowed
+    }
+    if out_allowed > 0u64 {
         apply_bitmask_to_logits(vm.scratch_bits.view_of(), mut logits, n)
     }
-    allowed
+    out_allowed
 }
 
 @derive(Copy, Eq, Show)
@@ -554,11 +519,7 @@ pub fn compute_fast_forward_tokens(
         }
         if !found { break }
         let pb = std.bytes.of_str(pieces[only_tid.to_u64()])
-        let ok = true
-        for j in 0u64..pb.len() {
-            if !step_byte_internal(schema, mut cur, pb[j]) { ok = false; break }
-        }
-        if !ok { break }
+        if !cur.accept_bytes(schema, pb) { break }
         out.push(only_tid)
     }
     out

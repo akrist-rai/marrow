@@ -316,6 +316,13 @@ pub fn unpack_gptq_q4_f32(
     if in_k % 8u64 != 0u64 || out_n % 8u64 != 0u64 || group_size == 0u64 || in_k % group_size != 0u64 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_gptq_q4_f32 requires in_k/out_n divisible by 8 and group_size" }
     }
+    let groups = in_k / group_size
+    let qw_need = (in_k / 8u64) * out_n
+    let qz_need = groups * (out_n / 8u64)
+    let sc_need = groups * out_n
+    if qweight_i32.len() < qw_need || qzeros_i32.len() < qz_need || scales_f32.len() < sc_need {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_gptq_q4_f32 input slice too short" }
+    }
     let out = Vec.with_capacity<f32>(out_n * in_k)
     for _z in 0u64..(out_n * in_k) { out.push(0.0f32) }
     for n in 0u64..out_n {
@@ -344,10 +351,14 @@ pub fn unpack_awq_q4_f32(
     if in_k % group_size != 0u64 || out_n % 8u64 != 0u64 || group_size == 0u64 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_awq_q4_f32 invalid dimensions" }
     }
+    let groups = in_k / group_size
+    let n_packed = out_n / 8u64
+    if qweight_i32.len() < in_k * n_packed || qzeros_i32.len() < groups * n_packed || scales_f32.len() < groups * out_n {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_awq_q4_f32 input slice too short" }
+    }
     let out = Vec.with_capacity<f32>(out_n * in_k)
     for _z in 0u64..(out_n * in_k) { out.push(0.0f32) }
     let shifts = [0u32, 16u32, 4u32, 20u32, 8u32, 24u32, 12u32, 28u32]
-    let n_packed = out_n / 8u64
     for k in 0u64..in_k {
         let g = k / group_size
         for np in 0u64..n_packed {
@@ -378,6 +389,10 @@ pub fn unpack_bnb_nf4_f32(
     if total % 2u64 != 0u64 || packed.len() < total / 2u64 || block_size == 0u64 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_bnb_nf4_f32 invalid buffer size" }
     }
+    let absmax_need = if total == 0u64 { 0u64 } else { (total + block_size - 1u64) / block_size }
+    if absmax.len() < absmax_need {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unpack_bnb_nf4_f32 absmax slice too short" }
+    }
     let nf4 = marrow_core.NF4_LUT
     let out = Vec.with_capacity<f32>(total)
     for i in 0u64..(total / 2u64) {
@@ -404,7 +419,11 @@ pub fn dequant_fp8_blockwise_f32(
     if block_r == 0u64 || block_c == 0u64 || w_fp8.len() < rows * cols {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "dequant_fp8_blockwise_f32 invalid dimensions" }
     }
-    let sc_cols = (cols + block_c - 1u64) / block_c
+    let sc_rows = if rows == 0u64 { 0u64 } else { (rows + block_r - 1u64) / block_r }
+    let sc_cols = if cols == 0u64 { 0u64 } else { (cols + block_c - 1u64) / block_c }
+    if scale_inv.len() < sc_rows * sc_cols {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "dequant_fp8_blockwise_f32 scale_inv slice too short" }
+    }
     let out = Vec.with_capacity<f32>(rows * cols)
     for r in 0u64..rows {
         let br = r / block_r
@@ -730,9 +749,26 @@ pub struct GgufKvStr {
     pub value: str
 }
 
+fn estimate_gguf_tensors_bytes(tensors: [GgufTensorOut], alignment: u64) -> u64 {
+    let total: u64 = alignment
+    for ti in 0u64..tensors.len() {
+        let nb_len = std.bytes.of_str(tensors[ti].name).len()
+        let nd = tensors[ti].dims.len()
+        total += 8u64 + nb_len + 4u64 + nd * 8u64 + 4u64 + 8u64
+        let rlen = tensors[ti].raw_bytes.len()
+        let pad = (alignment - (rlen % alignment)) % alignment
+        total += rlen + pad
+    }
+    total
+}
+
 /// Serializes tensors and string KV metadata into a 32-byte aligned GGUF v3 file buffer.
 pub fn write_gguf_v3_bytes(kv_entries: [GgufKvStr], tensors: [GgufTensorOut]) -> Vec<u8> {
-    let out = Vec.new<u8>()
+    let est: u64 = 24u64 + estimate_gguf_tensors_bytes(tensors, 32u64)
+    for ki in 0u64..kv_entries.len() {
+        est += 8u64 + std.bytes.of_str(kv_entries[ki].key).len() + 4u64 + 8u64 + std.bytes.of_str(kv_entries[ki].value).len()
+    }
+    let out = Vec.with_capacity<u8>(est)
     // Magic "GGUF"
     out.push(0x47u8); out.push(0x47u8); out.push(0x55u8); out.push(0x46u8)
     push_u32_le(mut out, 3u32)
@@ -828,7 +864,8 @@ fn copy_byte_slice(src: [u8], s: u64, e: u64) -> std.bytes.Bytes {
     b
 }
 
-fn write_gguf_tensors_tail(mut out: Vec<u8>, tensors: [GgufTensorOut]) {
+fn write_gguf_tensors_tail_aligned(mut out: Vec<u8>, tensors: [GgufTensorOut], alignment: u64) {
+    let align = if alignment == 0u64 { 32u64 } else { alignment }
     let rel_off: u64 = 0u64
     for ti in 0u64..tensors.len() {
         let nb = std.bytes.of_str(tensors[ti].name)
@@ -841,22 +878,44 @@ fn write_gguf_tensors_tail(mut out: Vec<u8>, tensors: [GgufTensorOut]) {
         }
         push_u32_le(mut out, tensors[ti].elem_type)
         push_u64_le(mut out, rel_off)
-        let pad = (32u64 - (tensors[ti].raw_bytes.len() % 32u64)) % 32u64
+        let pad = (align - (tensors[ti].raw_bytes.len() % align)) % align
         rel_off += tensors[ti].raw_bytes.len() + pad
     }
-    let hdr_pad = (32u64 - (out.len() % 32u64)) % 32u64
+    let hdr_pad = (align - (out.len() % align)) % align
     for _p in 0u64..hdr_pad { out.push(0u8) }
     for ti in 0u64..tensors.len() {
         let rb = tensors[ti].raw_bytes.view_of()
         for j in 0u64..rb.len() { out.push(rb[j]) }
-        let pad = (32u64 - (rb.len() % 32u64)) % 32u64
+        let pad = (align - (rb.len() % align)) % align
         for _p in 0u64..pad { out.push(0u8) }
     }
 }
 
 /// Serializes tensors and typed KV metadata (`U32=4`, `F32=6`, `STRING=8`, `U64=10`) into a 32-byte aligned GGUF v3 buffer.
 pub fn write_gguf_v3_typed(kv_entries: [GgufKvTyped], tensors: [GgufTensorOut]) -> Vec<u8> {
-    let out = Vec.new<u8>()
+    let align: u64 = 32u64
+    let est: u64 = 24u64
+    for ki in 0u64..kv_entries.len() {
+        let kb_len = std.bytes.of_str(kv_entries[ki].key).len()
+        est += 8u64 + kb_len + 4u64
+        let vt = kv_entries[ki].vtype
+        if kv_entries[ki].key == "general.alignment" && (vt == 4u32 || vt == 10u32) && kv_entries[ki].u64_val > 0u64 {
+            align = kv_entries[ki].u64_val
+        }
+        if vt == 8u32 {
+            est += 8u64 + std.bytes.of_str(kv_entries[ki].s_val).len()
+        } else if vt == 9u32 {
+            est += 12u64
+            let arr = kv_entries[ki].str_arr.view_of()
+            for ai in 0u64..arr.len() { est += 8u64 + std.bytes.of_str(arr[ai]).len() }
+        } else if vt == 4u32 || vt == 6u32 {
+            est += 4u64
+        } else {
+            est += 8u64
+        }
+    }
+    est += estimate_gguf_tensors_bytes(tensors, align)
+    let out = Vec.with_capacity<u8>(est)
     out.push(0x47u8); out.push(0x47u8); out.push(0x55u8); out.push(0x46u8)
     push_u32_le(mut out, 3u32)
     push_u64_le(mut out, tensors.len())
@@ -888,7 +947,7 @@ pub fn write_gguf_v3_typed(kv_entries: [GgufKvTyped], tensors: [GgufTensorOut]) 
             push_u64_le(mut out, kv_entries[ki].u64_val)
         }
     }
-    write_gguf_tensors_tail(mut out, tensors)
+    write_gguf_tensors_tail_aligned(mut out, tensors, align)
     out
 }
 
@@ -932,30 +991,65 @@ fn skip_gguf_value(bytes: [u8], pos: u64, vtype: u32) -> u64 fails { marrow_core
     fail marrow_core.MarrowError.InvalidArchive { detail: "unknown GGUF KV type ${vtype}" }
 }
 
-/// Copies the exact raw KV metadata section from `src_gguf_bytes` and emits a 32-byte aligned GGUF v3 file with `tensors`.
+/// Copies the exact raw KV metadata section from `src_gguf_bytes` and emits an aligned GGUF v3 file with `tensors`.
 pub fn write_gguf_v3_preserve_kv(src_gguf_bytes: [u8], tensors: [GgufTensorOut]) -> Vec<u8> fails { marrow_core.MarrowError } {
     if src_gguf_bytes.len() < 24u64 {
         fail marrow_core.MarrowError.InvalidArchive { detail: "source GGUF header too small" }
     }
+    if src_gguf_bytes[0u64] != 0x47u8 || src_gguf_bytes[1u64] != 0x47u8 || src_gguf_bytes[2u64] != 0x55u8 || src_gguf_bytes[3u64] != 0x46u8 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "source GGUF invalid magic" }
+    }
+    let ver = std.bytes.load_u32_le(src_gguf_bytes, 4u64)
+    if ver != 2u32 && ver != 3u32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "source GGUF unsupported version ${ver}" }
+    }
     let kv_count = std.bytes.load_u64_le(src_gguf_bytes, 16u64)
+    let align: u64 = 32u64
     let pos: u64 = 24u64
     for _ki in 0u64..kv_count {
         if pos + 8u64 > src_gguf_bytes.len() { fail marrow_core.MarrowError.InvalidArchive { detail: "truncated GGUF KV key len" } }
         let klen = std.bytes.load_u64_le(src_gguf_bytes, pos)
         pos += 8u64
         if klen > src_gguf_bytes.len() - pos { fail marrow_core.MarrowError.InvalidArchive { detail: "truncated GGUF KV key" } }
+        let key_start = pos
         pos += klen
         if pos + 4u64 > src_gguf_bytes.len() { fail marrow_core.MarrowError.InvalidArchive { detail: "truncated GGUF KV type" } }
         let vtype = std.bytes.load_u32_le(src_gguf_bytes, pos)
         pos += 4u64
+        let val_start = pos
         pos = skip_gguf_value(src_gguf_bytes, pos, vtype)?
+        if klen == 17u64 {
+            let kstr = std.text.from_utf8_slice(src_gguf_bytes[key_start..(key_start + klen)]) catch { std.Malformed => "" }
+            if kstr == "general.alignment" {
+                let parsed_align: u64 = if vtype == 4u32 {
+                    std.bytes.load_u32_le(src_gguf_bytes, val_start).to_u64()
+                } else if vtype == 5u32 {
+                    let v = std.bytes.load_u32_le(src_gguf_bytes, val_start).to_i32()
+                    if v <= 0i32 { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid general.alignment" } }
+                    v.to_u64()
+                } else if vtype == 10u32 {
+                    std.bytes.load_u64_le(src_gguf_bytes, val_start)
+                } else if vtype == 11u32 {
+                    let v = std.bytes.load_u64_le(src_gguf_bytes, val_start).to_i64()
+                    if v <= 0i64 { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid general.alignment" } }
+                    v.to_u64()
+                } else {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported general.alignment type ${vtype}" }
+                }
+                if parsed_align == 0u64 || (parsed_align & (parsed_align - 1u64)) != 0u64 {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "general.alignment must be a power of two" }
+                }
+                align = parsed_align
+            }
+        }
     }
-    let out = Vec.new<u8>()
+    let est = pos + estimate_gguf_tensors_bytes(tensors, align)
+    let out = Vec.with_capacity<u8>(est)
     out.push(0x47u8); out.push(0x47u8); out.push(0x55u8); out.push(0x46u8)
     push_u32_le(mut out, 3u32)
     push_u64_le(mut out, tensors.len())
     push_u64_le(mut out, kv_count)
     for i in 24u64..pos { out.push(src_gguf_bytes[i]) }
-    write_gguf_tensors_tail(mut out, tensors)
+    write_gguf_tensors_tail_aligned(mut out, tensors, align)
     out
 }

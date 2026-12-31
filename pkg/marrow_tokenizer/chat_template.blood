@@ -409,5 +409,8 @@ pub fn render_chat_with_tools_and_thinking(
     if enable_thinking {
         return "${base}<think>\n"
     }
-    "${base}<think>\n\n</think>\n"
+    if format == ChatFormat.Qwen || format == ChatFormat.ChatML {
+        return "${base}<think>\n\n</think>\n"
+    }
+    base
 }

@@ -143,3 +143,55 @@ test "wave3 B9 ONNX AttributeProto.t field 5 for Constant and ConstantOfShape" {
         assert(cos_out[0u64].data.len() == 6u64 && cos_out[0u64].data[5u64] == 7.0f32)
     }
 }
+
+test "onnx P0 i64 initializers and dynamic Shape-to-Reshape vectors work without OOB" {
+    provide { marrow_core.Backend.CpuSimd } {
+        // 1. i64_initializers with empty OnnxTensor.data (TopK.K, Expand, ConstantOfShape, Split, ReduceSum, Range, Cast)
+        let i64_inits = Map.new<str, Vec<i64>>()
+        i64_inits.insert("k_i64", [2i64])
+        i64_inits.insert("ax_i64", [1i64])
+        i64_inits.insert("sp_i64", [1i64, 2i64])
+        i64_inits.insert("sh_i64", [2i64, 3i64])
+        i64_inits.insert("r0", [0i64])
+        i64_inits.insert("r1", [6i64])
+        i64_inits.insert("r2", [2i64])
+
+        let empty_inits = Map.new<str, OnnxTensor>()
+        empty_inits.insert("k_i64", OnnxTensor { name: "k_i64", dims: [1u64], data: Vec.new<f32>() })
+        empty_inits.insert("sh_i64", OnnxTensor { name: "sh_i64", dims: [2u64], data: Vec.new<f32>() })
+
+        let nodes = Vec.new<OnnxNode>()
+        nodes.push(OnnxNode { op_type: "TopK", inputs: ["x", "k_i64"], outputs: ["tv", "ti"], attrs: [make_attr_i("axis", 1i64)] })
+        nodes.push(OnnxNode { op_type: "ReduceSum", inputs: ["x", "ax_i64"], outputs: ["rs"], attrs: [make_attr_i("keepdims", 0i64)] })
+        nodes.push(OnnxNode { op_type: "Split", inputs: ["x", "sp_i64"], outputs: ["s0", "s1"], attrs: [make_attr_i("axis", 1i64)] })
+        nodes.push(OnnxNode { op_type: "ConstantOfShape", inputs: ["sh_i64"], outputs: ["cos"], attrs: [make_attr_f("value", 3.0f32)] })
+        nodes.push(OnnxNode { op_type: "Expand", inputs: ["v1", "sh_i64"], outputs: ["exp"], attrs: Vec.new<OnnxAttr>() })
+        nodes.push(OnnxNode { op_type: "Range", inputs: ["r0", "r1", "r2"], outputs: ["rng"], attrs: Vec.new<OnnxAttr>() })
+        nodes.push(OnnxNode { op_type: "Cast", inputs: ["k_i64"], outputs: ["ck"], attrs: [make_attr_i("to", 1i64)] })
+        // Dynamic Shape -> Reshape using env vector
+        nodes.push(OnnxNode { op_type: "Shape", inputs: ["x"], outputs: ["xsh"], attrs: Vec.new<OnnxAttr>() })
+        nodes.push(OnnxNode { op_type: "Reshape", inputs: ["flat", "xsh"], outputs: ["reshaped"], attrs: Vec.new<OnnxAttr>() })
+
+        let prog = OnnxProgram {
+            ir_version: 9i64,
+            opset: 18i64,
+            input_names: ["x", "v1", "flat"],
+            output_names: ["tv", "rs", "s0", "s1", "cos", "exp", "rng", "ck", "reshaped"],
+            initializers: move empty_inits,
+            i64_initializers: move i64_inits,
+            nodes: move nodes,
+        }
+        let x = onnx_test_operand("x", [2u64, 3u64], [1.0f32, 5.0f32, 2.0f32, 4.0f32, 3.0f32, 9.0f32])
+        let v1 = onnx_test_operand("v1", [1u64, 3u64], [1.0f32, 2.0f32, 3.0f32])
+        let flat = onnx_test_operand("flat", [6u64], [10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 15.0f32])
+        let outs = run_onnx_f32(prog, [x, v1, flat]) catch { _ => { assert(false); return } }
+        assert(outs[0u64].data[0u64] == 5.0f32 && outs[0u64].data[2u64] == 9.0f32)
+        assert(outs[1u64].data[0u64] == 8.0f32 && outs[1u64].data[1u64] == 16.0f32)
+        assert(outs[2u64].dims[1u64] == 1u64 && outs[3u64].dims[1u64] == 2u64)
+        assert(outs[4u64].data.len() == 6u64 && outs[4u64].data[0u64] == 3.0f32)
+        assert(outs[5u64].data.len() == 6u64 && outs[5u64].data[5u64] == 3.0f32)
+        assert(outs[6u64].data.len() == 3u64 && outs[6u64].data[2u64] == 4.0f32)
+        assert(outs[7u64].data.len() == 1u64 && outs[7u64].data[0u64] == 2.0f32)
+        assert(outs[8u64].dims.len() == 2u64 && outs[8u64].dims[0u64] == 2u64 && outs[8u64].dims[1u64] == 3u64)
+    }
+}

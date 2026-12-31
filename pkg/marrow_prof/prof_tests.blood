@@ -54,4 +54,33 @@ test "render_semantic_html builds escaped 3-level view" {
     assert(std.text.contains(html, "qwen&lt;test&gt;"))
     assert(!std.text.contains(html, "sdpa</script>"))
     assert(std.text.contains(html, "\\u003c/script>"))
+    assert(std.text.contains(html, "const minTs="))
+    assert(!std.text.contains(html, "Math.max(1,..."))
+}
+
+test "render_semantic_html sanitizes non-finite pct_time to valid JSON" {
+    let p = SemanticProfile.new("nan_check", "llama", "cpu")
+    let zero = 0.0f64
+    p.blocks.push(SemanticBlock {
+        name: "b0",
+        kind: "MLP",
+        count: 1u64,
+        params: 10u64,
+        memory_bytes: 40u64,
+        dur_us: 0u64,
+        pct_time: zero / zero,
+    })
+    p.blocks.push(SemanticBlock {
+        name: "b1",
+        kind: "MLP",
+        count: 1u64,
+        params: 10u64,
+        memory_bytes: 40u64,
+        dur_us: 0u64,
+        pct_time: 1.0f64 / zero,
+    })
+    let html = render_semantic_html(p)
+    assert(!std.text.contains(html, "NaN"))
+    assert(!std.text.contains(html, "\"pct_time\":inf"))
+    assert(std.text.contains(html, "\"pct_time\":0.00"))
 }

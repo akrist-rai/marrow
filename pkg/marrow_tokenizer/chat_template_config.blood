@@ -122,6 +122,11 @@ pub fn render_chat_template(
                 out.push_str("<end_of_turn>\n")
             }
         }
+        if !pending_sys.is_empty() {
+            out.push_str("<start_of_turn>user\n")
+            out.push_str(pending_sys)
+            out.push_str("<end_of_turn>\n")
+        }
         if add_generation_prompt { out.push_str("<start_of_turn>model\n") }
     } else if fam == "deepseek" {
         let bos = if !cfg.bos_token.is_empty() { cfg.bos_token.clone() } else { "<｜begin▁of▁sentence｜>" }
@@ -168,16 +173,30 @@ pub fn render_chat_template(
                 out.push_str(m.content.clone())
                 out.push_str(" [/INST]")
             } else if m.role == "tool" {
+                if !pending_sys.is_empty() {
+                    out.push_str("[INST] "); out.push_str(pending_sys); out.push_str(" [/INST]")
+                    pending_sys = ""
+                }
                 out.push_str("[TOOL_RESULTS] ")
                 out.push_str(m.content.clone())
                 out.push_str(" [/TOOL_RESULTS]")
             } else {
+                if !pending_sys.is_empty() {
+                    out.push_str("[INST] "); out.push_str(pending_sys); out.push_str(" [/INST]")
+                    pending_sys = ""
+                }
                 out.push_str(" ")
                 if !m.tool_calls_json.is_empty() { out.push_str("[TOOL_CALLS] "); out.push_str(m.tool_calls_json.clone()) }
                 else { out.push_str(m.content.clone()) }
                 out.push_str("</s>")
             }
         }
+        if !pending_sys.is_empty() {
+            out.push_str("[INST] ")
+            out.push_str(pending_sys)
+            out.push_str(" [/INST]")
+        }
+        if add_generation_prompt { out.push_str(" ") }
     } else {
         // Qwen / ChatML default with native tool role & tool_call XML tags.
         for i in 0u64..messages.len() {

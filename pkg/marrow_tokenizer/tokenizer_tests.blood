@@ -300,6 +300,23 @@ test "GGUF Qwen2 separates digits and keeps a punctuation prefix with code ident
     assert(old.len() == 3u64 && old[0u64] == 2u32 && old[1u64] == 3u32 && old[2u64] == 4u32)
 }
 
+test "chat templates omit think tags on non-reasoning formats and flush trailing system prompts" {
+    let msgs = [ToolChatMessage { role: "user", content: "Hi", tool_call_id: "" }]
+    let l3 = render_chat_with_tools_and_thinking(ChatFormat.Llama3, msgs, "", false, true)
+    assert(!std.text.contains(l3, "<think>"))
+    let qwen_nt = render_chat_with_tools_and_thinking(ChatFormat.Qwen, msgs, "", false, true)
+    assert(std.text.contains(qwen_nt, "<think>\n\n</think>\n"))
+
+    let cfg = parse_tokenizer_config_json(std.bytes.of_str("{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\"}").view_of())
+    let sys_only = [ChatMessageExt { role: "system", content: "Be concise.", tool_call_id: "", tool_calls_json: "" }]
+    let g_out = render_chat_template(cfg, "gemma", sys_only, true)
+    assert(std.text.contains(g_out, "Be concise."))
+    assert(std.text.ends_with(g_out, "<start_of_turn>model\n"))
+    let m_out = render_chat_template(cfg, "mistral", sys_only, true)
+    assert(std.text.contains(m_out, "[INST] Be concise. [/INST]"))
+    assert(std.text.ends_with(m_out, " "))
+}
+
 test "ByteLevel separates Unicode punctuation from letters and preserves scalar boundaries" {
     let pieces = split_gpt2_regex_approx("Go!” said Đạt\u{00A0}！” 猫🙂!")
     assert(pieces.len() == 8u64)

@@ -52,26 +52,60 @@ fn onnx_axes_mask(axes: [i64], rank: u64) -> Vec<bool> fails { marrow_core.Marro
     used
 }
 
-fn onnx_vector(prog: view OnnxProgram, node: view OnnxNode, index: u64) -> Vec<i64> fails { marrow_core.MarrowError } {
+fn onnx_lookup_i64(
+    env: view Map<str, OnnxTensor>,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    name: str,
+) -> Option<Vec<i64>> fails { marrow_core.MarrowError } {
+    if prog.i64_initializers.lookup(name.clone()) is .Some(iv) {
+        return .Some(move iv)
+    }
+    if onnx_lookup(env, prog, inputs, name) is .Some(t) {
+        let out = Vec.with_capacity<i64>(t.data.len())
+        for i in 0u64..t.data.len() {
+            let v = t.data[i]
+            if !(v >= -9223372036854775808.0f32 && v < 9223372036854775808.0f32) || v.to_i64().to_f32() != v {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX integer tensor contains non-integer value" }
+            }
+            out.push(v.to_i64())
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn onnx_vector(
+    env: view Map<str, OnnxTensor>,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    node: view OnnxNode,
+    index: u64,
+) -> Vec<i64> fails { marrow_core.MarrowError } {
     if index >= node.inputs.len() || node.inputs[index].is_empty() { return Vec.new<i64>() }
     let name = node.inputs[index].clone()
-    if prog.initializers.get_view_str(name.clone()) is .Some(tensor) {
+    if onnx_lookup(env, prog, inputs, name.clone()) is .Some(tensor) {
         if tensor.dims.len() != 1u64 {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${name} must be a vector" }
         }
         if tensor.dims[0] == 0u64 { return Vec.new<i64>() }
     }
-    if prog.i64_initializers.lookup(name.clone()) is .Some(items) { return items }
-    fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX expected constant integer vector ${name}" }
+    if onnx_lookup_i64(env, prog, inputs, name.clone())? is .Some(items) { return items }
+    fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX expected integer vector ${name}" }
 }
 
 fn onnx_apply_slice(
-    mut ctx: marrow_core.Context, x: marrow_core.Tensor, node: view OnnxNode, prog: view OnnxProgram,
+    mut ctx: marrow_core.Context,
+    x: marrow_core.Tensor,
+    env: view Map<str, OnnxTensor>,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    node: view OnnxNode,
 ) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    let starts = onnx_vector(prog, node, 1u64)?
-    let ends = onnx_vector(prog, node, 2u64)?
-    let axes = onnx_vector(prog, node, 3u64)?
-    let steps = onnx_vector(prog, node, 4u64)?
+    let starts = onnx_vector(env, prog, inputs, node, 1u64)?
+    let ends = onnx_vector(env, prog, inputs, node, 2u64)?
+    let axes = onnx_vector(env, prog, inputs, node, 3u64)?
+    let steps = onnx_vector(env, prog, inputs, node, 4u64)?
     let n = starts.len()
     let rank = ctx.resolve_meta(x)?.rank.to_u64()
     if n != ends.len() || (!steps.is_empty() && n != steps.len()) || (!axes.is_empty() && n != axes.len()) {
@@ -131,8 +165,8 @@ fn onnx_gather(
     OnnxTensor { name: name.clone(), dims: move dims, data: move data }
 }
 
-fn onnx_change_rank(x: view OnnxTensor, axes: [i64], insert: bool, specified: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
-    let rank = if insert { x.dims.len() + axes.len() } else { x.dims.len() }
+fn onnx_change_rank_dims(in_dims: [u64], axes: [i64], insert: bool, specified: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
+    let rank = if insert { in_dims.len() + axes.len() } else { in_dims.len() }
     let used = onnx_axes_mask(axes, rank)?
     let dims = Vec.new<u64>()
     let src = 0u64
@@ -141,7 +175,7 @@ fn onnx_change_rank(x: view OnnxTensor, axes: [i64], insert: bool, specified: bo
             dims.push(1u64)
             continue
         }
-        let d = x.dims[src]
+        let d = in_dims[src]
         src += 1u64
         if !insert && used[i] && d != 1u64 {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Squeeze needs singleton dimensions" }
@@ -151,7 +185,11 @@ fn onnx_change_rank(x: view OnnxTensor, axes: [i64], insert: bool, specified: bo
     dims
 }
 
-fn onnx_reshape(x: view OnnxTensor, requested: [i64], allow_zero: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
+fn onnx_change_rank(x: view OnnxTensor, axes: [i64], insert: bool, specified: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
+    onnx_change_rank_dims(x.dims.view_of(), axes, insert, specified)?
+}
+
+fn onnx_reshape_dims(in_dims: [u64], in_numel: u64, requested: [i64], allow_zero: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
     let dims = Vec.new<u64>()
     let infer = requested.len()
     let total = 1u64
@@ -162,10 +200,10 @@ fn onnx_reshape(x: view OnnxTensor, requested: [i64], allow_zero: bool) -> Vec<u
             dims.push(1u64)
             continue
         }
-        if d < 0i64 || (d == 0i64 && !allow_zero && i >= x.dims.len()) {
+        if d < 0i64 || (d == 0i64 && !allow_zero && i >= in_dims.len()) {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX invalid Reshape dimension" }
         }
-        let extent = if d == 0i64 && !allow_zero { x.dims[i] } else { d.to_u64() }
+        let extent = if d == 0i64 && !allow_zero { in_dims[i] } else { d.to_u64() }
         if extent != 0u64 && total > 9223372036854775807u64 / extent {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Reshape size overflow" }
         }
@@ -174,21 +212,29 @@ fn onnx_reshape(x: view OnnxTensor, requested: [i64], allow_zero: bool) -> Vec<u
     }
     if infer < requested.len() {
         if total == 0u64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ambiguous Reshape" } }
-        dims[infer] = x.data.len() / total
+        dims[infer] = in_numel / total
     }
-    onnx_check_size(dims.view_of(), x.data.len())?
+    onnx_check_size(dims.view_of(), in_numel)?
     dims
 }
 
-fn onnx_flatten(x: view OnnxTensor, raw: i64) -> Vec<u64> fails { marrow_core.MarrowError } {
-    let rank = x.dims.len()
+fn onnx_reshape(x: view OnnxTensor, requested: [i64], allow_zero: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
+    onnx_reshape_dims(x.dims.view_of(), x.data.len(), requested, allow_zero)?
+}
+
+fn onnx_flatten_dims(in_dims: [u64], raw: i64) -> Vec<u64> fails { marrow_core.MarrowError } {
+    let rank = in_dims.len()
     let axis = if raw == rank.to_i64() { rank } else { onnx_axis(raw, rank)? }
     let first = 1u64
     let last = 1u64
-    for i in 0u64..axis { first *= x.dims[i] }
-    for i in axis..rank { last *= x.dims[i] }
+    for i in 0u64..axis { first *= in_dims[i] }
+    for i in axis..rank { last *= in_dims[i] }
     let dims = Vec.new<u64>()
     dims.push(first)
     dims.push(last)
     dims
+}
+
+fn onnx_flatten(x: view OnnxTensor, raw: i64) -> Vec<u64> fails { marrow_core.MarrowError } {
+    onnx_flatten_dims(x.dims.view_of(), raw)?
 }

@@ -74,9 +74,13 @@ static uint64_t g_live_handles = 0u;
 
 typedef int32_t (*mpy_cuMemcpyDtoH_t)(void*, uint64_t, size_t);
 typedef int32_t (*mpy_cuCtxSynchronize_t)(void);
+typedef int (*mpy_pycapsule_is_valid_t)(void*, const char*);
+typedef void* (*mpy_pycapsule_get_ptr_t)(void*, const char*);
 static mpy_cuMemcpyDtoH_t g_cu_d2h = NULL;
 static mpy_cuCtxSynchronize_t g_cu_sync = NULL;
 static int32_t g_cu_tried = 0;
+static mpy_pycapsule_is_valid_t g_py_cap_is_valid = NULL;
+static mpy_pycapsule_get_ptr_t g_py_cap_get_ptr = NULL;
 
 #ifdef _WIN32
 static SRWLOCK g_slots_lock = SRWLOCK_INIT;
@@ -88,21 +92,30 @@ static void mpy_lock(void) { pthread_mutex_lock(&g_slots_lock); }
 static void mpy_unlock(void) { pthread_mutex_unlock(&g_slots_lock); }
 #endif
 
-static int32_t mpy_ensure_cuda_copy(void) {
-    if (g_cu_tried) return g_cu_d2h ? 0 : -1;
-    g_cu_tried = 1;
+static int32_t mpy_ensure_cuda_copy(mpy_cuMemcpyDtoH_t* out_d2h, mpy_cuCtxSynchronize_t* out_sync) {
+    mpy_lock();
+    if (!g_cu_tried) {
+        g_cu_tried = 1;
 #ifdef _WIN32
-    HMODULE mod = LoadLibraryA("nvcuda.dll");
-    if (!mod) return -1;
-    g_cu_d2h = (mpy_cuMemcpyDtoH_t)GetProcAddress(mod, "cuMemcpyDtoH_v2");
-    g_cu_sync = (mpy_cuCtxSynchronize_t)GetProcAddress(mod, "cuCtxSynchronize");
+        HMODULE mod = LoadLibraryA("nvcuda.dll");
+        if (mod) {
+            g_cu_d2h = (mpy_cuMemcpyDtoH_t)GetProcAddress(mod, "cuMemcpyDtoH_v2");
+            g_cu_sync = (mpy_cuCtxSynchronize_t)GetProcAddress(mod, "cuCtxSynchronize");
+        }
 #else
-    void* mod = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!mod) return -1;
-    g_cu_d2h = (mpy_cuMemcpyDtoH_t)dlsym(mod, "cuMemcpyDtoH_v2");
-    g_cu_sync = (mpy_cuCtxSynchronize_t)dlsym(mod, "cuCtxSynchronize");
+        void* mod = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (mod) {
+            g_cu_d2h = (mpy_cuMemcpyDtoH_t)dlsym(mod, "cuMemcpyDtoH_v2");
+            g_cu_sync = (mpy_cuCtxSynchronize_t)dlsym(mod, "cuCtxSynchronize");
+        }
 #endif
-    return g_cu_d2h ? 0 : -1;
+    }
+    mpy_cuMemcpyDtoH_t d2h = g_cu_d2h;
+    mpy_cuCtxSynchronize_t sync = g_cu_sync;
+    mpy_unlock();
+    if (out_d2h) *out_d2h = d2h;
+    if (out_sync) *out_sync = sync;
+    return d2h ? 0 : -1;
 }
 
 static uint64_t mpy_encode_handle(int32_t idx, uint32_t gen) {
@@ -294,15 +307,19 @@ MPY_API int32_t marrow_py_tensor_copy_f32(uint64_t handle, float* out_data, uint
     slot->ref_count += 1;
     mpy_unlock();
     int32_t rc = 0;
-    if (numel > 0u && out_data && ptr) {
-        if (dev_type == K_DL_CPU) {
+    if (numel > 0u) {
+        if (!out_data || !ptr) {
+            rc = -1;
+        } else if (dev_type == K_DL_CPU) {
             memcpy(out_data, ptr, (size_t)numel * sizeof(float));
         } else if (dev_type == K_DL_CUDA) {
-            if (mpy_ensure_cuda_copy() != 0) {
+            mpy_cuMemcpyDtoH_t d2h = NULL;
+            mpy_cuCtxSynchronize_t sync = NULL;
+            if (mpy_ensure_cuda_copy(&d2h, &sync) != 0) {
                 rc = -2;
             } else {
-                if (g_cu_sync) (void)g_cu_sync();
-                rc = g_cu_d2h(out_data, (uint64_t)(uintptr_t)ptr, (size_t)numel * sizeof(float));
+                if (sync) (void)sync();
+                rc = d2h(out_data, (uint64_t)(uintptr_t)ptr, (size_t)numel * sizeof(float));
             }
         } else {
             rc = -3;
@@ -340,10 +357,11 @@ MPY_API uint64_t marrow_py_tensor_add(uint64_t lhs_handle, uint64_t rhs_handle) 
     if (out_h != 0u) {
         mpy_lock();
         MpyTensorSlot* out = mpy_get_slot_locked(out_h);
-        if (out) {
-            for (uint64_t i = 0u; i < numel; ++i) out->data[i] = ld[i] + rd[i];
-        }
+        float* od = out ? out->data : NULL;
         mpy_unlock();
+        if (od && numel > 0u) {
+            for (uint64_t i = 0u; i < numel; ++i) od[i] = ld[i] + rd[i];
+        }
     }
     mpy_release_slot(lhs_handle);
     mpy_release_slot(rhs_handle);
@@ -422,6 +440,28 @@ MPY_API void marrow_py_dlpack_release(DLManagedTensor* managed) {
     if (managed && managed->deleter) managed->deleter(managed);
 }
 
+MPY_API void marrow_py_register_capsule_api(void* is_valid_fn, void* get_ptr_fn) {
+    mpy_lock();
+    g_py_cap_is_valid = (mpy_pycapsule_is_valid_t)is_valid_fn;
+    g_py_cap_get_ptr = (mpy_pycapsule_get_ptr_t)get_ptr_fn;
+    mpy_unlock();
+}
+
+MPY_API void marrow_py_dlpack_capsule_destructor(void* capsule) {
+    if (!capsule) return;
+    mpy_lock();
+    mpy_pycapsule_is_valid_t is_valid = g_py_cap_is_valid;
+    mpy_pycapsule_get_ptr_t get_ptr = g_py_cap_get_ptr;
+    mpy_unlock();
+    if (!is_valid || !get_ptr) return;
+    if (is_valid(capsule, "dltensor")) {
+        DLManagedTensor* managed = (DLManagedTensor*)get_ptr(capsule, "dltensor");
+        if (managed && managed->deleter) {
+            managed->deleter(managed);
+        }
+    }
+}
+
 MPY_API DLManagedTensor* marrow_py_to_dlpack(uint64_t handle) {
     DLManagedTensor* managed = (DLManagedTensor*)calloc(1, sizeof(DLManagedTensor));
     MpyDlPackCtx* ctx = (MpyDlPackCtx*)calloc(1, sizeof(MpyDlPackCtx));
@@ -462,8 +502,8 @@ MPY_API DLManagedTensor* marrow_py_to_dlpack(uint64_t handle) {
     return managed;
 }
 
-static int32_t mpy_is_contiguous(const DLTensor* tensor) {
-    if (!tensor->strides) return 1;
+static int32_t mpy_is_contiguous(const DLTensor* tensor, uint64_t numel) {
+    if (numel == 0u || !tensor->strides) return 1;
     int64_t expected = 1;
     for (int32_t i = tensor->ndim - 1; i >= 0; --i) {
         if (tensor->shape[i] > 1 && tensor->strides[i] != expected) return 0;
@@ -481,8 +521,9 @@ MPY_API uint64_t marrow_py_from_dlpack(DLManagedTensor* managed) {
                     (dt->dtype.code == K_DL_FLOAT && dt->dtype.bits == 32u && dt->dtype.lanes == 1u) &&
                     (dt->ndim >= 0 && dt->ndim <= MPY_MAX_RANK) &&
                     (dt->ndim == 0 || dt->shape != NULL) &&
-                    mpy_is_contiguous(dt) &&
-                    (mpy_compute_numel_checked(dt->shape, dt->ndim, &numel) == 0);
+                    ((dt->byte_offset % sizeof(float)) == 0u) &&
+                    (mpy_compute_numel_checked(dt->shape, dt->ndim, &numel) == 0) &&
+                    mpy_is_contiguous(dt, numel);
     if (!valid || (numel > 0u && !dt->data)) {
         if (managed->deleter) managed->deleter(managed);
         return 0u;

@@ -218,3 +218,47 @@ test "wave3 B8 hf_to_gguf_name, write_gguf_v3_typed, and preserve_kv roundtrip" 
     let tv = ctx.to_f32_vec(t) catch { _ => { assert(false); return } }
     assert(tv[0u64] == 2.0f32 && tv[3u64] == 8.0f32)
 }
+
+test "quant_io P0 bounds checks and GGUF preserve_kv magic and alignment validation" {
+    // 1. Repacked Q4_0 rejects truncated raw buffer
+    let short_raw = [0u8; 4]
+    let out32 = [0.0f32; 32]
+    let bad_repack = try { dequant_q4_0_repacked(short_raw, 32u64, GGML_TYPE_Q4_0_4_4, mut out32)?; false } catch { _ => true }
+    assert(bad_repack)
+    let bad_dec = try { let _ = decode_gguf_raw_to_f32(short_raw, GGML_TYPE_Q4_0_4_4, 32u64)?; false } catch { _ => true }
+    assert(bad_dec)
+
+    // 2. GPTQ / AWQ / NF4 / FP8 reject short slices cleanly without OOB panic
+    let bad_gptq = try { let _ = unpack_gptq_q4_f32([0u32], [0u32], [1.0f32], 8u64, 8u64, 8u64)?; false } catch { _ => true }
+    let bad_awq = try { let _ = unpack_awq_q4_f32([0u32], [0u32], [1.0f32], 8u64, 8u64, 8u64)?; false } catch { _ => true }
+    let bad_nf4 = try { let _ = unpack_bnb_nf4_f32([0u8; 8], [1.0f32], 4u64, 4u64, 4u64)?; false } catch { _ => true }
+    let bad_fp8 = try { let _ = dequant_fp8_blockwise_f32([0u8; 16], [1.0f32], 4u64, 4u64, 2u64, 2u64)?; false } catch { _ => true }
+    assert(bad_gptq && bad_awq && bad_nf4 && bad_fp8)
+
+    // 3. write_gguf_v3_preserve_kv rejects invalid magic and preserves general.alignment = 64
+    let bad_magic = [0u8; 32]
+    let bad_preserve = try { let _ = write_gguf_v3_preserve_kv(bad_magic, [])?; false } catch { _ => true }
+    assert(bad_preserve)
+
+    let kvs64 = [
+        GgufKvTyped { key: "general.architecture", vtype: 8u32, s_val: "llama", u64_val: 0u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "general.alignment", vtype: 4u32, s_val: "", u64_val: 64u64, f32_val: 0.0f32 },
+    ]
+    let raw_a = f32_slice_to_le_bytes([1.5f32, 2.5f32, 3.5f32, 4.5f32])
+    let raw_b = f32_slice_to_le_bytes([5.5f32, 6.5f32, 7.5f32, 8.5f32])
+    let src_gguf = write_gguf_v3_typed(kvs64, [
+        GgufTensorOut { name: "a.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw_a },
+        GgufTensorOut { name: "b.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw_b },
+    ])
+    let raw_a2 = f32_slice_to_le_bytes([10.0f32, 20.0f32, 30.0f32, 40.0f32])
+    let raw_b2 = f32_slice_to_le_bytes([50.0f32, 60.0f32, 70.0f32, 80.0f32])
+    let dst_gguf = write_gguf_v3_preserve_kv(src_gguf.view_of(), [
+        GgufTensorOut { name: "a.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw_a2 },
+        GgufTensorOut { name: "b.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw_b2 },
+    ]) catch { _ => { assert(false); return } }
+    let ctx = marrow_core.Context.default(92u64)
+    let loaded = read_gguf_all_tensors_f32(mut ctx, dst_gguf.view_of(), true) catch { _ => { assert(false); return } }
+    let tb = loaded.get("b.weight") catch { _ => { assert(false); return } }
+    let bv = ctx.to_f32_vec(tb) catch { _ => { assert(false); return } }
+    assert(bv[0u64] == 50.0f32 && bv[3u64] == 80.0f32)
+}

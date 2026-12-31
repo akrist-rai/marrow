@@ -58,7 +58,7 @@ pub fn compile_tool_call_schema(tools: [ToolSpec]) -> GrammarSchema {
     nodes.push(SchemaNode.empty(SchemaKind.Any))
     if tools.len() == 1u64 {
         let root_idx = build_tool_branch(tools[0u64], mut nodes, any_idx)
-        return GrammarSchema { nodes: move nodes, root: root_idx }
+        return finalize_grammar_schema(move nodes, root_idx)
     }
     let branches = Vec.with_capacity<u64>(tools.len())
     for ti in 0u64..tools.len() {
@@ -69,7 +69,7 @@ pub fn compile_tool_call_schema(tools: [ToolSpec]) -> GrammarSchema {
     u.union_branches = move branches
     let root_idx = nodes.len()
     nodes.push(move u)
-    GrammarSchema { nodes: move nodes, root: root_idx }
+    finalize_grammar_schema(move nodes, root_idx)
 }
 
 fn find_raw_field_span(data: [u8], obj_start: u64, field_name: str) -> Option<(u64, u64)> {
@@ -171,12 +171,12 @@ pub fn compile_openai_tools_json(tools_json: [u8]) -> GrammarSchema fails { marr
         fail marrow_core.MarrowError.InvalidArchive { detail: "tools JSON contained no function definitions" }
     }
     if branches.len() == 1u64 {
-        return GrammarSchema { nodes: move nodes, root: branches[0u64] }
+        return finalize_grammar_schema(move nodes, branches[0u64])
     }
     let u = SchemaNode.empty(SchemaKind.Union)
     u.item_idx = any_idx
     u.union_branches = move branches
     let root_idx = nodes.len()
     nodes.push(move u)
-    GrammarSchema { nodes: move nodes, root: root_idx }
+    finalize_grammar_schema(move nodes, root_idx)
 }

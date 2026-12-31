@@ -10,7 +10,6 @@ from pathlib import Path
 
 __version__ = "0.3.6"
 
-_active_bridge: ctypes.CDLL | None = None
 _DLPACK_NAME = b"dltensor"
 _DLPACK_USED_NAME = b"used_dltensor"
 
@@ -30,25 +29,8 @@ _PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
 _PyCapsule_IsValid.argtypes = [ctypes.py_object, ctypes.c_char_p]
 _PyCapsule_IsValid.restype = ctypes.c_int
 
-_PyCapsule_IsValid_Ptr = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
-    ctypes.cast(ctypes.pythonapi.PyCapsule_IsValid, ctypes.c_void_p).value
-)
-_PyCapsule_GetPointer_Ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
-    ctypes.cast(ctypes.pythonapi.PyCapsule_GetPointer, ctypes.c_void_p).value
-)
-
-
-def _dlpack_capsule_destructor(cap_ptr: int) -> None:
-    if _active_bridge is None or not cap_ptr:
-        return
-    if _PyCapsule_IsValid_Ptr(cap_ptr, _DLPACK_NAME):
-        ptr = _PyCapsule_GetPointer_Ptr(cap_ptr, _DLPACK_NAME)
-        if ptr:
-            _active_bridge.marrow_py_dlpack_release(ctypes.c_void_p(ptr))
-
-
-_CAPSULE_DESTRUCTOR_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(_dlpack_capsule_destructor)
-_CAPSULE_DESTRUCTOR_PTR = ctypes.cast(_CAPSULE_DESTRUCTOR_CB, ctypes.c_void_p)
+_PY_CAP_IS_VALID_ADDR = ctypes.cast(ctypes.pythonapi.PyCapsule_IsValid, ctypes.c_void_p)
+_PY_CAP_GET_PTR_ADDR = ctypes.cast(ctypes.pythonapi.PyCapsule_GetPointer, ctypes.c_void_p)
 
 
 def default_binary(name: str = "marrow_run") -> Path:
@@ -100,8 +82,9 @@ def load_dlpack_bridge(lib_path: str | Path | None = None) -> ctypes.CDLL:
     lib.marrow_py_from_dlpack.restype = ctypes.c_uint64
     lib.marrow_py_dlpack_release.argtypes = [ctypes.c_void_p]
     lib.marrow_py_dlpack_release.restype = None
-    global _active_bridge
-    _active_bridge = lib
+    lib.marrow_py_register_capsule_api.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.marrow_py_register_capsule_api.restype = None
+    lib.marrow_py_register_capsule_api(_PY_CAP_IS_VALID_ADDR, _PY_CAP_GET_PTR_ADDR)
     return lib
 
 
@@ -280,14 +263,13 @@ class Tensor:
                 raise BufferError("DLPack copy=True is only supported for CPU tensors")
             temp_clone = Tensor.from_f32(self.to_list(), self.shape, lib=self._lib)
             export_h = temp_clone._handle
-        global _active_bridge
-        _active_bridge = self._lib
         ptr = self._lib.marrow_py_to_dlpack(export_h)
         if temp_clone is not None:
             temp_clone.close()
         if not ptr:
             raise RuntimeError("marrow_py_to_dlpack returned null")
-        return _PyCapsule_New(ctypes.c_void_p(ptr), _DLPACK_NAME, _CAPSULE_DESTRUCTOR_PTR)
+        destructor_ptr = ctypes.cast(self._lib.marrow_py_dlpack_capsule_destructor, ctypes.c_void_p)
+        return _PyCapsule_New(ctypes.c_void_p(ptr), _DLPACK_NAME, destructor_ptr)
 
     @classmethod
     def from_dlpack(cls, external, lib: ctypes.CDLL | None = None) -> "Tensor":

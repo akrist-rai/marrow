@@ -75,10 +75,23 @@ pub fn marrow_div_f32(lhs: [f32], rhs: [f32], mut out: [f32]) -> i32 {
     0i32
 }
 
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    let max_u64: u64 = 18446744073709551615u64
+    if a > max_u64 / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
 @export("marrow_mm_f32")
-@overflow(wrap)
 pub fn marrow_mm_f32(a: [f32], b: [f32], mut out: [f32], m: u64, n: u64, k: u64) -> i32 {
-    if a.len() < m * k || b.len() < k * n || out.len() < m * n {
+    let mk = match checked_mul_u64(m, k) { .Some(v) => v, .None => return 1i32 }
+    let kn = match checked_mul_u64(k, n) { .Some(v) => v, .None => return 1i32 }
+    let mn = match checked_mul_u64(m, n) { .Some(v) => v, .None => return 1i32 }
+    if a.len() < mk || b.len() < kn || out.len() < mn {
         return 1i32
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -88,12 +101,14 @@ pub fn marrow_mm_f32(a: [f32], b: [f32], mut out: [f32], m: u64, n: u64, k: u64)
 }
 
 @export("marrow_bmm_f32")
-@overflow(wrap)
 pub fn marrow_bmm_f32(a: [f32], b: [f32], mut out: [f32], batch: u64, m: u64, n: u64, k: u64) -> i32 {
-    let a_stride = m * k
-    let b_stride = k * n
-    let c_stride = m * n
-    if a.len() < batch * a_stride || b.len() < batch * b_stride || out.len() < batch * c_stride {
+    let a_stride = match checked_mul_u64(m, k) { .Some(v) => v, .None => return 1i32 }
+    let b_stride = match checked_mul_u64(k, n) { .Some(v) => v, .None => return 1i32 }
+    let c_stride = match checked_mul_u64(m, n) { .Some(v) => v, .None => return 1i32 }
+    let total_a = match checked_mul_u64(batch, a_stride) { .Some(v) => v, .None => return 1i32 }
+    let total_b = match checked_mul_u64(batch, b_stride) { .Some(v) => v, .None => return 1i32 }
+    let total_c = match checked_mul_u64(batch, c_stride) { .Some(v) => v, .None => return 1i32 }
+    if a.len() < total_a || b.len() < total_b || out.len() < total_c {
         return 1i32
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -122,12 +137,14 @@ pub fn marrow_bmm_f32(a: [f32], b: [f32], mut out: [f32], batch: u64, m: u64, n:
 }
 
 @export("marrow_addmm_f32")
-@overflow(wrap)
 pub fn marrow_addmm_f32(bias: [f32], a: [f32], b: [f32], mut out: [f32], m: u64, n: u64, k: u64, beta: f32, alpha: f32) -> i32 {
-    if a.len() < m * k || b.len() < k * n || out.len() < m * n || bias.len() < m * n {
+    let mk = match checked_mul_u64(m, k) { .Some(v) => v, .None => return 1i32 }
+    let kn = match checked_mul_u64(k, n) { .Some(v) => v, .None => return 1i32 }
+    let mn = match checked_mul_u64(m, n) { .Some(v) => v, .None => return 1i32 }
+    if a.len() < mk || b.len() < kn || out.len() < mn || bias.len() < mn {
         return 1i32
     }
-    for i in 0u64..(m * n) {
+    for i in 0u64..mn {
         out[i] = bias[i]
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -137,9 +154,12 @@ pub fn marrow_addmm_f32(bias: [f32], a: [f32], b: [f32], mut out: [f32], m: u64,
 }
 
 @export("marrow_rmsnorm_f32")
-@overflow(wrap)
 pub fn marrow_rmsnorm_f32(input: [f32], weight: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 {
-    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+    if rows == 0u64 || cols == 0u64 || weight.len() < cols {
+        return 1i32
+    }
+    let total = match checked_mul_u64(rows, cols) { .Some(v) => v, .None => return 1i32 }
+    if input.len() < total || out.len() < total {
         return 1i32
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -147,7 +167,7 @@ pub fn marrow_rmsnorm_f32(input: [f32], weight: [f32], mut out: [f32], rows: u64
             let off = r * cols
             marrow_core.Backend.rmsnorm_f32(
                 input[off..(off + cols)],
-                weight,
+                weight[0u64..cols],
                 eps,
                 mut out[off..(off + cols)],
             )
@@ -157,9 +177,12 @@ pub fn marrow_rmsnorm_f32(input: [f32], weight: [f32], mut out: [f32], rows: u64
 }
 
 @export("marrow_layernorm_f32")
-@overflow(wrap)
 pub fn marrow_layernorm_f32(input: [f32], weight: [f32], bias: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 {
-    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+    if rows == 0u64 || cols == 0u64 || weight.len() < cols || bias.len() < cols {
+        return 1i32
+    }
+    let total = match checked_mul_u64(rows, cols) { .Some(v) => v, .None => return 1i32 }
+    if input.len() < total || out.len() < total {
         return 1i32
     }
     let mean_buf = [0.0f32]
@@ -169,8 +192,8 @@ pub fn marrow_layernorm_f32(input: [f32], weight: [f32], bias: [f32], mut out: [
             let off = r * cols
             marrow_core.Backend.layernorm_f32(
                 input[off..(off + cols)],
-                weight,
-                bias,
+                weight[0u64..cols],
+                bias[0u64..cols],
                 eps,
                 mut out[off..(off + cols)],
                 mut mean_buf,
@@ -182,9 +205,12 @@ pub fn marrow_layernorm_f32(input: [f32], weight: [f32], bias: [f32], mut out: [
 }
 
 @export("marrow_softmax_f32")
-@overflow(wrap)
 pub fn marrow_softmax_f32(input: [f32], mut out: [f32], rows: u64, cols: u64) -> i32 {
-    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+    if rows == 0u64 || cols == 0u64 {
+        return 1i32
+    }
+    let total = match checked_mul_u64(rows, cols) { .Some(v) => v, .None => return 1i32 }
+    if input.len() < total || out.len() < total {
         return 1i32
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -194,10 +220,11 @@ pub fn marrow_softmax_f32(input: [f32], mut out: [f32], rows: u64, cols: u64) ->
 }
 
 @export("marrow_embedding_f32")
-@overflow(wrap)
 pub fn marrow_embedding_f32(weight: [f32], indices: [i64], mut out: [f32], vocab: u64, dim: u64) -> i32 {
     let n = indices.len()
-    if weight.len() < vocab * dim || out.len() < n * dim {
+    let w_need = match checked_mul_u64(vocab, dim) { .Some(v) => v, .None => return 1i32 }
+    let o_need = match checked_mul_u64(n, dim) { .Some(v) => v, .None => return 1i32 }
+    if weight.len() < w_need || out.len() < o_need {
         return 1i32
     }
     for i in 0u64..n {
@@ -368,7 +395,8 @@ pub fn marrow_train_mlp_adamw_f32(
 
 @export("marrow_muon_polar_f32")
 pub fn marrow_muon_polar_f32(grad: [f32], mut out: [f32], rows: u64, cols: u64, steps: u64) -> i32 {
-    if grad.len() < rows * cols || out.len() < rows * cols {
+    let total = match checked_mul_u64(rows, cols) { .Some(v) => v, .None => return 1i32 }
+    if grad.len() < total || out.len() < total {
         return 1i32
     }
     provide { marrow_core.Backend.CpuSimd } {
@@ -510,4 +538,23 @@ pub fn marrow_f8e4m3_to_f32_slice(src: [u8], mut out: [f32]) -> i32 {
         out[idx] = marrow_core.f8e4m3_to_f32(src[idx])
     }
     0i32
+}
+
+test "marrow_py P0 dimension overflow guards and norm weight bias length checks" {
+    let a = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let b = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let out = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let huge = 4294967296u64 // 2^32, so huge * huge wraps to 0 under wrap mul
+    assert(marrow_mm_f32(a, b, mut out, huge, 1u64, huge) == 1i32)
+    assert(marrow_bmm_f32(a, b, mut out, huge, huge, 1u64, 1u64) == 1i32)
+    assert(marrow_addmm_f32(a, a, b, mut out, huge, 1u64, huge, 1.0f32, 1.0f32) == 1i32)
+    assert(marrow_softmax_f32(a, mut out, huge, huge) == 1i32)
+    assert(marrow_embedding_f32(a, [0i64], mut out, huge, huge) == 1i32)
+    // Short weight/bias slices must be rejected cleanly
+    let short_w = [1.0f32]
+    let ok_w = [1.0f32, 1.0f32]
+    assert(marrow_rmsnorm_f32(a, short_w, mut out, 2u64, 2u64, 1e-5f32) == 1i32)
+    assert(marrow_layernorm_f32(a, short_w, ok_w, mut out, 2u64, 2u64, 1e-5f32) == 1i32)
+    assert(marrow_layernorm_f32(a, ok_w, short_w, mut out, 2u64, 2u64, 1e-5f32) == 1i32)
+    assert(marrow_rmsnorm_f32(a, ok_w, mut out, 2u64, 2u64, 1e-5f32) == 0i32)
 }
