@@ -405,3 +405,65 @@ test "reduction sum_to_size rejects incompatible target extents and higher rank"
         assert(expect_shape_mismatch(try { ctx.sum_to_size(x, target, 4u8)? }))
     }
 }
+
+test "wave1 B5 masked_fill broadcasts and rejects incompatible or empty masks" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9101u64)
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2u64, 3u64], false) catch { _ => { assert(false); return } }
+        let m_bc = ctx.from_bool_slice([false, true, false], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let y = ctx.to_f32_vec(ctx.masked_fill(x, m_bc, -1.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(y[0u64] == 1.0f32 && y[1u64] == -1.0f32 && y[2u64] == 3.0f32)
+        assert(y[3u64] == 4.0f32 && y[4u64] == -1.0f32 && y[5u64] == 6.0f32)
+
+        let m_col = ctx.from_bool_slice([true, false], [2u64, 1u64], false) catch { _ => { assert(false); return } }
+        let yc = ctx.to_f32_vec(ctx.masked_fill(x, m_col, 9.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(yc[0u64] == 9.0f32 && yc[1u64] == 9.0f32 && yc[2u64] == 9.0f32)
+        assert(yc[3u64] == 4.0f32 && yc[4u64] == 5.0f32 && yc[5u64] == 6.0f32)
+
+        let m_bad = ctx.from_bool_slice([true, false, true, false], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.masked_fill(x, m_bad, 0.0f32)? }))
+        let m_empty = ctx.from_bool_slice([], [0u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.masked_fill(x, m_empty, 0.0f32)? }))
+    }
+}
+
+test "wave1 M2 non-fast optimizer updates mutate shared parameter storage in place" {
+    let ctx = Context.default(9102u64)
+    let p_sgd = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_sgd_alias = ctx.view(p_sgd, [2u64]) catch { _ => { assert(false); return } }
+    let g = ctx.from_f32_slice([1.0f32, 2.0], [2u64], false) catch { _ => { assert(false); return } }
+    let vel = Vec.new<f32>()
+    ctx.sgd_update_f32(p_sgd, g, mut vel, false, 0.5f32, 0.0f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    let sgd_v = ctx.to_f32_vec(p_sgd_alias) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(sgd_v[0u64] - 1.5f32) < 1e-5f32 && std.f32.abs(sgd_v[1u64] - 3.0f32) < 1e-5f32)
+
+    let p_rms = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_rms_alias = ctx.view(p_rms, [2u64]) catch { _ => { assert(false); return } }
+    let sq = Vec.new<f32>()
+    sq.push(0.0f32); sq.push(0.0f32)
+    let ga = Vec.new<f32>()
+    let mb = Vec.new<f32>()
+    ctx.rmsprop_update_f32(p_rms, g, mut sq, mut ga, mut mb, 0.1f32, 0.9f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    let rms_v = ctx.to_f32_vec(p_rms_alias) catch { _ => { assert(false); return } }
+    assert(rms_v[0u64] < 2.0f32 && rms_v[1u64] < 4.0f32)
+
+    let p_ada = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_ada_alias = ctx.view(p_ada, [2u64]) catch { _ => { assert(false); return } }
+    let sum_s = Vec.new<f32>()
+    sum_s.push(0.0f32); sum_s.push(0.0f32)
+    ctx.adagrad_update_f32(p_ada, g, mut sum_s, 0.5f64, 0.0f64, 1e-8f64) catch { _ => { assert(false); return } }
+    let ada_v = ctx.to_f32_vec(p_ada_alias) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(ada_v[0u64] - 1.5f32) < 1e-4f32 && std.f32.abs(ada_v[1u64] - 3.5f32) < 1e-4f32)
+}
+
+test "wave1 M8 sdpa_window CPU preserves 3D rank" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9103u64)
+        let q = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let out = ctx.sdpa_window(q, k, v, .None, true, 2u64, 0.5f32) catch { _ => { assert(false); return } }
+        let om = ctx.resolve_meta(out) catch { _ => { assert(false); return } }
+        assert(om.rank == 3u8 && om.shape[0u64] == 2u64 && om.shape[1u64] == 3u64 && om.shape[2u64] == 4u64)
+    }
+}

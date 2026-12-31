@@ -285,9 +285,9 @@ pub fn Context.to_device_backend(mut ctx: Context, t: Tensor, target: Device) ->
                     ref_count: 0u32,
                 })
             }
-            ctx.register_f32_tensor(move f32_data, f32_bucket, cmeta.shape, cmeta.rank, cmeta.pinned)
+            ctx.register_f32_tensor(move f32_data, f32_bucket, cmeta.shape, cmeta.rank, false)
         } else {
-            ctx.register_byte_tensor(move buf, b_bucket, cmeta.shape, cmeta.rank, cmeta.dtype, cmeta.pinned)
+            ctx.register_byte_tensor(move buf, b_bucket, cmeta.shape, cmeta.rank, cmeta.dtype, false)
         }
         ctx.set_requires_grad(out, meta.requires_grad)?
         return out
@@ -296,7 +296,7 @@ pub fn Context.to_device_backend(mut ctx: Context, t: Tensor, target: Device) ->
     let byte_len = numel * meta.dtype.byte_size()
     if meta.device == Device.Cpu {
         let raw = ctx.to_raw_bytes(t)?
-        let out = ctx.alloc_device_tensor(meta.shape, meta.rank, meta.dtype, target, meta.pinned)?
+        let out = ctx.alloc_device_tensor(meta.shape, meta.rank, meta.dtype, target, false)?
         let (dptr, _dev, _om) = ctx.dev_tensor_ptr(out)?
         let empty_out = Vec.new<u8>()
         match Backend.dev_transfer(target, DEV_XFER_H2D, dptr, 0u64, raw.view_of(), mut empty_out.view_of_mut(), byte_len) {

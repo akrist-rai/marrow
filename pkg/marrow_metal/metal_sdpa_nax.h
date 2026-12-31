@@ -432,7 +432,7 @@ inline void md_nax_sdpa_fwd_impl(
             for (int id = 0; id < TD; id += 2) {
                 if constexpr (V_BAR && HD == 128) {
                     if (id == 4) {
-                        threadgroup_barrier(mem_flags::mem_none);
+                        simdgroup_barrier(mem_flags::mem_none);
                     }
                 }
                 #pragma clang loop unroll(full)
@@ -466,7 +466,7 @@ inline void md_nax_sdpa_fwd_impl(
             for (int id = 0; id < TD; id += 2) {
                 if constexpr (V_BAR && HD == 128) {
                     if (id == 4) {
-                        threadgroup_barrier(mem_flags::mem_none);
+                        simdgroup_barrier(mem_flags::mem_none);
                     }
                 }
                 #pragma clang loop unroll(full)
@@ -512,7 +512,7 @@ inline void md_nax_sdpa_fwd_impl(
     }
 
     if constexpr (!ALIGNED) {
-        threadgroup_barrier(mem_flags::mem_none);
+        simdgroup_barrier(mem_flags::mem_none);
     }
 
     float inv[2];

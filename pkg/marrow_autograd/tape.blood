@@ -205,7 +205,7 @@ pub enum GradNode {
     MaskedFill { input: SavedTensor, mask: SavedTensor }
     ScatterAdd { input: SavedTensor, index: SavedTensor, src: SavedTensor, dim: i64 }
     TriMask { input: SavedTensor, diagonal: i64, upper: bool }
-    FrozenQuantLinear { input: SavedTensor, packed: SavedTensor, scales: SavedTensor, zeros: Option<SavedTensor>, rows: u64, cols: u64, group_size: u64, is_nf4: bool, compute_dtype: marrow_core.DType }
+    FrozenQuantLinear { input: SavedTensor, packed: SavedTensor, scales: SavedTensor, zeros: Option<SavedTensor>, bias: Option<SavedTensor>, rows: u64, cols: u64, group_size: u64, is_nf4: bool, compute_dtype: marrow_core.DType }
     ChunkedCrossEntropy { hidden: SavedTensor, lm_head: SavedTensor, targets: SavedTensor, ignore_index: i64, label_smoothing: f32, chunk_size: u64 }
 }
 
@@ -304,7 +304,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.MaskedFill { input, mask } => GradNode.MaskedFill { input: input, mask: mask }
         GradNode.ScatterAdd { input, index, src, dim } => GradNode.ScatterAdd { input: input, index: index, src: src, dim: dim }
         GradNode.TriMask { input, diagonal, upper } => GradNode.TriMask { input: input, diagonal: diagonal, upper: upper }
-        GradNode.FrozenQuantLinear { input, packed, scales, zeros, rows, cols, group_size, is_nf4, compute_dtype } => GradNode.FrozenQuantLinear { input: input, packed: packed, scales: scales, zeros: zeros, rows: rows, cols: cols, group_size: group_size, is_nf4: is_nf4, compute_dtype: compute_dtype }
+        GradNode.FrozenQuantLinear { input, packed, scales, zeros, bias, rows, cols, group_size, is_nf4, compute_dtype } => GradNode.FrozenQuantLinear { input: input, packed: packed, scales: scales, zeros: zeros, bias: bias, rows: rows, cols: cols, group_size: group_size, is_nf4: is_nf4, compute_dtype: compute_dtype }
         GradNode.ChunkedCrossEntropy { hidden, lm_head, targets, ignore_index, label_smoothing, chunk_size } => GradNode.ChunkedCrossEntropy { hidden: hidden, lm_head: lm_head, targets: targets, ignore_index: ignore_index, label_smoothing: label_smoothing, chunk_size: chunk_size }
     }
 }

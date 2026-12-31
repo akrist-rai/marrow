@@ -937,7 +937,11 @@ pub fn ag_frozen_quant_linear(
         let wt = ctx.from_f32_slice(w_f32.view_of(), [rows, cols], false)?
         ctx.linear(input, wt, bias)?
     }
-    if !tape.grad_enabled || !xm.requires_grad {
+    let need_bias = match bias {
+        .Some(bt) => ctx.resolve_meta(bt)?.requires_grad
+        .None => false
+    }
+    if !tape.grad_enabled || (!xm.requires_grad && !need_bias) {
         return out
     }
     let _lx = tape.ensure_leaf_node(mut ctx, input)?
@@ -945,11 +949,19 @@ pub fn ag_frozen_quant_linear(
         .Some(zt) => .Some(save_tensor(ctx, zt)?)
         .None => .None
     }
+    let sb: Option<SavedTensor> = match bias {
+        .Some(bt) => {
+            if need_bias { let _lb = tape.ensure_leaf_node(mut ctx, bt)? }
+            .Some(save_tensor(ctx, bt)?)
+        }
+        .None => .None
+    }
     mark_output_grad(mut ctx, mut tape, out, GradNode.FrozenQuantLinear {
         input: save_tensor(ctx, input)?,
         packed: save_tensor(ctx, packed)?,
         scales: save_tensor(ctx, scales)?,
         zeros: sz,
+        bias: sb,
         rows: rows,
         cols: cols,
         group_size: group_size,

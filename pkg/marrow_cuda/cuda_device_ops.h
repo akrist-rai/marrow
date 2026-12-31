@@ -432,11 +432,13 @@ static int32_t dev_masked_sdpa(
     uint64_t sh = n_ints >= 13 ? (uint64_t)ints[10] : 0;
     uint64_t si = n_ints >= 13 ? (uint64_t)ints[11] : sk;
     uint64_t sj = n_ints >= 13 ? (uint64_t)ints[12] : 1;
+    uint64_t window_size = n_ints >= 14 && ints[13] > 0 ? (uint64_t)ints[13] : 0u;
     if (!rows) return 0;
     if (!mask && sk) return -1;
     void* params[] = {
         &q, &k, &v, &mask, &dout, &result, &dk, &dv, &lse, &rows, &heads,
-        &kv_heads, &sq, &sk, &width, &causal, &scale, &mask_dt, &sb, &sh, &si, &sj
+        &kv_heads, &sq, &sk, &width, &causal, &scale, &mask_dt, &sb, &sh, &si, &sj,
+        &window_size
     };
     return (int32_t)p_cuLaunchKernel(g_ops.dfn_sdpa_masked,
         (unsigned int)((rows + 3) / 4), 1, 1, 128, 1, 1, 0, g_train.stream, params, NULL);
@@ -1432,7 +1434,13 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             if (dtype_code != 0) {
                 need = 4u * dev_align256((size_t)qn * 4u) + 2u * dev_align256((size_t)gbn * 4u) + (has_init ? dev_align256((size_t)sn * 4u) : 0u) + dev_align256((size_t)sn * 4u);
             }
-            if (need && dev_scratch_reserve(need) != 0) return -12;
+            size_t wy_need = 0u;
+            if (d <= 32u && t >= 32u) {
+                uint64_t x_elems = bh * n_ck * 16u * d;
+                wy_need = 4u * dev_align256((size_t)x_elems * 4u) + dev_align256((size_t)(bh * n_ck) * 4u)
+                        + (!save_ckpts ? dev_align256((size_t)(bh * n_ck * d * d) * 4u) : 0u);
+            }
+            if ((need + wy_need) && dev_scratch_reserve(need + wy_need) != 0) return -12;
             uint64_t qf = dev_upcast_f32(ptrs[0], qn, dtype_code);
             uint64_t kf = dev_upcast_f32(ptrs[1], qn, dtype_code);
             uint64_t vf = dev_upcast_f32(ptrs[2], qn, dtype_code);
@@ -1448,9 +1456,6 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 if (!g_ops.dfn_gdn_wy_recur && dev_load_fn(&g_ops.dfn_gdn_wy_recur, "d_gdn_wy_recur_d32_f32")) return -11;
                 if (!g_ops.dfn_gdn_wy_out && dev_load_fn(&g_ops.dfn_gdn_wy_out, "d_gdn_wy_out_d32_f32")) return -11;
                 uint64_t x_elems = bh * n_ck * 16u * d;
-                size_t wy_need = 4u * dev_align256((size_t)x_elems * 4u) + dev_align256((size_t)(bh * n_ck) * 4u)
-                               + (!save_ckpts ? dev_align256((size_t)(bh * n_ck * d * d) * 4u) : 0u);
-                if (dev_scratch_reserve(need + wy_need) != 0) return -12;
                 uint64_t u_b = dev_scratch_alloc((size_t)x_elems * 4u);
                 uint64_t w_b = dev_scratch_alloc((size_t)x_elems * 4u);
                 uint64_t xd_b = dev_scratch_alloc((size_t)x_elems * 4u);
@@ -1597,7 +1602,15 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                      + (has_is ? dev_align256((size_t)sn * 4u) : 0u) + (has_im ? dev_align256((size_t)sn * 4u) : 0u)
                      + 2u * dev_align256((size_t)sn * 4u);
             }
-            if (need && dev_scratch_reserve(need) != 0) return -12;
+            size_t wy_need = 0u;
+            if (d <= 32u && t >= 32u) {
+                uint64_t n_ck = (t + 15u) / 16u;
+                uint64_t x_elems = bh * n_ck * 16u * d;
+                uint64_t s_elems = bh * n_ck * d * d;
+                wy_need = 6u * dev_align256((size_t)x_elems * 4u) + dev_align256((size_t)(bh * n_ck * 3u) * 4u)
+                        + (!save_ck ? 2u * dev_align256((size_t)s_elems * 4u) : 0u);
+            }
+            if ((need + wy_need) && dev_scratch_reserve(need + wy_need) != 0) return -12;
             uint64_t qf = dev_upcast_f32(ptrs[0], qn, dtype_code);
             uint64_t kf = dev_upcast_f32(ptrs[1], qn, dtype_code);
             uint64_t vf = dev_upcast_f32(ptrs[2], qn, dtype_code);
@@ -1619,9 +1632,6 @@ MARROW_API int32_t marrow_cuda_dev_exec(
                 uint64_t n_ck = (t + 15u) / 16u;
                 uint64_t x_elems = bh * n_ck * 16u * d;
                 uint64_t s_elems = bh * n_ck * d * d;
-                size_t wy_need = 6u * dev_align256((size_t)x_elems * 4u) + dev_align256((size_t)(bh * n_ck * 3u) * 4u)
-                               + (!save_ck ? 2u * dev_align256((size_t)s_elems * 4u) : 0u);
-                if (dev_scratch_reserve(need + wy_need) != 0) return -12;
                 uint64_t u_b = dev_scratch_alloc((size_t)x_elems * 4u);
                 uint64_t ws_b = dev_scratch_alloc((size_t)x_elems * 4u);
                 uint64_t wm_b = dev_scratch_alloc((size_t)x_elems * 4u);

@@ -814,19 +814,20 @@ static NSString *const kMarrowDevOpsMsl = @
 "kernel void md_ce_ext(device const void* logits [[buffer(0)]], device const long* targets [[buffer(1)]], device void* dlogits [[buffer(2)]], device atomic_float* loss_out [[buffer(3)]], constant CeP& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint ntg [[threads_per_threadgroup]]) {\n"
 "    if (ulong(r) >= p.rows) return; long tgt = targets[r]; ulong base = ulong(r) * p.vocab; threadgroup float sm_m[8]; threadgroup float sm_b[8]; threadgroup float sl_b[8];\n"
 "    constexpr float LOG2E = 1.4426950408889634f;\n"
-"    ulong v4 = p.vocab >> 2;\n"
+"    bool aligned4 = ((p.vocab & 3ul) == 0ul);\n"
+"    ulong v4 = aligned4 ? (p.vocab >> 2) : 0ul;\n"
 "    ulong tail0 = v4 << 2;\n"
 "    if (tgt == p.ignore_idx || tgt < 0 || ulong(tgt) >= p.vocab) {\n"
 "        if (p.need_dl) {\n"
-"            if (p.dt == 0) { device float4* d4 = (device float4*)((device float*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = float4(0.0f); }\n"
-"            else if (p.dt == 1) { device half4* d4 = (device half4*)((device half*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = half4(0.0h); }\n"
-"            else if (p.dt == 2) { device ushort4* d4 = (device ushort4*)((device ushort*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = ushort4(0u); }\n"
+"            if (aligned4 && p.dt == 0) { device float4* d4 = (device float4*)((device float*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = float4(0.0f); }\n"
+"            else if (aligned4 && p.dt == 1) { device half4* d4 = (device half4*)((device half*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = half4(0.0h); }\n"
+"            else if (aligned4 && p.dt == 2) { device ushort4* d4 = (device ushort4*)((device ushort*)dlogits + base); for (ulong c4 = tid; c4 < v4; c4 += ntg) d4[c4] = ushort4(0u); }\n"
 "            for (ulong c = tail0 + tid; c < p.vocab; c += ntg) d_store_f(dlogits, base+c, 0.0f, p.dt);\n"
 "        }\n"
 "        return;\n"
 "    }\n"
 "    float mx = -3.4028235e38f; float sm = 0.0f; float sl = 0.0f; bool need_ls = (p.ls != 0.0f);\n"
-"    if (p.dt == 0) {\n"
+"    if (aligned4 && p.dt == 0) {\n"
 "        device const float4* l4 = (device const float4*)((device const float*)logits + base);\n"
 "        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "            float4 v = l4[c4]; float vm = max(max(v.x, v.y), max(v.z, v.w));\n"
@@ -834,7 +835,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "            float4 e = fast::exp2((v - mx) * LOG2E); sm += (e.x + e.y) + (e.z + e.w);\n"
 "            if (need_ls) sl += (v.x + v.y) + (v.z + v.w);\n"
 "        }\n"
-"    } else if (p.dt == 1) {\n"
+"    } else if (aligned4 && p.dt == 1) {\n"
 "        device const half4* l4 = (device const half4*)((device const half*)logits + base);\n"
 "        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "            float4 v = float4(l4[c4]); float vm = max(max(v.x, v.y), max(v.z, v.w));\n"
@@ -842,7 +843,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "            float4 e = fast::exp2((v - mx) * LOG2E); sm += (e.x + e.y) + (e.z + e.w);\n"
 "            if (need_ls) sl += (v.x + v.y) + (v.z + v.w);\n"
 "        }\n"
-"    } else if (p.dt == 2) {\n"
+"    } else if (aligned4 && p.dt == 2) {\n"
 "        device const ushort4* l4 = (device const ushort4*)((device const ushort*)logits + base);\n"
 "        for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
 "            ushort4 raw = l4[c4];\n"
@@ -889,7 +890,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (p.need_dl) {\n"
 "        float inv_s = 1.0f/gsum; float sc = p.lscale*inv_v; float base_oh = p.ls * inv_c; float wt_oh = 1.0f - p.ls;\n"
 "        ulong tgt4 = ulong(tgt) >> 2; ulong tgt_rem = ulong(tgt) & 3u;\n"
-"        if (p.dt == 0) {\n"
+"        if (aligned4 && p.dt == 0) {\n"
 "            device const float4* l4 = (device const float4*)((device const float*)logits + base);\n"
 "            device float4* d4 = (device float4*)((device float*)dlogits + base);\n"
 "            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
@@ -897,7 +898,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "                if (c4 == tgt4) pr[tgt_rem] -= wt_oh;\n"
 "                d4[c4] = pr * sc;\n"
 "            }\n"
-"        } else if (p.dt == 1) {\n"
+"        } else if (aligned4 && p.dt == 1) {\n"
 "            device const half4* l4 = (device const half4*)((device const half*)logits + base);\n"
 "            device half4* d4 = (device half4*)((device half*)dlogits + base);\n"
 "            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
@@ -905,7 +906,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "                if (c4 == tgt4) pr[tgt_rem] -= wt_oh;\n"
 "                d4[c4] = half4(pr * sc);\n"
 "            }\n"
-"        } else if (p.dt == 2) {\n"
+"        } else if (aligned4 && p.dt == 2) {\n"
 "            device const ushort4* l4 = (device const ushort4*)((device const ushort*)logits + base);\n"
 "            device ushort4* d4 = (device ushort4*)((device ushort*)dlogits + base);\n"
 "            for (ulong c4 = tid; c4 < v4; c4 += ntg) {\n"
@@ -1657,7 +1658,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "    for (ulong n = 0; n < p.b; ++n) { ulong bs = (n * p.co + ulong(c)) * hw; for (ulong k = 0; k < hw; ++k) s += d_load_f(dy, bs + k, p.dt); }\n"
 "    db[c] = s;\n"
 "}\n"
-"struct PoolP { int kind, dt, ac, pad; ulong b, ch, hi, wi, ho, wo, kh, kw; long sh, sw, ph, pw; };\n"
+"struct PoolP { int kind, dt, ac, has_idx; ulong b, ch, hi, wi, ho, wo, kh, kw; long sh, sw, ph, pw; };\n"
 "kernel void md_pool2d_fwd(device const void* x [[buffer(0)]], device void* y [[buffer(1)]], device long* idx [[buffer(2)]], constant PoolP& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.b*p.ch*p.ho*p.wo) return;\n"
 "    ulong ow=ulong(i)%p.wo; ulong t=ulong(i)/p.wo; ulong oh=t%p.ho; t/=p.ho; ulong c=t%p.ch; ulong n=t/p.ch; ulong bs=(n*p.ch+c)*p.hi*p.wi;\n"
@@ -1671,7 +1672,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky); if (ih<0||ih>=long(p.hi)) continue;\n"
 "            for (ulong kx=0; kx<p.kw; ++kx) { long iw=long(ow)*p.sw-p.pw+long(kx); if (iw<0||iw>=long(p.wi)) continue;\n"
 "                long pos=long(ulong(ih)*p.wi+ulong(iw)); float v=d_load_f(x,bs+ulong(pos),p.dt); if (v>best) { best=v; bi=pos; } } }\n"
-"        d_store_f(y, ulong(i), best, p.dt); idx[i] = bi;\n"
+"        d_store_f(y, ulong(i), best, p.dt); if (p.has_idx) idx[i] = bi;\n"
 "    } else {\n"
 "        float s=0; ulong cnt=0;\n"
 "        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky); if (ih<0||ih>=long(p.hi)) continue;\n"
@@ -1733,7 +1734,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "            float fb = sm_v[0]; long fi = sm_i[0];\n"
 "            for (int k=1; k<4; ++k) { if (pick_min ? (sm_v[k]<fb||(sm_v[k]==fb&&sm_i[k]<fi)) : (sm_v[k]>fb||(sm_v[k]==fb&&sm_i[k]<fi))) { fb=sm_v[k]; fi=sm_i[k]; } }\n"
 "            if (p.kind==2 || p.kind==3) d_store_f(out,ulong(row),fb,p.dt);\n"
-"            idx[row]=fi;\n"
+"            if (p.k != 0ul) idx[row]=fi;\n"
 "        }\n"
 "    }\n"
 "}\n"
@@ -1940,6 +1941,15 @@ static NSString *const kMarrowDevOpsMsl = @
 "        }\n"
 "    }\n"
 "    local_ok = simd_sum(local_ok);\n"
+"    for (ushort off = 16u; off > 0u; off >>= 1u) {\n"
+"        uint plo = simd_shuffle_down(uint(ulong(local_bad_pos)), off);\n"
+"        uint phi = simd_shuffle_down(uint(ulong(local_bad_pos) >> 32), off);\n"
+"        long op = long(ulong(plo) | (ulong(phi) << 32));\n"
+"        uint vlo = simd_shuffle_down(uint(ulong(local_bad_val)), off);\n"
+"        uint vhi = simd_shuffle_down(uint(ulong(local_bad_val) >> 32), off);\n"
+"        long ov = long(ulong(vlo) | (ulong(vhi) << 32));\n"
+"        if (op >= 0 && (local_bad_pos < 0 || op < local_bad_pos)) { local_bad_pos = op; local_bad_val = ov; }\n"
+"    }\n"
 "    if (lane == 0u) { sg_ok[sg] = local_ok; sg_bad_pos[sg] = local_bad_pos; sg_bad_val[sg] = local_bad_val; }\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (tid == 0u) {\n"
@@ -3589,6 +3599,15 @@ int32_t marrow_metal_dev_exec(
                     size_t off_dv0 = ptrs[8] ? 0u : odv;
                     NSUInteger rb_q = (NSUInteger)(hd * esz);
                     MTLSize tg_t = MTLSizeMake((NSUInteger)((hd >= 32u) ? 32u : hd), 8, 1);
+                    if (p.causal && vjp_tiled && sk > sq) {
+                        MDevScalarP zp = { kvn, 0, dtype_code, 0, 0.0f, 0.0f };
+                        [e setBuffer:b_dk offset:off_dk0 atIndex:0];
+                        [e setBytes:&zp length:sizeof(zp) atIndex:1];
+                        mt_disp_1d(e, g_mpso_fill, kvn);
+                        [e setBuffer:b_dv offset:off_dv0 atIndex:0];
+                        [e setBytes:&zp length:sizeof(zp) atIndex:1];
+                        mt_disp_1d(e, g_mpso_fill, kvn);
+                    }
                     mt_end_enc();
                     for (uint64_t i0 = 0; i0 < sq; i0 += bq) {
                         uint64_t cur_bq = (i0 + bq <= sq) ? bq : (sq - i0);
@@ -3961,7 +3980,7 @@ int32_t marrow_metal_dev_exec(
             }
             case 34: { /* POOL2D_FWD */
                 id<MTLComputeCommandEncoder> e = mt_enc();
-                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12] };
+                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, ptrs[2] ? 1 : 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12] };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
@@ -4009,7 +4028,7 @@ int32_t marrow_metal_dev_exec(
             }
             case 38: { /* REDUCE_AXIS */
                 id<MTLComputeCommandEncoder> e = mt_enc();
-                MDevAxisP p = { (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], 0, (int32_t)ints[0], dtype_code };
+                MDevAxisP p = { (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], ptrs[2] ? 1ul : 0ul, (int32_t)ints[0], dtype_code };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mdev_buf_or_zero(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];

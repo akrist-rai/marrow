@@ -1186,6 +1186,57 @@ kernel void mt_kv_gqa_sdpa_f16(
         return;
     }
 
+    if (p.head_dim > 256u) {
+        float m_local = -1.0e30f;
+        float d_local = 0.0f;
+        for (uint64_t sk = sg; sk < valid_len; sk += 4u) {
+            uint64_t kr = kv_base + sk * p.head_dim;
+            float dot_v = 0.0f;
+            for (uint64_t d = lane; d < p.head_dim; d += 32u) {
+                dot_v += q[q_base + d] * (float)k_cache[kr + d];
+            }
+            dot_v = simd_sum(dot_v) * p.scale;
+            float nm = max(m_local, dot_v);
+            float alpha = (m_local > -1.0e29f) ? fast::exp(m_local - nm) : 0.0f;
+            d_local = d_local * alpha + fast::exp(dot_v - nm);
+            m_local = nm;
+        }
+        if (lane == 0u) { sm_max[sg] = m_local; sm_den[sg] = d_local; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gm = max(max(sm_max[0], sm_max[1]), max(sm_max[2], sm_max[3]));
+        float gd = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            gd += (sm_den[i] > 0.0f) ? (sm_den[i] * fast::exp(sm_max[i] - gm)) : 0.0f;
+        }
+        float inv_d = (gd > 0.0f) ? (1.0f / gd) : 0.0f;
+        for (uint64_t d_base = 0u; d_base < p.head_dim; d_base += 256u) {
+            uint64_t tile = min((uint64_t)256u, p.head_dim - d_base);
+            float o_tile[8] = {0,0,0,0,0,0,0,0};
+            for (uint64_t sk = sg; sk < valid_len; sk += 4u) {
+                uint64_t kr = kv_base + sk * p.head_dim;
+                float dot_v = 0.0f;
+                for (uint64_t d = lane; d < p.head_dim; d += 32u) {
+                    dot_v += q[q_base + d] * (float)k_cache[kr + d];
+                }
+                float pv = fast::exp(simd_sum(dot_v) * p.scale - gm);
+                uint64_t k_idx = 0u;
+                for (uint64_t td = lane; td < tile; td += 32u) {
+                    o_tile[k_idx] += pv * (float)v_cache[kr + d_base + td];
+                    k_idx += 1u;
+                }
+            }
+            uint64_t k_idx = 0u;
+            for (uint64_t td = lane; td < tile; td += 32u) { sm_o[sg][td] = o_tile[k_idx]; k_idx += 1u; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint64_t td = tid; td < tile; td += 128u) {
+                float acc = sm_o[0][td] + sm_o[1][td] + sm_o[2][td] + sm_o[3][td];
+                out[out_base + d_base + td] = acc * inv_d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
     float m_local = -1.0e30f;
     float d_local = 0.0f;
     float o_local[8] = {0,0,0,0,0,0,0,0};
@@ -1304,6 +1355,60 @@ kernel void mt_kv_gqa_sdpa_i8(
         if (tid < p.head_dim) {
             float acc = sm_o[0][tid] * w_sg[0] + sm_o[1][tid] * w_sg[1] + sm_o[2][tid] * w_sg[2] + sm_o[3][tid] * w_sg[3];
             out[out_base + tid] = acc * inv_d;
+        }
+        return;
+    }
+
+    if (p.head_dim > 256u) {
+        float m_local = -1.0e30f;
+        float d_local = 0.0f;
+        for (uint64_t sk = sg; sk < valid_len; sk += 4u) {
+            uint64_t kr = kv_base + sk * p.head_dim;
+            float ks = k_scale[sc_base + sk];
+            float dot_v = 0.0f;
+            for (uint64_t d = lane; d < p.head_dim; d += 32u) {
+                dot_v += q[q_base + d] * ((float)k_cache[kr + d] * ks);
+            }
+            dot_v = simd_sum(dot_v) * p.scale;
+            float nm = max(m_local, dot_v);
+            float alpha = (m_local > -1.0e29f) ? fast::exp(m_local - nm) : 0.0f;
+            d_local = d_local * alpha + fast::exp(dot_v - nm);
+            m_local = nm;
+        }
+        if (lane == 0u) { sm_max[sg] = m_local; sm_den[sg] = d_local; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gm = max(max(sm_max[0], sm_max[1]), max(sm_max[2], sm_max[3]));
+        float gd = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            gd += (sm_den[i] > 0.0f) ? (sm_den[i] * fast::exp(sm_max[i] - gm)) : 0.0f;
+        }
+        float inv_d = (gd > 0.0f) ? (1.0f / gd) : 0.0f;
+        for (uint64_t d_base = 0u; d_base < p.head_dim; d_base += 256u) {
+            uint64_t tile = min((uint64_t)256u, p.head_dim - d_base);
+            float o_tile[8] = {0,0,0,0,0,0,0,0};
+            for (uint64_t sk = sg; sk < valid_len; sk += 4u) {
+                uint64_t kr = kv_base + sk * p.head_dim;
+                float ks = k_scale[sc_base + sk];
+                float vs = v_scale[sc_base + sk];
+                float dot_v = 0.0f;
+                for (uint64_t d = lane; d < p.head_dim; d += 32u) {
+                    dot_v += q[q_base + d] * ((float)k_cache[kr + d] * ks);
+                }
+                float pv = fast::exp(simd_sum(dot_v) * p.scale - gm);
+                uint64_t k_idx = 0u;
+                for (uint64_t td = lane; td < tile; td += 32u) {
+                    o_tile[k_idx] += pv * ((float)v_cache[kr + d_base + td] * vs);
+                    k_idx += 1u;
+                }
+            }
+            uint64_t k_idx = 0u;
+            for (uint64_t td = lane; td < tile; td += 32u) { sm_o[sg][td] = o_tile[k_idx]; k_idx += 1u; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint64_t td = tid; td < tile; td += 128u) {
+                float acc = sm_o[0][td] + sm_o[1][td] + sm_o[2][td] + sm_o[3][td];
+                out[out_base + d_base + td] = acc * inv_d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         return;
     }

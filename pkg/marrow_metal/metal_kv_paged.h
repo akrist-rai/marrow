@@ -303,7 +303,7 @@ kernel void mp_paged_kv_append(
         float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
         float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j], v1 = v_in[koff + j + half_d];
-        if (j < 128u) { sk[j] = rk0; sk[j + half_d] = rk1; sv[j] = v0; sv[j + half_d] = v1; }
+        if (p.head_dim <= 256u) { sk[j] = rk0; sk[j + half_d] = rk1; sv[j] = v0; sv[j + half_d] = v1; }
         kmax = max(kmax, max(fabs(rk0), fabs(rk1)));
         vmax = max(vmax, max(fabs(v0), fabs(v1)));
     }
@@ -322,13 +322,25 @@ kernel void mp_paged_kv_append(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ik = 1.0f / sm[0];
     float iv = 1.0f / sm[1];
-    for (uint64_t d = tid; d < p.head_dim; d += 128u) {
-        float rk = (d < 256u) ? sk[d] : 0.0f;
-        float rv = (d < 256u) ? sv[d] : v_in[koff + d];
-        int qk = clamp((int)rint(rk * ik), -127, 127);
-        int qv = clamp((int)rint(rv * iv), -127, 127);
-        ((device char *)k_pool)[poff + d] = (char)qk;
-        ((device char *)v_pool)[poff + d] = (char)qv;
+    if (p.head_dim <= 256u) {
+        for (uint64_t d = tid; d < p.head_dim; d += 128u) {
+            int qk = clamp((int)rint(sk[d] * ik), -127, 127);
+            int qv = clamp((int)rint(sv[d] * iv), -127, 127);
+            ((device char *)k_pool)[poff + d] = (char)qk;
+            ((device char *)v_pool)[poff + d] = (char)qv;
+        }
+    } else {
+        for (uint64_t j = tid; j < half_d; j += 128u) {
+            float ang = (float)pos * inv_freq[j];
+            float cs = cos(ang) * p.mscale;
+            float sn = sin(ang) * p.mscale;
+            float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
+            float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
+            ((device char *)k_pool)[poff + j] = (char)clamp((int)rint(rk0 * ik), -127, 127);
+            ((device char *)k_pool)[poff + j + half_d] = (char)clamp((int)rint(rk1 * ik), -127, 127);
+            ((device char *)v_pool)[poff + j] = (char)clamp((int)rint(v_in[koff + j] * iv), -127, 127);
+            ((device char *)v_pool)[poff + j + half_d] = (char)clamp((int)rint(v_in[koff + j + half_d] * iv), -127, 127);
+        }
     }
 }
 
@@ -523,7 +535,7 @@ kernel void mp_paged_kv_append_chunk(
         float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
         float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j], v1 = v_in[koff + j + half_d];
-        if (j < 128u) { sk[j] = rk0; sk[j + half_d] = rk1; sv[j] = v0; sv[j + half_d] = v1; }
+        if (p.head_dim <= 256u) { sk[j] = rk0; sk[j + half_d] = rk1; sv[j] = v0; sv[j + half_d] = v1; }
         kmax = max(kmax, max(fabs(rk0), fabs(rk1)));
         vmax = max(vmax, max(fabs(v0), fabs(v1)));
     }
@@ -542,11 +554,23 @@ kernel void mp_paged_kv_append_chunk(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ik = 1.0f / sm[0];
     float iv = 1.0f / sm[1];
-    for (uint64_t d = tid; d < p.head_dim; d += 128u) {
-        float rk = (d < 256u) ? sk[d] : 0.0f;
-        float rv = (d < 256u) ? sv[d] : v_in[koff + d];
-        ((device char *)k_pool)[poff + d] = (char)clamp((int)rint(rk * ik), -127, 127);
-        ((device char *)v_pool)[poff + d] = (char)clamp((int)rint(rv * iv), -127, 127);
+    if (p.head_dim <= 256u) {
+        for (uint64_t d = tid; d < p.head_dim; d += 128u) {
+            ((device char *)k_pool)[poff + d] = (char)clamp((int)rint(sk[d] * ik), -127, 127);
+            ((device char *)v_pool)[poff + d] = (char)clamp((int)rint(sv[d] * iv), -127, 127);
+        }
+    } else {
+        for (uint64_t j = tid; j < half_d; j += 128u) {
+            float ang = (float)pos * inv_freq[j];
+            float cs = cos(ang) * p.mscale;
+            float sn = sin(ang) * p.mscale;
+            float k0 = k_in[koff + j], k1 = k_in[koff + j + half_d];
+            float rk0 = k0 * cs - k1 * sn, rk1 = k0 * sn + k1 * cs;
+            ((device char *)k_pool)[poff + j] = (char)clamp((int)rint(rk0 * ik), -127, 127);
+            ((device char *)k_pool)[poff + j + half_d] = (char)clamp((int)rint(rk1 * ik), -127, 127);
+            ((device char *)v_pool)[poff + j] = (char)clamp((int)rint(v_in[koff + j] * iv), -127, 127);
+            ((device char *)v_pool)[poff + j + half_d] = (char)clamp((int)rint(v_in[koff + j + half_d] * iv), -127, 127);
+        }
     }
 }
 

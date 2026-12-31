@@ -178,7 +178,7 @@ extern "C" __global__ void e4_kv_paged_rope_append_i8(
         float rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j];
         float v1 = v_in[koff + j + half_d];
-        if (j < 128u) {
+        if (head_dim <= 256u) {
             sk[j] = rk0; sk[j + half_d] = rk1;
             sv[j] = v0;  sv[j + half_d] = v1;
         }
@@ -720,7 +720,7 @@ extern "C" __global__ void e4_kv_paged_rope_chunk_i8(
         float rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j];
         float v1 = v_in[koff + j + half_d];
-        if (j < 128u) {
+        if (head_dim <= 256u) {
             sk[j] = rk0; sk[j + half_d] = rk1;
             sv[j] = v0;  sv[j + half_d] = v1;
         }

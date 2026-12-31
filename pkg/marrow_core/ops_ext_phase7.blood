@@ -240,7 +240,7 @@ pub fn Context.sdpa_window(
             }
         }
     }
-    ctx.register_f32_tensor(move out_data, bucket, qm.shape, 4u8, false)
+    ctx.register_f32_tensor(move out_data, bucket, qm.shape, qm.rank, false)
 }
 
 /// Scaled dot-product attention with optional bool or additive float `attn_mask`.
@@ -736,13 +736,28 @@ pub fn Context.masked_fill(mut ctx: Context, a: Tensor, mask: Tensor, value: f32
         return ctx.dev_where(mask_dev, fill_t, a)?
     }
     let mm = ctx.resolve_meta(mask)?
-    let xv = ctx.to_f32_vec(a)?
-    let mb = ctx.to_raw_bytes(mask)?
-    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    let (bs, br) = broadcast_shapes(meta.shape, meta.rank, mm.shape, mm.rank)?
+    let shape_ok = br == meta.rank
+    if shape_ok {
+        for d in 0u64..meta.rank.to_u64() {
+            if bs[d] != meta.shape[d] { shape_ok = false }
+        }
+    }
+    if !shape_ok {
+        fail MarrowError.ShapeMismatch { detail: "masked_fill mask shape cannot broadcast into input shape" }
+    }
+    let out_numel = compute_numel(meta.shape, meta.rank)
     let m_len = compute_numel(mm.shape, mm.rank)
-    for i in 0u64..xv.len() {
-        let flag = mb[i % m_len]
-        out_data[i] = if flag != 0u8 { value } else { xv[i] }
+    if out_numel > 0u64 && m_len == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "masked_fill cannot broadcast empty mask into non-empty input" }
+    }
+    let xv = ctx.to_f32_vec(a)?
+    let mv = ctx.to_bool_vec(mask)?
+    let sm = broadcast_strides(mm.shape, contiguous_strides(mm.shape, mm.rank), mm.rank, meta.shape, meta.rank)
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel {
+        let flag = mv[flat_index(0i64, meta.shape, sm, meta.rank, i)]
+        out_data[i] = if flag { value } else { xv[i] }
     }
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }

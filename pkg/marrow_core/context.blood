@@ -1703,7 +1703,7 @@ pub fn Context.sgd_update_f32(
             }
             pv[j] = pv[j] - lr * dp
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?
@@ -1788,7 +1788,7 @@ pub fn Context.rmsprop_update_f32(
                 pv[j] = (pv[j].to_f64() - lr64 * g / avg).to_f32()
             }
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?
@@ -1858,7 +1858,7 @@ pub fn Context.adagrad_update_f32(
             sum_state[j] = s.to_f32()
             pv[j] = (pv[j].to_f64() - clr * g / (std.f64.sqrt(s) + eps)).to_f32()
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?

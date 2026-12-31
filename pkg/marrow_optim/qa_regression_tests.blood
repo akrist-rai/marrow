@@ -166,3 +166,30 @@ test "wave_e2 WSD and WarmupCosine schedulers plus GradScaler backend unscale" {
         assert(std.f32.abs(uv[0u64] - 2.0f32) < 1.0e-5f32 && std.f32.abs(uv[1u64] - 4.0f32) < 1.0e-5f32)
     }
 }
+
+test "wave1 M1 RMSprop Adagrad Adafactor load_state_dict accept F32 moments for F16 params" {
+    let ctx = marrow_core.Context.default(9301u64)
+    let p = ctx.zeros([2u64, 2u64], marrow_core.DType.F16, true) catch { _ => { assert(false); return } }
+    let m22 = ctx.full_f32([2u64, 2u64], 0.25f32, false) catch { _ => { assert(false); return } }
+    let rf = ctx.full_f32([2u64], 0.5f32, false) catch { _ => { assert(false); return } }
+    let cf = ctx.full_f32([2u64], 0.5f32, false) catch { _ => { assert(false); return } }
+
+    let r = RMSprop.new(ctx, [p], 0.01f32, 0.9f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    let r_state = Map.new<str, marrow_core.Tensor>()
+    r_state.insert("w.sq", m22)
+    r.load_state_dict(ctx, ["w"], r_state) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(r.square_avg[0u64][0u64] - 0.25f32) < 1e-5f32)
+
+    let ag = Adagrad.new(ctx, [p], 0.01f32, 0.0f32, 0.0f32, 1e-8f32) catch { _ => { assert(false); return } }
+    let ag_state = Map.new<str, marrow_core.Tensor>()
+    ag_state.insert("w.sum", m22)
+    ag.load_state_dict(ctx, ["w"], ag_state) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(ag.sums[0u64][0u64] - 0.25f32) < 1e-5f32)
+
+    let af = Adafactor.new(ctx, [p], 0.01f32) catch { _ => { assert(false); return } }
+    let af_state = Map.new<str, marrow_core.Tensor>()
+    af_state.insert("w.rf", rf)
+    af_state.insert("w.cf", cf)
+    af.load_state_dict(ctx, ["w"], af_state) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(af.row_factors[0u64][0u64] - 0.5f32) < 1e-5f32)
+}
