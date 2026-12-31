@@ -199,6 +199,9 @@ pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
     let chunked = contains_ci_str(te_h, "chunked")
     let auth_h = parse_header_value(raw, body_start, "authorization:")
     let cl = parse_content_length(raw, body_start)
+    if !chunked && (cl > MAX_HTTP_BODY_BYTES || cl > 0xFFFF_FFFF_FFFF_FFFFu64 - body_start || body_start + cl > raw.len()) {
+        keep_alive = false
+    }
     let body = if chunked {
         let (decoded, _end) = decode_chunked_body(raw, body_start)
         decoded

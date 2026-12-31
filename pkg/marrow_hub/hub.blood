@@ -48,7 +48,7 @@ pub fn parse_hf_uri(uri: str) -> HfRef fails { marrow_core.MarrowError } {
     let rbs = std.bytes.of_str(repo_raw)
     let at_pos = find_byte(rbs, 64u8, 0u64) // '@'
     let repo = if at_pos >= 0i64 { slice_str(rbs, 0u64, at_pos.to_u64()) } else { repo_raw.clone() }
-    let rev = if at_pos >= 0i64 { slice_str(rbs, at_pos.to_u64() + 1u64, rbs.len()) } else { "main" }
+    let rev = if at_pos >= 0i64 { normalize_revision(slice_str(rbs, at_pos.to_u64() + 1u64, rbs.len()))? } else { "main" }
     if !valid_id(org) || !valid_id(repo) || repo.ends_with(".git") || !valid_file(filename) || rev.is_empty() {
         fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[@rev][:relative/file] with portable path components" }
     }
@@ -142,7 +142,7 @@ fn snapshot_path(base: str, h: view HfRef, revision: str) -> str {
 }
 
 pub fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env } {
-    snapshot_path(hub_base(), h, "main")
+    snapshot_path(hub_base(), h, h.revision.clone())
 }
 
 pub fn hf_download_url_with_endpoint(h: view HfRef, endpoint: str, revision: str) -> str {
@@ -195,7 +195,7 @@ pub struct HubLocation {
 
 pub fn resolve_hf_file(uri: str, revision: str) -> HubLocation needs { std.sys.Env } fails { marrow_core.MarrowError } {
     let h = parse_hf_uri(uri)?
-    let rev = normalize_revision(revision)?
+    let rev = if revision.is_empty() { h.revision.clone() } else { normalize_revision(revision)? }
     HubLocation {
         path: snapshot_path(hub_base(), h, rev),
         url: file_url(h, rev),
@@ -342,5 +342,5 @@ pub fn pull_hf_file_at(
 }
 
 pub fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
-    pull_hf_file_at(uri, "main", false)?
+    pull_hf_file_at(uri, "", false)?
 }

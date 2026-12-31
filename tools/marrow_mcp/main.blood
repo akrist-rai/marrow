@@ -303,9 +303,15 @@ fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, 
         }
         let hdr = match hdr_res { .Ok(h) => move h, .Err(_) => return .Err("failed reading GGUF header") }
         let gm = marrow_io.read_gguf_metadata(hdr.view_of()) catch { _ => return .Err("failed parsing GGUF") }
-        return .Ok("{\"status\":\"ok\",\"format\":\"gguf\",\"arch\":\"${gm.arch}\",\"depth\":${gm.depth},\"dim\":${gm.dim},\"vocab\":${gm.vocab}}")
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"ok\",\"format\":\"gguf\",\"arch\":\"")
+        marrow_core.push_json_escaped(mut out, gm.arch)
+        out.push_str("\",\"depth\":${gm.depth},\"dim\":${gm.dim},\"vocab\":${gm.vocab}}")
+        return .Ok(std.bytes.Bytes.into_str_lossy(move out))
     }
     if ends_with_ci(model_path.clone(), ".onnx") {
+        let fsz = mcp_file_size(model_path.clone())
+        if fsz > 536870912u64 { return .Err("ONNX file exceeds 512 MiB inspect limit") }
         let ob = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading ONNX") }
         let prog = marrow_io.load_onnx_bytes(ob.view_of()) catch { _ => return .Err("failed parsing ONNX") }
         return .Ok("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"nodes\":${prog.nodes.len()}}")
@@ -328,8 +334,8 @@ fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, 
         out.push_str("\",\"step\":${step},\"seq_len\":${seq_len},\"can_generate\":${can_gen}}")
         return .Ok(std.bytes.Bytes.into_str_lossy(move out))
     }
-    let pb = std.sys.Fs.read(model_path) catch { _ => return .Err("failed reading file") }
-    .Ok("{\"status\":\"ok\",\"bytes\":${pb.len()}}")
+    let meta = std.sys.Fs.stat(model_path) catch { _ => return .Err("failed inspecting file") }
+    .Ok("{\"status\":\"ok\",\"bytes\":${meta.len}}")
 }
 
 struct McpModelCache {
@@ -502,7 +508,7 @@ fn tool_marrow_generate(
     let vocab = g.plan.shape.vocab
     if use_schema && cache.vocab_pieces.is_empty() {
         for tid in 0u64..vocab {
-            if tid < tok.vocab_size() { cache.vocab_pieces.push(tok.decode([tid.to_u32()], false)) }
+            if tid < tok.vocab_size() { cache.vocab_pieces.push(std.bytes.Bytes.into_str_lossy(tok.decode_token_bytes(tid.to_u32(), false))) }
             else { cache.vocab_pieces.push("") }
         }
     }
@@ -545,9 +551,9 @@ fn tool_marrow_generate(
             hist.push(nxt)
             gen_u.push(nxt.to_u32())
             if use_schema {
-                let raw_tok = tok.decode_token_bytes(nxt.to_u32(), gen_u.len() == 1u64)
+                let raw_tok = tok.decode_token_bytes(nxt.to_u32(), false)
                 let _ = gs.accept_bytes(schema, raw_tok.view_of())
-                if gs.is_complete(schema) { break }
+                if gs.is_closed() { break }
             }
         }
         if step_failed {
@@ -736,12 +742,15 @@ fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio,
         ""
     }
     if method == "initialize" {
+        if id_raw.is_empty() { return () }
         std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.6\"}}}\n") catch { _ => {} }
     } else if method == "notifications/initialized" {
         return ()
     } else if method == "ping" {
+        if id_raw.is_empty() { return () }
         std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}\n") catch { _ => {} }
     } else if method == "tools/list" {
+        if id_raw.is_empty() { return () }
         std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${tools_list_json()}}\n") catch { _ => {} }
     } else if method == "tools/call" {
         if id_raw.is_empty() { return () }
@@ -770,11 +779,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         let cache = McpModelCache.new()
         let cur = std.bytes.Bytes.new()
         let chunk = std.bytes.Bytes.new()
+        let max_line_bytes: u64 = 16777216u64
+        let skip_oversized = false
         while true {
             chunk.clear()
             let got = std.sys.Stdio.read_in_max(mut chunk, 4096u64) catch { _ => 0u64 }
             if got == 0u64 {
-                if cur.len() > 0u64 {
+                if !skip_oversized && cur.len() > 0u64 {
                     let tail = std.bytes.Bytes.into_str_lossy(move cur)
                     dispatch_mcp_line(mut cache, tail)
                 }
@@ -784,13 +795,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             for i in 0u64..got {
                 let b = cv[i]
                 if b == 10u8 {
-                    if cur.len() > 0u64 {
+                    if skip_oversized {
+                        skip_oversized = false
+                        cur.clear()
+                    } else if cur.len() > 0u64 {
                         let line = std.bytes.Bytes.into_str_lossy(move cur)
                         cur = std.bytes.Bytes.new()
                         dispatch_mcp_line(mut cache, line)
                     }
-                } else if b != 13u8 {
-                    cur.push_byte(b)
+                } else if b != 13u8 && !skip_oversized {
+                    if cur.len() >= max_line_bytes {
+                        skip_oversized = true
+                        cur.clear()
+                    } else {
+                        cur.push_byte(b)
+                    }
                 }
             }
         }

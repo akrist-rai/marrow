@@ -448,7 +448,7 @@ def test_serve_suite(serve_exe: Path, model_dir: Path, dim: int) -> dict[str, ob
         [
             str(serve_exe), str(model_dir),
             "--host", "127.0.0.1", "--port", str(port),
-            "--max-batch", "8", "--max-seq", "128",
+            "--max-batch", "8", "--max-seq", "1024",
             "--quant", "f32", "--kv-dtype", "fp16",
         ],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",

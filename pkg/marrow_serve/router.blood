@@ -257,6 +257,68 @@ pub fn build_sse_finish_with_usage_for(
     "${choice_ev}${done}"
 }
 
+pub fn format_sse_reasoning_chunk_for(id: str, model: str, reasoning_delta: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
+    push_json_string(mut out, reasoning_delta)
+    out.push_str("},\"finish_reason\":null}]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_anthropic_sse_start(id: str, model: str, prompt_tokens: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":${prompt_tokens},\"output_tokens\":0}}}\n\n")
+    out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_anthropic_sse_delta(delta: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":")
+    push_json_string(mut out, delta)
+    out.push_str("}}\n\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_anthropic_sse_finish(stop_reason: str, output_tokens: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+    push_json_string(mut out, stop_reason)
+    out.push_str("},\"usage\":{\"output_tokens\":${output_tokens}}}\n\n")
+    out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_responses_sse_delta(id: str, delta: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"response_id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"delta\":")
+    push_json_string(mut out, delta)
+    out.push_str("}\n\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_responses_sse_finish(id: str, model: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+    let total = prompt_tokens + completion_tokens
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":")
+    push_json_string(mut out, id)
+    out.push_str(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
+    push_json_string(mut out, model)
+    out.push_str(",\"usage\":{\"input_tokens\":${prompt_tokens},\"output_tokens\":${completion_tokens},\"total_tokens\":${total}}}}\n\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn format_sse_tool_calls_chunk_for(id: str, model: str, tool_calls_json: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":")
@@ -544,7 +606,36 @@ pub fn ReasoningStreamParser.new(budget_chunks: u64, starts_in_think: bool) -> R
     }
 }
 
+fn partial_tag_prefix_len(text: str, tag: str) -> u64 {
+    let tb = std.bytes.of_str(text)
+    let gb = std.bytes.of_str(tag)
+    let max_k = if tb.len() < gb.len() - 1u64 { tb.len() } else { gb.len() - 1u64 }
+    let k = max_k
+    while k > 0u64 {
+        let ok = true
+        let off = tb.len() - k
+        for i in 0u64..k {
+            if tb[off + i] != gb[i] { ok = false; break }
+        }
+        if ok { return k }
+        k -= 1u64
+    }
+    0u64
+}
+
+fn split_suffix_str(text: str, tail_len: u64) -> (str, str) {
+    if tail_len == 0u64 { return (text.clone(), "") }
+    let tb = std.bytes.of_str(text)
+    let cut = tb.len() - tail_len
+    let head = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    for i in 0u64..cut { head.push_byte(tb[i]) }
+    for i in cut..tb.len() { tail.push_byte(tb[i]) }
+    (std.bytes.Bytes.into_str_lossy(move head), std.bytes.Bytes.into_str_lossy(move tail))
+}
+
 /// Splits incoming delta into `(reasoning_delta, content_delta)`.
+/// Buffers partial `<think>` / `</think>` prefixes across chunk boundaries.
 /// Auto-closes reasoning if `budget_chunks > 0` and the budget is reached.
 pub fn ReasoningStreamParser.push_delta(mut p: ReasoningStreamParser, delta: str) -> (str, str) {
     let text = "${p.carry}${delta}"
@@ -560,7 +651,12 @@ pub fn ReasoningStreamParser.push_delta(mut p: ReasoningStreamParser, delta: str
                 let (r_tail, c_tail) = p.push_delta(pair.after)
                 return (r_tail, "${pair.before}${c_tail}")
             }
-            .None => return ("", text)
+            .None => {
+                let hold = partial_tag_prefix_len(text.clone(), "<think>")
+                let (emit, keep) = split_suffix_str(text, hold)
+                p.carry = keep
+                return ("", emit)
+            }
         }
     }
     let close_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(text.clone(), "</think>")?) } catch { _ => .None }
@@ -571,15 +667,28 @@ pub fn ReasoningStreamParser.push_delta(mut p: ReasoningStreamParser, delta: str
             return (pair.before, pair.after)
         }
         .None => {
-            p.think_chunks += 1u64
+            let hold = partial_tag_prefix_len(text.clone(), "</think>")
+            let (emit, keep) = split_suffix_str(text, hold)
+            p.carry = keep
+            if !emit.is_empty() { p.think_chunks += 1u64 }
             if p.budget_chunks > 0u64 && p.think_chunks >= p.budget_chunks {
                 p.in_think = false
                 p.saw_close = true
-                return (text, "")
+                let full_r = "${emit}${p.carry}"
+                p.carry = ""
+                return (full_r, "")
             }
-            return (text, "")
+            return (emit, "")
         }
     }
+}
+
+/// Drains any buffered partial-tag suffix at end-of-stream.
+pub fn ReasoningStreamParser.flush(mut p: ReasoningStreamParser) -> (str, str) {
+    let rem = p.carry.clone()
+    p.carry = ""
+    if rem.is_empty() { return ("", "") }
+    if p.in_think { (rem, "") } else { ("", rem) }
 }
 
 /// Registry mapping named LoRA adapters to local paths for hot-swappable Multi-LoRA routing.

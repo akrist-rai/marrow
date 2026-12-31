@@ -460,13 +460,16 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
     let node = schema.nodes[top.schema_idx]
     match top.kind {
         FrameKind.ExpectValue => {
+            mask_add_ws(mut m)
             add_value_start_bytes(schema, node, mut m, 0u64)
         }
         FrameKind.InObjectStart => {
+            mask_add_ws(mut m)
             if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 34u8) }
             if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
         }
         FrameKind.InObjectNextKey => {
+            mask_add_ws(mut m)
             mask_set_byte(mut m, 34u8)
         }
         FrameKind.InObjectKey => {
@@ -491,8 +494,9 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
         FrameKind.InObjectKeyUnicode => {
             mask_add_hex(mut m)
         }
-        FrameKind.InObjectAfterKey => { mask_set_byte(mut m, 58u8) }
+        FrameKind.InObjectAfterKey => { mask_add_ws(mut m); mask_set_byte(mut m, 58u8) }
         FrameKind.InObjectColon => {
+            mask_add_ws(mut m)
             if top.active_prop >= 0i64 {
                 let pn = schema.nodes[node.props[top.active_prop.to_u64()].schema_idx]
                 add_value_start_bytes(schema, pn, mut m, 0u64)
@@ -501,16 +505,19 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
             }
         }
         FrameKind.InObjectAfterValue => {
+            mask_add_ws(mut m)
             if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 44u8) }
             if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
         }
         FrameKind.InArrayStart => {
+            mask_add_ws(mut m)
             if node.min_items <= 0i64 { mask_set_byte(mut m, 93u8) }
             if node.max_items != 0i64 {
                 add_value_start_bytes(schema, schema.nodes[node.item_idx], mut m, 0u64)
             }
         }
         FrameKind.InArrayAfterValue => {
+            mask_add_ws(mut m)
             if node.max_items < 0i64 || top.arr_count < node.max_items.to_u64() { mask_set_byte(mut m, 44u8) }
             if node.min_items < 0i64 || top.arr_count >= node.min_items.to_u64() { mask_set_byte(mut m, 93u8) }
         }
@@ -622,29 +629,47 @@ pub fn GrammarState.clone_state(st: view GrammarState) -> GrammarState {
     }
 }
 
-fn stack_is_complete(stack: [GrammarFrame]) -> bool {
+fn stack_is_complete(schema: view GrammarSchema, stack: [GrammarFrame], key_buf: [u8]) -> bool {
     if stack.is_empty() { return false }
     if stack.len() == 1u64 { return stack[0u64].kind == FrameKind.Done }
     if stack.len() == 2u64 {
         let tk = stack[1u64].kind
-        return tk == FrameKind.InNumberInt0 || tk == FrameKind.InNumberInt ||
-            tk == FrameKind.InNumberFrac || tk == FrameKind.InNumberExp
+        if tk == FrameKind.InNumberInt0 || tk == FrameKind.InNumberInt ||
+            tk == FrameKind.InNumberFrac || tk == FrameKind.InNumberExp {
+            return check_number_bounds(schema.nodes[stack[1u64].schema_idx], key_buf)
+        }
     }
     false
 }
 
-pub fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool {
-    let _ = schema
+fn stack_is_closed(stack: [GrammarFrame]) -> bool {
+    stack.len() == 1u64 && stack[0u64].kind == FrameKind.Done
+}
+
+pub fn GrammarState.is_closed(st: view GrammarState) -> bool {
     if st.failed { return false }
     if st.union_active {
         for i in 0u64..st.branches.len() {
-            if st.branches[i].alive && stack_is_complete(st.branches[i].stack.view_of()) {
+            if st.branches[i].alive && stack_is_closed(st.branches[i].stack.view_of()) {
                 return true
             }
         }
         return false
     }
-    stack_is_complete(st.stack.view_of())
+    stack_is_closed(st.stack.view_of())
+}
+
+pub fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool {
+    if st.failed { return false }
+    if st.union_active {
+        for i in 0u64..st.branches.len() {
+            if st.branches[i].alive && stack_is_complete(schema, st.branches[i].stack.view_of(), st.branches[i].key_buf.view_of()) {
+                return true
+            }
+        }
+        return false
+    }
+    stack_is_complete(schema, st.stack.view_of(), st.key_buf.view_of())
 }
 
 fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_buf: Vec<u8>, b: u8) -> bool {
@@ -1137,21 +1162,40 @@ fn try_expand_union_at_top(schema: view GrammarSchema, stack: [GrammarFrame], ke
 fn step_byte_internal(schema: view GrammarSchema, mut st: GrammarState, b: u8) -> bool {
     if st.failed { return false }
     if st.union_active {
-        let alive_n: u64 = 0u64
-        let last_idx: u64 = 0u64
+        let next_branches = Vec.new<SingleBranch>()
         for bi in 0u64..st.branches.len() {
             if !st.branches[bi].alive { continue }
-            let ok = step_raw(schema, mut st.branches[bi].stack, mut st.branches[bi].key_buf, b)
-            st.branches[bi].alive = ok
-            if ok { alive_n += 1u64; last_idx = bi }
+            let (exp, sub) = try_expand_union_at_top(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of(), b)
+            if exp {
+                for si in 0u64..sub.len() {
+                    if sub[si].alive && next_branches.len() < 64u64 {
+                        next_branches.push(SingleBranch {
+                            stack: clone_frames(sub[si].stack.view_of()),
+                            key_buf: clone_bytes(sub[si].key_buf.view_of()),
+                            alive: true,
+                        })
+                    }
+                }
+            } else {
+                let ok = step_raw(schema, mut st.branches[bi].stack, mut st.branches[bi].key_buf, b)
+                if ok && next_branches.len() < 64u64 {
+                    next_branches.push(SingleBranch {
+                        stack: clone_frames(st.branches[bi].stack.view_of()),
+                        key_buf: clone_bytes(st.branches[bi].key_buf.view_of()),
+                        alive: true,
+                    })
+                }
+            }
         }
-        if alive_n == 0u64 { st.failed = true; return false }
-        if alive_n == 1u64 {
-            st.stack = clone_frames(st.branches[last_idx].stack.view_of())
-            st.key_buf = clone_bytes(st.branches[last_idx].key_buf.view_of())
+        if next_branches.is_empty() { st.failed = true; return false }
+        if next_branches.len() == 1u64 {
+            st.stack = clone_frames(next_branches[0u64].stack.view_of())
+            st.key_buf = clone_bytes(next_branches[0u64].key_buf.view_of())
             st.branches.clear()
             st.union_active = false
+            return true
         }
+        st.branches = move next_branches
         return true
     }
     let (expanded, bs) = try_expand_union_at_top(schema, st.stack.view_of(), st.key_buf.view_of(), b)

@@ -224,3 +224,41 @@ test "grammar_object_key_escapes_additional_properties" {
     let dup = GrammarState.new(schema)
     assert(!dup.accept_bytes(schema, std.bytes.of_str("{\"A\":1,\"\\u0041\":2}")))
 }
+
+test "wave2 B11a whitespace allowed in structural JSON masks" {
+    let schema = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    let m0 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m0, 32u8) && mask_has_byte(m0, 10u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str("{")))
+    let m1 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m1, 32u8) && mask_has_byte(m1, 10u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str(" \"a\"")))
+    let m2 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m2, 32u8) && mask_has_byte(m2, 58u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str(": [")))
+    let m3 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m3, 32u8) && mask_has_byte(m3, 10u8))
+}
+
+test "wave2 M18a top-level integer bounds and is_closed" {
+    let schema = compile_json_schema_str("{\"type\":\"integer\",\"minimum\":10,\"maximum\":99}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let s1 = GrammarState.new(schema)
+    assert(s1.accept_bytes(schema, std.bytes.of_str("1")))
+    assert(!s1.is_complete(schema) && !s1.is_closed())
+    assert(s1.accept_bytes(schema, std.bytes.of_str("5")))
+    assert(s1.is_complete(schema) && !s1.is_closed())
+    assert(s1.accept_bytes(schema, std.bytes.of_str("0")))
+    assert(!s1.is_complete(schema))
+}
+
+test "wave2 M18b nested union inside multi-tool schema accepts string and null" {
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"find\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"q\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let schema = compile_openai_tools_json(std.bytes.of_str(tools_json)) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let s_str = GrammarState.new(schema)
+    assert(s_str.accept_bytes(schema, std.bytes.of_str("{\"name\":\"find\",\"arguments\":{\"q\":\"hello\"}}")))
+    assert(s_str.is_complete(schema))
+    let s_null = GrammarState.new(schema)
+    assert(s_null.accept_bytes(schema, std.bytes.of_str("{\"name\":\"find\",\"arguments\":{\"q\":null}}")))
+    assert(s_null.is_complete(schema))
+}

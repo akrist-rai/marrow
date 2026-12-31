@@ -17,3 +17,25 @@ test "wave15 parse_hf_uri revision endpoint and sharded index" {
     assert(shards[0] == "model-00001-of-00002.safetensors")
     assert(shards[1] == "model-00002-of-00002.safetensors")
 }
+
+test "wave2 M19 parse_hf_uri validates revision and preserves @commit in cache and url" {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let uri = "hf://Qwen/Qwen2.5-3B@${sha}:config.json"
+    let h = parse_hf_uri(uri.clone()) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(h.revision == sha)
+    let u = hf_download_url(h)
+    assert(u == "https://huggingface.co/Qwen/Qwen2.5-3B/resolve/${sha}/config.json")
+    assert(snapshot_path("base", h, h.revision.clone()) == "base/hub/Qwen--Qwen2.5-3B@${sha}/config.json")
+    let bad_traversal = try { let _ = parse_hf_uri("hf://org/repo@../../evil:file")?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(bad_traversal)
+    let bad_rev = try { let _ = parse_hf_uri("hf://org/repo@badrev:file")?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(bad_rev)
+}

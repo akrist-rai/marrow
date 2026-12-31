@@ -189,6 +189,7 @@ struct ExtraSampling {
     bias_ids: Vec<u32>
     bias_vals: Vec<f32>
     lora_adapter: str
+    grammar_src: str
 }
 
 fn default_extra_sampling() -> ExtraSampling {
@@ -205,6 +206,7 @@ fn default_extra_sampling() -> ExtraSampling {
         bias_ids: Vec.new<u32>(),
         bias_vals: Vec.new<f32>(),
         lora_adapter: "",
+        grammar_src: "",
     }
 }
 
@@ -236,6 +238,9 @@ fn parse_extra_sampling(body: str) -> ExtraSampling {
     if root.get("lora_adapter") is .Some(v) {
         if v.as_str() is .Some(s) { es.lora_adapter = s.clone() }
     }
+    if root.get("grammar") is .Some(v) {
+        if v.as_str() is .Some(s) { es.grammar_src = s.clone() }
+    }
     if root.get("logit_bias") is .Some(bobj) {
         let fields_it = bobj.fields()
         while fields_it.next(bobj) is .Some(field) {
@@ -249,6 +254,55 @@ fn parse_extra_sampling(body: str) -> ExtraSampling {
         }
     }
     es
+}
+
+fn format_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    marrow_serve.push_json_string(mut out, msg)
+    out.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn extract_content_text(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(s) { return s.clone() }
+    if node.kind() != std.json.Kind.Array { return "" }
+    let out = std.bytes.Bytes.new()
+    let it = node.elems()
+    while it.next(node) is .Some(item) {
+        if item.get("text") is .Some(tv) {
+            if tv.as_str() is .Some(ts) {
+                if out.len() > 0u64 { out.push_byte(10u8) }
+                out.push_str(ts)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn validate_extra_request(es: view ExtraSampling, lora_reg: view marrow_serve.MultiLoraRegistry) -> Option<(u32, str, str)> {
+    if es.mirostat_mode < 0i64 || es.mirostat_mode > 2i64 {
+        return .Some((400u32, "Bad Request", "mirostat must be 0, 1, or 2"))
+    }
+    if !es.lora_adapter.is_empty() {
+        if lora_reg.resolve(es.lora_adapter.clone()).is_none() {
+            return .Some((400u32, "Bad Request", "unknown lora_adapter"))
+        }
+        return .Some((501u32, "Not Implemented", "runtime hot-swap lora_adapter inference is not yet implemented in paged batch decode"))
+    }
+    if !es.grammar_src.is_empty() {
+        let ok = try {
+            let _g = marrow_grammar.parse_gbnf(es.grammar_src.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            return .Some((400u32, "Bad Request", "invalid gbnf grammar"))
+        }
+        return .Some((501u32, "Not Implemented", "streaming GBNF token masking is not yet wired; use response_format.json_schema"))
+    }
+    .None
 }
 
 struct ActiveGen {
@@ -514,6 +568,18 @@ fn format_choice_object_json(ag: view ActiveGen, text_out: str, index: u64) -> s
         out.push_str(",\"content\":null,\"tool_calls\":")
         out.push_str(tc_json)
         fin_reason = "tool_calls"
+    } else if std.text.contains(text_out.clone(), "<think>") {
+        let rp = marrow_serve.ReasoningStreamParser.new(0u64, false)
+        let (r0, c0) = rp.push_delta(text_out)
+        let (rf, cf) = rp.flush()
+        let reasoning = "${r0}${rf}"
+        let answer = "${c0}${cf}"
+        if !reasoning.is_empty() {
+            out.push_str(",\"reasoning_content\":")
+            marrow_serve.push_json_string(mut out, reasoning)
+        }
+        out.push_str(",\"content\":")
+        marrow_serve.push_json_string(mut out, answer)
     } else {
         out.push_str(",\"content\":")
         marrow_serve.push_json_string(mut out, text_out)
@@ -577,7 +643,7 @@ fn ensure_vocab_grammar_cache(
 ) -> (Vec<str>, Option<marrow_grammar.CompiledVocabMask>) {
     if vocab_pieces.is_empty() {
         for tid in 0u64..vocab {
-            if tid < tok.vocab_size() { vocab_pieces.push(tok.decode([tid.to_u32()], false)) }
+            if tid < tok.vocab_size() { vocab_pieces.push(std.bytes.Bytes.into_str_lossy(tok.decode_token_bytes(tid.to_u32(), false))) }
             else { vocab_pieces.push("") }
         }
     }
@@ -1062,6 +1128,14 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     let req_slice = idles[ii].inbox.view_of()[0u64..req_len]
                     let req_opt = marrow_serve.parse_http_request(req_slice)
                     if req_opt is .Some(req) {
+                        if !req.chunked && (req.content_length > marrow_serve.MAX_HTTP_BODY_BYTES || req.content_length > std.bytes.of_str(req.body.clone()).len()) {
+                            let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(413u32, "Payload Too Large", "application/json", format_error_json("request body exceeds 16 MiB limit or is truncated"), false))
+                            idles[ii].inbox.clear()
+                            handled += 1u64
+                            close_raw_fd(fd_raw)
+                            try { let _ = idles.remove(ii)? } catch { _ => {} }
+                            continue
+                        }
                         let authorized = marrow_serve.check_bearer_auth(req.authorization.clone(), api_key.clone())
                         let is_chat = authorized && req.method == "POST" && req.path == "/v1/chat/completions"
                         let is_text_comp = authorized && req.method == "POST" && req.path == "/v1/completions"
@@ -1121,7 +1195,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         } else if req.method == "POST" && req.path == "/v1/embeddings" {
                             let ereq = marrow_serve.parse_embeddings_req(req.body.clone()) catch {
                                 err => {
-                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka))
                                     handled += 1u64
                                     if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                     continue
@@ -1221,7 +1295,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(501u32, "Not Implemented", "application/json", "{\"error\":\"paged batch pool unavailable\"}", ka))
                             } else {
                                 let breq = marrow_serve.parse_batch_decode_req(req.body.clone()) catch { err => {
-                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka))
                                     handled += 1u64
                                     if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                     continue
@@ -1314,8 +1388,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 }
                                 let xr = xdoc.root()
                                 let es = parse_extra_sampling(req.body.clone())
-                                if !es.lora_adapter.is_empty() && lora_reg.resolve(es.lora_adapter.clone()).is_none() {
-                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"unknown lora_adapter\"}", ka))
+                                if validate_extra_request(es, lora_reg) is .Some((code, stxt, emsg)) {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(code, stxt, "application/json", format_error_json(emsg), ka))
                                     handled += 1u64
                                     if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                     continue
@@ -1323,69 +1397,112 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 let msgs_ext = Vec.new<marrow_tokenizer.ChatMessageExt>()
                                 if is_anthropic {
                                     if xr.get("system") is .Some(sv) {
-                                        if sv.as_str() is .Some(st) {
-                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "system", content: st.clone(), tool_call_id: "", tool_calls_json: "" })
+                                        let st = extract_content_text(sv)
+                                        if !st.is_empty() {
+                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "system", content: st, tool_call_id: "", tool_calls_json: "" })
                                         }
                                     }
                                     if xr.get("messages") is .Some(mv) {
                                         let mit = mv.elems()
                                         while mit.next(mv) is .Some(mitem) {
                                             let role = if mitem.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
-                                            let content = if mitem.get("content") is .Some(cv) {
-                                                if cv.as_str() is .Some(cs) { cs.clone() } else { "" }
-                                            } else { "" }
+                                            let content = if mitem.get("content") is .Some(cv) { extract_content_text(cv) } else { "" }
                                             msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role.clone(), content: content, tool_call_id: "", tool_calls_json: "" })
                                         }
                                     }
                                 } else {
                                     if xr.get("instructions") is .Some(iv) {
-                                        if iv.as_str() is .Some(it) {
-                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "system", content: it.clone(), tool_call_id: "", tool_calls_json: "" })
+                                        let it = extract_content_text(iv)
+                                        if !it.is_empty() {
+                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "system", content: it, tool_call_id: "", tool_calls_json: "" })
                                         }
                                     }
-                                    let inp_txt = if xr.get("input") is .Some(iv) { iv.as_str() ?? "" } else { "" }
-                                    msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "user", content: inp_txt, tool_call_id: "", tool_calls_json: "" })
+                                    if xr.get("input") is .Some(iv) {
+                                        if iv.kind() == std.json.Kind.Array {
+                                            let iit = iv.elems()
+                                            while iit.next(iv) is .Some(item) {
+                                                let role = if item.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
+                                                let content = if item.get("content") is .Some(cv) { extract_content_text(cv) } else { extract_content_text(item) }
+                                                if !content.is_empty() {
+                                                    msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role, content: content, tool_call_id: "", tool_calls_json: "" })
+                                                }
+                                            }
+                                        } else {
+                                            let inp_txt = extract_content_text(iv)
+                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "user", content: inp_txt, tool_call_id: "", tool_calls_json: "" })
+                                        }
+                                    } else {
+                                        msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "user", content: "", tool_call_id: "", tool_calls_json: "" })
+                                    }
                                 }
                                 let prompt_str = marrow_tokenizer.render_chat_template(tok_cfg, meta.model_type.clone(), msgs_ext.view_of(), true)
                                 let p_u = tok.encode(prompt_str, false)
                                 if p_u.is_empty() { p_u.push(0u32) }
+                                let mt_key = if is_anthropic { "max_tokens" } else { "max_output_tokens" }
+                                let raw_mt: i64 = if xr.get(mt_key) is .Some(mtv) { mtv.as_i64() ?? -1i64 } else { 128i64 }
+                                if raw_mt <= 0i64 {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("${mt_key} must be a positive integer"), ka))
+                                    handled += 1u64
+                                    if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                    continue
+                                }
                                 if p_u.len() >= max_seq {
                                     let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq\"}", ka))
                                     handled += 1u64
                                     if !ka { drop_conn = true }
                                 } else {
-                                    let max_toks: u64 = if is_anthropic {
-                                        if xr.get("max_tokens") is .Some(mtv) { (mtv.as_i64() ?? 128i64).to_u64() } else { 128u64 }
-                                    } else {
-                                        if xr.get("max_output_tokens") is .Some(mtv) { (mtv.as_i64() ?? 128i64).to_u64() } else { 128u64 }
+                                    let max_toks: u64 = raw_mt.to_u64()
+                                    let want_stream = if xr.get("stream") is .Some(sv) { sv.as_bool() ?? false } else { false }
+                                    let req_seed: i64 = if xr.get("seed") is .Some(sv) { sv.as_i64() ?? -1i64 } else { -1i64 }
+                                    let stops_x = Vec.new<str>()
+                                    let stop_key = if is_anthropic { "stop_sequences" } else { "stop" }
+                                    if xr.get(stop_key) is .Some(stv) {
+                                        if stv.as_str() is .Some(ss) { stops_x.push(ss) }
+                                        else if stv.kind() == std.json.Kind.Array {
+                                            let sit = stv.elems()
+                                            while sit.next(stv) is .Some(si_node) {
+                                                if si_node.as_str() is .Some(ss) { stops_x.push(ss) }
+                                            }
+                                        }
                                     }
                                     let temp = json_num_f32(xr, "temperature", 0.0f32)
                                     let top_p = json_num_f32(xr, "top_p", 1.0f32)
+                                    let top_k_x: u64 = if xr.get("top_k") is .Some(tkv) {
+                                        let tki = tkv.as_i64() ?? 0i64
+                                        if tki > 0i64 { tki.to_u64() } else { 0u64 }
+                                    } else { 0u64 }
                                     let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
-                                    let gcfg = marrow_nn.GenerateConfig.default(if max_toks == 0u64 { 128u64 } else { max_toks })
+                                    let gcfg = marrow_nn.GenerateConfig.default(max_toks)
                                     if p_u.len() + gcfg.max_new_tokens > max_seq { gcfg.max_new_tokens = max_seq - p_u.len() }
                                     gcfg.temperature = temp
                                     gcfg.top_p = top_p
+                                    gcfg.top_k = top_k_x
                                     for ei in 0u64..eos_all.len() {
                                         if gcfg.eos_token_id < 0i64 { gcfg.eos_token_id = eos_all[ei] }
                                         else { gcfg.stop_token_ids.push(eos_all[ei]) }
                                     }
-                                    let eff_seed: u64 = 42u64 + handled
+                                    let eff_seed: u64 = if req_seed >= 0i64 { req_seed.to_u64() } else { 42u64 + handled }
                                     let history = Vec.with_capacity<i64>(p_u.len() + gcfg.max_new_tokens)
                                     for hi in 0u64..p_u.len() { history.push(p_u[hi].to_i64()) }
-                                    let ms_opt: Option<marrow_nn.MirostatV2State> = if es.mirostat_mode == 2i64 {
+                                    let ms_opt: Option<marrow_nn.MirostatV2State> = if es.mirostat_mode == 1i64 || es.mirostat_mode == 2i64 {
                                         .Some(marrow_nn.MirostatV2State.new(es.mirostat_tau, es.mirostat_eta))
                                     } else { .None }
                                     call_seq += 1u64
                                     let rid = if is_anthropic { "msg_${server_id}_${call_seq}" } else { "resp_${server_id}_${call_seq}" }
+                                    if want_stream {
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_headers())
+                                        if is_anthropic {
+                                            let _ = send_raw_ok(fd_raw, marrow_serve.format_anthropic_sse_start(rid.clone(), model_id.clone(), p_u.len()))
+                                        }
+                                    }
                                     gens.push(ActiveGen {
                                         request_id: move rid,
                                         active: true,
                                         slot: slot,
                                         raw_fd: fd_raw,
-                                        keep_alive: ka,
+                                        keep_alive: ka && !want_stream,
                                         inbox: std.mem.replace(mut idles[ii].inbox, std.bytes.Bytes.new()),
-                                        stream_sse: false,
+                                        stream_sse: want_stream,
                                         is_text_completion: false,
                                         api_format: if is_anthropic { 2u8 } else { 3u8 },
                                         include_usage: false,
@@ -1405,7 +1522,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         prefill_idx: cached_n,
                                         history: move history,
                                         gen_u: Vec.new<u32>(),
-                                        stop_strs: Vec.new<str>(),
+                                        stop_strs: move stops_x,
                                         want_logprobs: false,
                                         top_logprobs: 0u64,
                                         logprobs_entries: Vec.new<str>(),
@@ -1432,19 +1549,45 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         } else if is_chat {
                             if free_slot is .Some(fallback) {
                                 let creq = marrow_serve.parse_chat_completion_req(req.body.clone()) catch { err => {
-                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka))
                                     handled += 1u64
                                     if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                     continue
                                 } }
-                                let msgs_ext = Vec.with_capacity<marrow_tokenizer.ChatMessageExt>(creq.messages.len())
+                                let es_chat = parse_extra_sampling(req.body.clone())
+                                if validate_extra_request(es_chat, lora_reg) is .Some((code, stxt, emsg)) {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(code, stxt, "application/json", format_error_json(emsg), ka))
+                                    handled += 1u64
+                                    if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                    continue
+                                }
+                                let tc_choice = creq.tool_choice.clone()
+                                let has_tools = !creq.tools_json.is_empty() && tc_choice != "none"
+                                let msgs_ext = Vec.with_capacity<marrow_tokenizer.ChatMessageExt>(creq.messages.len() + 1u64)
+                                let injected_tools = false
                                 for mi in 0u64..creq.messages.len() {
+                                    let content_m = creq.messages[mi].content.clone()
+                                    if has_tools && !injected_tools && creq.messages[mi].role == "system" {
+                                        content_m = "${content_m}\n\nAvailable tools (JSON):\n${creq.tools_json}"
+                                        injected_tools = true
+                                    }
                                     msgs_ext.push(marrow_tokenizer.ChatMessageExt {
                                         role: creq.messages[mi].role.clone(),
-                                        content: creq.messages[mi].content.clone(),
+                                        content: content_m,
                                         tool_call_id: creq.messages[mi].tool_call_id.clone(),
                                         tool_calls_json: creq.messages[mi].tool_calls_json.clone(),
                                     })
+                                }
+                                if has_tools && !injected_tools {
+                                    let with_sys = Vec.with_capacity<marrow_tokenizer.ChatMessageExt>(msgs_ext.len() + 1u64)
+                                    with_sys.push(marrow_tokenizer.ChatMessageExt {
+                                        role: "system",
+                                        content: "Available tools (JSON):\n${creq.tools_json}",
+                                        tool_call_id: "",
+                                        tool_calls_json: "",
+                                    })
+                                    for mi in 0u64..msgs_ext.len() { with_sys.push(msgs_ext[mi].clone()) }
+                                    msgs_ext = move with_sys
                                 }
                                 let prompt_str = marrow_tokenizer.render_chat_template(tok_cfg, meta.model_type.clone(), msgs_ext.view_of(), true)
                                 let p_u = tok.encode(prompt_str, false)
@@ -1456,9 +1599,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     if !ka { drop_conn = true }
                                 } else {
                                     let has_schema = !creq.json_schema.is_empty()
-                                    let tc_choice = creq.tool_choice.clone()
-                                    let has_tools = !creq.tools_json.is_empty() && tc_choice != "none"
-                                    let force_tool_grammar = has_tools && tc_choice != "auto"
+                                    let force_tool_grammar = has_tools && !tc_choice.is_empty() && tc_choice != "auto"
                                     let use_grammar = has_schema || force_tool_grammar
                                     let schema = marrow_grammar.GrammarSchema.any_json()
                                     let schema_err = ""
@@ -1482,7 +1623,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         }
                                     }
                                     if !schema_err.is_empty() {
-                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${schema_err}\"}", ka))
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(schema_err), ka))
                                         handled += 1u64
                                         if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                         continue
@@ -1519,14 +1660,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     }
                                     let stops = Vec.new<str>()
                                     for si in 0u64..creq.stop.len() { stops.push(creq.stop[si].clone()) }
-                                    let es_chat = parse_extra_sampling(req.body.clone())
-                                    if !es_chat.lora_adapter.is_empty() && lora_reg.resolve(es_chat.lora_adapter.clone()).is_none() {
-                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"unknown lora_adapter\"}", ka))
-                                        handled += 1u64
-                                        if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
-                                        continue
-                                    }
-                                    let ms_chat: Option<marrow_nn.MirostatV2State> = if es_chat.mirostat_mode == 2i64 {
+                                    let ms_chat: Option<marrow_nn.MirostatV2State> = if es_chat.mirostat_mode == 1i64 || es_chat.mirostat_mode == 2i64 {
                                         .Some(marrow_nn.MirostatV2State.new(es_chat.mirostat_tau, es_chat.mirostat_eta))
                                     } else { .None }
                                     gens.push(ActiveGen {
@@ -1583,11 +1717,18 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         } else if is_text_comp {
                             if free_slot is .Some(fallback) {
                                 let treq = marrow_serve.parse_text_completion_req(req.body.clone()) catch { err => {
-                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"${std.text.show(err)}\"}", ka))
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json(std.text.show(err)), ka))
                                     handled += 1u64
                                     if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                     continue
                                 } }
+                                let es_txt = parse_extra_sampling(req.body.clone())
+                                if validate_extra_request(es_txt, lora_reg) is .Some((code, stxt, emsg)) {
+                                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(code, stxt, "application/json", format_error_json(emsg), ka))
+                                    handled += 1u64
+                                    if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                    continue
+                                }
                                 let p_u = tok.encode(treq.prompt.clone(), false)
                                 if p_u.is_empty() { p_u.push(0u32) }
                                 if p_u.len() >= max_seq {
@@ -1619,14 +1760,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     let stops = Vec.new<str>()
                                     for si in 0u64..treq.stop.len() { stops.push(treq.stop[si].clone()) }
                                     call_seq += 1u64
-                                    let es_txt = parse_extra_sampling(req.body.clone())
-                                    if !es_txt.lora_adapter.is_empty() && lora_reg.resolve(es_txt.lora_adapter.clone()).is_none() {
-                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", "{\"error\":\"unknown lora_adapter\"}", ka))
-                                        handled += 1u64
-                                        if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
-                                        continue
-                                    }
-                                    let ms_txt: Option<marrow_nn.MirostatV2State> = if es_txt.mirostat_mode == 2i64 {
+                                    let ms_txt: Option<marrow_nn.MirostatV2State> = if es_txt.mirostat_mode == 1i64 || es_txt.mirostat_mode == 2i64 {
                                         .Some(marrow_nn.MirostatV2State.new(es_txt.mirostat_tau, es_txt.mirostat_eta))
                                     } else { .None }
                                     gens.push(ActiveGen {
@@ -1862,7 +1996,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 let (piece, _) = marrow_serve.completion_delta(full, gens[gi].grammar_bytes, [], true)
                                 gens[gi].grammar_bytes = std.bytes.of_str(full).len()
                                 let _ = gens[gi].gstate.accept_bytes(gens[gi].schema, std.bytes.of_str(piece))
-                                if gens[gi].gstate.is_complete(gens[gi].schema) {
+                                if gens[gi].gstate.is_closed() {
                                     gens[gi].finish_reason = "stop"
                                     done = true
                                 }
@@ -1886,15 +2020,26 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 if done { text_out = delta }
                             } else if gens[gi].stream_sse && !delta.is_empty() {
                                 let safe_delta = gens[gi].stream_detok.push_bytes(std.bytes.of_str(delta.clone()))
-                                let (_r_part, c_part) = gens[gi].reasoning_parser.push_delta(safe_delta)
-                                let emit_s = if !c_part.is_empty() { c_part } else { safe_delta }
-                                let chunk = if gens[gi].is_text_completion {
-                                    marrow_serve.format_text_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), emit_s)
+                                let send_failed = false
+                                if gens[gi].api_format == 0u8 {
+                                    let (r_part, c_part) = gens[gi].reasoning_parser.push_delta(safe_delta)
+                                    if !r_part.is_empty() {
+                                        let r_ev = marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), r_part))
+                                        if !send_raw_ok(gens[gi].raw_fd, r_ev) { send_failed = true }
+                                    }
+                                    if !send_failed && !c_part.is_empty() {
+                                        let c_ev = marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), c_part))
+                                        if !send_raw_ok(gens[gi].raw_fd, c_ev) { send_failed = true }
+                                    }
+                                } else if gens[gi].api_format == 1u8 {
+                                    let ev = marrow_serve.build_sse_event(marrow_serve.format_text_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), safe_delta))
+                                    if !send_raw_ok(gens[gi].raw_fd, ev) { send_failed = true }
+                                } else if gens[gi].api_format == 2u8 {
+                                    if !send_raw_ok(gens[gi].raw_fd, marrow_serve.format_anthropic_sse_delta(safe_delta)) { send_failed = true }
                                 } else {
-                                    marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), emit_s)
+                                    if !send_raw_ok(gens[gi].raw_fd, marrow_serve.format_responses_sse_delta(gens[gi].request_id.clone(), safe_delta)) { send_failed = true }
                                 }
-                                let ev = marrow_serve.build_sse_event(chunk)
-                                if !send_raw_ok(gens[gi].raw_fd, ev) {
+                                if send_failed {
                                     close_raw_fd(gens[gi].raw_fd)
                                     let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
                                     gens[gi].active = false
@@ -1919,17 +2064,32 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
                                         let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
                                     }
+                                } else if gens[gi].api_format == 0u8 {
+                                    let (rf, cf) = gens[gi].reasoning_parser.flush()
+                                    if !rf.is_empty() {
+                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), rf)))
+                                    }
+                                    if !cf.is_empty() {
+                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), cf)))
+                                    }
                                 }
-                                let terminal = marrow_serve.build_sse_finish_with_usage_for(
-                                    gens[gi].request_id.clone(),
-                                    model_id.clone(),
-                                    gens[gi].finish_reason.clone(),
-                                    gens[gi].is_text_completion,
-                                    gens[gi].include_usage,
-                                    gens[gi].prompt_ids.len(),
-                                    gens[gi].gen_u.len(),
-                                    gens[gi].cached_n,
-                                )
+                                let terminal = if gens[gi].api_format == 2u8 {
+                                    let stop_r = if gens[gi].finish_reason == "stop" { "end_turn" } else { "max_tokens" }
+                                    marrow_serve.format_anthropic_sse_finish(stop_r, gens[gi].gen_u.len())
+                                } else if gens[gi].api_format == 3u8 {
+                                    marrow_serve.format_responses_sse_finish(gens[gi].request_id.clone(), model_id.clone(), gens[gi].prompt_ids.len(), gens[gi].gen_u.len())
+                                } else {
+                                    marrow_serve.build_sse_finish_with_usage_for(
+                                        gens[gi].request_id.clone(),
+                                        model_id.clone(),
+                                        gens[gi].finish_reason.clone(),
+                                        gens[gi].is_text_completion,
+                                        gens[gi].include_usage,
+                                        gens[gi].prompt_ids.len(),
+                                        gens[gi].gen_u.len(),
+                                        gens[gi].cached_n,
+                                    )
+                                }
                                 let _ = send_raw_ok(gens[gi].raw_fd, terminal)
                                 close_raw_fd(gens[gi].raw_fd)
                             } else {
