@@ -43,7 +43,9 @@ __device__ __forceinline__ float e4_block_sum_256(float v, float* smem) {
         if (lane == 0) smem[0] = t;
     }
     __syncthreads();
-    return smem[0];
+    float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ float e4_softcap(float x, float cap) {
