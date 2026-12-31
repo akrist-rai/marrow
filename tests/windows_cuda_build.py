@@ -57,8 +57,10 @@ def check(directory, compiler, fatbins=False):
         ], check=True, env=env, cwd=directory)
         with output.open("rb") as cubin:
             header = cubin.read(20)
-        if header[:4] != b"\x7fELF" or header[18:20] != b"\xbe\x00":
-            raise RuntimeError(f"Invalid CUDA binary: {output.name}")
+        is_cubin = header[:4] == b"\x7fELF" and header[18:20] == b"\xbe\x00"
+        is_fatbin = header[:4] == b"\x50\xed\x55\xba" and header[4:6] == b"\x01\x00"
+        if not (is_cubin or is_fatbin):
+            raise RuntimeError(f"Invalid CUDA binary: {output.name} (magic={header[:6].hex()})")
     print("PASS nvcc with spaces in TEMP, TMP and output paths")
     if fatbins:
         subprocess.run([
