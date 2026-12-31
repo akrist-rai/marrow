@@ -80,3 +80,25 @@ pub fn AmpContext.unscale_and_step_adamw(
     opt.step(mut ctx)?
     (true, gnorm)
 }
+
+/// Unscales gradients (when FP16 scaler enabled), clips norms, and steps `AdamW8bit`.
+/// Returns `(did_step, grad_norm)`.
+pub fn AmpContext.unscale_and_step_adamw8bit(
+    mut amp: AmpContext,
+    mut ctx: marrow_core.Context,
+    mut opt: marrow_optim.AdamW8bit,
+    max_grad_norm: f32,
+) -> (bool, f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ok = amp.scaler.unscale_and_check_backend(mut ctx, opt.params.view_of())?
+    if !ok {
+        opt.zero_grad(mut ctx)?
+        return (false, 0.0f32)
+    }
+    let gnorm = if max_grad_norm > 0.0f32 {
+        clip_grad_norm_(mut ctx, opt.params.view_of(), max_grad_norm)?
+    } else {
+        0.0f32
+    }
+    opt.step(mut ctx)?
+    (true, gnorm)
+}

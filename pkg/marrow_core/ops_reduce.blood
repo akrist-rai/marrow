@@ -409,6 +409,9 @@ pub fn Context.sort_dim(mut ctx: Context, a: Tensor, dim: i64, descending: bool)
     let inner = strides[d].to_u64()
     let dim_len = meta.shape[d]
     let outer = if numel == 0u64 { 0u64 } else { numel / (dim_len * inner) }
+    let tmp_vals = Vec.with_capacity<f32>(dim_len)
+    let tmp_ids = Vec.with_capacity<i64>(dim_len)
+    for _k in 0u64..dim_len { tmp_vals.push(0.0f32); tmp_ids.push(0i64) }
     for o in 0u64..outer {
         for inn in 0u64..inner {
             let lane_vals = Vec.with_capacity<f32>(dim_len)
@@ -418,21 +421,48 @@ pub fn Context.sort_dim(mut ctx: Context, a: Tensor, dim: i64, descending: bool)
                 lane_vals.push(src[idx])
                 lane_ids.push(k.to_i64())
             }
-            // Stable insertion sort preserves original index order on ties.
-            for i in 1u64..dim_len {
-                let j = i
-                while j > 0u64 {
-                    let prev_v = lane_vals[j - 1u64]
-                    let cur_v = lane_vals[j]
-                    let swap = if descending { cur_v > prev_v } else { cur_v < prev_v }
-                    if !swap { break }
-                    lane_vals[j - 1u64] = cur_v
-                    lane_vals[j] = prev_v
-                    let tmp_id = lane_ids[j - 1u64]
-                    lane_ids[j - 1u64] = lane_ids[j]
-                    lane_ids[j] = tmp_id
-                    j -= 1u64
+            // Stable bottom-up O(N log N) merge sort preserves original index order on ties.
+            let width: u64 = 1u64
+            while width < dim_len {
+                let left: u64 = 0u64
+                while left < dim_len {
+                    let mid = if left + width < dim_len { left + width } else { dim_len }
+                    let right = if mid + width < dim_len { mid + width } else { dim_len }
+                    let i = left
+                    let j = mid
+                    let dst = left
+                    while i < mid && j < right {
+                        let right_first = if descending { lane_vals[j] > lane_vals[i] } else { lane_vals[j] < lane_vals[i] }
+                        if right_first {
+                            tmp_vals[dst] = lane_vals[j]
+                            tmp_ids[dst] = lane_ids[j]
+                            j += 1u64
+                        } else {
+                            tmp_vals[dst] = lane_vals[i]
+                            tmp_ids[dst] = lane_ids[i]
+                            i += 1u64
+                        }
+                        dst += 1u64
+                    }
+                    while i < mid {
+                        tmp_vals[dst] = lane_vals[i]
+                        tmp_ids[dst] = lane_ids[i]
+                        i += 1u64
+                        dst += 1u64
+                    }
+                    while j < right {
+                        tmp_vals[dst] = lane_vals[j]
+                        tmp_ids[dst] = lane_ids[j]
+                        j += 1u64
+                        dst += 1u64
+                    }
+                    for p in left..right {
+                        lane_vals[p] = tmp_vals[p]
+                        lane_ids[p] = tmp_ids[p]
+                    }
+                    left = right
                 }
+                width *= 2u64
             }
             for k in 0u64..dim_len {
                 let idx = (o * dim_len + k) * inner + inn

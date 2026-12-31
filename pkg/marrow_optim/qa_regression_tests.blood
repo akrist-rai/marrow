@@ -193,3 +193,28 @@ test "wave1 M1 RMSprop Adagrad Adafactor load_state_dict accept F32 moments for 
     af.load_state_dict(ctx, ["w"], af_state) catch { _ => { assert(false); return } }
     assert(std.f32.abs(af.row_factors[0u64][0u64] - 0.5f32) < 1e-5f32)
 }
+
+test "p0_audit AdamW8bit validation and one_cycle_lr edge guards" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(9601u64)
+        let p = ctx.from_f32_slice([1.0f32, 2.0], [2u64], true) catch { _ => { assert(false); return } }
+        assert(try { let _o = AdamW8bit.new(ctx, [p], 0.01f32, 1.0f32, 0.999f32, 1e-8f32, 0.0f32, 64u64)?; false } catch {
+            marrow_core.MarrowError.UnsupportedOp { .. } => true
+            _ => false
+        })
+        assert(try { let _o = AdamW8bit.new(ctx, [p], -0.01f32, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, 64u64)?; false } catch {
+            marrow_core.MarrowError.UnsupportedOp { .. } => true
+            _ => false
+        })
+        let opt = AdamW8bit.with_lr(ctx, [p], 0.01f32) catch { _ => { assert(false); return } }
+        // No grad attached -> validate_updates returns 0 and step_count must not advance.
+        opt.step(mut ctx) catch { _ => { assert(false); return } }
+        assert(opt.step_count == 0u64)
+
+        // one_cycle_lr handles pct_start >= 1.0 and zero div_factor/final_div_factor safely.
+        let lr1 = one_cycle_lr(0.1f32, 5u64, 10u64, 1.5f32, 0.0f32, 0.0f32)
+        let lr2 = one_cycle_lr(0.1f32, 10u64, 10u64, 1.0f32, 25.0f32, 100.0f32)
+        assert(std.f32.is_finite(lr1) && std.f32.is_finite(lr2))
+        assert(std.f32.abs(lr2 - 0.1f32) < 1e-5f32)
+    }
+}

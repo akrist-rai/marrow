@@ -77,11 +77,20 @@ pub fn normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, s
 }
 
 pub fn trunc_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32, low: f32, high: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !std.f32.is_finite(mean) || !std.f32.is_finite(std_dev) || !(std_dev > 0.0f32) || std.f32.is_nan(low) || std.f32.is_nan(high) || !(low < high) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "trunc_normal_ requires finite mean, std_dev > 0, and low < high" }
+    }
     let meta = ctx.resolve_meta(t)?
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)
     let buf = Vec.with_capacity<f32>(numel)
     let rng = ctx.get_rng_state()
+    let max_rounds = numel * 1000u64 + 10000u64
+    let rounds: u64 = 0u64
     while buf.len() < numel {
+        if rounds >= max_rounds {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "trunc_normal_ rejection sampling did not converge for interval" }
+        }
+        rounds += 1u64
         let p = marrow_core.philox_next_4(mut rng)
         let (n0, n1) = marrow_core.philox_box_muller_f32(p.c0, p.c1)
         let (n2, n3) = marrow_core.philox_box_muller_f32(p.c2, p.c3)
@@ -201,10 +210,14 @@ pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f3
             let val = v[i_off + k].to_f64()
             norm_sq += val * val
         }
-        let inv_n = if norm_sq > 1e-12f64 { gain.to_f64() / std.f64.sqrt(norm_sq) } else { 0.0f64 }
+        let inv_n = if norm_sq > 1e-12f64 { 1.0f64 / std.f64.sqrt(norm_sq) } else { 0.0f64 }
         for k in 0u64..c_eff {
             v[i_off + k] = (v[i_off + k].to_f64() * inv_n).to_f32()
         }
+    }
+    let gain_f64 = gain.to_f64()
+    for idx in 0u64..v.len() {
+        v[idx] = (v[idx].to_f64() * gain_f64).to_f32()
     }
     if !transpose_work {
         ctx.write_f32_inplace_backend(t, v)?

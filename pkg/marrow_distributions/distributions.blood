@@ -50,6 +50,9 @@ priv fn sample_standard_normal(mut ctx: marrow_core.Context, shape: [u64]) -> ma
 }
 
 priv fn sample_gamma_one(mut stream: Philox4Stream, mut ctx: marrow_core.Context, alpha: f64, beta: f64) -> f64 {
+    if !std.f64.is_finite(alpha) || !std.f64.is_finite(beta) || !(alpha > 0.0f64) || !(beta > 0.0f64) {
+        return std.f64.NAN
+    }
     // Marsaglia-Tsang method (with boost for alpha < 1).
     if alpha < 1.0f64 {
         let g = sample_gamma_one(mut stream, mut ctx, alpha + 1.0f64, 1.0f64)
@@ -88,12 +91,26 @@ pub struct Normal {
     pub scale: marrow_core.Tensor
 }
 
+priv fn match_noise_device_dtype(mut ctx: marrow_core.Context, noise_cpu: marrow_core.Tensor, ref_meta: marrow_core.TensorMeta) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if marrow_core.dev_is_gpu(ref_meta.device) {
+        let on_dev = ctx.to_device_backend(noise_cpu, ref_meta.device)?
+        if ref_meta.dtype != marrow_core.DType.F32 {
+            return ctx.dev_cast_dtype(on_dev, ref_meta.dtype)?
+        }
+        return on_dev
+    }
+    if ref_meta.dtype != marrow_core.DType.F32 {
+        return ctx.to_dtype(noise_cpu, ref_meta.dtype)?
+    }
+    noise_cpu
+}
+
 pub fn Normal.sample(dist: Normal, mut ctx: marrow_core.Context) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let lm = ctx.resolve_meta(dist.loc)?
     let sm = ctx.resolve_meta(dist.scale)?
     check_same_shape(lm, sm, "Normal loc and scale shape mismatch")?
     let eps_cpu = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
-    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
+    let eps = match_noise_device_dtype(mut ctx, eps_cpu, lm)?
     let scaled = ctx.mul(eps, dist.scale)?
     ctx.add(dist.loc, scaled)?
 }
@@ -103,7 +120,7 @@ pub fn Normal.rsample(dist: Normal, mut ctx: marrow_core.Context, mut tape: marr
     let sm = ctx.resolve_meta(dist.scale)?
     check_same_shape(lm, sm, "Normal loc and scale shape mismatch")?
     let eps_cpu = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
-    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
+    let eps = match_noise_device_dtype(mut ctx, eps_cpu, lm)?
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
 }
@@ -191,17 +208,33 @@ pub fn Uniform.rsample(dist: Uniform, mut ctx: marrow_core.Context, mut tape: ma
     let stream = Philox4Stream.new()
     for i in 0u64..numel { uv[i] = stream.next_uniform_f32(mut ctx) }
     let u_cpu = ctx.register_f32_tensor(move uv, ub, lm.shape, lm.rank, false)
-    let u = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(u_cpu, lm.device)? } else { u_cpu }
+    let u = match_noise_device_dtype(mut ctx, u_cpu, lm)?
     let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, u, span)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.low, scaled)?
 }
 
-/// Differentiable GPU-safe `log_prob` inside `[low, high)` for `Uniform`.
-pub fn Uniform.log_prob_ag(dist: Uniform, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, _value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+/// Differentiable GPU-safe `log_prob` for `Uniform`, returning `-inf` outside `[low, high)`.
+pub fn Uniform.log_prob_ag(dist: Uniform, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, value: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.low)?
+    let hm = ctx.resolve_meta(dist.high)?
+    let vm = ctx.resolve_meta(value)?
+    check_same_shape(lm, hm, "Uniform low and high shape mismatch")?
+    check_same_shape(lm, vm, "Uniform value shape mismatch")?
     let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
     let ls = marrow_autograd.ag_log(mut ctx, mut tape, span)?
-    marrow_autograd.ag_neg(mut ctx, mut tape, ls)?
+    let in_lp = marrow_autograd.ag_neg(mut ctx, mut tape, ls)?
+    let neg_inf_val = std.f32.from_bits(0xFF80_0000u32)
+    let neg_inf = if marrow_core.dev_is_gpu(lm.device) {
+        ctx.full_on_device(lm.shape[0u64..lm.rank.to_u64()], neg_inf_val, lm.dtype, lm.device, false)?
+    } else {
+        let nf = ctx.full_f32(lm.shape[0u64..lm.rank.to_u64()], neg_inf_val, false)?
+        if lm.dtype != marrow_core.DType.F32 { ctx.to_dtype(nf, lm.dtype)? } else { nf }
+    }
+    let lt_high = ctx.lt_tensor(value, dist.high)?
+    let lt_low = ctx.lt_tensor(value, dist.low)?
+    let masked_hi = marrow_autograd.ag_where(mut ctx, mut tape, lt_high, in_lp, neg_inf)?
+    marrow_autograd.ag_where(mut ctx, mut tape, lt_low, neg_inf, masked_hi)?
 }
 
 /// Differentiable GPU-safe `entropy` for `Uniform`.
@@ -488,7 +521,7 @@ pub fn Gumbel.rsample(dist: Gumbel, mut ctx: marrow_core.Context, mut tape: marr
         gv[i] = (-std.f64.ln(-std.f64.ln(u))).to_f32()
     }
     let eps_cpu = ctx.register_f32_tensor(move gv, gb, lm.shape, lm.rank, false)
-    let eps = if marrow_core.dev_is_gpu(lm.device) { ctx.to_device_backend(eps_cpu, lm.device)? } else { eps_cpu }
+    let eps = match_noise_device_dtype(mut ctx, eps_cpu, lm)?
     let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
     marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
 }
@@ -551,8 +584,13 @@ pub fn Beta.sample(dist: Beta, mut ctx: marrow_core.Context) -> marrow_core.Tens
     let (out, bucket) = ctx.pop_f32_buf(av.len())
     let stream = Philox4Stream.new()
     for i in 0u64..av.len() {
-        let x = sample_gamma_one(mut stream, mut ctx, av[i].to_f64(), 1.0f64)
-        let y = sample_gamma_one(mut stream, mut ctx, bv[i].to_f64(), 1.0f64)
+        let a = av[i].to_f64()
+        let b = bv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Beta alpha and beta must be finite and positive" }
+        }
+        let x = sample_gamma_one(mut stream, mut ctx, a, 1.0f64)
+        let y = sample_gamma_one(mut stream, mut ctx, b, 1.0f64)
         out[i] = (x / (x + y)).to_f32()
     }
     ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
@@ -571,6 +609,9 @@ pub fn Beta.log_prob(dist: Beta, mut ctx: marrow_core.Context, value: marrow_cor
     for i in 0u64..xv.len() {
         let a = av[i].to_f64()
         let b = bv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Beta alpha and beta must be finite and positive" }
+        }
         let x = xv[i].to_f64()
         let lbeta = marrow_core.lgamma_f64(a) + marrow_core.lgamma_f64(b) - marrow_core.lgamma_f64(a + b)
         out[i] = ((a - 1.0f64) * std.f64.ln(x) + (b - 1.0f64) * std.f64.ln(1.0f64 - x) - lbeta).to_f32()
@@ -588,6 +629,9 @@ pub fn Beta.entropy(dist: Beta, mut ctx: marrow_core.Context) -> marrow_core.Ten
     for i in 0u64..av.len() {
         let a = av[i].to_f64()
         let b = bv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Beta alpha and beta must be finite and positive" }
+        }
         let lbeta = marrow_core.lgamma_f64(a) + marrow_core.lgamma_f64(b) - marrow_core.lgamma_f64(a + b)
         out[i] = (lbeta - (a - 1.0f64) * marrow_core.digamma_f64(a) - (b - 1.0f64) * marrow_core.digamma_f64(b) + (a + b - 2.0f64) * marrow_core.digamma_f64(a + b)).to_f32()
     }
@@ -608,7 +652,14 @@ pub fn Gamma.sample(dist: Gamma, mut ctx: marrow_core.Context) -> marrow_core.Te
     let rv = ctx.to_f32_vec(dist.rate)?
     let (out, bucket) = ctx.pop_f32_buf(av.len())
     let stream = Philox4Stream.new()
-    for i in 0u64..av.len() { out[i] = sample_gamma_one(mut stream, mut ctx, av[i].to_f64(), rv[i].to_f64()).to_f32() }
+    for i in 0u64..av.len() {
+        let a = av[i].to_f64()
+        let b = rv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Gamma concentration and rate must be finite and positive" }
+        }
+        out[i] = sample_gamma_one(mut stream, mut ctx, a, b).to_f32()
+    }
     ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
 }
 
@@ -625,6 +676,9 @@ pub fn Gamma.log_prob(dist: Gamma, mut ctx: marrow_core.Context, value: marrow_c
     for i in 0u64..xv.len() {
         let a = av[i].to_f64()
         let b = rv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Gamma concentration and rate must be finite and positive" }
+        }
         let x = xv[i].to_f64()
         out[i] = (a * std.f64.ln(b) + (a - 1.0f64) * std.f64.ln(x) - b * x - marrow_core.lgamma_f64(a)).to_f32()
     }
@@ -641,6 +695,9 @@ pub fn Gamma.entropy(dist: Gamma, mut ctx: marrow_core.Context) -> marrow_core.T
     for i in 0u64..av.len() {
         let a = av[i].to_f64()
         let b = rv[i].to_f64()
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a > 0.0f64) || !(b > 0.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "Gamma concentration and rate must be finite and positive" }
+        }
         out[i] = (a - std.f64.ln(b) + marrow_core.lgamma_f64(a) + (1.0f64 - a) * marrow_core.digamma_f64(a)).to_f32()
     }
     ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)

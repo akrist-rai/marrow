@@ -119,20 +119,21 @@ pub struct SwageSession {
     pub vocab: u64
 }
 
+/// Creates a Swage inference session. `quant_mode`: 0=BF16, 1=NF4; `tied_emb`: 0=untied, 1=tied.
 pub fn SwageSession.create(
     cfg: [i32],
-    dtype_code: i32,
+    quant_mode: i32,
     rms_eps: f32,
     rope_theta: f32,
     attn_scale: f32,
     max_seq: i32,
-    kv_quant: i32,
+    tied_emb: i32,
     head_dim_override: i32,
     qk_norm: i32,
     vocab: u64,
 ) -> SwageSession needs { SwageSys } fails { marrow_core.MarrowError } {
     let h: u64 = 0u64
-    let rc = SwageSys.create(mut h, cfg, cfg.len(), dtype_code, rms_eps, rope_theta, attn_scale, max_seq, kv_quant, head_dim_override, qk_norm)
+    let rc = SwageSys.create(mut h, cfg, cfg.len(), quant_mode, rms_eps, rope_theta, attn_scale, max_seq, tied_emb, head_dim_override, qk_norm)
     if rc != 0i32 {
         fail marrow_core.MarrowError.Io { detail: "swage create failed (${rc}): ${get_last_error()}" }
     }

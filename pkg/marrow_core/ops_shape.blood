@@ -274,11 +274,15 @@ pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fai
     let .Some(m_idx) = ctx.metas.index_of(m_key) else {
         fail MarrowError.StaleHandle { key_raw: a.key_raw }
     }
+    let (prev_ver, pinned, ref_cnt) = {
+        let sv = ctx.storages.values_view()
+        (sv[s_idx].version, sv[s_idx].pinned, sv[s_idx].ref_count)
+    }
+    if ref_cnt > 1u32 {
+        fail MarrowError.UnsupportedOp { name: "resize_inplace disallowed on shared storage" }
+    }
     let (buf, bucket) = ctx.pop_f32_buf(numel)
-    let storages_mut = ctx.storages.values_mut()
-    let prev_ver = storages_mut[s_idx].version
     let next_ver = prev_ver + 1u32
-    let pinned = storages_mut[s_idx].pinned
     let new_storage = Storage {
         buf: StorageBuf.CpuF32 { data: move buf },
         byte_len: numel * 4u64,
@@ -286,9 +290,21 @@ pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fai
         device: Device.Cpu,
         pinned: pinned,
         version: next_ver,
-        ref_count: storages_mut[s_idx].ref_count,
+        ref_count: ref_cnt,
     }
-    storages_mut[s_idx] = move new_storage
+    let old_st = {
+        let storages_mut = ctx.storages.values_mut()
+        std.mem.replace(mut storages_mut[s_idx], move new_storage)
+    }
+    recycle_storage(mut ctx, Storage {
+        buf: move old_st.buf,
+        byte_len: old_st.byte_len,
+        bucket: old_st.bucket,
+        device: old_st.device,
+        pinned: false,
+        version: old_st.version,
+        ref_count: 0u32,
+    })
     let new_meta = TensorMeta {
         storage_key_raw: meta.storage_key_raw,
         storage_offset: 0i64,
@@ -299,6 +315,8 @@ pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fai
         device: meta.device,
         requires_grad: meta.requires_grad,
         grad_key_raw: meta.grad_key_raw,
+        grad_owners: meta.grad_owners,
+        shard_owner_key: meta.shard_owner_key,
         grad_node_idx: meta.grad_node_idx,
         tape_gen: meta.tape_gen,
         hook_id: meta.hook_id,
@@ -677,17 +695,28 @@ pub fn Context.empty_strided(mut ctx: Context, shape: [u64], strides: [i64], dty
     }
     let max_off: i64 = 0i64
     for i in 0u64..shape.len() {
+        if strides[i] < 0i64 {
+            fail MarrowError.InvalidStride { detail: "empty_strided requires non-negative strides" }
+        }
         if shape[i] > 1u64 {
             let span = (shape[i] - 1u64).to_i64() * strides[i]
-            if span > 0i64 { max_off += span }
+            max_off += span
         }
     }
-    let alloc_len = (max_off + 1i64).to_u64()
+    let numel = compute_numel(sh, rk)
+    let alloc_len = if numel == 0u64 { 0u64 } else { (max_off + 1i64).to_u64() }
     let base = ctx.alloc_empty([alloc_len], dtype, pinned)?
     let base_meta = ctx.resolve_meta(base)?
     let st = zero_strides()
     for i in 0u64..strides.len() { st[i] = strides[i] }
-    ctx.register_view(base_meta.storage_key_raw, 0i64, sh, st, rk, dtype, base_meta.device, pinned)?
+    let out = ctx.register_view(base_meta.storage_key_raw, 0i64, sh, st, rk, dtype, base_meta.device, pinned) catch {
+        err => {
+            ctx.unpin_and_release(base) catch { _ => {} }
+            fail err
+        }
+    }
+    ctx.unpin_and_release(base)?
+    out
 }
 
 pub fn Context.full_like(mut ctx: Context, ref_t: Tensor, value: f32, pinned: bool) -> Tensor fails { MarrowError } {

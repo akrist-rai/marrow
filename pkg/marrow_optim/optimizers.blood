@@ -1934,7 +1934,7 @@ pub struct AdamW8bit {
     pub dev_vq: Vec<Option<marrow_core.Tensor>>
     pub dev_ms: Vec<Option<marrow_core.Tensor>>
     pub dev_vs: Vec<Option<marrow_core.Tensor>>
-    pub dev_qmaps: Option<marrow_core.Tensor>
+    pub dev_qmaps: Vec<(marrow_core.Device, marrow_core.Tensor)>
     pub qmap_signed: Vec<f32>
     pub qmap_unsigned: Vec<f32>
     pub block_size: u64
@@ -1961,6 +1961,9 @@ pub fn AdamW8bit.new(
     weight_decay: f32,
     block_size: u64,
 ) -> AdamW8bit fails { marrow_core.MarrowError } {
+    if !valid_nonnegative(lr) || !valid_nonnegative(weight_decay) || !valid_positive(eps) || !(beta1 >= 0.0f32 && beta1 < 1.0f32) || !(beta2 >= 0.0f32 && beta2 < 1.0f32) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "AdamW8bit hyperparameters out of range" }
+    }
     let bs = if block_size == 0u64 { 256u64 } else { block_size }
     let qms = build_dynamic_qmap_signed()
     let qmu = build_dynamic_qmap_unsigned()
@@ -2013,7 +2016,7 @@ pub fn AdamW8bit.new(
         dev_vq: dvq_vec,
         dev_ms: dms_vec,
         dev_vs: dvs_vec,
-        dev_qmaps: .None,
+        dev_qmaps: Vec.new<(marrow_core.Device, marrow_core.Tensor)>(),
         qmap_signed: qms,
         qmap_unsigned: qmu,
         block_size: bs,
@@ -2080,10 +2083,10 @@ pub fn AdamW8bit.release_device_state(mut opt: AdamW8bit, mut ctx: marrow_core.C
     for i in 0u64..opt.dev_vs.len() {
         if opt.dev_vs[i] is .Some(t) { ctx.unpin_and_release(t)?; opt.dev_vs[i] = .None }
     }
-    if opt.dev_qmaps is .Some(qt) {
-        ctx.unpin_and_release(qt)?
-        opt.dev_qmaps = .None
+    for i in 0u64..opt.dev_qmaps.len() {
+        ctx.unpin_and_release(opt.dev_qmaps[i].1)?
     }
+    opt.dev_qmaps.clear()
     ctx.drain_external_frees_backend()
 }
 
@@ -2095,6 +2098,10 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
     if opt.lr != opt.synced_lr { opt.set_lr(opt.lr) }
     check_rates(opt.param_lrs.view_of())?
     check_rates(opt.param_wds.view_of())?
+    if !valid_positive(opt.eps) || !(opt.beta1 >= 0.0f32 && opt.beta1 < 1.0f32) || !(opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "AdamW8bit hyperparameters out of range" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     let next_step = opt.step_count + 1u64
     let bc1 = 1.0f32 - std.f32.pow(opt.beta1, next_step.to_f32())
     let bc2 = 1.0f32 - std.f32.pow(opt.beta2, next_step.to_f32())
@@ -2108,14 +2115,25 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
             let lr = opt.param_lrs[i]
             let wd = opt.param_wds[i]
             if is_gpu && bs <= 256u64 {
-                if opt.dev_qmaps.is_none() {
-                    let qbuf = Vec.with_capacity<f32>(512u64)
-                    for qi in 0u64..256u64 { qbuf.push(opt.qmap_signed[qi]) }
-                    for qi in 0u64..256u64 { qbuf.push(opt.qmap_unsigned[qi]) }
-                    let qc = ctx.from_f32_slice(qbuf.view_of(), [512u64], false)?
-                    let qg = ctx.to_device_backend(qc, meta.device)?
-                    ctx.pin(qg)?
-                    opt.dev_qmaps = .Some(qg)
+                let qm_opt: Option<marrow_core.Tensor> = .None
+                for qi in 0u64..opt.dev_qmaps.len() {
+                    if opt.dev_qmaps[qi].0 == meta.device {
+                        qm_opt = .Some(opt.dev_qmaps[qi].1)
+                        break
+                    }
+                }
+                let qm_t = match qm_opt {
+                    .Some(t) => t
+                    .None => {
+                        let qbuf = Vec.with_capacity<f32>(512u64)
+                        for qi in 0u64..256u64 { qbuf.push(opt.qmap_signed[qi]) }
+                        for qi in 0u64..256u64 { qbuf.push(opt.qmap_unsigned[qi]) }
+                        let qc = ctx.from_f32_slice(qbuf.view_of(), [512u64], false)?
+                        let qg = ctx.to_device_backend(qc, meta.device)?
+                        ctx.pin(qg)?
+                        opt.dev_qmaps.push((meta.device, qg))
+                        qg
+                    }
                 }
                 if opt.dev_mq[i].is_none() {
                     let mc = ctx.from_raw_bytes(opt.m_q[i].view_of(), [opt.m_q[i].len()], marrow_core.DType.U8, false)?
@@ -2145,9 +2163,11 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
                 let .Some(vq_t) = opt.dev_vq[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_vq" } }
                 let .Some(ms_t) = opt.dev_ms[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_ms" } }
                 let .Some(vs_t) = opt.dev_vs[i] else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_vs" } }
-                let .Some(qm_t) = opt.dev_qmaps else { fail marrow_core.MarrowError.UnsupportedOp { name: "adamw8bit missing dev_qmaps" } }
                 ctx.dev_adamw8bit_step(p, g, mq_t, vq_t, ms_t, vs_t, qm_t, bs, lr, opt.beta1, opt.beta2, opt.eps, wd, bc1, bc2_sqrt)?
                 continue
+            }
+            if is_gpu {
+                ctx.dev_fallback_check("adamw8bit", meta.device)?
             }
             let scope = ctx.begin_scope()
             let p_cpu = if is_gpu { ctx.to_device_backend(p, marrow_core.Device.Cpu)? } else { p }
@@ -2198,7 +2218,8 @@ pub fn AdamW8bit.step(mut opt: AdamW8bit, mut ctx: marrow_core.Context) needs { 
                 let up_scope = ctx.begin_scope()
                 let p_up_cpu = ctx.from_f32_slice(pv.view_of(), meta.shape[0u64..meta.rank.to_u64()], false)?
                 let p_up_gpu = ctx.to_device_backend(p_up_cpu, meta.device)?
-                ctx.dev_copy_into_inplace(p, p_up_gpu)?
+                let p_up_cast = if meta.dtype == marrow_core.DType.F32 { p_up_gpu } else { ctx.dev_cast_dtype(p_up_gpu, meta.dtype)? }
+                ctx.dev_copy_into_inplace(p, p_up_cast)?
                 ctx.end_scope_backend(up_scope)
             } else {
                 ctx.write_f32_inplace(p, pv)?

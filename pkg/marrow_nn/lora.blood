@@ -99,7 +99,10 @@ pub fn LoraLinear.from_f32_weight(
     target_dev: marrow_core.Device,
 ) -> LoraLinear needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
-    let is_q = cfg.use_qlora && (cols % cfg.qlora_group_size) == 0u64 && (cfg.qlora_group_size % 2u64) == 0u64
+    if cfg.use_qlora && cfg.qlora_group_size == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "qlora_group_size must be positive" }
+    }
+    let is_q = cfg.use_qlora && cfg.qlora_group_size > 0u64 && (cols % cfg.qlora_group_size) == 0u64 && (cfg.qlora_group_size % 2u64) == 0u64
     let base_w: Option<marrow_core.Tensor> = .None
     let qp: Option<marrow_core.Tensor> = .None
     let qs: Option<marrow_core.Tensor> = .None
@@ -113,11 +116,13 @@ pub fn LoraLinear.from_f32_weight(
             let s_cpu = ctx.from_f32_slice(q.scales.view_of(), [rows, groups_per_row], true)?
             let p_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(p_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(p_cpu)?
                 d
             } else { p_cpu }
             let s_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(s_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(s_cpu)?
                 d
             } else { s_cpu }
@@ -133,16 +138,19 @@ pub fn LoraLinear.from_f32_weight(
             let z_cpu = ctx.from_f32_slice(q.zeros.view_of(), [rows, groups_per_row], true)?
             let p_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(p_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(p_cpu)?
                 d
             } else { p_cpu }
             let s_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(s_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(s_cpu)?
                 d
             } else { s_cpu }
             let z_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(z_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(z_cpu)?
                 d
             } else { z_cpu }
@@ -157,6 +165,7 @@ pub fn LoraLinear.from_f32_weight(
         let w_cpu = ctx.from_f32_slice(w_f32, [rows, cols], true)?
         let w_dev = if marrow_core.dev_is_gpu(target_dev) {
             let d = ctx.to_device_backend(w_cpu, target_dev)?
+            ctx.pin(d)?
             ctx.unpin_and_release(w_cpu)?
             if cfg.compute_dtype != marrow_core.DType.F32 {
                 ctx.move_tensor_inplace_backend(d, target_dev, cfg.compute_dtype)?
@@ -174,7 +183,11 @@ pub fn LoraLinear.from_f32_weight(
             let b_cpu = ctx.from_f32_slice(bv, [rows], true)?
             let b_dev = if marrow_core.dev_is_gpu(target_dev) {
                 let d = ctx.to_device_backend(b_cpu, target_dev)?
+                ctx.pin(d)?
                 ctx.unpin_and_release(b_cpu)?
+                if cfg.compute_dtype != marrow_core.DType.F32 {
+                    ctx.move_tensor_inplace_backend(d, target_dev, cfg.compute_dtype)?
+                }
                 d
             } else { b_cpu }
             ctx.set_requires_grad(b_dev, false)?
@@ -195,11 +208,13 @@ pub fn LoraLinear.from_f32_weight(
         let b_cpu = ctx.zeros([rows, cfg.rank], marrow_core.DType.F32, true)?
         let a_dev = if marrow_core.dev_is_gpu(target_dev) {
             let d = ctx.to_device_backend(a_cpu, target_dev)?
+            ctx.pin(d)?
             ctx.unpin_and_release(a_cpu)?
             d
         } else { a_cpu }
         let b_dev = if marrow_core.dev_is_gpu(target_dev) {
             let d = ctx.to_device_backend(b_cpu, target_dev)?
+            ctx.pin(d)?
             ctx.unpin_and_release(b_cpu)?
             d
         } else { b_cpu }
@@ -523,6 +538,44 @@ pub struct LoraCausalLM {
     pub lm_head_w: Option<marrow_core.Tensor>
 }
 
+priv fn tensor_to_f32_vec_any(
+    mut src_ctx: marrow_core.Context,
+    t: marrow_core.Tensor,
+) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let tm = src_ctx.resolve_meta(t)?
+    if marrow_core.dev_is_gpu(tm.device) {
+        let local = src_ctx.begin_scope()
+        try {
+            let c = src_ctx.to_device_backend(t, marrow_core.Device.Cpu)?
+            let v = src_ctx.to_f32_vec(c)?
+            src_ctx.end_scope_backend(local)
+            v
+        } catch {
+            err => {
+                src_ctx.end_scope_backend(local)
+                fail marrow_autograd.clone_marrow_error(err)
+            }
+        }
+    } else {
+        src_ctx.to_f32_vec(t)?
+    }
+}
+
+priv fn pin_to_target_dev(
+    mut ctx: marrow_core.Context,
+    cpu_t: marrow_core.Tensor,
+    target_dev: marrow_core.Device,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if marrow_core.dev_is_gpu(target_dev) {
+        let d = ctx.to_device_backend(cpu_t, target_dev)?
+        ctx.pin(d)?
+        ctx.unpin_and_release(cpu_t)?
+        d
+    } else {
+        cpu_t
+    }
+}
+
 pub fn LoraCausalLM.from_causal_lm(
     mut ctx: marrow_core.Context,
     mut reg: ModuleRegistry,
@@ -534,13 +587,9 @@ pub fn LoraCausalLM.from_causal_lm(
     target_dev: marrow_core.Device,
 ) -> LoraCausalLM needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
-    let emb_cpu = src_ctx.to_f32_vec(base.tok_emb.weight)?
+    let emb_cpu = tensor_to_f32_vec_any(mut src_ctx, base.tok_emb.weight)?
     let emb_c = ctx.from_f32_slice(emb_cpu.view_of(), [cfg.vocab, cfg.dim], true)?
-    let tok_emb = if marrow_core.dev_is_gpu(target_dev) {
-        let d = ctx.to_device_backend(emb_c, target_dev)?
-        ctx.unpin_and_release(emb_c)?
-        d
-    } else { emb_c }
+    let tok_emb = pin_to_target_dev(mut ctx, emb_c, target_dev)?
     ctx.set_requires_grad(tok_emb, false)?
 
     let blocks = Vec.with_capacity<LoraTransformerBlock>(base.blocks.len())
@@ -549,21 +598,21 @@ pub fn LoraCausalLM.from_causal_lm(
         let b_id = reg.add_module("layer${i}")
         reg.register_child(mod_id, "layer${i}", b_id)
 
-        let n1_v = src_ctx.to_f32_vec(b.norm1.weight)?
+        let n1_v = tensor_to_f32_vec_any(mut src_ctx, b.norm1.weight)?
         let n1_c = ctx.from_f32_slice(n1_v.view_of(), [cfg.dim], true)?
-        let norm1_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(n1_c, target_dev)?; ctx.unpin_and_release(n1_c)?; d } else { n1_c }
+        let norm1_w = pin_to_target_dev(mut ctx, n1_c, target_dev)?
         ctx.set_requires_grad(norm1_w, false)?
 
-        let n2_v = src_ctx.to_f32_vec(b.norm2.weight)?
+        let n2_v = tensor_to_f32_vec_any(mut src_ctx, b.norm2.weight)?
         let n2_c = ctx.from_f32_slice(n2_v.view_of(), [cfg.dim], true)?
-        let norm2_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(n2_c, target_dev)?; ctx.unpin_and_release(n2_c)?; d } else { n2_c }
+        let norm2_w = pin_to_target_dev(mut ctx, n2_c, target_dev)?
         ctx.set_requires_grad(norm2_w, false)?
 
         let qn_w: Option<marrow_core.Tensor> = match b.q_norm {
             .Some(qn) => {
-                let v = src_ctx.to_f32_vec(qn.weight)?
+                let v = tensor_to_f32_vec_any(mut src_ctx, qn.weight)?
                 let c = ctx.from_f32_slice(v.view_of(), [cfg.head_dim], true)?
-                let d = if marrow_core.dev_is_gpu(target_dev) { let dd = ctx.to_device_backend(c, target_dev)?; ctx.unpin_and_release(c)?; dd } else { c }
+                let d = pin_to_target_dev(mut ctx, c, target_dev)?
                 ctx.set_requires_grad(d, false)?
                 .Some(d)
             }
@@ -571,9 +620,9 @@ pub fn LoraCausalLM.from_causal_lm(
         }
         let kn_w: Option<marrow_core.Tensor> = match b.k_norm {
             .Some(kn) => {
-                let v = src_ctx.to_f32_vec(kn.weight)?
+                let v = tensor_to_f32_vec_any(mut src_ctx, kn.weight)?
                 let c = ctx.from_f32_slice(v.view_of(), [cfg.head_dim], true)?
-                let d = if marrow_core.dev_is_gpu(target_dev) { let dd = ctx.to_device_backend(c, target_dev)?; ctx.unpin_and_release(c)?; dd } else { c }
+                let d = pin_to_target_dev(mut ctx, c, target_dev)?
                 ctx.set_requires_grad(d, false)?
                 .Some(d)
             }
@@ -604,16 +653,16 @@ pub fn LoraCausalLM.from_causal_lm(
         })
     }
 
-    let nw_v = src_ctx.to_f32_vec(base.norm.weight)?
+    let nw_v = tensor_to_f32_vec_any(mut src_ctx, base.norm.weight)?
     let nw_c = ctx.from_f32_slice(nw_v.view_of(), [cfg.dim], true)?
-    let norm_w = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(nw_c, target_dev)?; ctx.unpin_and_release(nw_c)?; d } else { nw_c }
+    let norm_w = pin_to_target_dev(mut ctx, nw_c, target_dev)?
     ctx.set_requires_grad(norm_w, false)?
 
     let lm_head_w: Option<marrow_core.Tensor> = match base.lm_head {
         .Some(lh) => {
-            let lv = src_ctx.to_f32_vec(lh.weight)?
+            let lv = tensor_to_f32_vec_any(mut src_ctx, lh.weight)?
             let lc = ctx.from_f32_slice(lv.view_of(), [cfg.vocab, cfg.dim], true)?
-            let ld = if marrow_core.dev_is_gpu(target_dev) { let d = ctx.to_device_backend(lc, target_dev)?; ctx.unpin_and_release(lc)?; d } else { lc }
+            let ld = pin_to_target_dev(mut ctx, lc, target_dev)?
             ctx.set_requires_grad(ld, false)?
             .Some(ld)
         }
@@ -650,27 +699,36 @@ pub fn LoraCausalLM.forward_backward_step(
     let head_w = match lm.lm_head_w { .Some(hw) => hw, .None => lm.tok_emb }
     if !grad_checkpoint {
         let local = ctx.begin_scope()
-        tape.clear()
-        let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
-        if lm.cfg.scale_embeddings {
-            h = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h, std.f32.sqrt(lm.cfg.dim.to_f32()))?
-        }
-        for i in 0u64..lm.blocks.len() {
-            if lm.blocks.get_view(i) is .Some(blk) {
-                h = blk.forward(mut ctx, mut tape, h)?
+        let loss_val = try {
+            tape.clear()
+            let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
+            if lm.cfg.scale_embeddings {
+                h = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h, std.f32.sqrt(lm.cfg.dim.to_f32()))?
+            }
+            for i in 0u64..lm.blocks.len() {
+                if lm.blocks.get_view(i) is .Some(blk) {
+                    h = blk.forward(mut ctx, mut tape, h)?
+                }
+            }
+            let hn = apply_rmsnorm_lora(mut ctx, mut tape, h, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
+            let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
+            let hm = ctx.resolve_meta(raw_loss)?
+            let loss_cpu = if marrow_core.dev_is_gpu(hm.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
+            let lv = (ctx.to_f32_vec(loss_cpu)?)[0u64]
+            let scaled = if loss_scale != 1.0f32 {
+                marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
+            } else {
+                raw_loss
+            }
+            tape.backward(mut ctx, scaled, .None, false)?
+            lv
+        } catch {
+            err => {
+                tape.clear()
+                ctx.end_scope_backend(local)
+                fail marrow_autograd.clone_marrow_error(err)
             }
         }
-        let hn = apply_rmsnorm_lora(mut ctx, mut tape, h, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
-        let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
-        let hm = ctx.resolve_meta(raw_loss)?
-        let loss_cpu = if marrow_core.dev_is_gpu(hm.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
-        let loss_val = (ctx.to_f32_vec(loss_cpu)?)[0u64]
-        let scaled = if loss_scale != 1.0f32 {
-            marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
-        } else {
-            raw_loss
-        }
-        tape.backward(mut ctx, scaled, .None, false)?
         tape.clear()
         ctx.end_scope_backend(local)
         return loss_val
@@ -679,108 +737,177 @@ pub fn LoraCausalLM.forward_backward_step(
     // Checkpointed mode: save only pinned per-layer input boundaries `[B, S, D]`.
     let n_layers = lm.blocks.len()
     let h_inputs = Vec.with_capacity<marrow_core.Tensor>(n_layers)
+    let h_cur_opt: Option<marrow_core.Tensor> = .None
     let ng = tape.no_grad()
-    let h_cur_res = try {
+    let h_cur = try {
         let emark = ctx.begin_scope()
-        let h_emb = ctx.embedding(lm.tok_emb, input_ids)?
-        if lm.cfg.scale_embeddings {
-            h_emb = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h_emb, std.f32.sqrt(lm.cfg.dim.to_f32()))?
-        }
-        let hm_e = ctx.resolve_meta(h_emb)?
-        let h_cur = if marrow_core.dev_is_gpu(hm_e.device) { ctx.dev_clone_tensor(h_emb)? } else { ctx.clone_tensor(h_emb)? }
-        ctx.pin(h_cur)?
-        ctx.end_scope_backend(emark)
-        for i in 0u64..n_layers {
-            h_inputs.push(h_cur)
-            let lmark = ctx.begin_scope()
-            let h_next_tmp = match lm.blocks.get_view(i) {
-                .Some(blk) => blk.forward(mut ctx, mut tape, h_cur)?
-                .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: n_layers }
+        let h_e = try {
+            let h_emb = ctx.embedding(lm.tok_emb, input_ids)?
+            if lm.cfg.scale_embeddings {
+                h_emb = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h_emb, std.f32.sqrt(lm.cfg.dim.to_f32()))?
             }
-            let hm_n = ctx.resolve_meta(h_next_tmp)?
-            let h_next = if marrow_core.dev_is_gpu(hm_n.device) { ctx.dev_clone_tensor(h_next_tmp)? } else { ctx.clone_tensor(h_next_tmp)? }
-            ctx.pin(h_next)?
-            ctx.end_scope_backend(lmark)
-            h_cur = h_next
+            let hm_e = ctx.resolve_meta(h_emb)?
+            let hc = if marrow_core.dev_is_gpu(hm_e.device) { ctx.dev_clone_tensor(h_emb)? } else { ctx.clone_tensor(h_emb)? }
+            ctx.pin(hc)?
+            hc
+        } catch {
+            err => {
+                ctx.end_scope_backend(emark)
+                fail marrow_autograd.clone_marrow_error(err)
+            }
         }
-        h_cur
+        ctx.end_scope_backend(emark)
+        let hc_live = h_e
+        h_cur_opt = .Some(hc_live)
+        for i in 0u64..n_layers {
+            h_inputs.push(hc_live)
+            h_cur_opt = .None
+            let lmark = ctx.begin_scope()
+            let h_next = try {
+                let h_next_tmp = match lm.blocks.get_view(i) {
+                    .Some(blk) => blk.forward(mut ctx, mut tape, hc_live)?
+                    .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: n_layers }
+                }
+                let hm_n = ctx.resolve_meta(h_next_tmp)?
+                let hn = if marrow_core.dev_is_gpu(hm_n.device) { ctx.dev_clone_tensor(h_next_tmp)? } else { ctx.clone_tensor(h_next_tmp)? }
+                ctx.pin(hn)?
+                hn
+            } catch {
+                err => {
+                    ctx.end_scope_backend(lmark)
+                    fail marrow_autograd.clone_marrow_error(err)
+                }
+            }
+            ctx.end_scope_backend(lmark)
+            hc_live = h_next
+            h_cur_opt = .Some(hc_live)
+        }
+        hc_live
     } catch {
         err => {
             tape.restore_grad(move ng)
+            if h_cur_opt is .Some(hc) { ctx.unpin_and_release(hc) catch { _ => {} } }
+            for k in 0u64..h_inputs.len() { ctx.unpin_and_release(h_inputs[k]) catch { _ => {} } }
+            ctx.drain_external_frees_backend()
             fail marrow_autograd.clone_marrow_error(err)
         }
     }
-    let h_cur = h_cur_res
     tape.restore_grad(move ng)
 
-    // Head forward + backward on final boundary `h_cur`.
-    let hmark = ctx.begin_scope()
-    tape.clear()
-    ctx.set_requires_grad(h_cur, true)?
-    let hn = apply_rmsnorm_lora(mut ctx, mut tape, h_cur, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
-    let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
-    let lm_meta = ctx.resolve_meta(raw_loss)?
-    let loss_cpu = if marrow_core.dev_is_gpu(lm_meta.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
-    let loss_val = (ctx.to_f32_vec(loss_cpu)?)[0u64]
-    let scaled = if loss_scale != 1.0f32 {
-        marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
-    } else {
-        raw_loss
-    }
-    tape.backward(mut ctx, scaled, .None, false)?
-    let dh_cur_opt = ctx.get_grad(h_cur)?
-    let dh_cur = match dh_cur_opt {
-        .Some(dg) => {
-            let dm = ctx.resolve_meta(dg)?
-            let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
-            ctx.pin(cp)?
-            cp
-        }
-        .None => fail marrow_core.MarrowError.UnsupportedOp { name: "grad_checkpoint head produced no gradient" }
-    }
-    ctx.zero_grad_backend(h_cur)?
-    ctx.unpin_and_release(h_cur)?
-    tape.clear()
-    ctx.end_scope_backend(hmark)
+    let h_cur_live = true
+    let dh_cur_opt_live: Option<marrow_core.Tensor> = .None
+    let live_inputs_len = h_inputs.len()
 
-    // Reverse pass: recompute one block at a time and accumulate grads into pinned LoRA params.
-    let i_rev = n_layers
-    while i_rev > 0u64 {
-        i_rev -= 1u64
-        let h_in = h_inputs[i_rev]
-        let bmark = ctx.begin_scope()
-        tape.clear()
-        ctx.set_requires_grad(h_in, true)?
-        let y_i = match lm.blocks.get_view(i_rev) {
-            .Some(blk) => blk.forward(mut ctx, mut tape, h_in)?
-            .None => fail marrow_core.MarrowError.OutOfBounds { index: i_rev.to_i64(), size: n_layers }
-        }
-        tape.backward(mut ctx, y_i, .Some(dh_cur), false)?
-        let dh_prev_opt = ctx.get_grad(h_in)?
-        ctx.unpin_and_release(dh_cur)?
-        let dh_next = match dh_prev_opt {
-            .Some(dg) => {
-                let dm = ctx.resolve_meta(dg)?
-                let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
-                ctx.pin(cp)?
-                cp
+    let loss_val = try {
+        // Head forward + backward on final boundary `h_cur`.
+        let hmark = ctx.begin_scope()
+        let (lv, dh_init) = try {
+            tape.clear()
+            ctx.set_requires_grad(h_cur, true)?
+            let hn = apply_rmsnorm_lora(mut ctx, mut tape, h_cur, lm.norm_w, lm.cfg.eps, lm.unit_offset_norm)?
+            let raw_loss = marrow_autograd.ag_chunked_cross_entropy(mut ctx, mut tape, hn, head_w, targets, ignore_index, label_smoothing, chunk_ce_size)?
+            let lm_meta = ctx.resolve_meta(raw_loss)?
+            let loss_cpu = if marrow_core.dev_is_gpu(lm_meta.device) { ctx.to_device_backend(raw_loss, marrow_core.Device.Cpu)? } else { raw_loss }
+            let lv_inner = (ctx.to_f32_vec(loss_cpu)?)[0u64]
+            let scaled = if loss_scale != 1.0f32 {
+                marrow_autograd.ag_mul_scalar(mut ctx, mut tape, raw_loss, loss_scale)?
+            } else {
+                raw_loss
             }
-            .None => {
-                let h_im = ctx.resolve_meta(h_in)?
-                if marrow_core.dev_is_gpu(h_im.device) {
-                    ctx.full_on_device(h_im.shape[0u64..h_im.rank.to_u64()], 0.0f32, h_im.dtype, h_im.device, true)?
-                } else {
-                    ctx.zeros(h_im.shape[0u64..h_im.rank.to_u64()], h_im.dtype, true)?
+            tape.backward(mut ctx, scaled, .None, false)?
+            let dh_cur_opt = ctx.get_grad(h_cur)?
+            let dh_c = match dh_cur_opt {
+                .Some(dg) => {
+                    let dm = ctx.resolve_meta(dg)?
+                    let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
+                    ctx.pin(cp)?
+                    cp
+                }
+                .None => fail marrow_core.MarrowError.UnsupportedOp { name: "grad_checkpoint head produced no gradient" }
+            }
+            (lv_inner, dh_c)
+        } catch {
+            err => {
+                tape.clear()
+                ctx.end_scope_backend(hmark)
+                fail marrow_autograd.clone_marrow_error(err)
+            }
+        }
+        dh_cur_opt_live = .Some(dh_init)
+        ctx.zero_grad_backend(h_cur)?
+        h_cur_live = false
+        ctx.unpin_and_release(h_cur)?
+        tape.clear()
+        ctx.end_scope_backend(hmark)
+
+        // Reverse pass: recompute one block at a time and accumulate grads into pinned LoRA params.
+        let dh_cur = dh_init
+        let i_rev = n_layers
+        while i_rev > 0u64 {
+            i_rev -= 1u64
+            let h_in = h_inputs[i_rev]
+            let bmark = ctx.begin_scope()
+            let dh_next = try {
+                tape.clear()
+                ctx.set_requires_grad(h_in, true)?
+                let y_i = match lm.blocks.get_view(i_rev) {
+                    .Some(blk) => blk.forward(mut ctx, mut tape, h_in)?
+                    .None => fail marrow_core.MarrowError.OutOfBounds { index: i_rev.to_i64(), size: n_layers }
+                }
+                tape.backward(mut ctx, y_i, .Some(dh_cur), false)?
+                let dh_prev_opt = ctx.get_grad(h_in)?
+                match dh_prev_opt {
+                    .Some(dg) => {
+                        let dm = ctx.resolve_meta(dg)?
+                        let cp = if marrow_core.dev_is_gpu(dm.device) { ctx.dev_clone_tensor(dg)? } else { ctx.clone_tensor(dg)? }
+                        ctx.pin(cp)?
+                        cp
+                    }
+                    .None => {
+                        let h_im = ctx.resolve_meta(h_in)?
+                        if marrow_core.dev_is_gpu(h_im.device) {
+                            ctx.full_on_device(h_im.shape[0u64..h_im.rank.to_u64()], 0.0f32, h_im.dtype, h_im.device, true)?
+                        } else {
+                            ctx.zeros(h_im.shape[0u64..h_im.rank.to_u64()], h_im.dtype, true)?
+                        }
+                    }
+                }
+            } catch {
+                err => {
+                    tape.clear()
+                    ctx.end_scope_backend(bmark)
+                    fail marrow_autograd.clone_marrow_error(err)
                 }
             }
+            dh_cur_opt_live = .Some(dh_next)
+            ctx.unpin_and_release(dh_cur)?
+            ctx.zero_grad_backend(h_in)?
+            live_inputs_len = i_rev
+            ctx.unpin_and_release(h_in)?
+            tape.clear()
+            ctx.end_scope_backend(bmark)
+            dh_cur = dh_next
         }
-        ctx.zero_grad_backend(h_in)?
-        ctx.unpin_and_release(h_in)?
-        tape.clear()
-        ctx.end_scope_backend(bmark)
-        dh_cur = dh_next
+        dh_cur_opt_live = .None
+        ctx.unpin_and_release(dh_cur)?
+        lv
+    } catch {
+        err => {
+            if h_cur_live {
+                ctx.zero_grad_backend(h_cur) catch { _ => {} }
+                ctx.unpin_and_release(h_cur) catch { _ => {} }
+            }
+            if dh_cur_opt_live is .Some(dhc) {
+                ctx.unpin_and_release(dhc) catch { _ => {} }
+            }
+            for k in 0u64..live_inputs_len {
+                ctx.zero_grad_backend(h_inputs[k]) catch { _ => {} }
+                ctx.unpin_and_release(h_inputs[k]) catch { _ => {} }
+            }
+            ctx.drain_external_frees_backend()
+            fail marrow_autograd.clone_marrow_error(err)
+        }
     }
-    ctx.unpin_and_release(dh_cur)?
     ctx.drain_external_frees_backend()
     loss_val
 }

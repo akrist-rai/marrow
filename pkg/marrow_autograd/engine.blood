@@ -207,6 +207,9 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
             push_if_valid(mut stack, hidden.meta.grad_node_idx)
             push_if_valid(mut stack, lm_head.meta.grad_node_idx)
         }
+        GradNode.AllReduce { input } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+        }
     }
 }
 
@@ -468,6 +471,7 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     g = tape.apply_hook(mut ctx, nh.hook_id, g)?
                 }
             }
+            node_grads[cur] = g.key_raw
         }
 
         match node {
@@ -1796,59 +1800,79 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                     } else {
                         .None
                     }
-                    let start: u64 = 0u64
-                    while start < rows {
-                        let stop = if start + cs <= rows { start + cs } else { rows }
-                        let c_len = stop - start
-                        let c_valid: u64 = 0u64
-                        for r in start..stop {
-                            let tv = t_cpu[r]
-                            if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { c_valid += 1u64 }
-                        }
-                        if c_valid == 0u64 {
-                            if hidden.meta.requires_grad {
-                                dh_chunks.push(ctx.full_on_device([c_len, dim], 0.0f32, marrow_core.DType.F32, hm.device, false)?)
+                    let dw_live = dw_acc_opt.is_some()
+                    try {
+                        let start: u64 = 0u64
+                        while start < rows {
+                            let stop = if start + cs <= rows { start + cs } else { rows }
+                            let c_len = stop - start
+                            let c_valid: u64 = 0u64
+                            for r in start..stop {
+                                let tv = t_cpu[r]
+                                if tv != ignore_index && tv >= 0i64 && tv.to_u64() < vocab { c_valid += 1u64 }
                             }
-                        } else {
-                            let cmark = ctx.begin_scope()
-                            let h_ch = ctx.slice_dim(h_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
-                            let h_ch_f = if hm.dtype == marrow_core.DType.F32 { h_ch } else { ctx.dev_cast_dtype(h_ch, marrow_core.DType.F32)? }
-                            let t_ch = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
-                            let logits_ch = ctx.dev_linear(h_ch_f, w_f32, .None)?
-                            let l_scale = g_scalar * (c_valid.to_f32() / total_valid.to_f32())
-                            let (_lc, dl_opt) = ctx.dev_ce_fwd_bwd(logits_ch, t_ch, ignore_index, label_smoothing, true, l_scale)?
-                            if dl_opt is .Some(dlogits) {
-                                if dw_acc_opt is .Some(dw_acc) {
-                                    let dw_part = ctx.dev_gemm(dlogits, h_ch_f, true, false, 1.0f32)?
-                                    let next_dw = ctx.add(dw_acc, dw_part)?
-                                    ctx.dev_copy_into_inplace(dw_acc, next_dw)?
-                                }
+                            if c_valid == 0u64 {
                                 if hidden.meta.requires_grad {
-                                    let dh_ch = ctx.dev_gemm(dlogits, w_f32, false, false, 1.0f32)?
-                                    ctx.end_step_keep(cmark, [dh_ch])
-                                    ctx.drain_external_frees_backend()
-                                    dh_chunks.push(dh_ch)
-                                } else {
-                                    ctx.end_scope_backend(cmark)
-                                    ctx.drain_external_frees_backend()
+                                    dh_chunks.push(ctx.full_on_device([c_len, dim], 0.0f32, marrow_core.DType.F32, hm.device, false)?)
                                 }
                             } else {
-                                ctx.end_scope_backend(cmark)
+                                let cmark = ctx.begin_scope()
+                                try {
+                                    let h_ch = ctx.slice_dim(h_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                                    let h_ch_f = if hm.dtype == marrow_core.DType.F32 { h_ch } else { ctx.dev_cast_dtype(h_ch, marrow_core.DType.F32)? }
+                                    let t_ch = ctx.slice_dim(t_flat, 0i64, start.to_i64(), stop.to_i64(), 1i64)?
+                                    let logits_ch = ctx.dev_linear(h_ch_f, w_f32, .None)?
+                                    let l_scale = g_scalar * (c_valid.to_f32() / total_valid.to_f32())
+                                    let (_lc, dl_opt) = ctx.dev_ce_fwd_bwd(logits_ch, t_ch, ignore_index, label_smoothing, true, l_scale)?
+                                    if dl_opt is .Some(dlogits) {
+                                        if dw_acc_opt is .Some(dw_acc) {
+                                            ctx.dev_gemm_into(dlogits, h_ch_f, dw_acc, true, false, 1.0f32, 1.0f32)?
+                                        }
+                                        if hidden.meta.requires_grad {
+                                            let dh_ch = ctx.dev_gemm(dlogits, w_f32, false, false, 1.0f32)?
+                                            ctx.end_step_keep(cmark, [dh_ch])
+                                            ctx.drain_external_frees_backend()
+                                            dh_chunks.push(dh_ch)
+                                        } else {
+                                            ctx.end_scope_backend(cmark)
+                                            ctx.drain_external_frees_backend()
+                                        }
+                                    } else {
+                                        ctx.end_scope_backend(cmark)
+                                    }
+                                } catch {
+                                    err => {
+                                        ctx.end_scope_backend(cmark)
+                                        ctx.drain_external_frees_backend()
+                                        fail clone_marrow_error(err)
+                                    }
+                                }
                             }
+                            start = stop
                         }
-                        start = stop
-                    }
-                    if hidden.meta.requires_grad {
-                        let dh_cat = if dh_chunks.len() == 1u64 { dh_chunks[0u64] } else { ctx.cat(dh_chunks.view_of(), 0i64)? }
-                        let dh_shaped = ctx.view(dh_cat, hm.shape[0u64..hm.rank.to_u64()])?
-                        let dh_final = if hm.dtype == marrow_core.DType.F32 { dh_shaped } else { ctx.dev_cast_dtype(dh_shaped, hm.dtype)? }
-                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, hidden.meta.grad_node_idx, dh_final)?
-                    }
-                    if dw_acc_opt is .Some(dw_acc) {
-                        let dw_out = if wm.dtype == marrow_core.DType.F32 { ctx.dev_clone_tensor(dw_acc)? } else { ctx.dev_cast_dtype(dw_acc, wm.dtype)? }
-                        ctx.unpin_and_release(dw_acc)?
-                        ctx.drain_external_frees_backend()
-                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_out)?
+                        if hidden.meta.requires_grad {
+                            let dh_cat = if dh_chunks.len() == 1u64 { dh_chunks[0u64] } else { ctx.cat(dh_chunks.view_of(), 0i64)? }
+                            let dh_shaped = ctx.view(dh_cat, hm.shape[0u64..hm.rank.to_u64()])?
+                            let dh_final = if hm.dtype == marrow_core.DType.F32 { dh_shaped } else { ctx.dev_cast_dtype(dh_shaped, hm.dtype)? }
+                            add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, hidden.meta.grad_node_idx, dh_final)?
+                        }
+                        if dw_acc_opt is .Some(dw_acc) {
+                            let dw_out = if wm.dtype == marrow_core.DType.F32 { ctx.dev_clone_tensor(dw_acc)? } else { ctx.dev_cast_dtype(dw_acc, wm.dtype)? }
+                            dw_live = false
+                            ctx.unpin_and_release(dw_acc)?
+                            ctx.drain_external_frees_backend()
+                            add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_out)?
+                        }
+                    } catch {
+                        err => {
+                            if dw_live {
+                                if dw_acc_opt is .Some(dw_acc) {
+                                    ctx.unpin_and_release(dw_acc) catch { _ => {} }
+                                    ctx.drain_external_frees_backend()
+                                }
+                            }
+                            fail clone_marrow_error(err)
+                        }
                     }
                 } else {
                     let hv = ctx.to_f32_vec(hidden.tensor)?
@@ -1897,6 +1921,11 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                         let dw_t = ctx.from_f32_slice(dw_vec.view_of(), [vocab, dim], false)?
                         add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm_head.meta.grad_node_idx, dw_t)?
                     }
+                }
+            }
+            GradNode.AllReduce { input } => {
+                if input.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, g)?
                 }
             }
         }

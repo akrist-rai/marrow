@@ -52,11 +52,9 @@ pub fn Context.native_layer_norm_backward(
         for c in 0u64..norm_dim { dw_f.push(dw[c].to_f32()) }
         .Some(ctx.from_f32_slice(dw_f.view_of(), [norm_dim], false)?)
     } else { .None }
-    let db_opt: Option<Tensor> = if has_w {
-        let db_f = Vec.with_capacity<f32>(norm_dim)
-        for c in 0u64..norm_dim { db_f.push(db[c].to_f32()) }
-        .Some(ctx.from_f32_slice(db_f.view_of(), [norm_dim], false)?)
-    } else { .None }
+    let db_f = Vec.with_capacity<f32>(norm_dim)
+    for c in 0u64..norm_dim { db_f.push(db[c].to_f32()) }
+    let db_opt: Option<Tensor> = .Some(ctx.from_f32_slice(db_f.view_of(), [norm_dim], false)?)
     (dx_t, dw_opt, db_opt)
 }
 
@@ -122,11 +120,9 @@ pub fn Context.native_group_norm_backward(
         for c in 0u64..channels { dw_f.push(dw[c].to_f32()) }
         .Some(ctx.from_f32_slice(dw_f.view_of(), [channels], false)?)
     } else { .None }
-    let db_opt: Option<Tensor> = if has_w {
-        let db_f = Vec.with_capacity<f32>(channels)
-        for c in 0u64..channels { db_f.push(db[c].to_f32()) }
-        .Some(ctx.from_f32_slice(db_f.view_of(), [channels], false)?)
-    } else { .None }
+    let db_f = Vec.with_capacity<f32>(channels)
+    for c in 0u64..channels { db_f.push(db[c].to_f32()) }
+    let db_opt: Option<Tensor> = .Some(ctx.from_f32_slice(db_f.view_of(), [channels], false)?)
     (dx_t, dw_opt, db_opt)
 }
 

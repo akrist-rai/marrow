@@ -521,3 +521,19 @@ test "wave1 M4 ag_pad_2d backward handles negative crop pads" {
         assert(gv[8u64] == 0.0f32 && gv[9u64] == 1.0f32 && gv[10u64] == 1.0f32 && gv[11u64] == 1.0f32)
     }
 }
+
+test "p0_audit all_reduce_sum_grad attaches tape node and propagates gradients" {
+    provide { marrow_core.Backend.CpuSimd, marrow_core.Collective.Local } {
+        let ctx = marrow_core.Context.default(9405u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let y = all_reduce_sum_grad(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(gx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gv = ctx.to_f32_vec(gx) catch { _ => { assert(false); return } }
+        assert(gv.len() == 4u64)
+        for i in 0u64..4u64 { assert(std.f32.abs(gv[i] - 1.0f32) < 1e-5f32) }
+    }
+}

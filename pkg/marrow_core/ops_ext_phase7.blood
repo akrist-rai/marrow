@@ -17,8 +17,12 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
         }
         if am.rank >= 3u8 && bm.rank == 2u8 {
             let k_d = am.shape[am.rank.to_u64() - 1u64]
+            if k_d != bm.shape[0u64] {
+                fail MarrowError.ShapeMismatch { detail: "matmul contracting dimensions differ" }
+            }
             let n_d = bm.shape[1u64]
-            let total_rows = compute_numel(am.shape, am.rank) / k_d
+            let total_rows: u64 = 1u64
+            for d in 0u64..(am.rank.to_u64() - 1u64) { total_rows *= am.shape[d] }
             let a_c = ctx.dev_ensure_contiguous(a)?
             let a2d = ctx.view(a_c, [total_rows, k_d])?
             let out2d = ctx.dev_gemm(a2d, b, false, false, 1.0f32)?
@@ -31,6 +35,9 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
             let b1 = am.shape[1u64]
             let m_d = am.shape[2u64]
             let k_d = am.shape[3u64]
+            if k_d != bm.shape[2u64] {
+                fail MarrowError.ShapeMismatch { detail: "matmul contracting dimensions differ" }
+            }
             let n_d = bm.shape[3u64]
             let a3 = ctx.view(ctx.dev_ensure_contiguous(a)?, [b0 * b1, m_d, k_d])?
             let b3 = ctx.view(ctx.dev_ensure_contiguous(b)?, [b0 * b1, k_d, n_d])?
@@ -791,7 +798,7 @@ pub fn Context.tril(mut ctx: Context, a: Tensor, diagonal: i64) -> Tensor needs 
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
     let mat_sz = rows * cols
-    let batches = xv.len() / mat_sz
+    let batches = if mat_sz == 0u64 { 0u64 } else { xv.len() / mat_sz }
     for b in 0u64..batches {
         let base = b * mat_sz
         for r in 0u64..rows {
@@ -816,7 +823,7 @@ pub fn Context.triu(mut ctx: Context, a: Tensor, diagonal: i64) -> Tensor needs 
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
     let mat_sz = rows * cols
-    let batches = xv.len() / mat_sz
+    let batches = if mat_sz == 0u64 { 0u64 } else { xv.len() / mat_sz }
     for b in 0u64..batches {
         let base = b * mat_sz
         for r in 0u64..rows {

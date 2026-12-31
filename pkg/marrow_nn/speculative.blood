@@ -94,8 +94,20 @@ pub fn DecoderGenerator.generate_speculative_ngram(
             if token_in_eos(nxt, eos_ids) { break }
             continue
         }
-        let d_len = if draft.len() < rem - 1u64 { draft.len() } else { rem - 1u64 }
         let base_pos = DecoderInferBackend.session_pos(g.session)
+        if base_pos >= g.max_seq {
+            fail marrow_core.MarrowError.OutOfBounds { index: base_pos.to_i64(), size: g.max_seq }
+        }
+        let max_verify = g.max_seq - base_pos
+        if max_verify <= 1u64 {
+            let nxt = g.step_greedy([history[history.len() - 1u64]])?
+            generated.push(nxt)
+            history.push(nxt)
+            if token_in_eos(nxt, eos_ids) { break }
+            continue
+        }
+        let d_len = if draft.len() < rem - 1u64 { draft.len() } else { rem - 1u64 }
+        if d_len > max_verify - 1u64 { d_len = max_verify - 1u64 }
         let verify_len = d_len + 1u64
         let verify_in = Vec.with_capacity<u32>(verify_len)
         verify_in.push(history[history.len() - 1u64].to_u32())
@@ -300,14 +312,21 @@ pub fn speculative_rejection_sample(
         } else {
             // Resample from normalized residual `max(0, target - draft)`.
             let sum_res: f32 = 0.0f32
+            let last_pos_res: u32 = 0u32
+            let has_pos_res = false
             for v in 0u64..vocab {
                 let d = target_probs[off + v] - draft_probs[off + v]
-                if d > 0.0f32 { sum_res += d }
+                if d > 0.0f32 {
+                    sum_res += d
+                    last_pos_res = v.to_u32()
+                    has_pos_res = true
+                }
             }
             let picked: u32 = 0u32
-            if sum_res > 0.0f32 {
+            if has_pos_res && sum_res > 0.0f32 {
                 let target_cdf = bonus_u01 * sum_res
                 let acc: f32 = 0.0f32
+                picked = last_pos_res
                 for v in 0u64..vocab {
                     let d = target_probs[off + v] - draft_probs[off + v]
                     if d > 0.0f32 {
@@ -315,10 +334,64 @@ pub fn speculative_rejection_sample(
                         if acc >= target_cdf { picked = v.to_u32(); break }
                     }
                 }
+            } else {
+                // Fallback to sampling from target distribution if residual is numerically zero.
+                let sum_t: f32 = 0.0f32
+                let last_pos_t: u32 = 0u32
+                let best_t: u32 = 0u32
+                let best_p: f32 = -1.0f32
+                for v in 0u64..vocab {
+                    let p = target_probs[off + v]
+                    if p > best_p { best_p = p; best_t = v.to_u32() }
+                    if p > 0.0f32 { sum_t += p; last_pos_t = v.to_u32() }
+                }
+                if sum_t > 0.0f32 {
+                    let target_cdf = bonus_u01 * sum_t
+                    let acc: f32 = 0.0f32
+                    picked = last_pos_t
+                    for v in 0u64..vocab {
+                        let p = target_probs[off + v]
+                        if p > 0.0f32 {
+                            acc += p
+                            if acc >= target_cdf { picked = v.to_u32(); break }
+                        }
+                    }
+                } else {
+                    picked = best_t
+                }
             }
             out.push(picked)
             return (out, accepted)
         }
+    }
+    // All draft tokens accepted: sample bonus token from target row `dk` when provided.
+    if vocab > 0u64 && target_probs.len() >= (dk + 1u64) * vocab {
+        let bonus_off = dk * vocab
+        let sum_b: f32 = 0.0f32
+        let last_pos_b: u32 = 0u32
+        let best_b: u32 = 0u32
+        let best_bp: f32 = -1.0f32
+        for v in 0u64..vocab {
+            let p = target_probs[bonus_off + v]
+            if p > best_bp { best_bp = p; best_b = v.to_u32() }
+            if p > 0.0f32 { sum_b += p; last_pos_b = v.to_u32() }
+        }
+        let bonus_tok: u32 = if sum_b > 0.0f32 {
+            let target_cdf = bonus_u01 * sum_b
+            let acc: f32 = 0.0f32
+            let chosen = last_pos_b
+            for v in 0u64..vocab {
+                let p = target_probs[bonus_off + v]
+                if p > 0.0f32 {
+                    acc += p
+                    if acc >= target_cdf { chosen = v.to_u32(); break }
+                }
+            }
+            chosen
+        } else {
+            best_b
+        }
+        out.push(bonus_tok)
     }
     (out, accepted)
 }
@@ -352,23 +425,67 @@ pub fn apply_typical_p(mut logits: [f32], typical_p: f32) {
         probs[i] *= inv
         if probs[i] > 1e-12f32 { entropy -= probs[i] * std.f32.ln(probs[i]) }
     }
-    let keep = Vec.with_capacity<bool>(n)
-    let used = Vec.with_capacity<bool>(n)
-    for _i in 0u64..n { keep.push(false); used.push(false) }
-    let cum: f32 = 0.0f32
-    for _step in 0u64..n {
-        let best_i: u64 = 0u64
-        let best_d: f32 = 1.0e30f32
-        let found = false
-        for i in 0u64..n {
-            if used[i] || probs[i] <= 1e-12f32 { continue }
-            let d = std.f32.abs(-std.f32.ln(probs[i]) - entropy)
-            if d < best_d { best_d = d; best_i = i; found = true }
+    let cand_d = Vec.with_capacity<f32>(n)
+    let cand_i = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if probs[i] > 1e-12f32 {
+            cand_d.push(std.f32.abs(-std.f32.ln(probs[i]) - entropy))
+            cand_i.push(i)
         }
-        if !found { break }
-        used[best_i] = true
-        keep[best_i] = true
-        cum += probs[best_i]
+    }
+    let m = cand_d.len()
+    let tmp_d = Vec.with_capacity<f32>(m)
+    let tmp_i = Vec.with_capacity<u64>(m)
+    for _k in 0u64..m { tmp_d.push(0.0f32); tmp_i.push(0u64) }
+    // Stable O(V log V) bottom-up merge sort by distance to entropy.
+    let width: u64 = 1u64
+    while width < m {
+        let left: u64 = 0u64
+        while left < m {
+            let mid = if left + width < m { left + width } else { m }
+            let right = if mid + width < m { mid + width } else { m }
+            let i = left
+            let j = mid
+            let dst = left
+            while i < mid && j < right {
+                if cand_d[j] < cand_d[i] {
+                    tmp_d[dst] = cand_d[j]
+                    tmp_i[dst] = cand_i[j]
+                    j += 1u64
+                } else {
+                    tmp_d[dst] = cand_d[i]
+                    tmp_i[dst] = cand_i[i]
+                    i += 1u64
+                }
+                dst += 1u64
+            }
+            while i < mid {
+                tmp_d[dst] = cand_d[i]
+                tmp_i[dst] = cand_i[i]
+                i += 1u64
+                dst += 1u64
+            }
+            while j < right {
+                tmp_d[dst] = cand_d[j]
+                tmp_i[dst] = cand_i[j]
+                j += 1u64
+                dst += 1u64
+            }
+            for p in left..right {
+                cand_d[p] = tmp_d[p]
+                cand_i[p] = tmp_i[p]
+            }
+            left = right
+        }
+        width *= 2u64
+    }
+    let keep = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n { keep.push(false) }
+    let cum: f32 = 0.0f32
+    for step in 0u64..m {
+        let idx = cand_i[step]
+        keep[idx] = true
+        cum += probs[idx]
         if cum >= typical_p { break }
     }
     for i in 0u64..n {

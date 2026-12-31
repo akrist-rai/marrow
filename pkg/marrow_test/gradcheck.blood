@@ -75,7 +75,7 @@ pub fn gradcheck_f32(
         let ana_g = ana_v[idx].to_f64()
         let diff = std.f64.abs(ana_g - num_g)
         let tol = atol + rtol * std.f64.abs(num_g)
-        if diff > tol {
+        if !(diff <= tol) {
             fail GradcheckError { index: idx, analytical: ana_g, numerical: num_g, tol: tol, detail: "gradcheck mismatch" }
         }
     }

@@ -372,3 +372,105 @@ test "wave3 M21-LoRA load_peft_tensors rejects missing adapter keys and softcaps
         assert(cap_err)
     }
 }
+
+test "p0_audit nn orthogonal trunc_normal row_parallel amp_adamw8bit speculative gemma and guards" {
+    provide { marrow_core.Backend.CpuSimd, marrow_core.Collective.Local } {
+        let ctx = marrow_core.Context.default(9501u64)
+        let tape = marrow_autograd.Tape.new()
+
+        // 1. orthogonal_ with gain != 1.0 produces W @ W^T == gain^2 * I.
+        let w = ctx.zeros([4u64, 4u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+        let gain = 2.0f32
+        orthogonal_(mut ctx, w, gain) catch { _ => { assert(false); return } }
+        let wv = ctx.to_f32_vec(w) catch { _ => { assert(false); return } }
+        for r in 0u64..4u64 {
+            for c in 0u64..4u64 {
+                let dot: f64 = 0.0f64
+                for k in 0u64..4u64 { dot += wv[r * 4u64 + k].to_f64() * wv[c * 4u64 + k].to_f64() }
+                let expected = if r == c { (gain * gain).to_f64() } else { 0.0f64 }
+                assert(std.f64.abs(dot - expected) < 1e-4f64)
+            }
+        }
+
+        // 2. trunc_normal_ rejects invalid bounds/std_dev.
+        assert(try { trunc_normal_(mut ctx, w, 0.0f32, 1.0f32, 2.0f32, 1.0f32)?; false } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+        assert(try { trunc_normal_(mut ctx, w, 0.0f32, 0.0f32, -1.0f32, 1.0f32)?; false } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+
+        // 3. RowParallelLinear.forward attaches autograd graph and propagates grads to weight and x.
+        let reg = ModuleRegistry.new()
+        let rp = RowParallelLinear.from_full(mut ctx, mut reg, "rp", [1.0f32, 2.0, 3.0, 4.0], .Some([0.5f32, -0.5]), 2u64, 2u64, 1u32, 0u32) catch { _ => { assert(false); return } }
+        let x_rp = ctx.from_f32_slice([1.0f32, 3.0], [1u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x_rp, true) catch { _ => { assert(false); return } }
+        let y_rp = rp.forward(mut ctx, mut tape, x_rp) catch { _ => { assert(false); return } }
+        let l_rp = marrow_autograd.ag_sum_all(mut ctx, mut tape, y_rp) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l_rp, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(rp.weight) catch { _ => { assert(false); return } }).is_some())
+        assert((ctx.get_grad(x_rp) catch { _ => { assert(false); return } }).is_some())
+
+        // 4. UnifiedTrainer.finish_micro_step_adamw8bit respects AmpContext.fp16 overflow skip.
+        let p8 = ctx.from_f32_slice([1.0f32, 2.0], [2u64], true) catch { _ => { assert(false); return } }
+        let inf_g = ctx.from_f32_slice([std.f32.INFINITY, 1.0f32], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(p8, inf_g) catch { _ => { assert(false); return } }
+        let opt8 = marrow_optim.AdamW8bit.with_lr(ctx, [p8], 0.01f32) catch { _ => { assert(false); return } }
+        let tr8 = UnifiedTrainer.new(TrainConfig.default(4u64, 0.01f32), AmpContext.fp16(), marrow_optim.SchedulerKind.Constant { base_lr: 0.01f32, factor: 1.0f32, total_iters: 10u64 })
+        let .Some(m8) = (tr8.finish_micro_step_adamw8bit(mut ctx, mut opt8, 1.0f32, 10.0f64, 0u64) catch { _ => { assert(false); return } }) else { assert(false); return }
+        assert(m8.skipped)
+
+        // 5. LoraLinear rejects qlora_group_size == 0.
+        let bad_lcfg = LoraConfig.qlora(2u64, marrow_core.DType.F32)
+        bad_lcfg.qlora_group_size = 0u64
+        let lreg = ModuleRegistry.new()
+        assert(try {
+            let _ll = LoraLinear.from_f32_weight(mut ctx, mut lreg, "bad", [1.0f32, 2.0, 3.0, 4.0], 2u64, 2u64, .None, bad_lcfg, true, marrow_core.Device.Cpu)?
+            false
+        } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+
+        // 6. CausalLMConfig.gemma applies scale_embeddings, unit_offset_norm, and final_logit_softcap.
+        let greg = ModuleRegistry.new()
+        let gcfg = CausalLMConfig.gemma(8u64, 8u64, 16u64, 1u64, 2u64, 1u64, 4u64)
+        gcfg.final_logit_softcap = 2.0f32
+        let glm = CausalLM.new(mut ctx, mut greg, "gemma", gcfg) catch { _ => { assert(false); return } }
+        assert(glm.scale_embeddings && glm.unit_offset_norm && glm.norm.unit_offset)
+        let g_ids = ctx.from_i64_slice([1i64, 2i64], [1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let g_logits = glm.forward(mut ctx, mut tape, g_ids) catch { _ => { assert(false); return } }
+        let glv = ctx.to_f32_vec(g_logits) catch { _ => { assert(false); return } }
+        for i in 0u64..glv.len() { assert(std.f32.abs(glv[i]) <= 2.0001f32) }
+
+        // 7. speculative_rejection_sample emits bonus token on full accept and avoids spurious 0 fallback.
+        let (acc_toks, n_acc) = speculative_rejection_sample(
+            [1u32],
+            [0.0f32, 1.0, 0.0],
+            [0.0f32, 1.0, 0.0, 0.0, 0.0, 1.0],
+            3u64,
+            [0.1f32],
+            0.5f32,
+        )
+        assert(n_acc == 1u64 && acc_toks.len() == 2u64 && acc_toks[0u64] == 1u32 && acc_toks[1u64] == 2u32)
+        let (rej_toks, n_rej) = speculative_rejection_sample(
+            [0u32],
+            [1.0f32, 0.0, 0.0],
+            [0.0f32, 0.0, 1.0],
+            3u64,
+            [0.5f32],
+            1.0f32,
+        )
+        assert(n_rej == 0u64 && rej_toks.len() == 1u64 && rej_toks[0u64] == 2u32)
+
+        // 8. apply_typical_p merge-sort filter keeps typical tokens.
+        let t_logits = [5.0f32, 4.9, 4.8, -10.0, -10.0]
+        apply_typical_p(mut t_logits, 0.5f32)
+        assert(t_logits[3u64] < -1.0e20f32 && t_logits[4u64] < -1.0e20f32)
+
+        // 9. PixelShuffle(0), einops zero axis, EMA length mismatch, chunked_cross_entropy_f32 rows=0.
+        let x4 = ctx.zeros([1u64, 4u64, 2u64, 2u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } }
+        assert(try { let _y = PixelShuffle.new(0u64).forward(mut ctx, mut tape, x4)?; false } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+        let ax0 = Map.new<str, u64>()
+        ax0.insert("h", 0u64)
+        assert(try { let _y = einops_rearrange(mut ctx, mut tape, x4, "b (h d) y x -> b h d y x", ax0)?; false } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+        let ema = EMA.new(mut ctx, [p8], 0.99f32) catch { _ => { assert(false); return } }
+        assert(try { ema.update(mut ctx, [])?; false } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false })
+        ema.release(mut ctx) catch { _ => { assert(false); return } }
+        let dh0 = Vec.new<f32>()
+        assert(chunked_cross_entropy_f32([], [], [], 0u64, 4u64, 8u64, 0u64, mut dh0) == 0.0f32)
+    }
+}

@@ -75,6 +75,9 @@ pub fn VisionLanguageModel.new(
     move name: str,
     cfg: VlmConfig,
 ) -> VisionLanguageModel needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if cfg.vision.patch_size == 0u64 || cfg.vision.image_size == 0u64 || (cfg.vision.image_size % cfg.vision.patch_size) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "VisionLanguageModel requires positive patch_size dividing image_size" }
+    }
     let grid = cfg.vision.image_size / cfg.vision.patch_size
     let num_patches = grid * grid
     let mod_id = reg.add_module(move name)

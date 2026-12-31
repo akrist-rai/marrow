@@ -1002,10 +1002,17 @@ pub fn Context.linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
         let b_idx = ctx.storage_index(b_meta.storage_key_raw)?
         match storages_view[b_idx].buf {
             StorageBuf.CpuF32 { data: b_data } => {
+                if out_dim > 0u64 {
+                    let first_i = b_meta.storage_offset
+                    let last_i = b_meta.storage_offset + (out_dim - 1u64).to_i64() * b_meta.strides[0u64]
+                    if first_i < 0i64 || last_i < 0i64 || first_i.to_u64() >= b_data.len() || last_i.to_u64() >= b_data.len() {
+                        fail MarrowError.InvalidStride { detail: "linear bias stride out of bounds" }
+                    }
+                }
                 for r in 0u64..rows {
                     let r_off = r * out_dim
                     for c in 0u64..out_dim {
-                        let bi = b_meta.storage_offset.to_u64() + c * b_meta.strides[0u64].to_u64()
+                        let bi = (b_meta.storage_offset + c.to_i64() * b_meta.strides[0u64]).to_u64()
                         out_data[r_off + c] = out_data[r_off + c] + b_data[bi]
                     }
                 }

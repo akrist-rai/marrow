@@ -62,24 +62,54 @@ pub struct OzakiI8Pair {
 pub fn ozaki_split_row_i8(x: [f32]) -> (Vec<i8>, Vec<i8>, f32) {
     let n = x.len()
     let amax: f32 = 0.0f32
+    let has_nan = false
+    let has_inf = false
     for i in 0u64..n {
-        let a = std.f32.abs(x[i])
-        if a > amax { amax = a }
+        let v = x[i]
+        if std.f32.is_nan(v) {
+            has_nan = true
+        } else if !std.f32.is_finite(v) {
+            has_inf = true
+        } else {
+            let a = std.f32.abs(v)
+            if a > amax { amax = a }
+        }
     }
-    if amax == 0.0f32 {
+    if has_nan {
+        let hi0 = Vec.with_capacity<i8>(n)
+        let lo0 = Vec.with_capacity<i8>(n)
+        for _i in 0u64..n { hi0.push(0i8); lo0.push(0i8) }
+        return (move hi0, move lo0, std.f32.NAN)
+    }
+    if has_inf {
+        let hi0 = Vec.with_capacity<i8>(n)
+        let lo0 = Vec.with_capacity<i8>(n)
+        for i in 0u64..n {
+            let v = x[i]
+            if !std.f32.is_finite(v) {
+                hi0.push(if v > 0.0f32 { 127i8 } else { -127i8 })
+            } else {
+                hi0.push(0i8)
+            }
+            lo0.push(0i8)
+        }
+        return (move hi0, move lo0, std.f32.INFINITY)
+    }
+    let scale = amax / 16256.0f32
+    if amax == 0.0f32 || scale == 0.0f32 || !std.f32.is_finite(scale) {
         let hi0 = Vec.with_capacity<i8>(n)
         let lo0 = Vec.with_capacity<i8>(n)
         for _i in 0u64..n { hi0.push(0i8); lo0.push(0i8) }
         return (move hi0, move lo0, 0.0f32)
     }
-    // Scale so values fit inside `[-127 * 128, 127 * 128] = [-16256, 16256]`.
-    let scale = amax / 16256.0f32
-    let inv = 1.0f32 / scale
+    // Scale in f64 so small/subnormal values never overflow `1 / scale` or UB-cast to i32.
+    let inv_f64 = 1.0f64 / scale.to_f64()
     let hi = Vec.with_capacity<i8>(n)
     let lo = Vec.with_capacity<i8>(n)
     for i in 0u64..n {
-        let q = std.f32.round(x[i] * inv).to_i32()
-        if q < -16256i32 { q = -16256i32 } else if q > 16256i32 { q = 16256i32 }
+        let qf = std.f64.round(x[i].to_f64() * inv_f64)
+        let q_clamped = if qf < -16256.0f64 { -16256.0f64 } else if qf > 16256.0f64 { 16256.0f64 } else { qf }
+        let q = q_clamped.to_i32()
         // Choose `hi` such that residual `lo = q - hi * 128` sits in `[-64, 63]`.
         let h = if q >= 0i32 { (q + 64i32) / 128i32 } else { (q - 63i32) / 128i32 }
         if h < -127i32 { h = -127i32 } else if h > 127i32 { h = 127i32 }
@@ -115,6 +145,7 @@ pub fn ozaki_dot_3pass_f32(a: [f32], b: [f32]) -> f32 {
 
 /// Deterministic range-reduced polynomial `exp(x)` avoiding libm/SFU fast-math drift across devices.
 pub fn exp_det_f32(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return x }
     if x < -88.0f32 { return 0.0f32 }
     if x > 88.0f32 { return 3.4028235e38f32 }
     let log2e = 1.4426950408889634f64

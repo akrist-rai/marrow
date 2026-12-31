@@ -453,6 +453,7 @@ fn backward_gdn_chunk(
     ctx.check_version(v.meta)?
     ctx.check_version(log_g.meta)?
     ctx.check_version(beta.meta)?
+    if init_state is .Some(s0) { ctx.check_version(s0.meta)? }
     ctx.check_version(ckpts.meta)?
     let bsz = q.meta.shape[0u64]
     let seq = q.meta.shape[1u64]
@@ -915,6 +916,8 @@ fn backward_mom_gdn_chunk(
     ctx.check_version(log_g.meta)?
     ctx.check_version(beta.meta)?
     ctx.check_version(theta.meta)?
+    if init_s is .Some(s0) { ctx.check_version(s0.meta)? }
+    if init_m is .Some(m0) { ctx.check_version(m0.meta)? }
     ctx.check_version(s_ckpts.meta)?
     ctx.check_version(m_ckpts.meta)?
     let bsz = q.meta.shape[0u64]
@@ -1128,6 +1131,7 @@ fn backward_sparse_gdn(
     ctx.check_version(log_g.meta)?
     ctx.check_version(beta.meta)?
     ctx.check_version(r_weights.meta)?
+    if init_state is .Some(s0) { ctx.check_version(s0.meta)? }
     ctx.check_version(ckpts.meta)?
     let bsz = q.meta.shape[0u64]
     let seq = q.meta.shape[1u64]

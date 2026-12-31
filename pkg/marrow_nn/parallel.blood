@@ -125,9 +125,7 @@ pub fn RowParallelLinear.forward(
     x_local: marrow_core.Tensor,
 ) -> marrow_core.Tensor needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
     let partial = marrow_autograd.ag_linear(mut ctx, mut tape, x_local, layer.weight, .None)?
-    let reduced = marrow_core.Collective.all_reduce_f32(mut ctx, partial, marrow_core.ReduceOp.Sum) catch {
-        err => fail err
-    }
+    let reduced = marrow_autograd.all_reduce_sum_grad(mut ctx, mut tape, partial)?
     if layer.bias is .Some(bt) {
         return marrow_autograd.ag_add(mut ctx, mut tape, reduced, bt)?
     }

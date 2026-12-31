@@ -42,15 +42,24 @@ pub struct CausalLM {
     pub lm_head: Option<Linear>
     pub tied_lm_head: bool
     pub theta: f32
+    pub dim: u64 = 0u64
+    pub unit_offset_norm: bool = false
+    pub scale_embeddings: bool = false
+    pub attn_logit_softcap: f32 = 0.0f32
+    pub final_logit_softcap: f32 = 0.0f32
 }
 
 pub fn CausalLM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: CausalLMConfig) -> CausalLM needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if cfg.attn_logit_softcap != 0.0f32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "CausalLM does not yet support non-zero attn_logit_softcap" }
+    }
     let mod_id = reg.add_module(move name)
     let tok_emb = Embedding.new(mut ctx, mut reg, "tok_emb", cfg.vocab, cfg.dim)?
     reg.register_child(mod_id, "tok_emb", tok_emb.mod_id)
     let bcfg = TransformerBlockConfig {
         dim: cfg.dim, hidden: cfg.hidden, heads: cfg.heads, kv_heads: cfg.kv_heads, head_dim: cfg.head_dim,
         eps: cfg.eps, theta: cfg.theta, qkv_bias: cfg.qkv_bias, qk_norm: cfg.qk_norm, use_gelu: cfg.use_gelu,
+        unit_offset_norm: cfg.unit_offset_norm,
     }
     let blocks = Vec.with_capacity<TransformerBlock>(cfg.depth)
     for i in 0u64..cfg.depth {
@@ -58,7 +67,11 @@ pub fn CausalLM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move 
         reg.register_child(mod_id, "layer${i}", blk.mod_id)
         blocks.push(move blk)
     }
-    let norm = RMSNorm.new(mut ctx, mut reg, "norm", cfg.dim, cfg.eps)?
+    let norm = if cfg.unit_offset_norm {
+        RMSNorm.new_unit_offset(mut ctx, mut reg, "norm", cfg.dim, cfg.eps)?
+    } else {
+        RMSNorm.new(mut ctx, mut reg, "norm", cfg.dim, cfg.eps)?
+    }
     reg.register_child(mod_id, "norm", norm.mod_id)
     let lm_head: Option<Linear> = if cfg.tied_lm_head {
         .None
@@ -67,11 +80,22 @@ pub fn CausalLM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move 
         reg.register_child(mod_id, "lm_head", h.mod_id)
         .Some(h)
     }
-    CausalLM { mod_id: mod_id, tok_emb: tok_emb, blocks: blocks, norm: norm, lm_head: lm_head, tied_lm_head: cfg.tied_lm_head, theta: cfg.theta }
+    CausalLM {
+        mod_id: mod_id, tok_emb: tok_emb, blocks: blocks, norm: norm, lm_head: lm_head,
+        tied_lm_head: cfg.tied_lm_head, theta: cfg.theta, dim: cfg.dim,
+        unit_offset_norm: cfg.unit_offset_norm, scale_embeddings: cfg.scale_embeddings,
+        attn_logit_softcap: cfg.attn_logit_softcap, final_logit_softcap: cfg.final_logit_softcap,
+    }
 }
 
 pub fn CausalLM.forward(lm: CausalLM, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, input_ids: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if lm.attn_logit_softcap != 0.0f32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "CausalLM does not yet support non-zero attn_logit_softcap" }
+    }
     let h = lm.tok_emb.forward(mut ctx, mut tape, input_ids)?
+    if lm.scale_embeddings && lm.dim > 0u64 {
+        h = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h, std.f32.sqrt(lm.dim.to_f32()))?
+    }
     for i in 0u64..lm.blocks.len() {
         if lm.blocks.get_view(i) is .Some(blk) {
             h = blk.forward_with_options(mut ctx, mut tape, h, .None, true, true, lm.theta)?
@@ -88,10 +112,18 @@ pub fn CausalLM.project_logits(
     hidden: marrow_core.Tensor,
 ) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let h = lm.norm.forward(mut ctx, mut tape, hidden)?
-    if lm.lm_head is .Some(head) {
-        return head.forward(mut ctx, mut tape, h)?
+    let logits = if lm.lm_head is .Some(head) {
+        head.forward(mut ctx, mut tape, h)?
+    } else {
+        marrow_autograd.ag_linear(mut ctx, mut tape, h, lm.tok_emb.weight, .None)?
     }
-    marrow_autograd.ag_linear(mut ctx, mut tape, h, lm.tok_emb.weight, .None)?
+    if lm.final_logit_softcap > 0.0f32 {
+        let cap = lm.final_logit_softcap
+        let scaled = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, logits, 1.0f32 / cap)?
+        let capped = marrow_autograd.ag_tanh(mut ctx, mut tape, scaled)?
+        return marrow_autograd.ag_mul_scalar(mut ctx, mut tape, capped, cap)?
+    }
+    logits
 }
 
 @derive(Copy)
