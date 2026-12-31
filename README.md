@@ -136,10 +136,10 @@ Synthetic decoders generate 128 tokens after a 64-token prompt. The four-layer m
 | Device | Model | Precision | marrow (tok/s) | PyTorch eager (tok/s) | Weight memory (MB) |
 | --- | --- | --- | ---: | ---: | ---: |
 | RTX 3060 | Llama 4L d512 | FP16 | 3595.72 | 340.05 | 34.75 |
-| RTX 3060 | Llama 8L d768 | FP16 | 1468.07 | 214.21 | 138.46 |
-| RTX 3060 | Llama 12L d1024 | FP16 | 727.70 | n/a | 320.97 |
-| RTX 3060 | Llama 12L d1024 | INT8 | 1020.35 | n/a | 177.79 |
-| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1083.70 | n/a | 123.44 |
+| RTX 3060 | Llama 8L d768 | FP16 | 1473.12 | 214.21 | 138.46 |
+| RTX 3060 | Llama 12L d1024 | FP16 | 727.61 | n/a | 320.97 |
+| RTX 3060 | Llama 12L d1024 | INT8 | 972.46 | n/a | 177.79 |
+| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1066.10 | n/a | 123.44 |
 | M5 | Llama 4L d512 | FP16 | 1727.69 | 1427.18 | 34.75 |
 | M5 | Llama 8L d768 | FP16 | 709.41 | 648.85 | 138.46 |
 | M5 | Llama 12L d1024 | FP16 | 337.03 | n/a | 320.97 |

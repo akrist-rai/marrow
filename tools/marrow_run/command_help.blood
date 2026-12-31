@@ -145,7 +145,8 @@ fn command_usage(cmd: str) -> str {
         out.push("  --grad-accum N     --grad-checkpoint    --bf16 | --fp16    --chunk-ce N\n")
         out.push("  --progress | --no-progress\n")
         out.push("  --live-telemetry FILE   Flush each step to a new JSONL file\n")
-        out.push("  --telemetry FILE   --trace FILE   --device auto|cuda|metal|cpu   --format text|json\n")
+        out.push("  --telemetry FILE        --trace FILE\n")
+        out.push("  --device auto|cuda|metal|cpu   --format text|json\n")
         return out
     }
     if cmd == "merge-lora" {
