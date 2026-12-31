@@ -405,3 +405,180 @@ test "reduction sum_to_size rejects incompatible target extents and higher rank"
         assert(expect_shape_mismatch(try { ctx.sum_to_size(x, target, 4u8)? }))
     }
 }
+
+test "wave1 B5 masked_fill broadcasts and rejects incompatible or empty masks" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9101u64)
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2u64, 3u64], false) catch { _ => { assert(false); return } }
+        let m_bc = ctx.from_bool_slice([false, true, false], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let y = ctx.to_f32_vec(ctx.masked_fill(x, m_bc, -1.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(y[0u64] == 1.0f32 && y[1u64] == -1.0f32 && y[2u64] == 3.0f32)
+        assert(y[3u64] == 4.0f32 && y[4u64] == -1.0f32 && y[5u64] == 6.0f32)
+
+        let m_col = ctx.from_bool_slice([true, false], [2u64, 1u64], false) catch { _ => { assert(false); return } }
+        let yc = ctx.to_f32_vec(ctx.masked_fill(x, m_col, 9.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(yc[0u64] == 9.0f32 && yc[1u64] == 9.0f32 && yc[2u64] == 9.0f32)
+        assert(yc[3u64] == 4.0f32 && yc[4u64] == 5.0f32 && yc[5u64] == 6.0f32)
+
+        let m_bad = ctx.from_bool_slice([true, false, true, false], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.masked_fill(x, m_bad, 0.0f32)? }))
+        let m_empty = ctx.from_bool_slice([], [0u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.masked_fill(x, m_empty, 0.0f32)? }))
+    }
+}
+
+test "wave1 M2 non-fast optimizer updates mutate shared parameter storage in place" {
+    let ctx = Context.default(9102u64)
+    let p_sgd = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_sgd_alias = ctx.view(p_sgd, [2u64]) catch { _ => { assert(false); return } }
+    let g = ctx.from_f32_slice([1.0f32, 2.0], [2u64], false) catch { _ => { assert(false); return } }
+    let vel = Vec.new<f32>()
+    ctx.sgd_update_f32(p_sgd, g, mut vel, false, 0.5f32, 0.0f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    let sgd_v = ctx.to_f32_vec(p_sgd_alias) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(sgd_v[0u64] - 1.5f32) < 1e-5f32 && std.f32.abs(sgd_v[1u64] - 3.0f32) < 1e-5f32)
+
+    let p_rms = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_rms_alias = ctx.view(p_rms, [2u64]) catch { _ => { assert(false); return } }
+    let sq = Vec.new<f32>()
+    sq.push(0.0f32); sq.push(0.0f32)
+    let ga = Vec.new<f32>()
+    let mb = Vec.new<f32>()
+    ctx.rmsprop_update_f32(p_rms, g, mut sq, mut ga, mut mb, 0.1f32, 0.9f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    let rms_v = ctx.to_f32_vec(p_rms_alias) catch { _ => { assert(false); return } }
+    assert(rms_v[0u64] < 2.0f32 && rms_v[1u64] < 4.0f32)
+
+    let p_ada = ctx.from_f32_slice([2.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+    let p_ada_alias = ctx.view(p_ada, [2u64]) catch { _ => { assert(false); return } }
+    let sum_s = Vec.new<f32>()
+    sum_s.push(0.0f32); sum_s.push(0.0f32)
+    ctx.adagrad_update_f32(p_ada, g, mut sum_s, 0.5f64, 0.0f64, 1e-8f64) catch { _ => { assert(false); return } }
+    let ada_v = ctx.to_f32_vec(p_ada_alias) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(ada_v[0u64] - 1.5f32) < 1e-4f32 && std.f32.abs(ada_v[1u64] - 3.5f32) < 1e-4f32)
+}
+
+test "wave1 M8 sdpa_window CPU preserves 3D rank" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9103u64)
+        let q = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let out = ctx.sdpa_window(q, k, v, .None, true, 2u64, 0.5f32) catch { _ => { assert(false); return } }
+        let om = ctx.resolve_meta(out) catch { _ => { assert(false); return } }
+        assert(om.rank == 3u8 && om.shape[0u64] == 2u64 && om.shape[1u64] == 3u64 && om.shape[2u64] == 4u64)
+    }
+}
+
+test "wave1 cross-context Tensor handle raises StaleHandle instead of aliasing" {
+    let c1 = Context.default(11u64)
+    let c2 = Context.default(22u64)
+    assert(c1.ctx_id != 0u64 && c2.ctx_id != 0u64 && c1.ctx_id != c2.ctx_id)
+    let t1 = c1.from_f32_slice([1.0f32, 2.0f32], [2u64], true) catch { _ => { assert(false); return } }
+    let _t2 = c2.from_f32_slice([9.0f32, 8.0f32], [2u64], true) catch { _ => { assert(false); return } }
+    let rejected = try {
+        let _m = c2.resolve_meta(t1)?
+        false
+    } catch {
+        MarrowError.StaleHandle { .. } => true
+        _ => false
+    }
+    assert(rejected)
+    let _ok = c1.resolve_meta(t1) catch { _ => { assert(false); return } }
+}
+
+test "p0_audit core resize_inplace empty_strided setters norm_bwd moe_router linear_bias and edge guards" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9401u64)
+        // resize_inplace rejects shared storage and preserves grad_owners/shard_owner_key.
+        let t = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.view(t, [4u64]) catch { _ => { assert(false); return } }
+        let shared_err = try { ctx.resize_inplace(t, [1u64, 4u64])?; false } catch {
+            MarrowError.UnsupportedOp { .. } => true
+            _ => false
+        }
+        assert(shared_err)
+        ctx.unpin_and_release(v) catch { _ => { assert(false); return } }
+        let .Some(mk) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else { assert(false); return }
+        let .Some(mi) = ctx.metas.index_of(mk) else { assert(false); return }
+        {
+            let mm = ctx.metas.values_mut()
+            mm[mi].grad_owners = 2u32
+            mm[mi].shard_owner_key = 777u64
+        }
+        ctx.resize_inplace(t, [1u64, 4u64]) catch { _ => { assert(false); return } }
+        let tm = ctx.resolve_meta(t) catch { _ => { assert(false); return } }
+        assert(tm.grad_owners == 2u32 && tm.shard_owner_key == 777u64)
+        {
+            let mm = ctx.metas.values_mut()
+            mm[mi].grad_owners = 0u32
+        }
+
+        // empty_strided rejects negative strides and releases its temporary base handle.
+        let neg_err = try { let _e = ctx.empty_strided([2u64, 2u64], [2i64, -1i64], DType.F32, false)?; false } catch {
+            MarrowError.InvalidStride { .. } => true
+            _ => false
+        }
+        assert(neg_err)
+        let (s0, m0) = ctx.live_counts()
+        let es = ctx.empty_strided([2u64, 3u64], [3i64, 1i64], DType.F32, true) catch { _ => { assert(false); return } }
+        let (s1, m1) = ctx.live_counts()
+        assert(s1 == s0 + 1u64 && m1 == m0 + 1u64)
+        ctx.unpin_and_release(es) catch { _ => { assert(false); return } }
+        let (s2, m2) = ctx.live_counts()
+        assert(s2 == s0 && m2 == m0)
+
+        // set_grad_node / set_grad_node_gen / set_hook_id reject cross-context handles.
+        let other = Context.default(9402u64)
+        let ot = other.from_f32_slice([1.0f32], [1u64], true) catch { _ => { assert(false); return } }
+        assert(try { ctx.set_grad_node(ot, 0u64)?; false } catch { MarrowError.StaleHandle { .. } => true, _ => false })
+        assert(try { ctx.set_grad_node_gen(ot, 0u64, 1u64)?; false } catch { MarrowError.StaleHandle { .. } => true, _ => false })
+        assert(try { ctx.set_hook_id(ot, 1u32)?; false } catch { MarrowError.StaleHandle { .. } => true, _ => false })
+
+        // native_layer_norm_backward and native_group_norm_backward return db even when weight is None.
+        let lx = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lg = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lmean = ctx.from_f32_slice([1.5f32, 3.5], [2u64], false) catch { _ => { assert(false); return } }
+        let lrstd = ctx.from_f32_slice([2.0f32, 2.0], [2u64], false) catch { _ => { assert(false); return } }
+        let (_dx_ln, dw_ln, db_ln) = ctx.native_layer_norm_backward(lg, lx, lmean, lrstd, .None) catch { _ => { assert(false); return } }
+        assert(dw_ln.is_none())
+        let .Some(db_ln_t) = db_ln else { assert(false); return }
+        let db_ln_v = ctx.to_f32_vec(db_ln_t) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(db_ln_v[0u64] - 4.0f32) < 1e-5f32 && std.f32.abs(db_ln_v[1u64] - 6.0f32) < 1e-5f32)
+
+        let gx = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [1u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let gg = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [1u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let gmean = ctx.from_f32_slice([2.5f32], [1u64, 1u64], false) catch { _ => { assert(false); return } }
+        let grstd = ctx.from_f32_slice([1.0f32], [1u64, 1u64], false) catch { _ => { assert(false); return } }
+        let (_dx_gn, dw_gn, db_gn) = ctx.native_group_norm_backward(gg, gx, gmean, grstd, .None, 1u64, 2u64, 2u64, 1u64) catch { _ => { assert(false); return } }
+        assert(dw_gn.is_none())
+        let .Some(db_gn_t) = db_gn else { assert(false); return }
+        let db_gn_v = ctx.to_f32_vec(db_gn_t) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(db_gn_v[0u64] - 3.0f32) < 1e-5f32 && std.f32.abs(db_gn_v[1u64] - 7.0f32) < 1e-5f32)
+
+        // dev_moe_topk_router returns I32 and never duplicates expert 0 on -inf logits.
+        let neg_inf = std.f32.from_bits(0xFF80_0000u32)
+        let moe_l = ctx.from_f32_slice([neg_inf, neg_inf, neg_inf], [1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let (moe_i, _moe_w) = ctx.dev_moe_topk_router(moe_l, 2u64, true) catch { _ => { assert(false); return } }
+        assert((ctx.resolve_meta(moe_i) catch { _ => { assert(false); return } }).dtype == DType.I32)
+        let moe_iv = ctx.to_i64_vec(moe_i) catch { _ => { assert(false); return } }
+        assert(moe_iv[0u64] != moe_iv[1u64])
+
+        // Empty tril/triu, empty pdist, NaN exp_det_f32, Inf/NaN ozaki, and stable merge sort.
+        let empty2d = ctx.zeros([0u64, 0u64], DType.F32, false) catch { _ => { assert(false); return } }
+        let _tl = ctx.tril(empty2d, 0i64) catch { _ => { assert(false); return } }
+        let _tu = ctx.triu(empty2d, 0i64) catch { _ => { assert(false); return } }
+        let pd0 = ctx.pdist_forward(ctx.zeros([0u64, 3u64], DType.F32, false) catch { _ => { assert(false); return } }, 2.0f64) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(pd0) catch { _ => { assert(false); return } }).is_empty())
+        let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+        assert(std.f32.is_nan(exp_det_f32(nan_f)))
+        let (_oh, _ol, osc) = ozaki_split_row_i8([nan_f, 1.0f32])
+        assert(std.f32.is_nan(osc))
+        let (_ih, _il, isc) = ozaki_split_row_i8([std.f32.INFINITY, 1.0f32])
+        assert(!std.f32.is_finite(isc))
+        let s_in = ctx.from_f32_slice([3.0f32, 1.0, 2.0, 1.0, 4.0], [5u64], false) catch { _ => { assert(false); return } }
+        let (sv_t, si_t) = ctx.sort_dim(s_in, 0i64, false) catch { _ => { assert(false); return } }
+        let sv = ctx.to_f32_vec(sv_t) catch { _ => { assert(false); return } }
+        let si = ctx.to_i64_vec(si_t) catch { _ => { assert(false); return } }
+        assert(sv[0u64] == 1.0f32 && sv[1u64] == 1.0f32 && sv[4u64] == 4.0f32)
+        assert(si[0u64] == 1i64 && si[1u64] == 3i64)
+    }
+}

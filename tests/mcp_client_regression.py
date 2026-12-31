@@ -24,9 +24,12 @@ def check(binary: Path) -> None:
         ("marrow_generate", {"model_path": "x"}, "tokenizer_path"),
         ("marrow_generate", {"model_path": "x", "tokenizer_path": "y"}, "prompt"),
         ("marrow_quantize", {"model_path": "missing.gguf"}, "out_path"),
+        ("marrow_quantize", {"model_path": "x", "out_path": "x", "mode": "i8"}, "distinct"),
+        ("marrow_quantize", {"model_path": "x", "out_path": "y", "mode": "i4", "group_size": 3}, "even"),
         ("marrow_quantize", {"model_path": "x", "out_path": "y", "mode": "fp16"}, "mode"),
         ("marrow_quantize", {"model_path": "x", "out_path": "y", "group_size": 0}, "group_size"),
         ("marrow_inspect", [], "arguments"),
+        ("marrow_inspect", None, "arguments"),
         ('unknown "name"', {}, "unknown"),
     ]
     base = {"model_path": "x", "tokenizer_path": "y", "prompt": "hello"}
@@ -38,6 +41,12 @@ def check(binary: Path) -> None:
     cases.append(("marrow_generate", base, "tokenizer"))
     for name, arguments, _ in cases:
         requests.append(("tools/call", {"name": name, "arguments": arguments}))
+    requests.append(("tools/call", {"name": "marrow_info"}))
+    requests.append(("tools/call", {"name": "marrow_info", "arguments": None}))
+    requests.append(("tools/call", {"name": "marrow_doctor", "arguments": None}))
+    requests.append(("tools/call", {"name": "marrow_models", "arguments": None}))
+    ckpt_dir_name = "sample_ckpt"
+    requests.append(("tools/call", {"name": "marrow_inspect", "arguments": {"model_path": ckpt_dir_name}}))
     requests.append(("ping", {}))
     filename = "Đường dẫn thử.bin"
     requests.append(("tools/call", {"name": "marrow_inspect", "arguments": {"model_path": filename}}))
@@ -46,21 +55,50 @@ def check(binary: Path) -> None:
     lines.insert(1, '{"jsonrpc":"2.0","method":"notifications/initialized"}')
     with TemporaryDirectory() as temp:
         (Path(temp) / filename).write_bytes(b"test")
+        ckpt_dir = Path(temp) / ckpt_dir_name
+        ckpt_dir.mkdir()
+        (ckpt_dir / "meta.json").write_text(
+            json.dumps({"format": "mckpt", "version": 2, "arch": "tiny", "step": 7, "seq_len": 64, "demo": True}),
+            encoding="utf-8",
+        )
         proc = subprocess.run([str(binary)], input="\n".join(lines) + "\n", text=True, encoding="utf-8",
                               cwd=temp, capture_output=True, check=True, timeout=20)
     replies = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [r["id"] for r in replies] == list(map(str, range(len(requests))))
     assert replies[0]["result"]["serverInfo"]["name"] == "marrow-mcp"
-    assert len(replies[1]["result"]["tools"]) >= 5
+    tool_names = {t["name"] for t in replies[1]["result"]["tools"]}
+    expected_tools = {
+        "marrow_info", "marrow_doctor", "marrow_models",
+        "marrow_fit", "marrow_inspect", "marrow_generate", "marrow_quantize",
+    }
+    assert expected_tools <= tool_names, tool_names
     for response, (_, _, expected) in zip(replies[2:], cases):
         result = response["result"]
         assert result["isError"], response
         payload = json.loads(result["content"][0]["text"])
         assert payload["status"] == "error" and expected in payload["error"], response
+    info_res = replies[-7]["result"]
+    assert not info_res["isError"]
+    info_json = json.loads(info_res["content"][0]["text"])
+    assert "cuda_sm" in info_json and "recommended_backend" in info_json, info_json
+    info_null_res = replies[-6]["result"]
+    assert not info_null_res["isError"]
+    doc_res = replies[-5]["result"]
+    assert not doc_res["isError"]
+    doc_json = json.loads(doc_res["content"][0]["text"])
+    assert doc_json["status"] == "ok" and doc_json["pure_core_packages"] == 7 and doc_json["core_unsafe"] == 0 and "cuda_sm" in doc_json, doc_json
+    mod_res = replies[-4]["result"]
+    assert not mod_res["isError"]
+    mod_json = json.loads(mod_res["content"][0]["text"])
+    assert mod_json["status"] == "ok" and isinstance(mod_json["models"], list), mod_json
+    ckpt_res = replies[-3]["result"]
+    assert not ckpt_res["isError"]
+    ckpt_json = json.loads(ckpt_res["content"][0]["text"])
+    assert ckpt_json["status"] == "ok" and ckpt_json["format"] == "mckpt_v2" and ckpt_json["step"] == 7 and ckpt_json["can_generate"] is False, ckpt_json
     assert replies[-2]["result"] == {}
     ok = replies[-1]["result"]
     assert not ok["isError"] and json.loads(ok["content"][0]["text"]) == {"status": "ok", "bytes": 4}
-    print(f"OK: {len(cases)} error cases, ping and successful Unicode read in one MCP session")
+    print(f"OK: {len(expected_tools)} tools, {len(cases)} error cases, mckpt_v2 inspect, ping and Unicode read in one MCP session")
 
 
 if __name__ == "__main__":

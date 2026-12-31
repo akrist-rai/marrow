@@ -17,8 +17,12 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
         }
         if am.rank >= 3u8 && bm.rank == 2u8 {
             let k_d = am.shape[am.rank.to_u64() - 1u64]
+            if k_d != bm.shape[0u64] {
+                fail MarrowError.ShapeMismatch { detail: "matmul contracting dimensions differ" }
+            }
             let n_d = bm.shape[1u64]
-            let total_rows = compute_numel(am.shape, am.rank) / k_d
+            let total_rows: u64 = 1u64
+            for d in 0u64..(am.rank.to_u64() - 1u64) { total_rows *= am.shape[d] }
             let a_c = ctx.dev_ensure_contiguous(a)?
             let a2d = ctx.view(a_c, [total_rows, k_d])?
             let out2d = ctx.dev_gemm(a2d, b, false, false, 1.0f32)?
@@ -31,6 +35,9 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
             let b1 = am.shape[1u64]
             let m_d = am.shape[2u64]
             let k_d = am.shape[3u64]
+            if k_d != bm.shape[2u64] {
+                fail MarrowError.ShapeMismatch { detail: "matmul contracting dimensions differ" }
+            }
             let n_d = bm.shape[3u64]
             let a3 = ctx.view(ctx.dev_ensure_contiguous(a)?, [b0 * b1, m_d, k_d])?
             let b3 = ctx.view(ctx.dev_ensure_contiguous(b)?, [b0 * b1, k_d, n_d])?
@@ -142,6 +149,105 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
         return ctx.register_f32_tensor(move out_data, bucket, sq_sh, batch_rk + 1u8, false)
     }
     ctx.register_f32_tensor(move out_data, bucket, out_sh, batch_rk + 2u8, false)
+}
+
+/// Scaled dot-product attention with optional sliding window (`window_size > 0`) and optional bool/additive float `attn_mask`.
+pub fn Context.sdpa_window(
+    mut ctx: Context,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    attn_mask: Option<Tensor>,
+    is_causal: bool,
+    window_size: u64,
+    scale: f32,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    if window_size == 0u64 {
+        return ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?
+    }
+    let qm0 = ctx.resolve_meta(q)?
+    if dev_is_gpu(qm0.device) {
+        let (out, _lse) = ctx.dev_sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?
+        return out
+    }
+    let args = ctx.sdpa_args(q, k, v, attn_mask, is_causal)?
+    let qc = ctx.contiguous(q)?
+    let kc = ctx.contiguous(k)?
+    let vc = ctx.contiguous(v)?
+    let qm = ctx.resolve_meta(qc)?
+    let km = ctx.resolve_meta(kc)?
+    let vm = ctx.resolve_meta(vc)?
+    check_cpu_f32(qm)?
+    check_cpu_f32(km)?
+    check_cpu_f32(vm)?
+    let batch = args[0u64].to_u64()
+    let heads = args[1u64].to_u64()
+    let kv_heads = args[2u64].to_u64()
+    let seq_q = args[3u64].to_u64()
+    let seq_k = args[4u64].to_u64()
+    let head_dim = args[5u64].to_u64()
+    let group_sz = heads / kv_heads
+    let qv = ctx.to_f32_vec(qc)?
+    let kv = ctx.to_f32_vec(kc)?
+    let vv = ctx.to_f32_vec(vc)?
+    let has_mask = attn_mask.is_some()
+    let mask_is_bool = false
+    let mask_f = Vec.new<f32>()
+    let mask_b = Vec.new<u8>()
+    if attn_mask is .Some(mask_t) {
+        let mm = ctx.resolve_meta(mask_t)?
+        mask_is_bool = mm.dtype == DType.Bool
+        if mask_is_bool { mask_b = ctx.to_raw_bytes(mask_t)? } else { mask_f = ctx.to_f32_vec(mask_t)? }
+    }
+    let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * heads * seq_q * head_dim)
+    let scores = Vec.with_capacity<f32>(seq_k)
+    for _j in 0u64..seq_k { scores.push(0.0f32) }
+    for bi in 0u64..batch {
+        for hi in 0u64..heads {
+            let kvh = hi / group_sz
+            for sq in 0u64..seq_q {
+                let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
+                let rmax: f32 = -3.4028235e38f32
+                for sk in 0u64..seq_k {
+                    if (is_causal && sk > sq) || (sk + window_size <= sq) {
+                        scores[sk] = -3.4028235e38f32
+                        continue
+                    }
+                    let k_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                    let dot: f64 = 0.0f64
+                    for d in 0u64..head_dim { dot += qv[q_base + d].to_f64() * kv[k_base + d].to_f64() }
+                    let val = dot.to_f32() * eff_scale
+                    if has_mask {
+                        let m_idx = bi * args[9u64].to_u64() + hi * args[10u64].to_u64() + sq * args[11u64].to_u64() + sk * args[12u64].to_u64()
+                        if mask_is_bool {
+                            if mask_b[m_idx] == 0u8 { val = -3.4028235e38f32 }
+                        } else {
+                            val = val + mask_f[m_idx]
+                        }
+                    }
+                    scores[sk] = val
+                    if val > rmax { rmax = val }
+                }
+                let denom: f64 = 0.0f64
+                for sk in 0u64..seq_k {
+                    let e = if scores[sk] < -1.0e30f32 { 0.0f64 } else { std.f64.exp((scores[sk] - rmax).to_f64()) }
+                    scores[sk] = e.to_f32()
+                    denom += e
+                }
+                let inv_d = if denom > 0.0f64 { (1.0f64 / denom).to_f32() } else { 0.0f32 }
+                for d in 0u64..head_dim {
+                    let acc: f64 = 0.0f64
+                    for sk in 0u64..seq_k {
+                        let v_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                        acc += (scores[sk] * inv_d).to_f64() * vv[v_base + d].to_f64()
+                    }
+                    out_data[q_base + d] = acc.to_f32()
+                }
+            }
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, qm.shape, qm.rank, false)
 }
 
 /// Scaled dot-product attention with optional bool or additive float `attn_mask`.
@@ -637,13 +743,28 @@ pub fn Context.masked_fill(mut ctx: Context, a: Tensor, mask: Tensor, value: f32
         return ctx.dev_where(mask_dev, fill_t, a)?
     }
     let mm = ctx.resolve_meta(mask)?
-    let xv = ctx.to_f32_vec(a)?
-    let mb = ctx.to_raw_bytes(mask)?
-    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    let (bs, br) = broadcast_shapes(meta.shape, meta.rank, mm.shape, mm.rank)?
+    let shape_ok = br == meta.rank
+    if shape_ok {
+        for d in 0u64..meta.rank.to_u64() {
+            if bs[d] != meta.shape[d] { shape_ok = false }
+        }
+    }
+    if !shape_ok {
+        fail MarrowError.ShapeMismatch { detail: "masked_fill mask shape cannot broadcast into input shape" }
+    }
+    let out_numel = compute_numel(meta.shape, meta.rank)
     let m_len = compute_numel(mm.shape, mm.rank)
-    for i in 0u64..xv.len() {
-        let flag = mb[i % m_len]
-        out_data[i] = if flag != 0u8 { value } else { xv[i] }
+    if out_numel > 0u64 && m_len == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "masked_fill cannot broadcast empty mask into non-empty input" }
+    }
+    let xv = ctx.to_f32_vec(a)?
+    let mv = ctx.to_bool_vec(mask)?
+    let sm = broadcast_strides(mm.shape, contiguous_strides(mm.shape, mm.rank), mm.rank, meta.shape, meta.rank)
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel {
+        let flag = mv[flat_index(0i64, meta.shape, sm, meta.rank, i)]
+        out_data[i] = if flag { value } else { xv[i] }
     }
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
@@ -677,7 +798,7 @@ pub fn Context.tril(mut ctx: Context, a: Tensor, diagonal: i64) -> Tensor needs 
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
     let mat_sz = rows * cols
-    let batches = xv.len() / mat_sz
+    let batches = if mat_sz == 0u64 { 0u64 } else { xv.len() / mat_sz }
     for b in 0u64..batches {
         let base = b * mat_sz
         for r in 0u64..rows {
@@ -702,7 +823,7 @@ pub fn Context.triu(mut ctx: Context, a: Tensor, diagonal: i64) -> Tensor needs 
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
     let mat_sz = rows * cols
-    let batches = xv.len() / mat_sz
+    let batches = if mat_sz == 0u64 { 0u64 } else { xv.len() / mat_sz }
     for b in 0u64..batches {
         let base = b * mat_sz
         for r in 0u64..rows {

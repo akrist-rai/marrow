@@ -341,6 +341,7 @@ __global__ void d_softmax_axis_f32(const void* inp, void* out, uint64_t outer, u
         __syncthreads();
     }
     float gmax = sm[0];
+    __syncthreads();
 
     float lsum = 0.0f;
     for (uint64_t d = tid; d < dim_size; d += blockDim.x) {
@@ -455,6 +456,7 @@ __global__ void d_ce_fwd_bwd_ext(
         __syncthreads();
     }
     float gmax = sm[0];
+    __syncthreads();
     float lsum = 0.0f;
     float lsum_logits = 0.0f;
     for (uint64_t c = tid; c < vocab; c += blockDim.x) {
@@ -469,6 +471,7 @@ __global__ void d_ce_fwd_bwd_ext(
         __syncthreads();
     }
     float gsum = sm[0];
+    __syncthreads();
     float log_den = gmax + logf(gsum);
     float inv_c = 1.0f / (float)vocab;
     float inv_valid = (valid_count > 0.0f) ? (1.0f / valid_count) : 0.0f;
@@ -543,6 +546,7 @@ __global__ void d_groupnorm_fwd_f32(
         __syncthreads();
     }
     float mean = sm[0] / (float)span;
+    __syncthreads();
 
     float lv = 0.0f;
     for (uint64_t k = tid; k < span; k += blockDim.x) {

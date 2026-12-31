@@ -16,6 +16,7 @@ pub extern service CudaSys {
     fn event_record(ev: u64, stream: u64) -> i32 = "marrow_cuda_event_record"
     fn stream_wait_event(stream: u64, ev: u64) -> i32 = "marrow_cuda_stream_wait_event"
     fn event_query(ev: u64) -> i32 = "marrow_cuda_event_query"
+    fn event_sync(ev: u64) -> i32 = "marrow_cuda_event_sync"
     fn h2d_async(dst_dev: u64, @ptr src_host: [f32], bytes: u64, stream: u64) -> i32 = "marrow_cuda_h2d_async"
     fn d2h_async(@ptr mut dst_host: [f32], src_dev: u64, bytes: u64, stream: u64) -> i32 = "marrow_cuda_d2h_async"
     fn graph_begin(stream: u64) -> i32 = "marrow_cuda_graph_begin"

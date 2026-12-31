@@ -164,7 +164,14 @@ pub enum GradNode {
     AddScalar { input: SavedTensor, scalar: f32 }
     ActExt { op: ActExtKind, input: SavedTensor }
     AffineScan { decay: SavedTensor, drive: SavedTensor, state: SavedTensor }
-    Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, out: Option<SavedTensor>, lse: Option<SavedTensor>, is_causal: bool, scale: f32 }
+    CausalConv1d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, silu: bool }
+    GdnChunk { q: SavedTensor, k: SavedTensor, v: SavedTensor, log_g: SavedTensor, beta: SavedTensor, init_state: Option<SavedTensor>, ckpts: SavedTensor, shift_key: bool, final_node: u64 }
+    GdnChunkFinal { out_node: u64 }
+    MomGdnChunk { q: SavedTensor, k: SavedTensor, v: SavedTensor, log_g: SavedTensor, beta: SavedTensor, theta: SavedTensor, init_s: Option<SavedTensor>, init_m: Option<SavedTensor>, s_ckpts: SavedTensor, m_ckpts: SavedTensor, shift_key: bool, final_s_node: u64, final_m_node: u64 }
+    MomGdnChunkFinal { out_node: u64 }
+    SparseGdn { q: SavedTensor, k: SavedTensor, v: SavedTensor, log_g: SavedTensor, beta: SavedTensor, r_weights: SavedTensor, init_state: Option<SavedTensor>, ckpts: SavedTensor, shift_key: bool, final_node: u64 }
+    SparseGdnFinal { out_node: u64 }
+    Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, out: Option<SavedTensor>, lse: Option<SavedTensor>, is_causal: bool, window_size: u64, scale: f32 }
     RoPE { input: SavedTensor, theta: f32, seq_len: u64 }
     RoPEOffset { input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64 }
     Conv1d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, stride: u64, pad: u64, dilation: u64, groups: u64 }
@@ -198,8 +205,9 @@ pub enum GradNode {
     MaskedFill { input: SavedTensor, mask: SavedTensor }
     ScatterAdd { input: SavedTensor, index: SavedTensor, src: SavedTensor, dim: i64 }
     TriMask { input: SavedTensor, diagonal: i64, upper: bool }
-    FrozenQuantLinear { input: SavedTensor, packed: SavedTensor, scales: SavedTensor, zeros: Option<SavedTensor>, rows: u64, cols: u64, group_size: u64, is_nf4: bool, compute_dtype: marrow_core.DType }
+    FrozenQuantLinear { input: SavedTensor, packed: SavedTensor, scales: SavedTensor, zeros: Option<SavedTensor>, bias: Option<SavedTensor>, rows: u64, cols: u64, group_size: u64, is_nf4: bool, compute_dtype: marrow_core.DType }
     ChunkedCrossEntropy { hidden: SavedTensor, lm_head: SavedTensor, targets: SavedTensor, ignore_index: i64, label_smoothing: f32, chunk_size: u64 }
+    AllReduce { input: SavedTensor }
 }
 
 pub fn clone_marrow_error(err: marrow_core.MarrowError) -> marrow_core.MarrowError {
@@ -256,7 +264,14 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.AddScalar { input, scalar } => GradNode.AddScalar { input: input, scalar: scalar }
         GradNode.ActExt { op, input } => GradNode.ActExt { op: op, input: input }
         GradNode.AffineScan { decay, drive, state } => GradNode.AffineScan { decay: decay, drive: drive, state: state }
-        GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, out: out, lse: lse, is_causal: is_causal, scale: scale }
+        GradNode.CausalConv1d { input, weight, bias, silu } => GradNode.CausalConv1d { input: input, weight: weight, bias: bias, silu: silu }
+        GradNode.GdnChunk { q, k, v, log_g, beta, init_state, ckpts, shift_key, final_node } => GradNode.GdnChunk { q: q, k: k, v: v, log_g: log_g, beta: beta, init_state: init_state, ckpts: ckpts, shift_key: shift_key, final_node: final_node }
+        GradNode.GdnChunkFinal { out_node } => GradNode.GdnChunkFinal { out_node: out_node }
+        GradNode.MomGdnChunk { q, k, v, log_g, beta, theta, init_s, init_m, s_ckpts, m_ckpts, shift_key, final_s_node, final_m_node } => GradNode.MomGdnChunk { q: q, k: k, v: v, log_g: log_g, beta: beta, theta: theta, init_s: init_s, init_m: init_m, s_ckpts: s_ckpts, m_ckpts: m_ckpts, shift_key: shift_key, final_s_node: final_s_node, final_m_node: final_m_node }
+        GradNode.MomGdnChunkFinal { out_node } => GradNode.MomGdnChunkFinal { out_node: out_node }
+        GradNode.SparseGdn { q, k, v, log_g, beta, r_weights, init_state, ckpts, shift_key, final_node } => GradNode.SparseGdn { q: q, k: k, v: v, log_g: log_g, beta: beta, r_weights: r_weights, init_state: init_state, ckpts: ckpts, shift_key: shift_key, final_node: final_node }
+        GradNode.SparseGdnFinal { out_node } => GradNode.SparseGdnFinal { out_node: out_node }
+        GradNode.Sdpa { q, k, v, mask, out, lse, is_causal, window_size, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, out: out, lse: lse, is_causal: is_causal, window_size: window_size, scale: scale }
         GradNode.RoPE { input, theta, seq_len } => GradNode.RoPE { input: input, theta: theta, seq_len: seq_len }
         GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => GradNode.RoPEOffset { input: input, theta: theta, seq_len: seq_len, pos_offset: pos_offset }
         GradNode.Conv1d { input, weight, bias, stride, pad, dilation, groups } => GradNode.Conv1d { input: input, weight: weight, bias: bias, stride: stride, pad: pad, dilation: dilation, groups: groups }
@@ -290,8 +305,9 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.MaskedFill { input, mask } => GradNode.MaskedFill { input: input, mask: mask }
         GradNode.ScatterAdd { input, index, src, dim } => GradNode.ScatterAdd { input: input, index: index, src: src, dim: dim }
         GradNode.TriMask { input, diagonal, upper } => GradNode.TriMask { input: input, diagonal: diagonal, upper: upper }
-        GradNode.FrozenQuantLinear { input, packed, scales, zeros, rows, cols, group_size, is_nf4, compute_dtype } => GradNode.FrozenQuantLinear { input: input, packed: packed, scales: scales, zeros: zeros, rows: rows, cols: cols, group_size: group_size, is_nf4: is_nf4, compute_dtype: compute_dtype }
+        GradNode.FrozenQuantLinear { input, packed, scales, zeros, bias, rows, cols, group_size, is_nf4, compute_dtype } => GradNode.FrozenQuantLinear { input: input, packed: packed, scales: scales, zeros: zeros, bias: bias, rows: rows, cols: cols, group_size: group_size, is_nf4: is_nf4, compute_dtype: compute_dtype }
         GradNode.ChunkedCrossEntropy { hidden, lm_head, targets, ignore_index, label_smoothing, chunk_size } => GradNode.ChunkedCrossEntropy { hidden: hidden, lm_head: lm_head, targets: targets, ignore_index: ignore_index, label_smoothing: label_smoothing, chunk_size: chunk_size }
+        GradNode.AllReduce { input } => GradNode.AllReduce { input: input }
     }
 }
 

@@ -74,14 +74,14 @@ Standalone quantized GEMM matched pure-Blood CPU SIMD within `0.0000019` on CUDA
 
 | Host | Model | Mode | Decode (tok/s) | Speed vs FP16 | Weight memory (MB) | Memory vs FP16 | Prefill (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| RTX 3060 | Llama 8L d768 | F32 | 968.63 | 0.66x | 251.71 | 1.82x | 2.33 |
-| RTX 3060 | Llama 8L d768 | FP16 | 1468.07 | 1.00x | 138.46 | 1.00x | 1.56 |
-| RTX 3060 | Llama 8L d768 | INT8 | 1771.31 | 1.21x | 82.10 | 0.59x | 2.03 |
-| RTX 3060 | Llama 8L d768 | INT4 g64 | 1991.08 | 1.36x | 60.61 | 0.44x | 2.01 |
-| RTX 3060 | Llama 12L d1024 | F32 | 435.56 | 0.60x | 608.28 | 1.90x | 4.65 |
-| RTX 3060 | Llama 12L d1024 | FP16 | 727.70 | 1.00x | 320.97 | 1.00x | 2.64 |
-| RTX 3060 | Llama 12L d1024 | INT8 | 1020.35 | 1.40x | 177.79 | 0.55x | 4.13 |
-| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1083.70 | 1.49x | 123.44 | 0.38x | 4.21 |
+| RTX 3060 | Llama 8L d768 | F32 | 966.27 | 0.66x | 251.71 | 1.82x | 2.22 |
+| RTX 3060 | Llama 8L d768 | FP16 | 1473.12 | 1.00x | 138.46 | 1.00x | 1.21 |
+| RTX 3060 | Llama 8L d768 | INT8 | 1796.33 | 1.22x | 82.10 | 0.59x | 1.97 |
+| RTX 3060 | Llama 8L d768 | INT4 g64 | 2030.49 | 1.38x | 60.61 | 0.44x | 1.89 |
+| RTX 3060 | Llama 12L d1024 | F32 | 416.51 | 0.57x | 608.28 | 1.90x | 4.90 |
+| RTX 3060 | Llama 12L d1024 | FP16 | 727.61 | 1.00x | 320.97 | 1.00x | 2.54 |
+| RTX 3060 | Llama 12L d1024 | INT8 | 972.46 | 1.34x | 177.79 | 0.55x | 4.36 |
+| RTX 3060 | Llama 12L d1024 | INT4 g64 | 1066.10 | 1.47x | 123.44 | 0.39x | 4.39 |
 | Apple M5 | Llama 8L d768 | F32 | 425.92 | 0.60x | 251.71 | 1.82x | 5.67 |
 | Apple M5 | Llama 8L d768 | FP16 | 709.41 | 1.00x | 138.46 | 1.00x | 2.51 |
 | Apple M5 | Llama 8L d768 | INT8 | 1030.09 | 1.45x | 82.10 | 0.59x | 2.53 |
@@ -98,8 +98,8 @@ Standalone quantized GEMM matched pure-Blood CPU SIMD within `0.0000019` on CUDA
 | Host | Model | Mode | marrow (tok/s) | PyTorch Graph/MPS (tok/s) | MLX (tok/s) |
 | --- | --- | --- | ---: | ---: | ---: |
 | RTX 3060 | Llama 4L d512 | FP16 | 3595.72 | 1753.73 | n/a |
-| RTX 3060 | Llama 8L d768 | FP16 | 1468.07 | 760.25 | n/a |
-| RTX 3060 | Llama 12L d1024 | FP16 | 727.70 | 439.86 | n/a |
+| RTX 3060 | Llama 8L d768 | FP16 | 1473.12 | 760.25 | n/a |
+| RTX 3060 | Llama 12L d1024 | FP16 | 727.61 | 439.86 | n/a |
 | Apple M5 | Llama 4L d512 | FP16 | 1727.69 | 1437.14 | 1936.85 |
 | Apple M5 | Llama 8L d768 | FP16 | 709.41 | 646.32 | 763.66 |
 | Apple M5 | Llama 8L d768 | INT8 | 1030.09 | n/a | 1103.47 |

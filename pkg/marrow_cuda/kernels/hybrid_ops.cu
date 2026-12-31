@@ -777,3 +777,205 @@ extern "C" __global__ void h_sigmoid_scale_add_f32(
     const float sc = gate ? (1.0f / (1.0f + __expf(-g))) : 1.0f;
     out[idx] += sc * sh[idx];
 }
+
+/* Device-position single-token variants for CUDA Graph capture in marrow_hybrid_shim.c. */
+extern "C" __global__ void h_inc_pos_i32(int32_t* d_pos) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        d_pos[0] += 1;
+    }
+}
+
+extern "C" __global__ void h_partial_rope_devpos(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    const float* __restrict__ rope,
+    const int32_t* __restrict__ d_pos,
+    int32_t heads, int32_t d, int32_t rotary_dim
+) {
+    const size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t total = (size_t)heads * (size_t)d;
+    if (i >= total) return;
+    const int32_t j = (int32_t)(i % (size_t)d);
+    if (j >= rotary_dim) {
+        out[i] = in[i];
+        return;
+    }
+    const size_t pos = (size_t)d_pos[0];
+    const int32_t half = rotary_dim >> 1;
+    const int64_t shift = (j < half) ? (int64_t)half : -(int64_t)half;
+    const int32_t jh = (j < half) ? j : (j - half);
+    const float cv = rope[pos * (size_t)rotary_dim + (size_t)jh];
+    const float sv = rope[pos * (size_t)rotary_dim + (size_t)(jh + half)] * (shift > 0 ? -1.0f : 1.0f);
+    out[i] = cv * in[i] + sv * in[(int64_t)i + shift];
+}
+
+extern "C" __global__ void h_kv_write_q8_devpos(
+    const float* __restrict__ k_rot,
+    const float* __restrict__ v_in,
+    int8_t* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ k_scales,
+    int8_t* __restrict__ v_cache,
+    __nv_bfloat16* __restrict__ v_scales,
+    const int32_t* __restrict__ d_pos,
+    int32_t max_time, int32_t kv_heads, int32_t d
+) {
+    const int groups_per_head = d >> 5;
+    if (groups_per_head <= 0) return;
+    const int warp = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) >> 5;
+    const int total_warps = kv_heads * groups_per_head;
+    if (warp >= total_warps) return;
+    const int lane = (int)(threadIdx.x & 31u);
+    const int group_idx = warp % groups_per_head;
+    const int head = warp / groups_per_head;
+    const int j = group_idx * 32 + lane;
+    const int pos = d_pos[0];
+    const size_t src = (size_t)head * (size_t)d + (size_t)j;
+    const float kv = k_rot[src];
+    const float vv = v_in[src];
+    float k_max = fabsf(kv);
+    float v_max = fabsf(vv);
+    int k_bad = isfinite(kv) ? 0 : 1;
+    int v_bad = isfinite(vv) ? 0 : 1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffffu, k_max, off));
+        v_max = fmaxf(v_max, __shfl_xor_sync(0xffffffffu, v_max, off));
+        k_bad |= __shfl_xor_sync(0xffffffffu, k_bad, off);
+        v_bad |= __shfl_xor_sync(0xffffffffu, v_bad, off);
+    }
+    const float ks = (!k_bad && k_max > 0.0f) ? (k_max / 127.0f) : 0.0f;
+    const float vs = (!v_bad && v_max > 0.0f) ? (v_max / 127.0f) : 0.0f;
+    const float ki = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+    const float vi = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+    int qk = k_bad ? 0 : __float2int_rn(kv * ki);
+    int qv = v_bad ? 0 : __float2int_rn(vv * vi);
+    qk = (qk < -127) ? -127 : ((qk > 127) ? 127 : qk);
+    qv = (qv < -127) ? -127 : ((qv > 127) ? 127 : qv);
+    const size_t dst = ((size_t)head * (size_t)max_time + (size_t)pos) * (size_t)d + (size_t)j;
+    k_cache[dst] = (int8_t)qk;
+    v_cache[dst] = (int8_t)qv;
+    if (lane == 0) {
+        const size_t sd = ((size_t)head * (size_t)max_time + (size_t)pos) * (size_t)groups_per_head + (size_t)group_idx;
+        k_scales[sd] = __float2bfloat16_rn(k_bad ? NAN : ks);
+        v_scales[sd] = __float2bfloat16_rn(v_bad ? NAN : vs);
+    }
+}
+
+extern "C" __global__ void h_kv_attn_gated_q8_vec256_devpos(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ k_scales,
+    const int8_t* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ v_scales,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    const int32_t* __restrict__ d_pos,
+    int32_t max_time, int32_t heads, int32_t kv_heads
+) {
+    constexpr int D = 256;
+    constexpr int STRIDE = 260;
+    constexpr int GROUPS = 8;
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8 * STRIDE];
+
+    const int head = (int)blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int end = d_pos[0] + 1;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int group = lane >> 2;
+    const float scale = 0.0625f;
+
+    const float4* q4 = reinterpret_cast<const float4*>(q + (size_t)head * D);
+    const float4 q0r = __ldg(q4 + lane * 2);
+    const float4 q1r = __ldg(q4 + lane * 2 + 1);
+    const float q0 = q0r.x * scale, q1 = q0r.y * scale, q2 = q0r.z * scale, q3 = q0r.w * scale;
+    const float q4v = q1r.x * scale, q5 = q1r.y * scale, q6 = q1r.z * scale, q7 = q1r.w * scale;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    const int2* k_base = reinterpret_cast<const int2*>(k_cache + (size_t)kv_head * (size_t)max_time * D);
+    const __nv_bfloat16* ks_base = k_scales + (size_t)kv_head * (size_t)max_time * GROUPS;
+    const int2* v_base = reinterpret_cast<const int2*>(v_cache + (size_t)kv_head * (size_t)max_time * D);
+    const __nv_bfloat16* vs_base = v_scales + (size_t)kv_head * (size_t)max_time * GROUPS;
+
+    float max_score = -FLT_MAX;
+    float sum_exp = 0.0f;
+    for (int kp = warp; kp < end; kp += 8) {
+        const int2 kv = __ldg(k_base + (size_t)kp * 32u + lane);
+        const float ks = __bfloat162float(__ldg(ks_base + (size_t)kp * GROUPS + group));
+        const int kx = kv.x, ky = kv.y;
+        float dot = fmaf(q0, (float)(int8_t)(kx & 0xFF),
+                    fmaf(q1, (float)(int8_t)((kx >> 8) & 0xFF),
+                    fmaf(q2, (float)(int8_t)((kx >> 16) & 0xFF),
+                         q3 * (float)(int8_t)(kx >> 24))));
+        dot = fmaf(q4v, (float)(int8_t)(ky & 0xFF),
+              fmaf(q5, (float)(int8_t)((ky >> 8) & 0xFF),
+              fmaf(q6, (float)(int8_t)((ky >> 16) & 0xFF),
+              fmaf(q7, (float)(int8_t)(ky >> 24), dot))));
+        dot = mh_warp_sum(dot * ks);
+        const float next_max = fmaxf(max_score, dot);
+        const float alpha = (sum_exp > 0.0f) ? __expf(max_score - next_max) : 0.0f;
+        const float weight = __expf(dot - next_max);
+        max_score = next_max;
+        sum_exp = sum_exp * alpha + weight;
+        const int2 vv = __ldg(v_base + (size_t)kp * 32u + lane);
+        const float wv = weight * __bfloat162float(__ldg(vs_base + (size_t)kp * GROUPS + group));
+        const int vx = vv.x, vy = vv.y;
+        a0 = fmaf(wv, (float)(int8_t)(vx & 0xFF), a0 * alpha);
+        a1 = fmaf(wv, (float)(int8_t)((vx >> 8) & 0xFF), a1 * alpha);
+        a2 = fmaf(wv, (float)(int8_t)((vx >> 16) & 0xFF), a2 * alpha);
+        a3 = fmaf(wv, (float)(int8_t)(vx >> 24), a3 * alpha);
+        a4 = fmaf(wv, (float)(int8_t)(vy & 0xFF), a4 * alpha);
+        a5 = fmaf(wv, (float)(int8_t)((vy >> 8) & 0xFF), a5 * alpha);
+        a6 = fmaf(wv, (float)(int8_t)((vy >> 16) & 0xFF), a6 * alpha);
+        a7 = fmaf(wv, (float)(int8_t)(vy >> 24), a7 * alpha);
+    }
+    if (lane == 0) {
+        s_max[warp] = max_score;
+        s_sum[warp] = sum_exp;
+    }
+    float4* s_acc4 = reinterpret_cast<float4*>(s_acc + warp * STRIDE);
+    s_acc4[lane * 2] = make_float4(a0, a1, a2, a3);
+    s_acc4[lane * 2 + 1] = make_float4(a4, a5, a6, a7);
+    __syncthreads();
+    if (warp == 0) {
+        float gmax = -FLT_MAX;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) gmax = fmaxf(gmax, s_max[w]);
+        float gsum = 0.0f;
+        float fac[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            fac[w] = (s_sum[w] > 0.0f) ? __expf(s_max[w] - gmax) : 0.0f;
+            gsum += s_sum[w] * fac[w];
+        }
+        const float inv = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        float4 m0 = make_float4(0, 0, 0, 0), m1 = make_float4(0, 0, 0, 0);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float f = fac[w];
+            if (f != 0.0f) {
+                const float4* wa = reinterpret_cast<const float4*>(s_acc + w * STRIDE);
+                const float4 v0 = wa[lane * 2], v1 = wa[lane * 2 + 1];
+                m0.x = fmaf(v0.x, f, m0.x); m0.y = fmaf(v0.y, f, m0.y);
+                m0.z = fmaf(v0.z, f, m0.z); m0.w = fmaf(v0.w, f, m0.w);
+                m1.x = fmaf(v1.x, f, m1.x); m1.y = fmaf(v1.y, f, m1.y);
+                m1.z = fmaf(v1.z, f, m1.z); m1.w = fmaf(v1.w, f, m1.w);
+            }
+        }
+        float4* out4 = reinterpret_cast<float4*>(out + (size_t)head * D);
+        const float4* g4 = reinterpret_cast<const float4*>(gate + (size_t)head * D);
+        const float4 g0 = __ldg(g4 + lane * 2), g1 = __ldg(g4 + lane * 2 + 1);
+        out4[lane * 2] = make_float4(
+            m0.x * inv / (1.0f + __expf(-g0.x)),
+            m0.y * inv / (1.0f + __expf(-g0.y)),
+            m0.z * inv / (1.0f + __expf(-g0.z)),
+            m0.w * inv / (1.0f + __expf(-g0.w)));
+        out4[lane * 2 + 1] = make_float4(
+            m1.x * inv / (1.0f + __expf(-g1.x)),
+            m1.y * inv / (1.0f + __expf(-g1.y)),
+            m1.z * inv / (1.0f + __expf(-g1.z)),
+            m1.w * inv / (1.0f + __expf(-g1.w)));
+    }
+}

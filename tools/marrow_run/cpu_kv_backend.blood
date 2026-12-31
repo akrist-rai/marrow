@@ -908,6 +908,13 @@ fn upload_hybrid_prefix(
         hcfg.attn_logit_softcap, hcfg.final_logit_softcap, hcfg.sliding_window, hcfg.swa_pattern,
     )
     hybrid_gpu_check(flags, "architecture flags")?
+    if hcfg.rope_scale_type != 0u8 {
+        let rrc = RunGpuSys.kv_set_rope_scaling(
+            handle, hcfg.rope_scale_type.to_i32(), hcfg.rope_factor,
+            hcfg.rope_low_freq_factor, hcfg.rope_high_freq_factor, hcfg.rope_orig_ctx,
+        )
+        hybrid_gpu_check(rrc, "rope scaling")?
+    }
     let q_dim = hcfg.heads * eff_hd
     let kv_dim = hcfg.kv_heads * eff_hd
     let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())
@@ -916,9 +923,26 @@ fn upload_hybrid_prefix(
         let pfx = "model.layers.${li}"
         let base_slot = 1u64 + li * 9u64
         let n1 = kv_dense_f32(store, "${pfx}.input_layernorm.weight", [hcfg.dim])?
-        let n2 = kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        let has_pre_ffn = store.entries.lookup("${pfx}.pre_feedforward_layernorm.weight").is_some()
+        let n2 = if has_pre_ffn {
+            kv_dense_f32(store, "${pfx}.pre_feedforward_layernorm.weight", [hcfg.dim])?
+        } else {
+            kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        }
         hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot, n1.view_of(), n1.len()), "${pfx} input norm")?
-        hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot + 5u64, n2.view_of(), n2.len()), "${pfx} post-attention norm")?
+        hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot + 5u64, n2.view_of(), n2.len()), "${pfx} ffn norm")?
+        if has_pre_ffn {
+            let pan = kv_aux_f32(store, "${pfx}.post_attention_layernorm.weight", hcfg.dim, true)?
+            if !pan.is_empty() {
+                hybrid_gpu_check(RunGpuSys.kv_set_layer_aux(handle, li, 5i32, pan.view_of(), pan.len()), "${pfx} post-attention norm")?
+            }
+        }
+        if store.entries.lookup("${pfx}.post_feedforward_layernorm.weight").is_some() {
+            let pfn = kv_aux_f32(store, "${pfx}.post_feedforward_layernorm.weight", hcfg.dim, true)?
+            if !pfn.is_empty() {
+                hybrid_gpu_check(RunGpuSys.kv_set_layer_aux(handle, li, 6i32, pfn.view_of(), pfn.len()), "${pfx} post-feedforward norm")?
+            }
+        }
         gpu_upload_hf_weight(handle, base_slot + 1u64, store, "${pfx}.self_attn.q_proj.weight", q_dim, hcfg.dim, dmode, group_size)?
         gpu_upload_hf_weight(handle, base_slot + 2u64, store, "${pfx}.self_attn.k_proj.weight", kv_dim, hcfg.dim, dmode, group_size)?
         gpu_upload_hf_weight(handle, base_slot + 3u64, store, "${pfx}.self_attn.v_proj.weight", kv_dim, hcfg.dim, dmode, group_size)?
@@ -984,6 +1008,48 @@ test "HF CPU and hybrid decode preserve all stop IDs and reject transposed weigh
     assert(false)
 }
 
+fn write_generate_profile(
+    trace_path: str,
+    view_path: str,
+    model_path: str,
+    model_type: str,
+    device_name: str,
+    kv_dtype_req: str,
+    load_ms: f64,
+    prefill_ms: f64,
+    decode_ns: u64,
+    prompt_len: u64,
+    gen_len: u64,
+    weight_bytes: u64,
+    kv_bytes: u64,
+) needs { std.sys.Fs } {
+    if trace_path.is_empty() && view_path.is_empty() { return () }
+    let load_us = (load_ms * 1000.0f64).to_u64()
+    let pf_us = (prefill_ms * 1000.0f64).to_u64()
+    let dec_us = decode_ns / 1000u64
+    let rec = marrow_prof.TraceRecorder.new()
+    rec.record("generate.load", "io", 0u64, load_us, model_path.clone())
+    rec.record("generate.prefill", "exec", load_us, pf_us, "prompt=${prompt_len}")
+    rec.record("generate.decode", "exec", load_us + pf_us, dec_us, "gen=${gen_len}")
+    if !trace_path.is_empty() {
+        std.sys.write_text(trace_path, rec.to_perfetto_json()) catch { _ => {} }
+    }
+    if !view_path.is_empty() {
+        let vp = marrow_prof.SemanticProfile.new(model_path.clone(), model_type.clone(), device_name.clone())
+        vp.weight_bytes = weight_bytes
+        vp.kv_bytes = kv_bytes
+        vp.total_dur_us = load_us + pf_us + dec_us
+        let den = if (pf_us + dec_us) > 0u64 { (pf_us + dec_us).to_f64() } else { 1.0f64 }
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "prefill", kind: "Attention+FFN", count: prompt_len, params: 0u64, memory_bytes: weight_bytes, dur_us: pf_us, pct_time: pf_us.to_f64() * 100.0f64 / den })
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "decode", kind: "KV-Decode", count: gen_len, params: 0u64, memory_bytes: kv_bytes, dur_us: dec_us, pct_time: dec_us.to_f64() * 100.0f64 / den })
+        vp.ops.push(marrow_prof.SemanticOp { block_name: "prefill", op_name: "prompt_forward", shape: "seq=${prompt_len}", dtype: kv_dtype_req.clone(), dur_us: pf_us, bottleneck: pf_us > dec_us })
+        vp.ops.push(marrow_prof.SemanticOp { block_name: "decode", op_name: "autoregressive_decode", shape: "tokens=${gen_len}", dtype: kv_dtype_req.clone(), dur_us: dec_us, bottleneck: dec_us >= pf_us })
+        vp.kernels.push(marrow_prof.SemanticKernel { name: "generate.prefill", stream_id: 0u32, ts_us: load_us, dur_us: pf_us, grid: "-", block: "-", vram_bytes: weight_bytes + kv_bytes })
+        vp.kernels.push(marrow_prof.SemanticKernel { name: "generate.decode", stream_id: 0u32, ts_us: load_us + pf_us, dur_us: dec_us, grid: "-", block: "-", vram_bytes: weight_bytes + kv_bytes })
+        std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+    }
+}
+
 fn run_generate_hybrid_offload(
     model_dir: str,
     tok_path: str,
@@ -1006,6 +1072,8 @@ fn run_generate_hybrid_offload(
     deterministic: bool,
     kv_dtype_req: str,
     no_think: bool,
+    trace_path: str,
+    view_path: str,
     mut run_gram: RunGrammar,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, RunGpuSys, std.tasks.Tasks } {
     let resolved_tok = if tok_path.is_empty() { "${model_dir}/tokenizer.json" } else { tok_path.clone() }
@@ -1109,6 +1177,10 @@ fn run_generate_hybrid_offload(
     let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
     let tps = if dec_steps > 0u64 && decode_ns > 0u64 { dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
     let cpu_layers = total_depth - gpu_layers
+    write_generate_profile(
+        trace_path, view_path, model_dir.clone(), hcfg.model_type.clone(), "hybrid", kv_dtype_req.clone(),
+        load_ms, prefill_ms, decode_ns, p_u.len(), gen_ids.len(), gpu_wb + cpu_tail.weight_bytes, gpu_kvb + cpu_tail.kv_bytes,
+    )
     if json_mode || bench_mode {
         let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)
         let ps = ""; std.text.push_f64(mut ps, prefill_ms, 2u8)
@@ -1162,6 +1234,8 @@ fn run_generate_cpu(
     kv_dtype_req: str,
     chat_mode: bool,
     no_think: bool,
+    trace_path: str,
+    view_path: str,
     mut run_gram: RunGrammar,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, std.tasks.Tasks } {
     let resolved_tok = tok_path.clone()
@@ -1281,6 +1355,10 @@ fn run_generate_cpu(
         let final_text = finish_completion(tok, gen_u.view_of(), stop_strings, stream_text, emitted_bytes)
         let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
         let tps = if dec_steps > 0u64 && decode_ns > 0u64 { dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
+        write_generate_profile(
+            trace_path.clone(), view_path.clone(), model_path.clone(), eng.model_type.clone(), "cpu", kv_dtype_req.clone(),
+            load_ms, prefill_ms, decode_ns, p_ids.len(), gen_ids.len(), eng.weight_bytes, eng.kv_bytes,
+        )
 
         if json_mode || bench_mode {
             let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)

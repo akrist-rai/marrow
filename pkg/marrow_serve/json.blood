@@ -72,10 +72,15 @@ pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
         let b = bs[i]
         if b == 34u8 { out.push_str("\\\"") }
         else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
         else if b == 10u8 { out.push_str("\\n") }
         else if b == 13u8 { out.push_str("\\r") }
         else if b == 9u8 { out.push_str("\\t") }
-        else if b < 32u8 { out.push_str(" ") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+        }
         else { out.push_byte(b) }
     }
     out.push_byte(34u8)
@@ -350,43 +355,55 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
         if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
         skip_ws(mut c)
         if key == "model" {
-            req.model = parse_str(mut c)?
+            if !match_lit(mut c, "null") { req.model = parse_str(mut c)? }
         } else if key == "max_tokens" || key == "max_completion_tokens" {
-            let v = parse_number_f64(mut c)?
-            if v > 0.0f64 { req.max_tokens = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v > 0.0f64 { req.max_tokens = v.to_u64() }
+            }
         } else if key == "temperature" {
-            req.temperature = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.temperature = parse_number_f64(mut c)?.to_f32() }
         } else if key == "top_p" {
-            req.top_p = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.top_p = parse_number_f64(mut c)?.to_f32() }
         } else if key == "top_k" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.top_k = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.top_k = v.to_u64() }
+            }
         } else if key == "min_p" {
-            req.min_p = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.min_p = parse_number_f64(mut c)?.to_f32() }
         } else if key == "seed" {
-            req.seed = parse_number_f64(mut c)?.to_i64()
+            if !match_lit(mut c, "null") { req.seed = parse_number_f64(mut c)?.to_i64() }
         } else if key == "logprobs" {
             if match_lit(mut c, "true") { req.logprobs = true }
             else if match_lit(mut c, "false") { req.logprobs = false }
             else { skip_value(mut c)? }
         } else if key == "top_logprobs" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.top_logprobs = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.top_logprobs = v.to_u64() }
+            }
         } else if key == "n" {
-            let v = parse_number_f64(mut c)?
-            if v >= 1.0f64 { req.n = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 1.0f64 { req.n = v.to_u64() }
+            }
         } else if key == "presence_penalty" {
-            req.presence_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.presence_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "frequency_penalty" {
-            req.frequency_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.frequency_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "repetition_penalty" {
-            req.repetition_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.repetition_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "repeat_last_n" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
+            }
         } else if key == "tool_choice" {
             skip_ws(mut c)
-            if peek(c) is .Some(34u8) { req.tool_choice = parse_str(mut c)? }
+            if match_lit(mut c, "null") {
+                // Keep default tool_choice
+            } else if peek(c) is .Some(34u8) { req.tool_choice = parse_str(mut c)? }
             else {
                 let raw_tc = parse_raw_slice(mut c)?
                 req.tool_choice = raw_tc.clone()
@@ -425,7 +442,7 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
         } else if key == "response_format" {
             req.json_schema = parse_response_format_schema(mut c)?
         } else if key == "tools" {
-            req.tools_json = parse_raw_slice(mut c)?
+            if !match_lit(mut c, "null") { req.tools_json = parse_raw_slice(mut c)? }
         } else if key == "messages" {
             if !expect(mut c, 91u8) {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "messages must be array" }
@@ -467,9 +484,9 @@ pub fn parse_chat_completion_req(body: str) -> ChatCompletionReq fails { marrow_
                                 }
                                 else { skip_value(mut c)? }
                             } else if mk == "tool_call_id" {
-                                mtc_id = parse_str(mut c)?
+                                if !match_lit(mut c, "null") { mtc_id = parse_str(mut c)? }
                             } else if mk == "tool_calls" {
-                                mtc_json = parse_raw_slice(mut c)?
+                                if !match_lit(mut c, "null") { mtc_json = parse_raw_slice(mut c)? }
                             } else { skip_value(mut c)? }
                             if expect(mut c, 44u8) { continue }
                             if expect(mut c, 125u8) { break }
@@ -580,7 +597,7 @@ pub fn parse_text_completion_req(body: str) -> TextCompletionReq fails { marrow_
         if !expect(mut c, 58u8) { fail marrow_core.MarrowError.InvalidArchive { detail: "expected ':'" } }
         skip_ws(mut c)
         if key == "model" {
-            req.model = parse_str(mut c)?
+            if !match_lit(mut c, "null") { req.model = parse_str(mut c)? }
         } else if key == "prompt" {
             if peek(c) is .Some(34u8) {
                 req.prompt = parse_str(mut c)?
@@ -606,41 +623,51 @@ pub fn parse_text_completion_req(body: str) -> TextCompletionReq fails { marrow_
                 skip_value(mut c)?
             }
         } else if key == "max_tokens" || key == "max_completion_tokens" {
-            let v = parse_number_f64(mut c)?
-            if v > 0.0f64 { req.max_tokens = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v > 0.0f64 { req.max_tokens = v.to_u64() }
+            }
         } else if key == "temperature" {
-            req.temperature = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.temperature = parse_number_f64(mut c)?.to_f32() }
         } else if key == "top_p" {
-            req.top_p = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.top_p = parse_number_f64(mut c)?.to_f32() }
         } else if key == "top_k" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.top_k = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.top_k = v.to_u64() }
+            }
         } else if key == "min_p" {
-            req.min_p = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.min_p = parse_number_f64(mut c)?.to_f32() }
         } else if key == "seed" {
-            req.seed = parse_number_f64(mut c)?.to_i64()
+            if !match_lit(mut c, "null") { req.seed = parse_number_f64(mut c)?.to_i64() }
         } else if key == "logprobs" {
             if match_lit(mut c, "true") { req.logprobs = true }
-            else if match_lit(mut c, "false") { req.logprobs = false }
+            else if match_lit(mut c, "false") || match_lit(mut c, "null") { req.logprobs = false }
             else {
-                let lv = parse_number_f64(mut c) catch { _ => 0.0f64 }
+                let lv = parse_number_f64(mut c)?
                 req.logprobs = lv > 0.0f64
             }
         } else if key == "top_logprobs" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.top_logprobs = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.top_logprobs = v.to_u64() }
+            }
         } else if key == "n" {
-            let v = parse_number_f64(mut c)?
-            if v >= 1.0f64 { req.n = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 1.0f64 { req.n = v.to_u64() }
+            }
         } else if key == "presence_penalty" {
-            req.presence_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.presence_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "frequency_penalty" {
-            req.frequency_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.frequency_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "repetition_penalty" {
-            req.repetition_penalty = parse_number_f64(mut c)?.to_f32()
+            if !match_lit(mut c, "null") { req.repetition_penalty = parse_number_f64(mut c)?.to_f32() }
         } else if key == "repeat_last_n" {
-            let v = parse_number_f64(mut c)?
-            if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
+            if !match_lit(mut c, "null") {
+                let v = parse_number_f64(mut c)?
+                if v >= 0.0f64 { req.repeat_last_n = v.to_u64() }
+            }
         } else if key == "stream" {
             if match_lit(mut c, "true") { req.stream = true }
             else if match_lit(mut c, "false") { req.stream = false }

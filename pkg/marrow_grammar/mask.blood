@@ -56,6 +56,7 @@ pub struct GrammarState {
     pub first_byte_mask: [u64; 4]
     pub union_active: bool
     pub branches: Vec<SingleBranch>
+    pub ws_run: u8 = 0u8
 }
 
 pub struct ProbeScratch {
@@ -64,6 +65,7 @@ pub struct ProbeScratch {
     pub failed: bool
     pub union_active: bool
     pub branches: Vec<SingleBranch>
+    pub ws_run: u8 = 0u8
 }
 
 pub fn ProbeScratch.new() -> ProbeScratch {
@@ -105,6 +107,40 @@ fn mask_add_ws(mut m: [u64; 4]) {
     mask_set_byte(mut m, 9u8)
     mask_set_byte(mut m, 10u8)
     mask_set_byte(mut m, 13u8)
+}
+
+fn mask_clear_byte(mut m: [u64; 4], b: u8) {
+    let idx = (b / 64u8).to_u64()
+    let bit = (b % 64u8).to_u64()
+    m[idx] = m[idx] & ~(1u64 << bit)
+}
+
+fn mask_strip_ws(mut m: [u64; 4]) {
+    mask_clear_byte(mut m, 32u8)
+    mask_clear_byte(mut m, 9u8)
+    mask_clear_byte(mut m, 10u8)
+    mask_clear_byte(mut m, 13u8)
+}
+
+fn frame_is_literal_text(k: FrameKind) -> bool {
+    k == FrameKind.InString || k == FrameKind.InStringEscape || k == FrameKind.InStringUnicode ||
+    k == FrameKind.InEnumString || k == FrameKind.InObjectKey || k == FrameKind.InObjectKeyEscape ||
+    k == FrameKind.InObjectKeyUnicode
+}
+
+fn state_in_literal_text(st: view GrammarState) -> bool {
+    if st.union_active {
+        for bi in 0u64..st.branches.len() {
+            if st.branches[bi].alive && !st.branches[bi].stack.is_empty() {
+                if frame_is_literal_text(st.branches[bi].stack[st.branches[bi].stack.len() - 1u64].kind) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if st.stack.is_empty() { return false }
+    frame_is_literal_text(st.stack[st.stack.len() - 1u64].kind)
 }
 
 fn mask_add_digits(mut m: [u64; 4]) {
@@ -381,15 +417,20 @@ fn pattern_matches(pattern: str, txt: [u8], allow_partial: bool) -> bool {
     // Top-level alternation split on unescaped '|' outside '[...]'.
     let start: u64 = 0u64
     let in_cls = false
-    for i in 0u64..pb.len() {
+    let i: u64 = 0u64
+    while i < pb.len() {
         let ch = pb[i]
-        if ch == 92u8 { continue }
+        if ch == 92u8 {
+            i += 2u64
+            continue
+        }
         if ch == 91u8 { in_cls = true }
         else if ch == 93u8 { in_cls = false }
         else if ch == 124u8 && !in_cls {
             if regex_match_rec(pb[start..i], 0u64, txt, 0u64, allow_partial, 0u64) { return true }
             start = i + 1u64
         }
+        i += 1u64
     }
     regex_match_rec(pb[start..pb.len()], 0u64, txt, 0u64, allow_partial, 0u64)
 }
@@ -460,13 +501,16 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
     let node = schema.nodes[top.schema_idx]
     match top.kind {
         FrameKind.ExpectValue => {
+            mask_add_ws(mut m)
             add_value_start_bytes(schema, node, mut m, 0u64)
         }
         FrameKind.InObjectStart => {
+            mask_add_ws(mut m)
             if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 34u8) }
             if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
         }
         FrameKind.InObjectNextKey => {
+            mask_add_ws(mut m)
             mask_set_byte(mut m, 34u8)
         }
         FrameKind.InObjectKey => {
@@ -491,8 +535,9 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
         FrameKind.InObjectKeyUnicode => {
             mask_add_hex(mut m)
         }
-        FrameKind.InObjectAfterKey => { mask_set_byte(mut m, 58u8) }
+        FrameKind.InObjectAfterKey => { mask_add_ws(mut m); mask_set_byte(mut m, 58u8) }
         FrameKind.InObjectColon => {
+            mask_add_ws(mut m)
             if top.active_prop >= 0i64 {
                 let pn = schema.nodes[node.props[top.active_prop.to_u64()].schema_idx]
                 add_value_start_bytes(schema, pn, mut m, 0u64)
@@ -501,16 +546,19 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
             }
         }
         FrameKind.InObjectAfterValue => {
+            mask_add_ws(mut m)
             if has_unseen_prop(node, top.seen_bits) { mask_set_byte(mut m, 44u8) }
             if all_required_seen(node, top.seen_bits) { mask_set_byte(mut m, 125u8) }
         }
         FrameKind.InArrayStart => {
+            mask_add_ws(mut m)
             if node.min_items <= 0i64 { mask_set_byte(mut m, 93u8) }
             if node.max_items != 0i64 {
                 add_value_start_bytes(schema, schema.nodes[node.item_idx], mut m, 0u64)
             }
         }
         FrameKind.InArrayAfterValue => {
+            mask_add_ws(mut m)
             if node.max_items < 0i64 || top.arr_count < node.max_items.to_u64() { mask_set_byte(mut m, 44u8) }
             if node.min_items < 0i64 || top.arr_count >= node.min_items.to_u64() { mask_set_byte(mut m, 93u8) }
         }
@@ -563,16 +611,21 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
 
 pub fn compute_first_byte_mask(schema: view GrammarSchema, st: view GrammarState) -> [u64; 4] {
     if st.failed { return mask_clear() }
-    if st.union_active {
-        let m = mask_clear()
+    let m = if st.union_active {
+        let um = mask_clear()
         for bi in 0u64..st.branches.len() {
             if st.branches[bi].alive {
-                m = mask_or(mut m, compute_first_byte_mask_raw(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of()))
+                um = mask_or(mut um, compute_first_byte_mask_raw(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of()))
             }
         }
-        return m
+        um
+    } else {
+        compute_first_byte_mask_raw(schema, st.stack.view_of(), st.key_buf.view_of())
     }
-    compute_first_byte_mask_raw(schema, st.stack.view_of(), st.key_buf.view_of())
+    if st.ws_run >= 2u8 && !state_in_literal_text(st) {
+        mask_strip_ws(mut m)
+    }
+    m
 }
 
 pub fn GrammarState.new(schema: view GrammarSchema) -> GrammarState {
@@ -619,32 +672,51 @@ pub fn GrammarState.clone_state(st: view GrammarState) -> GrammarState {
         first_byte_mask: st.first_byte_mask,
         union_active: st.union_active,
         branches: move nb,
+        ws_run: st.ws_run,
     }
 }
 
-fn stack_is_complete(stack: [GrammarFrame]) -> bool {
+fn stack_is_complete(schema: view GrammarSchema, stack: [GrammarFrame], key_buf: [u8]) -> bool {
     if stack.is_empty() { return false }
     if stack.len() == 1u64 { return stack[0u64].kind == FrameKind.Done }
     if stack.len() == 2u64 {
         let tk = stack[1u64].kind
-        return tk == FrameKind.InNumberInt0 || tk == FrameKind.InNumberInt ||
-            tk == FrameKind.InNumberFrac || tk == FrameKind.InNumberExp
+        if tk == FrameKind.InNumberInt0 || tk == FrameKind.InNumberInt ||
+            tk == FrameKind.InNumberFrac || tk == FrameKind.InNumberExp {
+            return check_number_bounds(schema.nodes[stack[1u64].schema_idx], key_buf)
+        }
     }
     false
 }
 
-pub fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool {
-    let _ = schema
+fn stack_is_closed(stack: [GrammarFrame]) -> bool {
+    stack.len() == 1u64 && stack[0u64].kind == FrameKind.Done
+}
+
+pub fn GrammarState.is_closed(st: view GrammarState) -> bool {
     if st.failed { return false }
     if st.union_active {
         for i in 0u64..st.branches.len() {
-            if st.branches[i].alive && stack_is_complete(st.branches[i].stack.view_of()) {
+            if st.branches[i].alive && stack_is_closed(st.branches[i].stack.view_of()) {
                 return true
             }
         }
         return false
     }
-    stack_is_complete(st.stack.view_of())
+    stack_is_closed(st.stack.view_of())
+}
+
+pub fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool {
+    if st.failed { return false }
+    if st.union_active {
+        for i in 0u64..st.branches.len() {
+            if st.branches[i].alive && stack_is_complete(schema, st.branches[i].stack.view_of(), st.branches[i].key_buf.view_of()) {
+                return true
+            }
+        }
+        return false
+    }
+    stack_is_complete(schema, st.stack.view_of(), st.key_buf.view_of())
 }
 
 fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_buf: Vec<u8>, b: u8) -> bool {
@@ -918,7 +990,7 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
                 return true
             }
             if b < 32u8 { return false }
-            if node.max_len >= 0i64 && top.str_len >= node.max_len.to_u64() { return false }
+            if (b & 0xC0u8) != 0x80u8 && node.max_len >= 0i64 && top.str_len >= node.max_len.to_u64() { return false }
             if !node.pattern.is_empty() {
                 key_buf.push(b)
                 if !pattern_matches(node.pattern, key_buf.view_of(), true) { return false }
@@ -937,6 +1009,18 @@ fn step_raw(schema: view GrammarSchema, mut stack: Vec<GrammarFrame>, mut key_bu
                 return true
             }
             if b == 34u8 || b == 92u8 || b == 47u8 || b == 98u8 || b == 102u8 || b == 110u8 || b == 114u8 || b == 116u8 {
+                if !node.pattern.is_empty() {
+                    let unesc = if b == 34u8 { 34u8 }
+                        else if b == 92u8 { 92u8 }
+                        else if b == 47u8 { 47u8 }
+                        else if b == 98u8 { 8u8 }
+                        else if b == 102u8 { 12u8 }
+                        else if b == 110u8 { 10u8 }
+                        else if b == 114u8 { 13u8 }
+                        else { 9u8 }
+                    key_buf.push(unesc)
+                    if !pattern_matches(node.pattern, key_buf.view_of(), true) { return false }
+                }
                 let f = make_frame(FrameKind.InString, top.schema_idx)
                 f.str_len = top.str_len
                 stack[top_idx] = f
@@ -1137,21 +1221,40 @@ fn try_expand_union_at_top(schema: view GrammarSchema, stack: [GrammarFrame], ke
 fn step_byte_internal(schema: view GrammarSchema, mut st: GrammarState, b: u8) -> bool {
     if st.failed { return false }
     if st.union_active {
-        let alive_n: u64 = 0u64
-        let last_idx: u64 = 0u64
+        let next_branches = Vec.new<SingleBranch>()
         for bi in 0u64..st.branches.len() {
             if !st.branches[bi].alive { continue }
-            let ok = step_raw(schema, mut st.branches[bi].stack, mut st.branches[bi].key_buf, b)
-            st.branches[bi].alive = ok
-            if ok { alive_n += 1u64; last_idx = bi }
+            let (exp, sub) = try_expand_union_at_top(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of(), b)
+            if exp {
+                for si in 0u64..sub.len() {
+                    if sub[si].alive && next_branches.len() < 64u64 {
+                        next_branches.push(SingleBranch {
+                            stack: clone_frames(sub[si].stack.view_of()),
+                            key_buf: clone_bytes(sub[si].key_buf.view_of()),
+                            alive: true,
+                        })
+                    }
+                }
+            } else {
+                let ok = step_raw(schema, mut st.branches[bi].stack, mut st.branches[bi].key_buf, b)
+                if ok && next_branches.len() < 64u64 {
+                    next_branches.push(SingleBranch {
+                        stack: clone_frames(st.branches[bi].stack.view_of()),
+                        key_buf: clone_bytes(st.branches[bi].key_buf.view_of()),
+                        alive: true,
+                    })
+                }
+            }
         }
-        if alive_n == 0u64 { st.failed = true; return false }
-        if alive_n == 1u64 {
-            st.stack = clone_frames(st.branches[last_idx].stack.view_of())
-            st.key_buf = clone_bytes(st.branches[last_idx].key_buf.view_of())
+        if next_branches.is_empty() { st.failed = true; return false }
+        if next_branches.len() == 1u64 {
+            st.stack = clone_frames(next_branches[0u64].stack.view_of())
+            st.key_buf = clone_bytes(next_branches[0u64].key_buf.view_of())
             st.branches.clear()
             st.union_active = false
+            return true
         }
+        st.branches = move next_branches
         return true
     }
     let (expanded, bs) = try_expand_union_at_top(schema, st.stack.view_of(), st.key_buf.view_of(), b)
@@ -1177,8 +1280,25 @@ fn step_byte_internal(schema: view GrammarSchema, mut st: GrammarState, b: u8) -
     true
 }
 
-pub fn GrammarState.accept_byte(mut st: GrammarState, schema: view GrammarSchema, b: u8) -> bool {
+fn step_byte_with_ws(schema: view GrammarSchema, mut st: GrammarState, b: u8) -> bool {
+    let was_text = state_in_literal_text(st)
+    if !was_text && is_ws(b) && st.ws_run >= 2u8 {
+        st.failed = true
+        return false
+    }
     let ok = step_byte_internal(schema, mut st, b)
+    if ok {
+        if !was_text && !state_in_literal_text(st) && is_ws(b) {
+            if st.ws_run < 255u8 { st.ws_run += 1u8 }
+        } else {
+            st.ws_run = 0u8
+        }
+    }
+    ok
+}
+
+pub fn GrammarState.accept_byte(mut st: GrammarState, schema: view GrammarSchema, b: u8) -> bool {
+    let ok = step_byte_with_ws(schema, mut st, b)
     if ok {
         st.first_byte_mask = compute_first_byte_mask(schema, st)
     } else {
@@ -1189,7 +1309,7 @@ pub fn GrammarState.accept_byte(mut st: GrammarState, schema: view GrammarSchema
 
 pub fn GrammarState.accept_bytes(mut st: GrammarState, schema: view GrammarSchema, bs: [u8]) -> bool {
     for i in 0u64..bs.len() {
-        if !step_byte_internal(schema, mut st, bs[i]) {
+        if !step_byte_with_ws(schema, mut st, bs[i]) {
             st.first_byte_mask = mask_clear()
             return false
         }
@@ -1205,6 +1325,7 @@ fn load_scratch(mut sc: ProbeScratch, st: view GrammarState) {
     for i in 0u64..st.key_buf.len() { sc.key_buf.push(st.key_buf[i]) }
     sc.failed = st.failed
     sc.union_active = st.union_active
+    sc.ws_run = st.ws_run
     sc.branches.clear()
     for i in 0u64..st.branches.len() {
         sc.branches.push(SingleBranch {
@@ -1213,6 +1334,99 @@ fn load_scratch(mut sc: ProbeScratch, st: view GrammarState) {
             alive: st.branches[i].alive,
         })
     }
+}
+
+fn scratch_in_literal_text(sc: view ProbeScratch) -> bool {
+    if sc.union_active {
+        for bi in 0u64..sc.branches.len() {
+            if sc.branches[bi].alive && !sc.branches[bi].stack.is_empty() {
+                if frame_is_literal_text(sc.branches[bi].stack[sc.branches[bi].stack.len() - 1u64].kind) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if sc.stack.is_empty() { return false }
+    frame_is_literal_text(sc.stack[sc.stack.len() - 1u64].kind)
+}
+
+fn step_scratch_byte(schema: view GrammarSchema, mut sc: ProbeScratch, b: u8) -> bool {
+    if sc.failed { return false }
+    let was_text = scratch_in_literal_text(sc)
+    if !was_text && is_ws(b) && sc.ws_run >= 2u8 {
+        sc.failed = true
+        return false
+    }
+    let ok = false
+    if sc.union_active {
+        let next_branches = Vec.new<SingleBranch>()
+        for bi in 0u64..sc.branches.len() {
+            if !sc.branches[bi].alive { continue }
+            let (exp, sub) = try_expand_union_at_top(schema, sc.branches[bi].stack.view_of(), sc.branches[bi].key_buf.view_of(), b)
+            if exp {
+                for si in 0u64..sub.len() {
+                    if sub[si].alive && next_branches.len() < 64u64 {
+                        next_branches.push(SingleBranch {
+                            stack: clone_frames(sub[si].stack.view_of()),
+                            key_buf: clone_bytes(sub[si].key_buf.view_of()),
+                            alive: true,
+                        })
+                    }
+                }
+            } else {
+                let bok = step_raw(schema, mut sc.branches[bi].stack, mut sc.branches[bi].key_buf, b)
+                if bok && next_branches.len() < 64u64 {
+                    next_branches.push(SingleBranch {
+                        stack: clone_frames(sc.branches[bi].stack.view_of()),
+                        key_buf: clone_bytes(sc.branches[bi].key_buf.view_of()),
+                        alive: true,
+                    })
+                }
+            }
+        }
+        if next_branches.is_empty() { sc.failed = true; return false }
+        if next_branches.len() == 1u64 {
+            sc.stack = clone_frames(next_branches[0u64].stack.view_of())
+            sc.key_buf = clone_bytes(next_branches[0u64].key_buf.view_of())
+            sc.branches.clear()
+            sc.union_active = false
+        } else {
+            sc.branches = move next_branches
+        }
+        ok = true
+    } else {
+        let (expanded, bs) = try_expand_union_at_top(schema, sc.stack.view_of(), sc.key_buf.view_of(), b)
+        if expanded {
+            if bs.is_empty() { sc.failed = true; return false }
+            if bs.len() == 1u64 {
+                sc.stack = clone_frames(bs[0u64].stack.view_of())
+                sc.key_buf = clone_bytes(bs[0u64].key_buf.view_of())
+            } else {
+                sc.branches = move bs
+                sc.union_active = true
+            }
+            ok = true
+        } else {
+            if sc.stack.is_empty() { sc.failed = true; return false }
+            if is_ws(b) && sc.stack[sc.stack.len() - 1u64].kind == FrameKind.ExpectValue {
+                ok = true
+            } else if step_raw(schema, mut sc.stack, mut sc.key_buf, b) {
+                ok = true
+            } else {
+                sc.failed = true
+                return false
+            }
+        }
+    }
+    if ok {
+        if !was_text && !scratch_in_literal_text(sc) && is_ws(b) {
+            if sc.ws_run < 255u8 { sc.ws_run += 1u8 }
+        } else {
+            sc.ws_run = 0u8
+        }
+    }
+    ok
 }
 
 pub fn can_accept_piece_scratch(mut sc: ProbeScratch, schema: view GrammarSchema, st: view GrammarState, piece: [u8]) -> bool {
@@ -1248,35 +1462,10 @@ pub fn can_accept_piece_scratch(mut sc: ProbeScratch, schema: view GrammarSchema
         }
     }
     load_scratch(mut sc, st)
-    if !sc.union_active {
-        let (exp, bs) = try_expand_union_at_top(schema, sc.stack.view_of(), sc.key_buf.view_of(), piece[0u64])
-        if exp {
-            if bs.is_empty() { return false }
-            let any_ok = false
-            for bi in 0u64..bs.len() {
-                let ok = true
-                for i in 1u64..piece.len() {
-                    if !step_raw(schema, mut bs[bi].stack, mut bs[bi].key_buf, piece[i]) { ok = false; break }
-                }
-                if ok { any_ok = true; break }
-            }
-            return any_ok
-        }
-        for i in 0u64..piece.len() {
-            if !step_raw(schema, mut sc.stack, mut sc.key_buf, piece[i]) { return false }
-        }
-        return true
+    for i in 0u64..piece.len() {
+        if !step_scratch_byte(schema, mut sc, piece[i]) { return false }
     }
-    let any_ok = false
-    for bi in 0u64..sc.branches.len() {
-        if !sc.branches[bi].alive { continue }
-        let ok = true
-        for i in 0u64..piece.len() {
-            if !step_raw(schema, mut sc.branches[bi].stack, mut sc.branches[bi].key_buf, piece[i]) { ok = false; break }
-        }
-        if ok { any_ok = true; break }
-    }
-    any_ok
+    true
 }
 
 pub fn GrammarState.can_accept_piece(st: view GrammarState, schema: view GrammarSchema, piece: [u8]) -> bool {
@@ -1284,7 +1473,7 @@ pub fn GrammarState.can_accept_piece(st: view GrammarState, schema: view Grammar
     if !mask_has_byte(st.first_byte_mask, piece[0u64]) { return false }
     let probe = st.clone_state()
     for i in 0u64..piece.len() {
-        if !step_byte_internal(schema, mut probe, piece[i]) {
+        if !step_byte_with_ws(schema, mut probe, piece[i]) {
             return false
         }
     }

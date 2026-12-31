@@ -110,7 +110,6 @@ fn upload_hf_tensor_from_shards(
                 _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing HF tensor ${name} in ${target_file}" }
             }
             if sc.entries.get_view(eidx) is .Some(ev) {
-                let raw = marrow_io.stream_safetensors_raw_bytes(sc.file_path.clone(), sc.data_start, ev)?
                 let rows = ev.shape[0u64]
                 let cols = if ev.rank > 1u8 { ev.shape[1u64] } else { 1u64 }
                 if allow_quant && ev.rank == 2u8 && mode == DecodeMode.Int8 {
@@ -127,6 +126,7 @@ fn upload_hf_tensor_from_shards(
                     return ()
                 }
                 if ev.dtype == marrow_core.DType.Bf16 {
+                    let raw = marrow_io.stream_safetensors_raw_bytes(sc.file_path.clone(), sc.data_start, ev)?
                     gen.set_weight_bf16(slot, raw.view_of(), rows, cols)?
                     return ()
                 }
@@ -259,8 +259,8 @@ pub fn load_hf_generator(
         hf_embedding_key(cfg.tie_word_embeddings, shards[0u64].emap.keys_view())
     }
     let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, gs)?
-    g.set_kv_dtype(kv_dtype)?
     try {
+        g.set_kv_dtype(kv_dtype)?
         upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), 0u64, embedding_key, mode, false, gs)?
         for layer_idx in 0u64..cfg.depth {
             let base = 1u64 + 9u64 * layer_idx
@@ -354,7 +354,8 @@ fn upload_gguf_raw_slot(
         // Preserve the original scales. A single scale per row would round
         // already quantized weights a second time.
         if ti.elem_type == marrow_io.GGML_TYPE_Q8_0 || ti.elem_type == marrow_io.GGML_TYPE_Q5_0 ||
-           ti.elem_type == marrow_io.GGML_TYPE_Q5_K || ti.elem_type == marrow_io.GGML_TYPE_Q6_K {
+           ti.elem_type == marrow_io.GGML_TYPE_Q5_K || ti.elem_type == marrow_io.GGML_TYPE_Q6_K ||
+           ti.elem_type == marrow_io.GGML_TYPE_IQ4_XS {
             let rc = GgufBlockUpload.try_upload(g.session, slot, ti.elem_type.to_i32(), raw, ti.dims[1u64], ti.dims[0u64])
             if rc == 0i32 { return () }
             if rc != -2i32 {
@@ -519,8 +520,8 @@ pub fn load_gguf_generator_streaming(
     let info = gguf.inspect(hdr.view_of(), fsize)
     let shape = gguf_decoder_shape(meta, max_seq)
     let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, 32u64)?
-    g.set_kv_dtype(kv_dtype)?
     try {
+        g.set_kv_dtype(kv_dtype)?
         upload_gguf_tensor_slot_streaming(g, path.clone(), hdr.view_of(), info, meta, 0u64, "token_embd.weight", quantize_emb)?
         for layer_idx in 0u64..meta.depth {
             let base = 1u64 + 9u64 * layer_idx
@@ -619,8 +620,8 @@ pub fn load_gguf_generator_bytes(
         hybrid_state_dim: 0u64,
     }
     let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, 32u64)?
-    g.set_kv_dtype(kv_dtype)?
     try {
+        g.set_kv_dtype(kv_dtype)?
         upload_gguf_tensor_slot(g, bytes, info, meta, 0u64, "token_embd.weight", quantize_emb)?
         for layer_idx in 0u64..meta.depth {
             let base = 1u64 + 9u64 * layer_idx

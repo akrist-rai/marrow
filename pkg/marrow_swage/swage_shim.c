@@ -223,7 +223,11 @@ static int sw_try_load_path(const char* path) {
 
 SWAGE_API int32_t marrow_swage_load(const uint8_t* explicit_ptr, uint64_t explicit_len) {
     if (g_sw_loaded) return 0;
-    if (explicit_ptr && explicit_len > 0 && explicit_len < 1000) {
+    if (explicit_ptr && explicit_len > 0) {
+        if (explicit_len >= 1024u) {
+            sw_set_err("explicit swage library path too long");
+            return -1;
+        }
         char buf[1024];
         memcpy(buf, explicit_ptr, (size_t)explicit_len);
         buf[explicit_len] = '\0';
@@ -347,6 +351,10 @@ SWAGE_API int32_t marrow_swage_create(
         return -2;
     }
     int32_t head_dim = (head_dim_override > 0) ? head_dim_override : (hidden / heads);
+    if (head_dim <= 0) {
+        sw_set_err("invalid swage head_dim");
+        return -2;
+    }
     size_t q_dim = (size_t)heads * (size_t)head_dim;
     size_t kv_dim = (size_t)kv_heads * (size_t)head_dim;
     size_t h_sz = (size_t)hidden;
@@ -476,7 +484,16 @@ SWAGE_API int32_t marrow_swage_tensor_v2(uint64_t handle, int32_t slot, const ui
     } else if (slot >= 1 + layer_total) {
         swage_slot = slot + 2 * w->layers;
     }
-    int32_t count = (cols > 0) ? (rows * cols) : rows;
+    if (rows <= 0 || cols < 0) {
+        sw_set_err("invalid swage tensor dimensions");
+        return -2;
+    }
+    int64_t count64 = (cols > 0) ? ((int64_t)rows * (int64_t)cols) : (int64_t)rows;
+    if (count64 <= 0 || count64 > (int64_t)INT32_MAX) {
+        sw_set_err("swage tensor element count exceeds int32 limit");
+        return -2;
+    }
+    int32_t count = (int32_t)count64;
     const char* err = g_fn_tensor_v2(w->h, swage_slot, (void*)data, count, 0, dtype_code);
     if (err && dtype_code == 2 && strstr(err, "Mismatched tensor dtype") != NULL) {
         float* tmp = (float*)malloc((size_t)count * sizeof(float));

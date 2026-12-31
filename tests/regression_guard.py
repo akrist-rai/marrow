@@ -107,43 +107,56 @@ def check_paths_and_dashes() -> list[str]:
 
 
 def check_cuda_smem_barriers() -> list[str]:
-    """Ensure every CUDA kernel that reads smem[0]/shared[0] syncs before writing shared memory again."""
+    """Ensure every CUDA kernel that reads sm[0]/smem[0]/shared[0] syncs before writing shared memory again."""
     errs: list[str] = []
-    kernel_files = [
-        REPO_ROOT / "pkg/marrow_cuda/kernels/train_ops.cu",
-        REPO_ROOT / "pkg/marrow_cuda/kernels/graph_ops.cu",
-    ]
-    read_pat = re.compile(r"(?:\bsmem|\bshared)\s*\[\s*0\s*\]")
-    write_pat = re.compile(r"(?:\bsmem|\bshared)\s*\[[^\]]+\]\s*=")
+    kernel_files = sorted((REPO_ROOT / "pkg/marrow_cuda/kernels").glob("*.cu"))
+    read_pat = re.compile(r"\b(sm|smem|shared)\s*\[\s*0\s*\]")
+    write_pat = re.compile(r"\b(sm|smem|shared)\s*\[[^\]]+\]\s*=")
     for kf in kernel_files:
         text = kf.read_text(encoding="utf-8")
-        starts = [match.start() for match in re.finditer(r'extern\s+"C"\s+__global__\s+', text)]
+        starts = [match.start() for match in re.finditer(r'(?:extern\s+"C"\s+)?__global__\s+void\s+', text)]
         for i, st in enumerate(starts):
             en = starts[i + 1] if i + 1 < len(starts) else len(text)
             body = text[st:en]
             name_m = re.search(r"void\s+(\w+)\s*\(", body)
             kname = name_m.group(1) if name_m else f"kernel@{st}"
             lines = body.splitlines()
-            saw_broadcast_read = False
-            synced_since_read = True
+            saw_broadcast_read: set[str] = set()
             for lno, line in enumerate(lines, 1):
                 code = line.split("//", 1)[0]
                 if "__syncthreads()" in code:
-                    synced_since_read = True
+                    saw_broadcast_read.clear()
                     continue
-                if saw_broadcast_read and not synced_since_read and write_pat.search(code):
-                    # Ignore assignment that also reads the broadcast slot on the same line (no overwrite hazard inside one statement).
-                    lhs = code.split("=", 1)[0]
-                    if re.search(r"(?:\bsmem|\bshared)\s*\[", lhs):
-                        errs.append(
-                            f"{kf.relative_to(REPO_ROOT)}:{kname}+{lno} writes shared mem after reading slot 0 without __syncthreads()"
-                        )
-                        saw_broadcast_read = False
+                if saw_broadcast_read:
+                    wm = write_pat.search(code)
+                    if wm and wm.group(1) in saw_broadcast_read:
+                        # Ignore assignment that also reads the broadcast slot on the same line (no overwrite hazard inside one statement).
+                        lhs = code.split("=", 1)[0]
+                        if re.search(rf"\b{wm.group(1)}\s*\[", lhs):
+                            errs.append(
+                                f"{kf.relative_to(REPO_ROOT)}:{kname}+{lno} writes shared mem '{wm.group(1)}' after reading slot 0 without __syncthreads()"
+                            )
+                            saw_broadcast_read.discard(wm.group(1))
                 if "=" in code:
                     rhs = code.split("=", 1)[1]
-                    if read_pat.search(rhs):
-                        saw_broadcast_read = True
-                        synced_since_read = False
+                    for rm in read_pat.finditer(rhs):
+                        saw_broadcast_read.add(rm.group(1))
+    # Also reject divergent __syncthreads() inside thread-dependent if/else branches across all CUDA kernels.
+    for kf in sorted((REPO_ROOT / "pkg/marrow_cuda/kernels").glob("*.cu")):
+        lines = kf.read_text(encoding="utf-8").splitlines()
+        stack: list[tuple[int, int, str]] = []
+        for lno, line in enumerate(lines, 1):
+            code = line.split("//", 1)[0]
+            cond_m = re.search(r"\b(if\s*\([^)]*(?:active|tid|threadIdx|\br\s*[<>=!])|else)\b", code)
+            if "__syncthreads()" in code and stack:
+                errs.append(f"{kf.relative_to(REPO_ROOT)}:{lno} divergent __syncthreads() inside {stack[-1][2]} (line {stack[-1][1]})")
+            opens = code.count("{")
+            closes = code.count("}")
+            for _ in range(closes):
+                if stack and stack[-1][0] == len(stack):
+                    stack.pop()
+            if cond_m and opens > closes:
+                stack.append((len(stack) + 1, lno, cond_m.group(0)))
     return errs
 
 
@@ -357,9 +370,36 @@ def check_recipe_signatures() -> list[str]:
     return errors
 
 
+def check_marrow_sig_coverage() -> list[str]:
+    """Ensure skill/marrow.sig documents every public ag_* op and key runtime entrypoints."""
+    sig_text = (REPO_ROOT / "skill/marrow.sig").read_text(encoding="utf-8")
+    errors: list[str] = []
+    ag_ops: set[str] = set()
+    for bfile in sorted((REPO_ROOT / "pkg/marrow_autograd").glob("*.blood")):
+        ag_ops.update(re.findall(r"^pub fn (ag_[a-z0-9_]+)\(", bfile.read_text(encoding="utf-8"), re.M))
+    missing_ops = sorted(op for op in ag_ops if not re.search(rf"\b{re.escape(op)}\b", sig_text))
+    if missing_ops:
+        errors.append(f"skill/marrow.sig missing {len(missing_ops)} ag_* ops: {', '.join(missing_ops)}")
+    required_symbols = (
+        "empty_device_cache",
+        "AdamW8bit",
+        "CudaTrainGraph",
+        "ag_sdpa_window",
+        "ag_causal_conv1d",
+        "ag_gated_delta_rule_ext",
+        "ag_momentum_delta_rule_ext",
+        "ag_sparse_bank_gdn",
+    )
+    for sym in required_symbols:
+        if sym not in sig_text:
+            errors.append(f"skill/marrow.sig missing required symbol: {sym}")
+    return errors
+
+
 def main() -> int:
     checks = [
         ("recipe_signatures", check_recipe_signatures),
+        ("marrow_sig_coverage", check_marrow_sig_coverage),
         ("core_sandbox", check_core_sandbox),
         ("opt_in_ffi_isolation", check_opt_in_isolation),
         ("manifest_versions", check_manifest_versions),

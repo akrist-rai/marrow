@@ -512,8 +512,17 @@ pub fn Upsample.forward(layer: Upsample, mut ctx: marrow_core.Context, mut tape:
     if xm.rank != 4u8 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "Upsample expects 4D [N, C, H, W]" }
     }
+    if layer.out_h == 0u64 && (!std.f32.is_finite(layer.scale_h) || !(layer.scale_h > 0.0f32)) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Upsample requires positive out_h or scale_h" }
+    }
+    if layer.out_w == 0u64 && (!std.f32.is_finite(layer.scale_w) || !(layer.scale_w > 0.0f32)) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Upsample requires positive out_w or scale_w" }
+    }
     let oh = if layer.out_h > 0u64 { layer.out_h } else { (xm.shape[2u64].to_f32() * layer.scale_h).to_u64() }
     let ow = if layer.out_w > 0u64 { layer.out_w } else { (xm.shape[3u64].to_f32() * layer.scale_w).to_u64() }
+    if oh == 0u64 || ow == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Upsample computed zero output spatial dimension" }
+    }
     match layer.mode {
         UpsampleMode.Nearest => marrow_autograd.ag_upsample_nearest2d(mut ctx, mut tape, x, oh, ow)?
         UpsampleMode.Bilinear => marrow_autograd.ag_upsample_bilinear2d(mut ctx, mut tape, x, oh, ow)?
@@ -532,7 +541,7 @@ pub fn PixelShuffle.new(upscale_factor: u64) -> PixelShuffle {
 pub fn PixelShuffle.forward(layer: PixelShuffle, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
     let r = layer.upscale_factor
-    if xm.rank != 4u8 || xm.shape[1u64] % (r * r) != 0u64 {
+    if r == 0u64 || xm.rank != 4u8 || xm.shape[1u64] % (r * r) != 0u64 {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "PixelShuffle expects [N, C*r*r, H, W]" }
     }
     let n = xm.shape[0u64]

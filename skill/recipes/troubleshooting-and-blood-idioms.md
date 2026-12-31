@@ -12,6 +12,9 @@
 - `std.os.args()` omits `argv[0]`. `std.Vec.pop()` fails with `std.NotFound`.
 - Float parsing lives at `std.num.parse_f64` (not `std.text.parse_f64`).
 - `std.sys.Stdio` has `write_err_bytes` and `eprintln` (no `eprint`). `str` uses `.push(...)` (not `.push_str(...)`, which belongs to `std.bytes.Bytes`).
+- `Context.from_f32_slice(values, shape, pinned)` takes `pinned`, not `requires_grad`. Call `ctx.set_requires_grad(t, true)?` explicitly on every trainable leaf tensor.
+- `Context.to_f32_vec(t)` requires `Device.Cpu`. Move GPU tensors with `let cpu_t = ctx.to_device_backend(t, Device.Cpu)?` before reading values back on the host.
+- Leading-dot `.Some(...)` or `.None` in a `let x = match ...` expression needs an explicit `Option<T>` annotation in Blood `0.0.28`.
 
 ## 2. Windows Setup and Global Install
 
@@ -28,11 +31,17 @@ Use `-CpuOnly` to skip CUDA compilation or `-Global` to copy the build to the in
 
 Keep `marrow_cuda_*.cubin` beside `marrow_run.exe` (or set `MARROW_CUDA_CUBIN` / `MARROW_CUDA_HYBRID_CUBIN`).
 
-## 3. Rebuilding CUDA Cubins (`sm_86`)
+## 3. Rebuilding CUDA Cubins (Portable `--arch fatbin` or Native `sm_86`)
 
 ```sh
+# Portable multi-arch SASS+PTX fatbin (sm_75/80/86/89/90, avoids CUresult=209 on remote GPUs like L4)
+uv run --no-project python tools/build_cuda_train.py --all --arch fatbin
+
+# Single local GPU build
 uv run --no-project python tools/build_cuda_train.py --all --arch sm_86
 ```
+
+Verify the detected GPU compute capability with `marrow_run doctor --json` (field `cuda_sm`).
 
 Do not include `<windows.h>` inside headers included by `tools/marrow_run/stream_shim.c` because `pkg/marrow_cuda/cuda_shim.c` uses lightweight manual Win32 externs. Use `SRWLOCK` / `CONDITION_VARIABLE` or `FindFirstFileA` externs wrapped in `extern "C"` for C++ compatibility.
 

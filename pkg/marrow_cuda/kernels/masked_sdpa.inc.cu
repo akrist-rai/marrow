@@ -16,7 +16,8 @@ __global__ void d_sdpa_masked(
     const float* dout, float* result, float* dk, float* dv, float* lse,
     uint64_t rows, uint64_t heads, uint64_t kv_heads, uint64_t sq,
     uint64_t sk, uint64_t width, int32_t causal, float scale, int32_t mask_dt,
-    uint64_t stride_b, uint64_t stride_h, uint64_t stride_q, uint64_t stride_k
+    uint64_t stride_b, uint64_t stride_h, uint64_t stride_q, uint64_t stride_k,
+    uint64_t window_size
 ) {
     const uint64_t row = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (row >= rows) return;
@@ -25,6 +26,7 @@ __global__ void d_sdpa_masked(
     const uint64_t head = row / sq % heads;
     const uint64_t i = row % sq;
     const uint64_t end = causal && i + 1 < sk ? i + 1 : sk;
+    const uint64_t start = window_size > 0 && i + 1 > window_size ? i + 1 - window_size : 0;
     const uint64_t mask_base = batch * stride_b + head * stride_h + i * stride_q;
     const uint64_t kv_base = (batch * kv_heads + head / (heads / kv_heads)) * sk * width;
     q += row * width;
@@ -39,7 +41,7 @@ __global__ void d_sdpa_masked(
     float weighted_dp = 0.0f;
     const int passes = dout ? 2 : 1;
     for (int pass = 0; pass < passes; ++pass) {
-        for (uint64_t j = 0; j < end; ++j) {
+        for (uint64_t j = start; j < end; ++j) {
             const float m = dev_load_any(mask, mask_base + j * stride_k, mask_dt);
             if (mask_dt == 7 && m == 0.0f) continue;
             const uint64_t off = kv_base + j * width;

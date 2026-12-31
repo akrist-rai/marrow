@@ -866,6 +866,12 @@ pub fn Context.replication_pad2d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r:
 
 pub fn Context.upsample_nearest2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 4u8 {
+        fail MarrowError.ShapeMismatch { detail: "upsample_nearest2d expects 4D NCHW input" }
+    }
+    if out_h == 0u64 || out_w == 0u64 || m.shape[2u64] == 0u64 || m.shape[3u64] == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "upsample_nearest2d expects non-zero spatial dimensions" }
+    }
     if dev_is_gpu(m.device) {
         return ctx.dev_upsample2d_fwd(x, DEV_UPSAMPLE_NEAREST, out_h, out_w, false)?
     }
@@ -896,6 +902,12 @@ pub fn Context.upsample_nearest2d(mut ctx: Context, x: Tensor, out_h: u64, out_w
 
 pub fn Context.upsample_bilinear2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64, align_corners: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 4u8 {
+        fail MarrowError.ShapeMismatch { detail: "upsample_bilinear2d expects 4D NCHW input" }
+    }
+    if out_h == 0u64 || out_w == 0u64 || m.shape[2u64] == 0u64 || m.shape[3u64] == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "upsample_bilinear2d expects non-zero spatial dimensions" }
+    }
     if dev_is_gpu(m.device) {
         return ctx.dev_upsample2d_fwd(x, DEV_UPSAMPLE_BILINEAR, out_h, out_w, align_corners)?
     }
@@ -1026,9 +1038,12 @@ pub fn Context.cdist_forward(mut ctx: Context, x1: Tensor, x2: Tensor, p: f64) -
 
 pub fn Context.pdist_forward(mut ctx: Context, x: Tensor, p: f64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "pdist_forward expects 2D input" }
+    }
     let n = m.shape[0u64]
     let dim = m.shape[1u64]
-    let out_len = (n * (n - 1u64)) / 2u64
+    let out_len = if n < 2u64 { 0u64 } else { (n * (n - 1u64)) / 2u64 }
     let v = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(out_len)
     let pos: u64 = 0u64
@@ -1050,13 +1065,19 @@ pub fn Context.pdist_forward(mut ctx: Context, x: Tensor, p: f64) -> Tensor fail
 
 pub fn Context.fft_r2c(mut ctx: Context, x: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank == 0u8 {
+        fail MarrowError.ShapeMismatch { detail: "fft_r2c expects rank >= 1" }
+    }
+    let n = m.shape[m.rank.to_u64() - 1u64]
+    if n == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "fft_r2c expects non-zero last dimension" }
+    }
     if dev_is_gpu(m.device) {
         ctx.dev_fallback_check("fft_r2c", m.device)?
         let x_cpu = ctx.to_device_backend(x, Device.Cpu)?
         let res_cpu = ctx.fft_r2c(x_cpu)?
         return ctx.to_device_backend(res_cpu, m.device)?
     }
-    let n = m.shape[m.rank.to_u64() - 1u64]
     let total = compute_numel(m.shape, m.rank)
     let batches = total / n
     let out_n = n / 2u64 + 1u64
@@ -1088,7 +1109,19 @@ pub fn Context.fft_r2c(mut ctx: Context, x: Tensor) -> Tensor needs { Backend } 
 
 pub fn Context.fft_c2r(mut ctx: Context, x: Tensor, n: u64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank == 0u8 {
+        fail MarrowError.ShapeMismatch { detail: "fft_c2r expects rank >= 1" }
+    }
+    if m.dtype != DType.C64 {
+        fail MarrowError.DTypeMismatch { expected: DType.C64, got: m.dtype }
+    }
     let in_n = m.shape[m.rank.to_u64() - 1u64]
+    if in_n == 0u64 || n == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "fft_c2r expects non-zero dimensions" }
+    }
+    if n / 2u64 + 1u64 > in_n {
+        fail MarrowError.ShapeMismatch { detail: "fft_c2r input frequency bins smaller than n/2 + 1" }
+    }
     let total = compute_numel(m.shape, m.rank)
     let batches = total / in_n
     let raw = ctx.to_raw_bytes(x)?

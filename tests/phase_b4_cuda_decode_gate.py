@@ -343,6 +343,16 @@ fn run_qwen_hf(qwen_dir: str, gen_len: u64) needs { std.sys.Stdio, std.sys.Fs, m
         rope_scale_type: cfg.rope_scale_type, rope_factor: cfg.rope_factor,
         rope_low_freq_factor: cfg.rope_low_freq_factor, rope_high_freq_factor: cfg.rope_high_freq_factor,
         rope_orig_ctx: cfg.rope_orig_ctx,
+        ffn_act: cfg.ffn_act,
+        rmsnorm_unit_offset: cfg.rmsnorm_unit_offset,
+        attn_logit_softcap: cfg.attn_logit_softcap,
+        final_logit_softcap: cfg.final_logit_softcap,
+        sliding_window: cfg.sliding_window,
+        swa_pattern: cfg.swa_pattern,
+        num_experts: cfg.num_experts,
+        num_experts_per_tok: cfg.num_experts_per_tok,
+        moe_intermediate: cfg.moe_intermediate,
+        hybrid_state_dim: cfg.hybrid_state_dim,
     }
     let gen = marrow_nn.DecoderGenerator.from_shape_empty(shape, 128u64, marrow_nn.DecodeMode.Fp16, 0u64)?
     upload_hf_weight(gen, 0u64, st_path.clone(), entries, data_start, emap, "model.embed_tokens.weight")?
@@ -462,8 +472,19 @@ fn run_qwen_gguf(gguf_path: str, tok_path: str, gen_len: u64) needs { std.sys.St
         vocab: meta.vocab, eps: meta.rms_eps, theta: meta.rope_theta,
         has_qk_norm: meta.has_qk_norm, has_qkv_bias: meta.has_qkv_bias,
         tied_lm_head: meta.tied_lm_head,
-        rope_scale_type: 0u8, rope_factor: 1.0f32, rope_low_freq_factor: 1.0f32,
-        rope_high_freq_factor: 4.0f32, rope_orig_ctx: 0u64,
+        rope_scale_type: meta.rope_scale_type, rope_factor: meta.rope_factor,
+        rope_low_freq_factor: meta.rope_low_freq_factor,
+        rope_high_freq_factor: meta.rope_high_freq_factor, rope_orig_ctx: meta.rope_orig_ctx,
+        ffn_act: meta.ffn_act,
+        rmsnorm_unit_offset: meta.rmsnorm_unit_offset,
+        attn_logit_softcap: meta.attn_logit_softcap,
+        final_logit_softcap: meta.final_logit_softcap,
+        sliding_window: meta.sliding_window,
+        swa_pattern: meta.swa_pattern,
+        num_experts: meta.num_experts,
+        num_experts_per_tok: meta.num_experts_per_tok,
+        moe_intermediate: 0u64,
+        hybrid_state_dim: 0u64,
     }
     let gen = marrow_nn.DecoderGenerator.from_shape_empty(shape, 128u64, marrow_nn.DecodeMode.Fp16, 32u64)?
     upload_gguf_weight(gen, bytes.view_of(), info, 0u64, "token_embd.weight", true)?
@@ -545,7 +566,7 @@ def build_runner(blood_bin: str) -> Path:
     if WORK_DIR.exists():
         shutil.rmtree(WORK_DIR)
     (WORK_DIR / "pkg").mkdir(parents=True, exist_ok=True)
-    packages = ["marrow_core", "marrow_autograd", "marrow_nn", "marrow_io", "marrow_tokenizer", "marrow_cuda", "marrow_cuda_nn"]
+    packages = ["marrow_core", "marrow_autograd", "marrow_optim", "marrow_nn", "marrow_io", "marrow_tokenizer", "marrow_cuda", "marrow_cuda_nn"]
     for package in packages:
         shutil.copytree(REPO_ROOT / "pkg" / package, WORK_DIR / "pkg" / package)
     if (REPO_ROOT / "package.lock").exists():
@@ -577,6 +598,7 @@ def build_runner(blood_bin: str) -> Path:
         Dep { name: "marrow_tokenizer" }
         Dep { name: "marrow_cuda", allow_ffi: true }
         Dep { name: "marrow_cuda_nn" }
+        Dep { name: "gguf", source: .Blood }
     ]
 }
 """,

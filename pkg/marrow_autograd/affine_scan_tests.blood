@@ -156,3 +156,284 @@ test "affine scan respects views detach and saved output versions" {
         scan_views() catch { err => std.r#test.fail_msg(std.text.show(err)) }
     }
 }
+
+test "sdpa_window matches explicit sliding window mask fwd and bwd" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(99u64)
+        let qd = [0.2f32, -0.3, 0.5, 0.1, -0.4, 0.6, 0.3, -0.2, 0.7, 0.2, -0.5, 0.4, 0.1, 0.8, -0.3, -0.6, 0.4, -0.1, 0.2, 0.5, -0.3, 0.4, 0.6, -0.7]
+        let kd = [0.5f32, 0.1, -0.2, 0.4, 0.3, -0.6, 0.2, 0.7, -0.1, 0.4, 0.5, -0.3, 0.6, -0.2, 0.1, 0.3, -0.5, 0.2, 0.4, -0.1, 0.3, 0.7, -0.4, 0.2]
+        let vd = [-0.2f32, 0.5, 0.3, -0.4, 0.6, 0.1, -0.5, 0.2, 0.4, -0.3, 0.7, 0.1, -0.6, 0.4, 0.2, -0.1, 0.3, 0.5, -0.4, 0.2, 0.1, -0.2, 0.6, -0.3]
+        let win: u64 = 3u64
+        let sq: u64 = 6u64
+        let mask_v = Vec.with_capacity<f32>(sq * sq)
+        for i in 0u64..sq {
+            for j in 0u64..sq {
+                if j > i || j + win <= i { mask_v.push(-1.0e9f32) } else { mask_v.push(0.0f32) }
+            }
+        }
+        let tape_w = Tape.new()
+        let qw = ctx.from_f32_slice(qd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let kw = ctx.from_f32_slice(kd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let vw = ctx.from_f32_slice(vd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(qw, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(kw, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(vw, true) catch { _ => { assert(false); return } }
+        let ow = ag_sdpa_window(mut ctx, mut tape_w, qw, kw, vw, .None, true, win, 0.5f32) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let lw = ag_sum_all(mut ctx, mut tape_w, ow) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape_w.backward(mut ctx, lw, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+
+        let tape_m = Tape.new()
+        let qm = ctx.from_f32_slice(qd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let km = ctx.from_f32_slice(kd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let vm = ctx.from_f32_slice(vd, [1u64, 1u64, 6u64, 4u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        ctx.set_requires_grad(qm, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(km, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(vm, true) catch { _ => { assert(false); return } }
+        let mk = ctx.from_f32_slice(mask_v, [1u64, 1u64, 6u64, 6u64], false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let om = ag_sdpa(mut ctx, mut tape_m, qm, km, vm, .Some(mk), true, 0.5f32) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let lm = ag_sum_all(mut ctx, mut tape_m, om) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        tape_m.backward(mut ctx, lm, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+
+        let ovw = ctx.to_f32_vec(ow) catch { _ => { assert(false); return } }
+        let ovm = ctx.to_f32_vec(om) catch { _ => { assert(false); return } }
+        for i in 0u64..ovw.len() { assert(std.f32.abs(ovw[i] - ovm[i]) < 1e-4f32) }
+        let .Some(gqw_t) = ctx.get_grad(qw) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gqm_t) = ctx.get_grad(qm) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gkw_t) = ctx.get_grad(kw) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gkm_t) = ctx.get_grad(km) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gvw_t) = ctx.get_grad(vw) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gvm_t) = ctx.get_grad(vm) catch { _ => { assert(false); return } } else { assert(false); return }
+        let gqw = ctx.to_f32_vec(gqw_t) catch { _ => { assert(false); return } }
+        let gqm = ctx.to_f32_vec(gqm_t) catch { _ => { assert(false); return } }
+        let gkw = ctx.to_f32_vec(gkw_t) catch { _ => { assert(false); return } }
+        let gkm = ctx.to_f32_vec(gkm_t) catch { _ => { assert(false); return } }
+        let gvw = ctx.to_f32_vec(gvw_t) catch { _ => { assert(false); return } }
+        let gvm = ctx.to_f32_vec(gvm_t) catch { _ => { assert(false); return } }
+        for i in 0u64..gqw.len() {
+            assert(std.f32.abs(gqw[i] - gqm[i]) < 1e-4f32)
+            assert(std.f32.abs(gkw[i] - gkm[i]) < 1e-4f32)
+            assert(std.f32.abs(gvw[i] - gvm[i]) < 1e-4f32)
+        }
+    }
+}
+
+test "ag_causal_conv1d matches central finite differences with silu and bias" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let xd = [0.2f32, -0.4, 0.7, 0.1, -0.3, 0.5, 0.6, -0.2]
+        let wd = [0.3f32, -0.2, 0.5, 0.4, -0.1, 0.6]
+        let bd = [0.1f32, -0.2]
+        let gd = [0.4f32, -0.5, 0.3, 0.2, -0.6, 0.1, 0.7, -0.3]
+        let ctx = marrow_core.Context.default(77u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice(xd, [1u64, 4u64, 2u64], false) catch { _ => { assert(false); return } }
+        let w = ctx.from_f32_slice(wd, [2u64, 3u64], false) catch { _ => { assert(false); return } }
+        let b = ctx.from_f32_slice(bd, [2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(b, true) catch { _ => { assert(false); return } }
+        let g = ctx.from_f32_slice(gd, [1u64, 4u64, 2u64], false) catch { _ => { assert(false); return } }
+        let y = ag_causal_conv1d(mut ctx, mut tape, x, w, .Some(b), true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let yg = ag_mul(mut ctx, mut tape, y, g) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, yg) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let .Some(gxt) = ctx.get_grad(x) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gwt) = ctx.get_grad(w) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(gbt) = ctx.get_grad(b) catch { _ => { assert(false); return } } else { assert(false); return }
+        let gx = ctx.to_f32_vec(gxt) catch { _ => { assert(false); return } }
+        let gw = ctx.to_f32_vec(gwt) catch { _ => { assert(false); return } }
+        let gb = ctx.to_f32_vec(gbt) catch { _ => { assert(false); return } }
+        let eps = 1e-3f32
+        for i in 0u64..8u64 {
+            let xp = [xd[0], xd[1], xd[2], xd[3], xd[4], xd[5], xd[6], xd[7]]
+            let xm = [xd[0], xd[1], xd[2], xd[3], xd[4], xd[5], xd[6], xd[7]]
+            xp[i] += eps
+            xm[i] -= eps
+            let t2 = Tape.new()
+            t2.set_grad_enabled(false)
+            let xpt = ctx.from_f32_slice(xp, [1u64, 4u64, 2u64], false) catch { _ => { assert(false); return } }
+            let xmt = ctx.from_f32_slice(xm, [1u64, 4u64, 2u64], false) catch { _ => { assert(false); return } }
+            let ypt = ag_causal_conv1d(mut ctx, mut t2, xpt, w, .Some(b), true) catch { _ => { assert(false); return } }
+            let ymt = ag_causal_conv1d(mut ctx, mut t2, xmt, w, .Some(b), true) catch { _ => { assert(false); return } }
+            let yp = ctx.to_f32_vec(ypt) catch { _ => { assert(false); return } }
+            let ym = ctx.to_f32_vec(ymt) catch { _ => { assert(false); return } }
+            let lp = 0.0f32
+            let lm = 0.0f32
+            for k in 0u64..8u64 { lp += yp[k] * gd[k]; lm += ym[k] * gd[k] }
+            assert(std.f32.abs(gx[i] - (lp - lm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+        for i in 0u64..6u64 {
+            let wp = [wd[0], wd[1], wd[2], wd[3], wd[4], wd[5]]
+            let wm = [wd[0], wd[1], wd[2], wd[3], wd[4], wd[5]]
+            wp[i] += eps
+            wm[i] -= eps
+            let t2 = Tape.new()
+            t2.set_grad_enabled(false)
+            let wpt = ctx.from_f32_slice(wp, [2u64, 3u64], false) catch { _ => { assert(false); return } }
+            let wmt = ctx.from_f32_slice(wm, [2u64, 3u64], false) catch { _ => { assert(false); return } }
+            let ypt = ag_causal_conv1d(mut ctx, mut t2, x, wpt, .Some(b), true) catch { _ => { assert(false); return } }
+            let ymt = ag_causal_conv1d(mut ctx, mut t2, x, wmt, .Some(b), true) catch { _ => { assert(false); return } }
+            let yp = ctx.to_f32_vec(ypt) catch { _ => { assert(false); return } }
+            let ym = ctx.to_f32_vec(ymt) catch { _ => { assert(false); return } }
+            let lp = 0.0f32
+            let lm = 0.0f32
+            for k in 0u64..8u64 { lp += yp[k] * gd[k]; lm += ym[k] * gd[k] }
+            assert(std.f32.abs(gw[i] - (lp - lm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+        for i in 0u64..2u64 {
+            let bp = [bd[0], bd[1]]
+            let bm = [bd[0], bd[1]]
+            bp[i] += eps
+            bm[i] -= eps
+            let t2 = Tape.new()
+            t2.set_grad_enabled(false)
+            let bpt = ctx.from_f32_slice(bp, [2u64], false) catch { _ => { assert(false); return } }
+            let bmt = ctx.from_f32_slice(bm, [2u64], false) catch { _ => { assert(false); return } }
+            let ypt = ag_causal_conv1d(mut ctx, mut t2, x, w, .Some(bpt), true) catch { _ => { assert(false); return } }
+            let ymt = ag_causal_conv1d(mut ctx, mut t2, x, w, .Some(bmt), true) catch { _ => { assert(false); return } }
+            let yp = ctx.to_f32_vec(ypt) catch { _ => { assert(false); return } }
+            let ym = ctx.to_f32_vec(ymt) catch { _ => { assert(false); return } }
+            let lp = 0.0f32
+            let lm = 0.0f32
+            for k in 0u64..8u64 { lp += yp[k] * gd[k]; lm += ym[k] * gd[k] }
+            assert(std.f32.abs(gb[i] - (lp - lm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+    }
+}
+
+test "ag_gated_delta_rule_ext shift_key extreme decay and beta > 1 finite" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(55u64)
+        let tape = Tape.new()
+        let q = ctx.from_f32_slice([0.4f32, -0.3, 0.2, 0.5, 0.1, -0.4], [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.from_f32_slice([0.6f32, 0.2, -0.4, 0.3, 0.5, -0.1], [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.from_f32_slice([0.5f32, -0.6, 0.7, 0.1, -0.2, 0.4], [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lg = ctx.from_f32_slice([-100.0f32, -0.5, -100.0], [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+        let bt = ctx.from_f32_slice([1.8f32, 1.5, 1.8], [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(q, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(k, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(v, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(lg, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(bt, true) catch { _ => { assert(false); return } }
+        let (out, fin) = ag_gated_delta_rule_ext(mut ctx, mut tape, q, k, v, lg, bt, .None, 1e-6f32, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let ov = ctx.to_f32_vec(out) catch { _ => { assert(false); return } }
+        // t=0 with shift_key=true has zero state and zero write, so out[0] == 0
+        assert(std.f32.abs(ov[0]) < 1e-6f32 && std.f32.abs(ov[1]) < 1e-6f32)
+        let s_out = ag_sum_all(mut ctx, mut tape, out) catch { _ => { assert(false); return } }
+        let s_fin = ag_sum_all(mut ctx, mut tape, fin) catch { _ => { assert(false); return } }
+        let loss = ag_add(mut ctx, mut tape, s_out, s_fin) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let .Some(gqt) = ctx.get_grad(q) catch { _ => { assert(false); return } } else { assert(false); return }
+        let .Some(glt) = ctx.get_grad(lg) catch { _ => { assert(false); return } } else { assert(false); return }
+        let gq = ctx.to_f32_vec(gqt) catch { _ => { assert(false); return } }
+        let gl = ctx.to_f32_vec(glt) catch { _ => { assert(false); return } }
+        for i in 0u64..gq.len() { assert(gq[i] == gq[i] && std.f32.abs(gq[i]) < 1e6f32) }
+        for i in 0u64..gl.len() { assert(gl[i] == gl[i] && std.f32.abs(gl[i]) < 1e6f32) }
+    }
+}
+
+test "ag_momentum_delta_rule_ext matches central finite differences" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let qd = [0.3f32, -0.2, 0.4, 0.1, -0.3, 0.5]
+        let kd = [0.5f32, 0.2, -0.4, 0.3, 0.1, -0.2]
+        let vd = [0.4f32, -0.5, 0.6, 0.2, -0.1, 0.3]
+        let lgd = [-0.2f32, -0.4, -0.1]
+        let btd = [0.6f32, 0.5, 0.7]
+        let thd = [0.4f32, 0.6, 0.3]
+        let ctx = marrow_core.Context.default(61u64)
+        let tape = Tape.new()
+        let q = ctx.from_f32_slice(qd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.from_f32_slice(kd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.from_f32_slice(vd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lg = ctx.from_f32_slice(lgd, [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+        let bt = ctx.from_f32_slice(btd, [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+        let th = ctx.from_f32_slice(thd, [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(q, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(k, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(v, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(lg, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(bt, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(th, true) catch { _ => { assert(false); return } }
+        let (out, fs, fm, rn) = ag_momentum_delta_rule_ext(mut ctx, mut tape, q, k, v, lg, bt, th, .None, .None, false, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let rnv = ctx.to_f32_vec(rn) catch { _ => { assert(false); return } }
+        assert(rnv.len() == 3u64 && rnv[0] > 0.0f32 && rnv[1] > 0.0f32)
+        let l1 = ag_sum_all(mut ctx, mut tape, out) catch { _ => { assert(false); return } }
+        let l2 = ag_sum_all(mut ctx, mut tape, fs) catch { _ => { assert(false); return } }
+        let l3 = ag_sum_all(mut ctx, mut tape, fm) catch { _ => { assert(false); return } }
+        let l12 = ag_add(mut ctx, mut tape, l1, l2) catch { _ => { assert(false); return } }
+        let loss = ag_add(mut ctx, mut tape, l12, l3) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let .Some(gth_t) = ctx.get_grad(th) catch { _ => { assert(false); return } } else { assert(false); return }
+        let gth = ctx.to_f32_vec(gth_t) catch { _ => { assert(false); return } }
+        let eps = 1e-3f32
+        for i in 0u64..3u64 {
+            let thp = [thd[0], thd[1], thd[2]]
+            let thm = [thd[0], thd[1], thd[2]]
+            thp[i] += eps
+            thm[i] -= eps
+            let t2 = Tape.new()
+            t2.set_grad_enabled(false)
+            let tp_t = ctx.from_f32_slice(thp, [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+            let tm_t = ctx.from_f32_slice(thm, [1u64, 3u64, 1u64], false) catch { _ => { assert(false); return } }
+            let (op, fsp, fmp, _r1) = ag_momentum_delta_rule_ext(mut ctx, mut t2, q, k, v, lg, bt, tp_t, .None, .None, false, false) catch { _ => { assert(false); return } }
+            let (om, fsm, fmm, _r2) = ag_momentum_delta_rule_ext(mut ctx, mut t2, q, k, v, lg, bt, tm_t, .None, .None, false, false) catch { _ => { assert(false); return } }
+            let ovp = ctx.to_f32_vec(op) catch { _ => { assert(false); return } }
+            let ovm = ctx.to_f32_vec(om) catch { _ => { assert(false); return } }
+            let fspv = ctx.to_f32_vec(fsp) catch { _ => { assert(false); return } }
+            let fsmv = ctx.to_f32_vec(fsm) catch { _ => { assert(false); return } }
+            let fmpv = ctx.to_f32_vec(fmp) catch { _ => { assert(false); return } }
+            let fmmv = ctx.to_f32_vec(fmm) catch { _ => { assert(false); return } }
+            let lp = 0.0f32
+            let lm = 0.0f32
+            for j in 0u64..ovp.len() { lp += ovp[j]; lm += ovm[j] }
+            for j in 0u64..fspv.len() { lp += fspv[j] + fmpv[j]; lm += fsmv[j] + fmmv[j] }
+            let fd = (lp - lm) / (2.0f32 * eps)
+            assert(std.f32.abs(gth[i] - fd) < 2e-3f32)
+        }
+    }
+}
+
+test "ag_sparse_bank_gdn CPU fallback matches central finite differences on r_weights" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let qd = [0.3f32, -0.2, 0.4, 0.1, -0.3, 0.5]
+        let kd = [0.5f32, 0.2, -0.4, 0.3, 0.1, -0.2]
+        let vd = [0.4f32, -0.5, 0.6, 0.2, -0.1, 0.3]
+        let lgd = [-0.2f32, 0.0, -0.3, -0.1, -0.4, 0.0]
+        let btd = [0.6f32, 0.0, 0.5, 0.7, 0.4, 0.0]
+        let rwd = [0.7f32, 0.0, 0.2, 0.5, 0.0, 0.8]
+        let ctx = marrow_core.Context.default(71u64)
+        let tape = Tape.new()
+        let q = ctx.from_f32_slice(qd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.from_f32_slice(kd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.from_f32_slice(vd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lg = ctx.from_f32_slice(lgd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let bt = ctx.from_f32_slice(btd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let rw = ctx.from_f32_slice(rwd, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(rw, true) catch { _ => { assert(false); return } }
+        let (out, fs) = ag_sparse_bank_gdn(mut ctx, mut tape, q, k, v, lg, bt, rw, .None, true) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let l1 = ag_sum_all(mut ctx, mut tape, out) catch { _ => { assert(false); return } }
+        let l2 = ag_sum_all(mut ctx, mut tape, fs) catch { _ => { assert(false); return } }
+        let loss = ag_add(mut ctx, mut tape, l1, l2) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { err => { std.r#test.fail_msg(std.text.show(err)); return } }
+        let .Some(grw_t) = ctx.get_grad(rw) catch { _ => { assert(false); return } } else { assert(false); return }
+        let grw = ctx.to_f32_vec(grw_t) catch { _ => { assert(false); return } }
+        let eps = 1e-3f32
+        for i in 0u64..6u64 {
+            let rp = [rwd[0], rwd[1], rwd[2], rwd[3], rwd[4], rwd[5]]
+            let rm = [rwd[0], rwd[1], rwd[2], rwd[3], rwd[4], rwd[5]]
+            rp[i] += eps; rm[i] -= eps
+            let t2 = Tape.new(); t2.set_grad_enabled(false)
+            let rpt = ctx.from_f32_slice(rp, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+            let rmt = ctx.from_f32_slice(rm, [1u64, 3u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+            let (op, fsp) = ag_sparse_bank_gdn(mut ctx, mut t2, q, k, v, lg, bt, rpt, .None, true) catch { _ => { assert(false); return } }
+            let (om, fsm) = ag_sparse_bank_gdn(mut ctx, mut t2, q, k, v, lg, bt, rmt, .None, true) catch { _ => { assert(false); return } }
+            let ovp = ctx.to_f32_vec(op) catch { _ => { assert(false); return } }
+            let ovm = ctx.to_f32_vec(om) catch { _ => { assert(false); return } }
+            let fspv = ctx.to_f32_vec(fsp) catch { _ => { assert(false); return } }
+            let fsmv = ctx.to_f32_vec(fsm) catch { _ => { assert(false); return } }
+            let lp = 0.0f32; let lm = 0.0f32
+            for j in 0u64..ovp.len() { lp += ovp[j]; lm += ovm[j] }
+            for j in 0u64..fspv.len() { lp += fspv[j]; lm += fsmv[j] }
+            assert(std.f32.abs(grw[i] - (lp - lm) / (2.0f32 * eps)) < 2e-3f32)
+        }
+    }
+}

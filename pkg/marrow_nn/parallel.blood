@@ -125,9 +125,7 @@ pub fn RowParallelLinear.forward(
     x_local: marrow_core.Tensor,
 ) -> marrow_core.Tensor needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
     let partial = marrow_autograd.ag_linear(mut ctx, mut tape, x_local, layer.weight, .None)?
-    let reduced = marrow_core.Collective.all_reduce_f32(mut ctx, partial, marrow_core.ReduceOp.Sum) catch {
-        err => fail err
-    }
+    let reduced = marrow_autograd.all_reduce_sum_grad(mut ctx, mut tape, partial)?
     if layer.bias is .Some(bt) {
         return marrow_autograd.ag_add(mut ctx, mut tape, reduced, bt)?
     }
@@ -148,7 +146,7 @@ enum GradPlan {
 // leave the other workers waiting for a metadata packet that never arrives.
 fn grad_status(ctx: marrow_core.Context, meta: marrow_core.TensorMeta) -> f32 {
     if meta.grad_key_raw == 0u64 { return 0.0f32 }
-    let grad = marrow_core.Tensor { key_raw: meta.grad_key_raw }
+    let grad = marrow_core.Tensor { key_raw: meta.grad_key_raw, ctx_id: ctx.ctx_id }
     let gm = ctx.resolve_meta(grad) catch { _ => return -2.0f32 }
     let valid = gm.device == meta.device && gm.dtype == meta.dtype &&
         marrow_core.shape_eq(meta.shape, meta.rank, gm.shape, gm.rank)

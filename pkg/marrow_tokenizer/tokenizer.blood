@@ -80,6 +80,11 @@ pub struct Tokenizer {
     pub wp_continuing_prefix: str
     pub wp_max_chars: u64
     pub added_tokens: Vec<AddedToken>
+    pub added_raw_buckets: Vec<Vec<u64>>
+    pub added_norm_buckets: Vec<Vec<u64>>
+    pub has_raw_added: bool
+    pub has_norm_added: bool
+    pub max_unigram_chars: u64
     pub normalizers: Vec<NormalizerStep>
     pub pre_tokenizers: Vec<PreTokenizerStep>
     pub decoders: Vec<DecoderStep>
@@ -87,6 +92,46 @@ pub struct Tokenizer {
     pub has_template_post: bool
     pub byte_to_unicode: Vec<u32>
     pub unicode_to_byte: Map<u32, u8>
+}
+
+fn build_added_token_index(added_tokens: [AddedToken]) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, bool, bool) {
+    let raw_buckets = Vec.with_capacity<Vec<u64>>(256u64)
+    let norm_buckets = Vec.with_capacity<Vec<u64>>(256u64)
+    for _b in 0u64..256u64 {
+        raw_buckets.push(Vec.new<u64>())
+        norm_buckets.push(Vec.new<u64>())
+    }
+    let has_raw = false
+    let has_norm = false
+    for i in 0u64..added_tokens.len() {
+        let content = added_tokens[i].content
+        if content.is_empty() { continue }
+        let first = std.text.byte(content, 0u64).to_u64()
+        if added_tokens[i].normalized {
+            norm_buckets[first].push(i)
+            has_norm = true
+        } else {
+            raw_buckets[first].push(i)
+            has_raw = true
+        }
+    }
+    (move raw_buckets, move norm_buckets, has_raw, has_norm)
+}
+
+fn compute_max_unigram_chars(pieces: [UnigramPiece]) -> u64 {
+    let mx: u64 = 1u64
+    for i in 0u64..pieces.len() {
+        let tok = pieces[i].token
+        let pos: u64 = 0u64
+        let chars: u64 = 0u64
+        while pos < tok.len() {
+            let (_c, w) = decode_utf8_scalar_at(tok, pos)
+            pos += w
+            chars += 1u64
+        }
+        if chars > mx { mx = chars }
+    }
+    mx
 }
 
 fn str_sub(source: str, start: u64, end_pos: u64) -> str {
@@ -764,6 +809,8 @@ pub fn Tokenizer.from_json_bytes(bytes: [u8]) -> Tokenizer fails { marrow_core.M
         }
     }
 
+    let (added_raw_buckets, added_norm_buckets, has_raw_added, has_norm_added) = build_added_token_index(added_tokens.view_of())
+    let max_unigram_chars = compute_max_unigram_chars(unigram_pieces.view_of())
     Tokenizer {
         model_kind: model_kind,
         vocab: vocab,
@@ -779,6 +826,11 @@ pub fn Tokenizer.from_json_bytes(bytes: [u8]) -> Tokenizer fails { marrow_core.M
         wp_continuing_prefix: wp_continuing_prefix,
         wp_max_chars: wp_max_chars,
         added_tokens: added_tokens,
+        added_raw_buckets: move added_raw_buckets,
+        added_norm_buckets: move added_norm_buckets,
+        has_raw_added: has_raw_added,
+        has_norm_added: has_norm_added,
+        max_unigram_chars: max_unigram_chars,
         normalizers: normalizers,
         pre_tokenizers: pre_tokenizers,
         decoders: decoders,
@@ -1411,12 +1463,14 @@ fn encode_unigram_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>)
     best_score[0u64] = 0.0f64
 
     let unk_penalty = -100.0f64
+    let max_step = if tokenizer.max_unigram_chars > 0u64 { tokenizer.max_unigram_chars } else { num_chars }
     for i in 0u64..num_chars {
         if best_score[i] <= neg_inf * 0.5f64 {
             continue
         }
         let found_any = false
-        for j in (i + 1u64)..(num_chars + 1u64) {
+        let j_end = if i + max_step < num_chars { i + max_step } else { num_chars }
+        for j in (i + 1u64)..(j_end + 1u64) {
             let sub = str_sub(piece, boundaries[i], boundaries[j])
             if tokenizer.vocab.lookup(sub) is .Some(pid) {
                 let p_idx = pid.to_u64()
@@ -1497,16 +1551,7 @@ fn encode_segment(tokenizer: Tokenizer, raw_text: str, mut out_ids: Vec<u32>) {
         return ()
     }
     let normalized = apply_normalizers(tokenizer.normalizers.view_of(), raw_text)
-    let has_norm_added = false
-    for ai in 0u64..tokenizer.added_tokens.len() {
-        if tokenizer.added_tokens.get_view(ai) is .Some(at) {
-            if at.normalized && !at.content.is_empty() {
-                has_norm_added = true
-                break
-            }
-        }
-    }
-    if has_norm_added {
+    if tokenizer.has_norm_added {
         let seg_start: u64 = 0u64
         let pos: u64 = 0u64
         let length = normalized.len()
@@ -1514,12 +1559,16 @@ fn encode_segment(tokenizer: Tokenizer, raw_text: str, mut out_ids: Vec<u32>) {
             let best_len: u64 = 0u64
             let best_idx: u64 = 0u64
             let found = false
-            for idx in 0u64..tokenizer.added_tokens.len() {
-                if tokenizer.added_tokens.get_view(idx) is .Some(at) {
-                    if at.normalized && !at.content.is_empty() && at.content.len() > best_len && added_token_matches(normalized, pos, at) {
-                        best_len = at.content.len()
-                        best_idx = idx
-                        found = true
+            let first_b = std.text.byte(normalized, pos).to_u64()
+            if tokenizer.added_norm_buckets.get_view(first_b) is .Some(bucket) {
+                for bi in 0u64..bucket.len() {
+                    let idx = bucket[bi]
+                    if tokenizer.added_tokens.get_view(idx) is .Some(at) {
+                        if at.content.len() > best_len && added_token_matches(normalized, pos, at) {
+                            best_len = at.content.len()
+                            best_idx = idx
+                            found = true
+                        }
                     }
                 }
             }
@@ -1591,51 +1640,59 @@ fn added_token_matches(text: str, pos: u64, token: AddedToken) -> bool {
 
 pub fn Tokenizer.encode(tokenizer: Tokenizer, text: str, add_special_tokens: bool) -> Vec<u32> {
     let raw_ids = Vec.new<u32>()
-    let seg_start: u64 = 0u64
-    let pos: u64 = 0u64
-    let length = text.len()
+    if !tokenizer.has_raw_added {
+        encode_segment(tokenizer, text, mut raw_ids)
+    } else {
+        let seg_start: u64 = 0u64
+        let pos: u64 = 0u64
+        let length = text.len()
 
-    while pos < length {
-        let best_len: u64 = 0u64
-        let best_idx: u64 = 0u64
-        let found = false
-        for idx in 0u64..tokenizer.added_tokens.len() {
-            if tokenizer.added_tokens.get_view(idx) is .Some(at) {
-                if !at.normalized && !at.content.is_empty() && at.content.len() > best_len && added_token_matches(text, pos, at) {
-                    best_len = at.content.len()
-                    best_idx = idx
-                    found = true
+        while pos < length {
+            let best_len: u64 = 0u64
+            let best_idx: u64 = 0u64
+            let found = false
+            let first_b = std.text.byte(text, pos).to_u64()
+            if tokenizer.added_raw_buckets.get_view(first_b) is .Some(bucket) {
+                for bi in 0u64..bucket.len() {
+                    let idx = bucket[bi]
+                    if tokenizer.added_tokens.get_view(idx) is .Some(at) {
+                        if at.content.len() > best_len && added_token_matches(text, pos, at) {
+                            best_len = at.content.len()
+                            best_idx = idx
+                            found = true
+                        }
+                    }
                 }
             }
-        }
-        if found {
-            if tokenizer.added_tokens.get_view(best_idx) is .Some(at) {
-                let seg_end = pos
-                if at.lstrip {
-                    while seg_end > seg_start && std.text.is_ascii_space(std.text.byte(text, seg_end - 1u64)) {
-                        seg_end -= 1u64
+            if found {
+                if tokenizer.added_tokens.get_view(best_idx) is .Some(at) {
+                    let seg_end = pos
+                    if at.lstrip {
+                        while seg_end > seg_start && std.text.is_ascii_space(std.text.byte(text, seg_end - 1u64)) {
+                            seg_end -= 1u64
+                        }
                     }
-                }
-                if seg_end > seg_start {
-                    encode_segment(tokenizer, str_sub(text, seg_start, seg_end), mut raw_ids)
-                }
-                raw_ids.push(at.id)
-                pos += at.content.len()
-                if at.rstrip {
-                    while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) {
-                        pos += 1u64
+                    if seg_end > seg_start {
+                        encode_segment(tokenizer, str_sub(text, seg_start, seg_end), mut raw_ids)
                     }
+                    raw_ids.push(at.id)
+                    pos += at.content.len()
+                    if at.rstrip {
+                        while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) {
+                            pos += 1u64
+                        }
+                    }
+                    seg_start = pos
+                } else {
+                    pos += 1u64
                 }
-                seg_start = pos
             } else {
                 pos += 1u64
             }
-        } else {
-            pos += 1u64
         }
-    }
-    if seg_start < length {
-        encode_segment(tokenizer, str_sub(text, seg_start, length), mut raw_ids)
+        if seg_start < length {
+            encode_segment(tokenizer, str_sub(text, seg_start, length), mut raw_ids)
+        }
     }
 
     if !add_special_tokens || !tokenizer.has_template_post {
@@ -1753,6 +1810,8 @@ pub fn Tokenizer.from_gguf_vocab_with_types(
         post_single.push(TemplateItem.SequenceA)
         has_post = true
     }
+    let (added_raw_buckets, added_norm_buckets, has_raw_added, has_norm_added) = build_added_token_index(added_tokens.view_of())
+    let max_unigram_chars = compute_max_unigram_chars(unigram_pieces.view_of())
     Tokenizer {
         model_kind: model_kind,
         vocab: vocab,
@@ -1768,6 +1827,11 @@ pub fn Tokenizer.from_gguf_vocab_with_types(
         wp_continuing_prefix: "##",
         wp_max_chars: 100u64,
         added_tokens: move added_tokens,
+        added_raw_buckets: move added_raw_buckets,
+        added_norm_buckets: move added_norm_buckets,
+        has_raw_added: has_raw_added,
+        has_norm_added: has_norm_added,
+        max_unigram_chars: max_unigram_chars,
         normalizers: Vec.new<NormalizerStep>(),
         pre_tokenizers: pre_tokenizers,
         decoders: decoders,
@@ -1887,6 +1951,7 @@ pub fn Tokenizer.from_tiktoken_bytes(bytes: [u8]) -> Tokenizer {
     pre_tokenizers.push(PreTokenizerStep.ByteLevel { add_prefix_space: false, use_regex: true })
     let decoders = Vec.new<DecoderStep>()
     decoders.push(DecoderStep.ByteLevel)
+    let (added_raw_buckets, added_norm_buckets, has_raw_added, has_norm_added) = build_added_token_index([])
     Tokenizer {
         model_kind: ModelKind.Bpe,
         vocab: vocab,
@@ -1902,6 +1967,11 @@ pub fn Tokenizer.from_tiktoken_bytes(bytes: [u8]) -> Tokenizer {
         wp_continuing_prefix: "##",
         wp_max_chars: 100u64,
         added_tokens: Vec.new<AddedToken>(),
+        added_raw_buckets: move added_raw_buckets,
+        added_norm_buckets: move added_norm_buckets,
+        has_raw_added: has_raw_added,
+        has_norm_added: has_norm_added,
+        max_unigram_chars: 1u64,
         normalizers: Vec.new<NormalizerStep>(),
         pre_tokenizers: pre_tokenizers,
         decoders: decoders,
@@ -2000,6 +2070,8 @@ pub fn Tokenizer.from_sentencepiece_bytes(bytes: [u8]) -> Tokenizer fails { marr
     let decoders = Vec.new<DecoderStep>()
     decoders.push(DecoderStep.ByteFallback)
     decoders.push(DecoderStep.Metaspace { replacement: "▁", prepend_always: true, prepend_first: false })
+    let (added_raw_buckets, added_norm_buckets, has_raw_added, has_norm_added) = build_added_token_index([])
+    let max_unigram_chars = compute_max_unigram_chars(unigram_pieces.view_of())
     Tokenizer {
         model_kind: ModelKind.Unigram,
         vocab: vocab,
@@ -2015,6 +2087,11 @@ pub fn Tokenizer.from_sentencepiece_bytes(bytes: [u8]) -> Tokenizer fails { marr
         wp_continuing_prefix: "##",
         wp_max_chars: 100u64,
         added_tokens: Vec.new<AddedToken>(),
+        added_raw_buckets: move added_raw_buckets,
+        added_norm_buckets: move added_norm_buckets,
+        has_raw_added: has_raw_added,
+        has_norm_added: has_norm_added,
+        max_unigram_chars: max_unigram_chars,
         normalizers: Vec.new<NormalizerStep>(),
         pre_tokenizers: pre_tokenizers,
         decoders: decoders,

@@ -149,7 +149,31 @@ pub service ByteSource {
     fn pread_f32(path: str, off: u64, mut dst: [f32]) -> bool;
 }
 
-fn stream_read_entry_bytes(file_path: str, index: view ZipSpanIndex, target: str) -> Vec<u8> needs { ByteSource } fails { marrow_core.MarrowError } {
+fn crc32_f32_slice(data: [f32]) -> u32 {
+    let table = Vec.with_capacity<u32>(256u64)
+    for i in 0u64..256u64 {
+        let c = i.to_u32()
+        for _bit in 0u64..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB88320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+        table.push(c)
+    }
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        let bits = std.f32.to_bits(data[i])
+        crc = table[((crc ^ (bits & 0xFFu32)) & 0xFFu32).to_u64()] ^ (crc >> 8u32)
+        crc = table[((crc ^ ((bits >> 8u32) & 0xFFu32)) & 0xFFu32).to_u64()] ^ (crc >> 8u32)
+        crc = table[((crc ^ ((bits >> 16u32) & 0xFFu32)) & 0xFFu32).to_u64()] ^ (crc >> 8u32)
+        crc = table[((crc ^ ((bits >> 24u32) & 0xFFu32)) & 0xFFu32).to_u64()] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn stream_read_entry_bytes_bounded(file_path: str, index: view ZipSpanIndex, target: str, max_entry_bytes: u64) -> Vec<u8> needs { ByteSource } fails { marrow_core.MarrowError } {
     let .Some(eid) = zip_span_find(index, target.clone()) else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "missing zip entry: ${target}" }
     }
@@ -157,12 +181,22 @@ fn stream_read_entry_bytes(file_path: str, index: view ZipSpanIndex, target: str
     if entry.method != 0u16 {
         fail marrow_core.MarrowError.InvalidArchive { detail: "compressed entry unsupported in stream load: ${target}" }
     }
+    if entry.comp_size != entry.uncomp_size || entry.comp_size > max_entry_bytes {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "zip entry size invalid or exceeds limit: ${target}" }
+    }
     let out = Vec.with_capacity<u8>(entry.comp_size)
     for _i in 0u64..entry.comp_size { out.push(0u8) }
     if !ByteSource.pread_bytes(file_path, entry.data_off, mut out.view_of_mut()) {
         fail marrow_core.MarrowError.InvalidArchive { detail: "stream pread failed: ${target}" }
     }
+    if entry.crc32 != 0u32 && std.hash.crc32(out.view_of()) != entry.crc32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "zip crc32 mismatch: ${target}" }
+    }
     out
+}
+
+fn stream_read_entry_bytes(file_path: str, index: view ZipSpanIndex, target: str) -> Vec<u8> needs { ByteSource } fails { marrow_core.MarrowError } {
+    stream_read_entry_bytes_bounded(file_path, index, target, pt2_zip_options().max_entry_bytes)?
 }
 
 fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIndex needs { ByteSource } fails { marrow_core.MarrowError } {
@@ -208,8 +242,8 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
     let pos: u64 = 0u64
     let lh_buf = [0u8; 30]
     for _idx in 0u64..cd_entries {
-        if pos + 46u64 > cd_size {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "truncated zip cd entry" }
+        if pos + 46u64 > cd_size || std.bytes.load_u32_le(cd_buf.view_of(), pos) != 0x02014b50u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt or truncated zip cd entry" }
         }
         let method = std.bytes.load_u16_le(cd_buf.view_of(), pos + 10u64)
         let crc32 = std.bytes.load_u32_le(cd_buf.view_of(), pos + 16u64)
@@ -219,6 +253,14 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
         let extra_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 30u64).to_u64()
         let comment_len = std.bytes.load_u16_le(cd_buf.view_of(), pos + 32u64).to_u64()
         let local_off = std.bytes.load_u32_le(cd_buf.view_of(), pos + 42u64).to_u64()
+        let rem_cd = cd_size - (pos + 46u64)
+        if name_len > rem_cd {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip cd name out of bounds" }
+        }
+        let rem_after_name = rem_cd - name_len
+        if extra_len > rem_after_name || comment_len > rem_after_name - extra_len {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip cd extra/comment out of bounds" }
+        }
         if uncomp_size == 0xFFFFFFFFu64 || comp_size == 0xFFFFFFFFu64 || local_off == 0xFFFFFFFFu64 {
             let ep = pos + 46u64 + name_len
             let ep_end = ep + extra_len
@@ -250,12 +292,24 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
         let entry_path = std.text.from_utf8_slice(name_slice) catch {
             std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad utf8 path" }
         }
+        if local_off > fsize || 30u64 > fsize - local_off {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip local header out of bounds" }
+        }
         if !ByteSource.pread_bytes(file_path, local_off, mut lh_buf) {
             fail marrow_core.MarrowError.InvalidArchive { detail: "pread local header failed" }
         }
+        if std.bytes.load_u32_le(lh_buf, 0u64) != 0x04034b50u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "corrupt zip local header magic" }
+        }
         let lh_name_len = std.bytes.load_u16_le(lh_buf, 26u64).to_u64()
         let lh_extra_len = std.bytes.load_u16_le(lh_buf, 28u64).to_u64()
+        if local_off + 30u64 > fsize || lh_name_len > fsize - (local_off + 30u64) || lh_extra_len > fsize - (local_off + 30u64 + lh_name_len) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip local header span out of bounds" }
+        }
         let data_off = local_off + 30u64 + lh_name_len + lh_extra_len
+        if comp_size > fsize - data_off {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip entry data out of bounds" }
+        }
         entries.push(ZipSpanEntry {
             path: entry_path,
             method: method,
@@ -276,9 +330,10 @@ fn load_weights_streaming_direct(
     config_path: str,
     blob_dir: str,
     pinned: bool,
+    max_entry_bytes: u64,
     mut out_map: Map<str, marrow_core.Tensor>,
 ) needs { ByteSource } fails { marrow_core.MarrowError } {
-    let raw_cfg = stream_read_entry_bytes(file_path, index, config_path)?
+    let raw_cfg = stream_read_entry_bytes_bounded(file_path, index, config_path, max_entry_bytes)?
     let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
     }
@@ -286,6 +341,11 @@ fn load_weights_streaming_direct(
     let fields_it = cfg_obj.fields()
     while fields_it.next(cfg_obj) is .Some(field) {
         let val = field.value
+        if val.get("use_pickle") is .Some(up) {
+            if up.as_bool() == .Some(true) {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 pickle weights unsupported" }
+            }
+        }
         let .Some(pn_node) = val.get("path_name") else { continue }
         let .Some(path_name) = pn_node.as_str() else { continue }
         let .Some(tm) = val.get("tensor_meta") else { continue }
@@ -311,6 +371,9 @@ fn load_weights_streaming_direct(
         }
         let entry = index.entries[eid]
         let tensor = if dtype == marrow_core.DType.F32 {
+            if entry.method != 0u16 || entry.comp_size != entry.uncomp_size || entry.comp_size > max_entry_bytes {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "invalid f32 zip weight entry: ${full_entry}" }
+            }
             let t_f32 = ctx.alloc_pinned_f32_uninit(dims.view_of())?
             if !pinned { ctx.unpin(t_f32)? }
             let vec_f32 = ctx.take_f32_vec_for_fill(t_f32)?
@@ -323,10 +386,14 @@ fn load_weights_streaming_direct(
                 ctx.put_back_f32_vec(t_f32, move vec_f32)?
                 fail marrow_core.MarrowError.InvalidArchive { detail: "pread_f32 failed" }
             }
+            if entry.crc32 != 0u32 && crc32_f32_slice(vec_f32.view_of()) != entry.crc32 {
+                ctx.put_back_f32_vec(t_f32, move vec_f32)?
+                fail marrow_core.MarrowError.InvalidArchive { detail: "zip crc32 mismatch: ${full_entry}" }
+            }
             ctx.put_back_f32_vec(t_f32, move vec_f32)?
             t_f32
         } else {
-            let raw = stream_read_entry_bytes(file_path, index, full_entry)?
+            let raw = stream_read_entry_bytes_bounded(file_path, index, full_entry, max_entry_bytes)?
             ctx.from_raw_bytes(raw.view_of(), dims.view_of(), dtype, pinned)?
         }
         out_map.insert(field.key_str(), tensor)
@@ -411,12 +478,12 @@ pub fn Pt2Program.load_streaming(mut ctx: marrow_core.Context, file_path: str, p
     }
     let weights = Map.new<str, marrow_core.Tensor>()
     if !weights_cfg_path.is_empty() {
-        load_weights_streaming_direct(mut ctx, file_path.clone(), index, weights_cfg_path, "${prefix}/data/weights", pinned, mut weights)?
+        load_weights_streaming_direct(mut ctx, file_path.clone(), index, weights_cfg_path, "${prefix}/data/weights", pinned, opts.max_entry_bytes, mut weights)?
     }
     if !constants_cfg_path.is_empty() {
-        load_weights_streaming_direct(mut ctx, file_path.clone(), index, constants_cfg_path, "${prefix}/data/constants", pinned, mut weights)?
+        load_weights_streaming_direct(mut ctx, file_path.clone(), index, constants_cfg_path, "${prefix}/data/constants", pinned, opts.max_entry_bytes, mut weights)?
     }
-    let model_bytes = stream_read_entry_bytes(file_path, index, model_json_path)?
+    let model_bytes = stream_read_entry_bytes_bounded(file_path, index, model_json_path, opts.max_entry_bytes)?
     build_pt2_from_model_bytes(move prefix, model_bytes.view_of(), move weights)?
 }
 
@@ -447,6 +514,7 @@ pub struct Pt2Program {
     pub compiled_nodes: Vec<CompiledPt2Node>
     pub slot_last_use: Vec<u64>
     pub slot_is_keep: Vec<bool>
+    pub free_at_step: Vec<Vec<u64>>
 }
 
 pub const PT2_NO_SLOT: u64 = 18_446_744_073_709_551_615u64
@@ -1172,14 +1240,14 @@ pub fn Pt2Program.inspect_streaming(file_path: str) -> Pt2Summary needs { ByteSo
     }
     let weight_count: u64 = 0u64
     if !weights_cfg_path.is_empty() {
-        let raw_w = stream_read_entry_bytes(file_path.clone(), index, weights_cfg_path)?
+        let raw_w = stream_read_entry_bytes_bounded(file_path.clone(), index, weights_cfg_path, opts.max_entry_bytes)?
         weight_count += count_weights_config_bytes(raw_w.view_of())?
     }
     if !constants_cfg_path.is_empty() {
-        let raw_c = stream_read_entry_bytes(file_path.clone(), index, constants_cfg_path)?
+        let raw_c = stream_read_entry_bytes_bounded(file_path.clone(), index, constants_cfg_path, opts.max_entry_bytes)?
         weight_count += count_weights_config_bytes(raw_c.view_of())?
     }
-    let model_bytes = stream_read_entry_bytes(file_path, index, model_json_path)?
+    let model_bytes = stream_read_entry_bytes_bounded(file_path, index, model_json_path, opts.max_entry_bytes)?
     parse_pt2_summary(prefix, model_bytes.view_of(), weight_count)?
 }
 
@@ -1454,6 +1522,15 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
         output_slots.view_of(),
         compiled_nodes,
     )
+    let free_at_step = Vec.with_capacity<Vec<u64>>(compiled_nodes.len())
+    for _st in 0u64..compiled_nodes.len() {
+        free_at_step.push(Vec.new<u64>())
+    }
+    for slot_idx in 0u64..slot_count {
+        if !slot_is_keep[slot_idx] && slot_last_use[slot_idx] < compiled_nodes.len() {
+            free_at_step[slot_last_use[slot_idx]].push(slot_idx)
+        }
+    }
 
     Pt2Program {
         axis_guards: axis_guards,
@@ -1472,6 +1549,7 @@ fn build_pt2_from_model_bytes(move prefix: str, model_bytes: [u8], move weights:
         compiled_nodes: compiled_nodes,
         slot_last_use: slot_last_use,
         slot_is_keep: slot_is_keep,
+        free_at_step: free_at_step,
     }
 }
 
@@ -4296,23 +4374,31 @@ pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_input
                 err => fail err
             }
         }
-        if has_liveness {
-            for slot_idx in 0u64..n_slots {
-                if !prog.slot_is_keep[slot_idx] && prog.slot_last_use[slot_idx] == step && slots[slot_idx].key_raw != 0u64 {
-                    let cand = slots[slot_idx]
-                    let aliased = false
-                    for other_idx in 0u64..n_slots {
-                        if other_idx != slot_idx && slots[other_idx].key_raw == cand.key_raw {
-                            if prog.slot_is_keep[other_idx] || (prog.slot_last_use[other_idx] != PT2_NO_SLOT && prog.slot_last_use[other_idx] > step) {
-                                aliased = true
+        if has_liveness && step < prog.free_at_step.len() {
+            if prog.free_at_step.get_view(step) is .Some(dead_slots) {
+                let freed_any = false
+                for di in 0u64..dead_slots.len() {
+                    let slot_idx = dead_slots[di]
+                    if slot_idx < n_slots && slots[slot_idx].key_raw != 0u64 {
+                        let cand = slots[slot_idx]
+                        let aliased = false
+                        for other_idx in 0u64..n_slots {
+                            if other_idx != slot_idx && slots[other_idx].key_raw == cand.key_raw {
+                                if prog.slot_is_keep[other_idx] || (prog.slot_last_use[other_idx] != PT2_NO_SLOT && prog.slot_last_use[other_idx] > step) {
+                                    aliased = true
+                                    break
+                                }
                             }
                         }
+                        slots[slot_idx] = marrow_core.Tensor { key_raw: 0u64 }
+                        if !aliased {
+                            ctx.unpin_and_release(cand)?
+                            freed_any = true
+                        }
                     }
-                    slots[slot_idx] = marrow_core.Tensor { key_raw: 0u64 }
-                    if !aliased {
-                        ctx.unpin_and_release(cand)?
-                        ctx.drain_external_frees_backend()
-                    }
+                }
+                if freed_any {
+                    ctx.drain_external_frees_backend()
                 }
             }
         }

@@ -26,12 +26,19 @@ pub fn EMA.new(mut ctx: marrow_core.Context, params: [marrow_core.Tensor], decay
 }
 
 pub fn EMA.update(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if params.len() != ema.shadow_tensors.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "EMA.update params length mismatch" }
+    }
     let d = ema.decay
     let one_m_d = 1.0f32 - d
     for i in 0u64..params.len() {
         let s = ema.shadow_tensors[i]
         let p = params[i]
         let sm = ctx.resolve_meta(s)?
+        let pm = ctx.resolve_meta(p)?
+        if pm.device != sm.device {
+            fail marrow_core.MarrowError.DeviceMismatch { expected: sm.device, got: pm.device }
+        }
         if marrow_core.dev_is_gpu(sm.device) {
             let mark = ctx.begin_scope()
             defer ctx.end_scope_backend(mark)
@@ -42,6 +49,9 @@ pub fn EMA.update(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_co
         } else {
             let sv = ctx.to_f32_vec(s)?
             let pv = ctx.to_f32_vec(p)?
+            if sv.len() != pv.len() {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "EMA.update param shape mismatch" }
+            }
             let next_s = Vec.with_capacity<f32>(pv.len())
             for j in 0u64..pv.len() {
                 next_s.push((d.to_f64() * sv[j].to_f64() + one_m_d.to_f64() * pv[j].to_f64()).to_f32())
@@ -52,10 +62,17 @@ pub fn EMA.update(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_co
 }
 
 pub fn EMA.apply_shadow(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if params.len() != ema.shadow_tensors.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "EMA.apply_shadow params length mismatch" }
+    }
     for i in 0u64..params.len() {
         let p = params[i]
         let s = ema.shadow_tensors[i]
         let pm = ctx.resolve_meta(p)?
+        let sm = ctx.resolve_meta(s)?
+        if pm.device != sm.device {
+            fail marrow_core.MarrowError.DeviceMismatch { expected: sm.device, got: pm.device }
+        }
         if ema.backup_tensors[i] is .Some(old_b) {
             ctx.unpin_and_release(old_b)?
         }
@@ -76,10 +93,17 @@ pub fn EMA.apply_shadow(mut ema: EMA, mut ctx: marrow_core.Context, params: [mar
 }
 
 pub fn EMA.restore(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if params.len() != ema.backup_tensors.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "EMA.restore params length mismatch" }
+    }
     for i in 0u64..params.len() {
         if ema.backup_tensors[i] is .Some(bak) {
             let p = params[i]
             let pm = ctx.resolve_meta(p)?
+            let bm = ctx.resolve_meta(bak)?
+            if pm.device != bm.device {
+                fail marrow_core.MarrowError.DeviceMismatch { expected: bm.device, got: pm.device }
+            }
             if marrow_core.dev_is_gpu(pm.device) {
                 ctx.dev_copy_into_inplace(p, bak)?
             } else {
@@ -179,12 +203,22 @@ pub fn einops_rearrange(
         for ai in 0u64..g.len() {
             let nm = g[ai].clone()
             if axes.lookup(nm) is .Some(sz) {
+                if sz == 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "einops zero axis size" }
+                }
                 known_prod = known_prod * sz
             } else if unknown_idx < 0i64 {
                 unknown_idx = ai.to_i64()
             } else {
                 fail marrow_core.MarrowError.ShapeMismatch { detail: "einops ambiguous axis in group" }
             }
+        }
+        if unknown_idx >= 0i64 {
+            if known_prod == 0u64 || (dim_sz % known_prod) != 0u64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops axis size does not divide dimension" }
+            }
+        } else if known_prod != dim_sz {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "einops group product does not match dimension" }
         }
         for ai in 0u64..g.len() {
             let nm = g[ai].clone()

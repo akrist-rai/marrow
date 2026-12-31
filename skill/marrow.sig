@@ -6,7 +6,7 @@
 //   Metal GPU: provide { marrow_metal.MetalDevice } { ... }     // Device.Metal { index: 0u8 }
 
 // marrow_core (caps: [], 0 unsafe)
-enum DType { F32, F64, F16, Bf16, I64, I32, I16, I8, U8, U16, U32, U64, Bool, C64, F8E4M3 }
+enum DType { F32, F64, F16, Bf16, I64, I32, I16, I8, U8, U16, U32, U64, Bool, C64, F8E4M3, F8E5M2 }
 enum Device { Cpu, Cuda { index: u8 }, Metal { index: u8 }, Meta }
 service Backend { add_f32, rmsnorm_f32, layernorm_f32, softmax_f32, gemm_f32, sdpa_f32, conv2d_f32, dev_alloc, dev_free, dev_transfer, dev_exec, dev_sync }
 fn Context.default(seed: u64) -> Context
@@ -15,6 +15,7 @@ fn Context.end_scope(mut ctx, mark: ScopeMark)
 fn Context.end_scope_backend(mut ctx, mark: ScopeMark) needs { Backend }
 fn Context.zero_grad_backend(mut ctx, t: Tensor) needs { Backend } fails { MarrowError }
 fn Context.to_device_backend(mut ctx, t: Tensor, target: Device) -> Tensor needs { Backend } fails { MarrowError }
+fn Context.empty_device_cache(mut ctx, device: Device) -> Result<(), MarrowError> needs { Backend }
 fn Context.write_f32_inplace_backend(mut ctx, t: Tensor, values: [f32]) needs { Backend } fails { MarrowError }
 fn Context.dev_copy_into_inplace(mut ctx, dst: Tensor, src: Tensor) needs { Backend } fails { MarrowError }
 fn Context.dev_sum_rows(mut ctx, a: Tensor) -> Tensor needs { Backend } fails { MarrowError }
@@ -24,10 +25,11 @@ fn Context.masked_fill(mut ctx, a: Tensor, mask: Tensor, value: f32) -> Tensor n
 fn Context.tril(mut ctx, a: Tensor, diagonal: i64) -> Tensor needs { Backend } fails { MarrowError }
 fn Context.triu(mut ctx, a: Tensor, diagonal: i64) -> Tensor needs { Backend } fails { MarrowError }
 fn Context.scatter_add(mut ctx, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor needs { Backend } fails { MarrowError }
+fn Context.sdpa_window(mut ctx, q: Tensor, k: Tensor, v: Tensor, attn_mask: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> Tensor needs { Backend } fails { MarrowError }
 // GPU-native elementwise & compare ops (all needs { Backend }):
 //   neg, abs, exp, expm1, log, log1p, sqrt, rsqrt, reciprocal, sin, cos, erf, tanh, sigmoid, relu, silu, gelu, sign
 //   add, sub, mul, div, pow_tensor, maximum, minimum, eq_tensor, lt_tensor, gt_tensor, where_self, clamp, dropout
-//   mm, bmm, matmul, linear, softmax, log_softmax, rmsnorm, layernorm, sum_dim, mean_dim, argmax, argmin, topk, cat
+//   mm, bmm, matmul, linear, softmax, log_softmax, rms_norm, layer_norm, sum_dim, mean_dim, argmax, argmin, topk, cat
 
 // marrow_autograd (caps: [], 0 unsafe)
 linear struct NoGradGuard { pub prev_enabled: bool }
@@ -40,19 +42,34 @@ fn Tape.backward_with_runners(mut tape, mut ctx, loss: Tensor, grad_output: Opti
 service CheckpointRunner default CheckpointRunner.None { fn run(fn_id: u32, payload_id: u64, mut ctx, mut tape, inputs: [Tensor]) -> Tensor fails { MarrowError } }
 service CustomOpRunner default CustomOpRunner.None { fn backward(op_id: u32, payload_id: u64, mut ctx, inputs: [Tensor], grad_out: Tensor) -> Vec<Tensor> fails { MarrowError } }
 fn ag_detach(mut ctx, x: Tensor) -> Tensor fails { MarrowError }
+fn ag_checkpoint(mut ctx, mut tape, fn_id: u32, inputs: [Tensor]) -> Tensor fails { MarrowError }
+fn ag_custom(mut ctx, mut tape, op_id: u32, payload_id: u64, inputs: [Tensor], out: Tensor) -> Tensor fails { MarrowError }
 fn ag_checkpoint_service(mut ctx, mut tape, fn_id: u32, payload_id: u64, inputs: [Tensor]) -> Tensor needs { Backend, CheckpointRunner } fails { MarrowError }
 fn ag_custom_op_service(mut ctx, mut tape, op_id: u32, payload_id: u64, inputs: [Tensor], out: Tensor) -> Tensor fails { MarrowError }
 fn ag_checkpoint_v2(mut ctx, mut tape, fn_id: u32, payload_id: u64, inputs: [Tensor]) -> Tensor fails { MarrowError }
 fn ag_custom_v2(mut ctx, mut tape, op_id: u32, payload_id: u64, inputs: [Tensor], out: Tensor) -> Tensor fails { MarrowError }
 // Core ag_* ops (all needs { Backend }):
 //   ag_neg, ag_abs, ag_exp, ag_expm1, ag_log, ag_log1p, ag_sqrt, ag_rsqrt, ag_reciprocal, ag_sin, ag_cos, ag_erf
-//   ag_tanh, ag_sigmoid, ag_relu, ag_silu, ag_gelu, ag_pow_scalar, ag_add, ag_sub, ag_mul, ag_div, ag_mul_scalar, ag_add_scalar
-//   ag_mm, ag_bmm, ag_matmul, ag_linear, ag_rmsnorm, ag_layernorm, ag_softmax, ag_log_softmax, ag_sdpa, ag_rope, ag_rope_offset
-//   ag_conv1d, ag_conv2d, ag_conv3d, ag_conv_transpose2d, ag_batch_norm, ag_group_norm, ag_max_pool2d, ag_avg_pool2d
-//   ag_adaptive_avg_pool2d, ag_upsample_nearest2d, ag_upsample_bilinear2d, ag_view, ag_reshape, ag_permute, ag_transpose, ag_cat
-//   ag_squeeze, ag_unsqueeze, ag_expand, ag_slice_dim, ag_gather, ag_index_select, ag_scatter_add, ag_topk, ag_clamp
-//   ag_to_dtype, ag_masked_fill, ag_tril, ag_triu, ag_sum_all, ag_mean_all, ag_sum_dim, ag_mean_dim, ag_var_dim
+//   ag_tanh, ag_sigmoid, ag_relu, ag_relu6, ag_silu, ag_gelu, ag_leaky_relu, ag_elu, ag_hardtanh, ag_hardswish, ag_hardsigmoid, ag_mish, ag_softplus, ag_pow_scalar
+//   ag_add, ag_sub, ag_mul, ag_div, ag_mul_scalar, ag_add_scalar, ag_where, ag_dropout
+//   ag_mm, ag_addmm, ag_bmm, ag_matmul, ag_linear, ag_embedding, ag_rms_norm, ag_layer_norm, ag_softmax, ag_log_softmax, ag_sdpa, ag_rope, ag_rope_offset
+//   ag_conv1d, ag_conv2d, ag_conv3d, ag_conv_transpose2d, ag_conv_transpose2d_padded, ag_pad_2d, ag_batch_norm, ag_group_norm, ag_instance_norm2d, ag_max_pool2d, ag_avg_pool2d
+//   ag_adaptive_avg_pool2d, ag_upsample_nearest2d, ag_upsample_bilinear2d, ag_view, ag_reshape, ag_contiguous, ag_permute, ag_transpose, ag_cat
+//   ag_squeeze, ag_unsqueeze, ag_expand, ag_slice_dim, ag_slice_dim_step, ag_select, ag_gather, ag_index_select, ag_scatter_add, ag_topk, ag_clamp
+//   ag_to_dtype, ag_masked_fill, ag_tril, ag_triu, ag_sum_all, ag_mean_all, ag_sum_dim, ag_mean_dim, ag_var_dim, ag_max_dim, ag_min_dim
 //   ag_cross_entropy, ag_mse_loss, ag_l1_loss, ag_bce_with_logits, ag_nll_loss, ag_smooth_l1_loss, ag_huber_loss, ag_bce_loss, ag_kl_div_loss, ag_cosine_embedding_loss
+
+// Fused Sequence, Linear-Attention & Tiled Kernels (prefer over host `for` chunk loops on GPU)
+fn ag_sdpa_window(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, attn_mask: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> Tensor needs { Backend } fails { MarrowError }
+fn ag_causal_conv1d(mut ctx, mut tape, x: Tensor, weight: Tensor, bias: Option<Tensor>, silu: bool) -> Tensor needs { Backend } fails { MarrowError }
+fn ag_affine_scan(mut ctx, mut tape, decay: Tensor, drive: Tensor) -> Tensor needs { Backend } fails { MarrowError }
+fn ag_affine_scan_with_state(mut ctx, mut tape, decay: Tensor, inp: Tensor, h0: Option<Tensor>) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_gated_delta_rule(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, init_state: Option<Tensor>, qk_norm_eps: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_gated_delta_rule_ext(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, init_state: Option<Tensor>, qk_norm_eps: f32, shift_key: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_momentum_delta_rule_ext(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, theta: Tensor, init_s: Option<Tensor>, init_m: Option<Tensor>, shift_key: bool, return_r_norm: bool) -> (Tensor, Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_sparse_bank_gdn(mut ctx, mut tape, q: Tensor, k: Tensor, v: Tensor, log_g: Tensor, beta: Tensor, r_weights: Tensor, init_state: Option<Tensor>, shift_key: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
+fn ag_linear_cross_entropy_fwd_bwd(mut ctx, hidden: Tensor, weight: Tensor, bias_opt: Option<Tensor>, targets: Tensor, ignore_index: i64, label_smoothing: f32, softcap: f32, chunk_size: u64, filter_eps: f32, reduction: u8, compute_grads: bool) -> (Tensor, Option<Tensor>, Option<Tensor>, Option<Tensor>) needs { Backend } fails { MarrowError }
+fn ag_tiled_mlp(mut ctx, mut tape, x: Tensor, w_gate: Tensor, w_up: Tensor, w_down: Tensor, chunk_rows: u64) -> Tensor needs { Backend } fails { MarrowError }
 
 // marrow_nn Authoring DSL & Flexible Blocks (caps: [], 0 unsafe)
 struct ModelCtx { pub ctx: Context, pub tape: Tape, pub reg: ModuleRegistry, pub root_id: u32, pub device: Device }
@@ -93,7 +110,7 @@ fn ViT.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fa
 struct UNetConfig { in_channels, base_channels, out_channels }
 fn UNet.new(mut ctx, mut reg, move name: str, cfg: UNetConfig) -> UNet needs { Backend } fails { MarrowError }
 fn UNet.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fails { MarrowError }
-struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head, unit_offset_norm }
+struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head, unit_offset_norm, scale_embeddings, attn_logit_softcap, final_logit_softcap }
 fn CausalLMConfig.{llama, qwen3, gemma}(...) -> CausalLMConfig
 fn CausalLM.new(mut ctx, mut reg, move name: str, cfg: CausalLMConfig) -> CausalLM needs { Backend } fails { MarrowError }
 fn CausalLM.forward(lm, mut ctx, mut tape, input_ids: Tensor) -> Tensor needs { Backend } fails { MarrowError }
@@ -109,8 +126,14 @@ fn MoELM.forward(lm, mut ctx, mut tape, input_ids: Tensor) -> (Tensor, Tensor) n
 //   Fusion: fuse_conv_bn_eval(mut ctx, mut reg, move name, conv, bn) -> Conv2d
 
 // marrow_optim (caps: [], 0 unsafe, all GPU-native)
-//   Optimizers: SGD, AdamW, Adam, Muon, RMSprop, Adagrad, Adafactor
-//   Each supports: .new, .from_param_groups, .set_lr (preserves per-group ratios at 0.0), .set_group_lrs, .step, .backward_step, .zero_grad_backend, .release_device_state, .export_state_dict_backend, .load_state_dict_backend
+//   Optimizers: SGD, AdamW, Adam, AdamW8bit, Muon, RMSprop, Adagrad, Adafactor
+//   Each supports: .new, .from_param_groups, .set_lr (preserves per-group ratios at 0.0), .set_group_lrs, .step (auto-syncs direct opt.lr edits via synced_lr), .backward_step, .zero_grad_backend, .release_device_state, .export_state_dict_backend, .load_state_dict_backend
+
+// GPU Runtime Pools & Training Graphs (marrow_cuda / marrow_metal, opt-in FFI)
+//   CudaTrainSys.{empty_cache, pool_bytes, live_allocs}
+//   MetalTrainSys.{empty_cache, pool_bytes, live_allocs}
+struct CudaTrainGraph { pub exec: u64, pub capturing: bool }
+fn CudaTrainGraph.{new, begin_capture, end_capture, replay, destroy}  // guards alloc/sync with -20/-21 during capture
 
 // marrow_distributions (caps: [], 0 unsafe, GPU-safe)
 //   Normal, Uniform, Bernoulli, Categorical, Gumbel: .sample/.rsample, .log_prob_ag(mut ctx, mut tape, value), .entropy_ag(mut ctx, mut tape)
@@ -118,7 +141,7 @@ fn MoELM.forward(lm, mut ctx, mut tape, input_ids: Tensor) -> (Tensor, Tensor) n
 
 // marrow_nn Decoder Inference
 enum DecodeMode { F32, Fp16, Int8, Int4 }
-enum KvDType { F32, Fp16, Int8 }
+enum KvDType { F32, Fp16, Int8, Q4 }
 service DecoderInferBackend { device, session_create, session_set_weight_{f32,bf16,i8,i4}, session_set_layer_aux, session_set_rope_scaling, session_set_tied_lm_head, session_set_kv_dtype, session_finalize, session_reset, session_truncate_kv, session_forward_logits, session_forward_greedy, session_verify_greedy, session_decode_greedy_steps, session_pos, session_weight_bytes, session_kv_bytes, session_close }
 fn load_hf_generator(model_dir: str, cfg_bytes: [u8], idx_bytes: Option<[u8]>, max_seq: u64, mode: DecodeMode, group_size: u64, kv_dtype: KvDType) -> (DecoderGenerator, LoadedModelMeta)
 fn load_gguf_generator_bytes(gguf_bytes: [u8], max_seq: u64, mode: DecodeMode, prefer_bf16: bool, kv_dtype: KvDType) -> (DecoderGenerator, LoadedModelMeta)
@@ -145,16 +168,13 @@ fn GrammarState.accept_bytes(mut st, schema: view GrammarSchema, bs: [u8]) -> bo
 fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool
 fn mask_logits(schema: view GrammarSchema, st: view GrammarState, pieces: [str], mut logits: [f32]) -> u64
 
-// marrow_serve (caps: [.Net, .Fs, .Stdio, .Env, .Scheduler], 0 unsafe)
-// Routes: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/embeddings, POST /v1/batch_decode, POST /v1/batch_fork, POST /v1/batch_reset
-
 // marrow_hub (caps: [.Fs, .Env, .Process], 0 unsafe)
 fn parse_hf_uri(uri: str) -> HfRef fails { MarrowError }
 fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env }
 fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { MarrowError }
 
 // tools/marrow_mcp (caps: [.Stdio, .Fs, .Env, .Scheduler], 0 unsafe, streaming JSON-RPC 2.0)
-// Tools: marrow_info, marrow_fit, marrow_inspect, marrow_generate, marrow_quantize
+// Tools: marrow_info, marrow_doctor, marrow_models, marrow_fit, marrow_inspect, marrow_generate, marrow_quantize
 
 // Wave E2: GPU QLoRA, Chunked CE, AMP, WSD, Packed SFT, .mckpt v2
 struct QuantNf4Weight { rows: u64, cols: u64, group_size: u64, packed: Vec<u8>, scales: Vec<f32> }
@@ -166,7 +186,7 @@ fn warmup_cosine_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, tota
 fn wsd_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, stable_steps: u64, decay_steps: u64) -> f32
 fn GradScaler.unscale_and_check_backend(mut scaler: GradScaler, mut ctx: Context, params: [Tensor]) -> bool needs { Backend } fails { MarrowError }
 struct AmpContext { enabled: bool, dtype: DType, scaler: GradScaler }
-struct LoraConfig { rank: u64, alpha: f32, dropout: f32, target_qkv: bool, target_o: bool, target_ffn: bool, use_qlora: bool, qlora_nf4: bool, qlora_group_size: u64, compute_dtype: DType }
+struct LoraConfig { rank: u64, alpha: f32, dropout: f32, target_qkv: bool, target_o: bool, target_ffn: bool, use_qlora: bool, qlora_nf4: bool, qlora_group_size: u64, use_rslora: bool, compute_dtype: DType }
 struct LoraLinear
 struct LoraCausalLM
 fn LoraCausalLM.forward_backward_step(lm: LoraCausalLM, mut ctx: Context, mut tape: Tape, input_ids: Tensor, targets: Tensor, ignore_index: i64, label_smoothing: f32, chunk_ce_size: u64, grad_checkpoint: bool, loss_scale: f32) -> f32 needs { Backend } fails { MarrowError }
@@ -231,8 +251,8 @@ fn simulate_ring_all_reduce_f32(ranks_data: [Vec<f32>], op: ReduceOp) -> Vec<Vec
 fn simulate_all_gather_f32(ranks_data: [Vec<f32>]) -> Vec<f32>
 
 package marrow_nn // (caps: [], 0 unsafe)
-struct OffloadPlan { total_layers: u64, gpu_layers: u64, cpu_layers: u64, gpu_weight_bytes: u64, cpu_weight_bytes: u64 }
-fn plan_layer_offload(total_layers: u64, per_layer_bytes: u64, embed_and_norm_bytes: u64, free_vram_bytes: u64, kv_budget_bytes: u64, requested_gpu_layers: i64) -> OffloadPlan
+struct OffloadPlan { depth: u64, gpu_layers: u64, cpu_layers: u64, est_gpu_bytes: u64, est_cpu_bytes: u64, kv_on_gpu: bool }
+fn plan_layer_offload(depth: u64, dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64, vocab: u64, max_seq: u64, mode: DecodeMode, kv_dtype: KvDType, vram_budget_bytes: u64, requested_gpu_layers: i64) -> OffloadPlan
 struct ColumnParallelLinear
 struct RowParallelLinear
 fn ddp_sync_grads(mut ctx: Context, params: [Tensor], world_size: u32) fails { MarrowError }
@@ -246,7 +266,7 @@ package marrow_io // (caps: [], 0 unsafe)
 fn run_onnx_device(prog: view OnnxProgram, inputs: [OnnxTensor], target_dev: Device) -> Vec<OnnxTensor> needs { Backend } fails { MarrowError }
 
 package marrow_py // (caps: [] FFI, 0 unsafe, dlpack_bridge.c)
-service DlpackSys { live_handles, tensor_create_f32, tensor_matmul, tensor_copy_f32, tensor_free, to_dlpack, from_dlpack }
+service DlpackSys { live_handles, create_f32, free_handle, ndim, add, matmul, copy_f32, to_dlpack, from_dlpack }
 
 // CLI & AOT v3:
 //   marrow_run generate <dir> --gpu-layers <N|auto>

@@ -57,6 +57,7 @@ pub fn backward_sdpa(
     saved_out: Option<SavedTensor>,
     saved_lse: Option<SavedTensor>,
     is_causal: bool,
+    window_size: u64,
     scale: f32,
     g: marrow_core.Tensor,
 ) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -92,7 +93,7 @@ pub fn backward_sdpa(
             ctx.check_version(sl.meta)?
             ((ctx.dev_ptr_contig(so.tensor)?).0, (ctx.dev_ptr_contig(sl.tensor)?).0)
         } else {
-            let (out_t, lse_t) = ctx.dev_sdpa(q.tensor, k.tensor, v.tensor, mt, is_causal, eff_scale)?
+            let (out_t, lse_t) = ctx.dev_sdpa_window(q.tensor, k.tensor, v.tensor, mt, is_causal, window_size, eff_scale)?
             ((ctx.dev_ptr_contig(out_t)?).0, (ctx.dev_ptr_contig(lse_t)?).0)
         }
         let (qp, _qd, _qm2) = ctx.dev_ptr_contig(q.tensor)?
@@ -104,7 +105,12 @@ pub fn backward_sdpa(
         let (dqp, _d1, _m1) = ctx.dev_tensor_ptr(dqt)?
         let (dkp, _d2, _m2) = ctx.dev_tensor_ptr(dkt)?
         let (dvp, _d3, _m3) = ctx.dev_tensor_ptr(dvt)?
-        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SDPA_BWD, qm.dtype, [dop, op, qp, kp, vp, lp, dqp, dkp, dvp, mp], args, [eff_scale]) {
+        let bwd_args = [
+            args[0u64], args[1u64], args[2u64], args[3u64], args[4u64], args[5u64],
+            args[6u64], args[7u64], args[8u64], args[9u64], args[10u64], args[11u64],
+            args[12u64], window_size.to_i64(),
+        ]
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SDPA_BWD, qm.dtype, [dop, op, qp, kp, vp, lp, dqp, dkp, dvp, mp], bwd_args, [eff_scale]) {
             .Ok(_) => {}
             .Err(err) => fail err
         }
@@ -138,7 +144,7 @@ pub fn backward_sdpa(
                 let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
                 let rmax = -1.0e38f64
                 for sk in 0u64..seq_k {
-                    if is_causal && sk > sq {
+                    if (is_causal && sk > sq) || (window_size > 0u64 && sk + window_size <= sq) {
                         probs[sk] = -1.0e38f64
                         continue
                     }

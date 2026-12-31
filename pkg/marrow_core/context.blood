@@ -25,6 +25,7 @@ pub struct Storage {
 @derive(Copy, Eq, Hash)
 pub struct Tensor {
     pub key_raw: u64
+    pub ctx_id: u64 = 0u64
 }
 
 @derive(Copy)
@@ -74,6 +75,28 @@ pub struct Context {
     pub pool_cached_bytes: u64 = 0u64
     /// When true (default), unsupported GPU ops fail with `UnsupportedOp` instead of silent CPU fallback.
     pub strict_device: bool = true
+    /// Non-zero unique identifier tagging tensors owned by this `Context` to prevent cross-context handle aliasing.
+    pub ctx_id: u64 = 0u64
+    /// When true, skips host-synced `checked_classes` validation inside GPU embedding (used during CUDA Graph capture after checked warmup).
+    pub skip_checked_classes: bool = false
+}
+
+pub fn mix_ctx_id(seed: u64, salt: u64) -> u64 {
+    let z = seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z = z ^ (z >> 31u64)
+    if z == 0u64 { 1u64 } else { z }
+}
+
+pub fn Context.set_ctx_id(mut ctx: Context, id: u64) {
+    ctx.ctx_id = if id == 0u64 { 1u64 } else { id }
+}
+
+fn check_tensor_ctx(ctx: view Context, t: Tensor) fails { MarrowError } {
+    if t.ctx_id != 0u64 && ctx.ctx_id != 0u64 && t.ctx_id != ctx.ctx_id {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
 }
 
 pub service DeviceTransfer {
@@ -127,6 +150,7 @@ pub fn Context.new(seed: u64, meta_cap: u64, storage_cap: u64, tape_cap: u64) ->
         scope_meta_keys: Vec.with_capacity<u64>(meta_cap),
         pending_external_frees: Vec.new<(u64, u64, Device)>(),
         rng: PhiloxState { seed: seed, offset: 0u64 },
+        ctx_id: mix_ctx_id(seed, meta_cap ^ (storage_cap << 17u64) ^ (tape_cap << 33u64)),
     }
 }
 
@@ -233,6 +257,9 @@ pub fn Context.to_device(mut ctx: Context, t: Tensor, target: Device) -> Tensor 
         ctx.drain_external_frees()
         return out
     }
+    if !is_contiguous(meta.shape, meta.strides, meta.rank) || meta.storage_offset != 0i64 {
+        fail MarrowError.UnsupportedOp { name: "to_device requires contiguous GPU tensor; call to_device_backend or contiguous first" }
+    }
     let (src_ptr, src_bytes, src_dev) = ctx.external_info(t)?
     let same_family = match (src_dev, target) {
         (Device.Cuda { .. }, Device.Cuda { .. }) => true
@@ -243,23 +270,40 @@ pub fn Context.to_device(mut ctx: Context, t: Tensor, target: Device) -> Tensor 
         let cpu_t = ctx.to_cpu(t)?
         return ctx.to_device(cpu_t, target)?
     }
-    let alloc_res = DeviceTransfer.alloc_device(target, src_bytes)
+    if byte_len > src_bytes {
+        fail MarrowError.InvalidStride { detail: "to_device source buffer smaller than tensor byte length" }
+    }
+    let alloc_res = DeviceTransfer.alloc_device(target, byte_len)
     let dst_ptr = match alloc_res {
         .Ok(p) => p
         .Err(err) => fail err
     }
-    let cp_res = DeviceTransfer.d2d_copy(target, dst_ptr, src_ptr, src_bytes)
+    let cp_res = DeviceTransfer.d2d_copy(target, dst_ptr, src_ptr, byte_len)
     match cp_res {
         .Ok(_) => {}
         .Err(err) => {
-            DeviceTransfer.free_device(target, dst_ptr, src_bytes)
+            DeviceTransfer.free_device(target, dst_ptr, byte_len)
             fail err
         }
     }
-    let out = ctx.register_external_tensor(dst_ptr, src_bytes, meta.shape, meta.rank, meta.dtype, target, 0u32, meta.pinned)
+    let out = ctx.register_external_tensor(dst_ptr, byte_len, meta.shape, meta.rank, meta.dtype, target, 0u32, meta.pinned)
     ctx.set_requires_grad(out, meta.requires_grad)?
     ctx.drain_external_frees()
     out
+}
+
+priv fn recycle_byte_buf(mut ctx: Context, move buf: Vec<u8>, byte_len: u64, bucket: u64) {
+    if bucket < NUM_BUCKETS {
+        recycle_storage(mut ctx, Storage {
+            buf: StorageBuf.CpuBytes { data: move buf },
+            byte_len: byte_len,
+            bucket: bucket,
+            device: Device.Cpu,
+            pinned: false,
+            version: 0u32,
+            ref_count: 0u32,
+        })
+    }
 }
 
 pub fn Context.to_cpu(mut ctx: Context, t: Tensor) -> Tensor needs { DeviceTransfer } fails { MarrowError } {
@@ -278,9 +322,7 @@ pub fn Context.to_cpu(mut ctx: Context, t: Tensor) -> Tensor needs { DeviceTrans
     match d2h_res {
         .Ok(_) => {}
         .Err(err) => {
-            if b_bucket < NUM_BUCKETS {
-                ctx.free_byte_buckets[b_bucket].push(move buf)
-            }
+            recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
             fail err
         }
     }
@@ -290,9 +332,7 @@ pub fn Context.to_cpu(mut ctx: Context, t: Tensor) -> Tensor needs { DeviceTrans
             let bits = std.bytes.load_u32_le(buf.view_of(), idx * 4u64)
             f32_data[idx] = std.f32.from_bits(bits)
         }
-        if b_bucket < NUM_BUCKETS {
-            ctx.free_byte_buckets[b_bucket].push(move buf)
-        }
+        recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
         ctx.register_f32_tensor(move f32_data, f32_bucket, meta.shape, meta.rank, meta.pinned)
     } else {
         ctx.register_byte_tensor(move buf, b_bucket, meta.shape, meta.rank, meta.dtype, meta.pinned)
@@ -354,9 +394,7 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
         match d2h_res {
             .Ok(_) => {}
             .Err(err) => {
-                if b_bucket < NUM_BUCKETS {
-                    ctx.free_byte_buckets[b_bucket].push(move buf)
-                }
+                recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
                 fail err
             }
         }
@@ -366,9 +404,7 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
                 let bits = std.bytes.load_u32_le(buf.view_of(), idx * 4u64)
                 f32_data[idx] = std.f32.from_bits(bits)
             }
-            if b_bucket < NUM_BUCKETS {
-                ctx.free_byte_buckets[b_bucket].push(move buf)
-            }
+            recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
             Storage {
                 buf: StorageBuf.CpuF32 { data: move f32_data },
                 byte_len: numel * 4u64,
@@ -397,16 +433,19 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
             _ => false
         }
         let dptr = if same_family {
-            let alloc_res = DeviceTransfer.alloc_device(target, src_bytes)
+            if byte_len > src_bytes {
+                fail MarrowError.InvalidStride { detail: "move_tensor_to_device source buffer smaller than tensor byte length" }
+            }
+            let alloc_res = DeviceTransfer.alloc_device(target, byte_len)
             let dst_ptr = match alloc_res {
                 .Ok(p) => p
                 .Err(err) => fail err
             }
-            let cp_res = DeviceTransfer.d2d_copy(target, dst_ptr, src_ptr, src_bytes)
+            let cp_res = DeviceTransfer.d2d_copy(target, dst_ptr, src_ptr, byte_len)
             match cp_res {
                 .Ok(_) => {}
                 .Err(err) => {
-                    DeviceTransfer.free_device(target, dst_ptr, src_bytes)
+                    DeviceTransfer.free_device(target, dst_ptr, byte_len)
                     fail err
                 }
             }
@@ -417,9 +456,7 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
             match d2h_res {
                 .Ok(_) => {}
                 .Err(err) => {
-                    if b_bucket < NUM_BUCKETS {
-                        ctx.free_byte_buckets[b_bucket].push(move buf)
-                    }
+                    recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
                     fail err
                 }
             }
@@ -427,16 +464,12 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
             let dst_ptr = match alloc_res {
                 .Ok(p) => p
                 .Err(err) => {
-                    if b_bucket < NUM_BUCKETS {
-                        ctx.free_byte_buckets[b_bucket].push(move buf)
-                    }
+                    recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
                     fail err
                 }
             }
             let h2d_res = DeviceTransfer.h2d_bytes(target, dst_ptr, buf.view_of())
-            if b_bucket < NUM_BUCKETS {
-                ctx.free_byte_buckets[b_bucket].push(move buf)
-            }
+            recycle_byte_buf(mut ctx, move buf, byte_len, b_bucket)
             match h2d_res {
                 .Ok(_) => {}
                 .Err(err) => {
@@ -446,15 +479,14 @@ pub fn Context.move_tensor_to_device(mut ctx: Context, t: Tensor, target: Device
             }
             dst_ptr
         }
-        let actual_bytes = if same_family { src_bytes } else { byte_len }
         Storage {
             buf: StorageBuf.External {
                 ptr_raw: dptr,
-                byte_len: actual_bytes,
+                byte_len: byte_len,
                 device: target,
                 deleter_id: 0u32,
             },
-            byte_len: actual_bytes,
+            byte_len: byte_len,
             bucket: NUM_BUCKETS,
             device: target,
             pinned: meta.pinned,
@@ -534,6 +566,7 @@ pub fn Context.fork_rng(ctx: Context, seed_override: u64) -> PhiloxState {
 }
 
 pub fn Context.resolve_meta(ctx: Context, t: Tensor) -> TensorMeta fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -698,7 +731,7 @@ pub fn Context.register_tensor(mut ctx: Context, move storage: Storage, shape: [
         ctx.scope_storage_keys.push(s_raw)
         ctx.scope_meta_keys.push(m_raw)
     }
-    Tensor { key_raw: m_raw }
+    Tensor { key_raw: m_raw, ctx_id: ctx.ctx_id }
 }
 
 pub fn Context.register_f32_tensor(mut ctx: Context, move data: Vec<f32>, bucket: u64, shape: [u64; 8], rank: u8, pinned: bool) -> Tensor {
@@ -762,7 +795,7 @@ pub fn Context.register_view(mut ctx: Context, storage_key_raw: u64, storage_off
     if !pinned {
         ctx.scope_meta_keys.push(m_raw)
     }
-    Tensor { key_raw: m_raw }
+    Tensor { key_raw: m_raw, ctx_id: ctx.ctx_id }
 }
 
 fn push_unique_u64(mut v: Vec<u64>, val: u64) {
@@ -776,6 +809,7 @@ fn push_unique_u64(mut v: Vec<u64>, val: u64) {
 }
 
 pub fn Context.pin(mut ctx: Context, t: Tensor) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -798,6 +832,7 @@ pub fn Context.pin(mut ctx: Context, t: Tensor) fails { MarrowError } {
 }
 
 pub fn Context.unpin(mut ctx: Context, t: Tensor) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -864,6 +899,7 @@ pub fn Context.unpin_and_release(mut ctx: Context, t: Tensor) fails { MarrowErro
 }
 
 pub fn Context.set_requires_grad(mut ctx: Context, t: Tensor, req: bool) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -875,6 +911,7 @@ pub fn Context.set_requires_grad(mut ctx: Context, t: Tensor, req: bool) fails {
 }
 
 pub fn Context.set_grad_node(mut ctx: Context, t: Tensor, node_idx: u64) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -886,6 +923,7 @@ pub fn Context.set_grad_node(mut ctx: Context, t: Tensor, node_idx: u64) fails {
 }
 
 pub fn Context.set_grad_node_gen(mut ctx: Context, t: Tensor, node_idx: u64, tape_gen: u64) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -937,6 +975,8 @@ priv fn Context.free_grad_key(mut ctx: Context, old_grad_raw: u64, keep: bool) {
 }
 
 pub fn Context.set_grad(mut ctx: Context, t: Tensor, grad: Tensor) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
+    check_tensor_ctx(ctx, grad)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -965,10 +1005,11 @@ pub fn Context.get_grad(ctx: Context, t: Tensor) -> Option<Tensor> fails { Marro
     if meta.grad_key_raw == 0u64 {
         return .None
     }
-    .Some(Tensor { key_raw: meta.grad_key_raw })
+    .Some(Tensor { key_raw: meta.grad_key_raw, ctx_id: ctx.ctx_id })
 }
 
 pub fn Context.zero_grad(mut ctx: Context, t: Tensor) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -983,6 +1024,7 @@ pub fn Context.zero_grad(mut ctx: Context, t: Tensor) fails { MarrowError } {
 }
 
 pub fn Context.set_hook_id(mut ctx: Context, t: Tensor, hook_id: u32) fails { MarrowError } {
+    check_tensor_ctx(ctx, t)?
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -1036,26 +1078,62 @@ pub fn Context.write_f32_inplace(mut ctx: Context, t: Tensor, values: [f32]) fai
         fail MarrowError.ShapeMismatch { detail: "write_f32_inplace length mismatch" }
     }
     let total_elems = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
-    let (new_data, _bucket) = ctx.pop_f32_buf(total_elems)
+    let (new_data, new_bucket) = ctx.pop_f32_buf(total_elems)
     let s_idx = ctx.storage_index(meta.storage_key_raw)?
-    let storages_view = ctx.storages.values_view()
-    match storages_view[s_idx].buf {
-        StorageBuf.CpuF32 { data: old_data } => {
-            for i in 0u64..total_elems {
-                new_data[i] = old_data[i]
+    let copied_ok = {
+        let storages_view = ctx.storages.values_view()
+        match storages_view[s_idx].buf {
+            StorageBuf.CpuF32 { data: old_data } => {
+                for i in 0u64..total_elems {
+                    new_data[i] = old_data[i]
+                }
+                true
             }
+            _ => false
         }
-        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    if !copied_ok {
+        if new_bucket < NUM_BUCKETS {
+            recycle_storage(mut ctx, Storage {
+                buf: StorageBuf.CpuF32 { data: move new_data },
+                byte_len: total_elems * 4u64,
+                bucket: new_bucket,
+                device: Device.Cpu,
+                pinned: false,
+                version: 0u32,
+                ref_count: 0u32,
+            })
+        }
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
     }
     for linear in 0u64..numel {
         let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
         new_data[off] = values[linear]
     }
     let new_ver: u32 = 0u32
-    let storages_mut = ctx.storages.values_mut()
-    storages_mut[s_idx].buf = StorageBuf.CpuF32 { data: move new_data }
-    storages_mut[s_idx].version += 1u32
-    new_ver = storages_mut[s_idx].version
+    let old_bucket: u64 = NUM_BUCKETS
+    let old_byte_len: u64 = 0u64
+    let old_buf = {
+        let storages_mut = ctx.storages.values_mut()
+        old_bucket = storages_mut[s_idx].bucket
+        old_byte_len = storages_mut[s_idx].byte_len
+        let replaced = std.mem.replace(mut storages_mut[s_idx].buf, StorageBuf.CpuF32 { data: move new_data })
+        storages_mut[s_idx].bucket = new_bucket
+        storages_mut[s_idx].version += 1u32
+        new_ver = storages_mut[s_idx].version
+        replaced
+    }
+    if old_bucket < NUM_BUCKETS {
+        recycle_storage(mut ctx, Storage {
+            buf: move old_buf,
+            byte_len: old_byte_len,
+            bucket: old_bucket,
+            device: Device.Cpu,
+            pinned: false,
+            version: 0u32,
+            ref_count: 0u32,
+        })
+    }
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
@@ -1215,14 +1293,21 @@ pub fn Context.copy_tensor_data_inplace(mut ctx: Context, dst: Tensor, src: Tens
         let elem_sz = dst_m.dtype.byte_size()
         let total_elems = ctx.storage_total_elems(dst_m.storage_key_raw, dst_m.dtype)?
         let total_bytes = total_elems * elem_sz
-        let (new_bytes, _bucket) = ctx.pop_byte_buf(total_bytes)
+        let (new_bytes, new_bucket) = ctx.pop_byte_buf(total_bytes)
         let s_idx = ctx.storage_index(dst_m.storage_key_raw)?
-        let sv = ctx.storages.values_view()
-        match sv[s_idx].buf {
-            StorageBuf.CpuBytes { data: old_bytes } => {
-                for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+        let copied_ok = {
+            let sv = ctx.storages.values_view()
+            match sv[s_idx].buf {
+                StorageBuf.CpuBytes { data: old_bytes } => {
+                    for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+                    true
+                }
+                _ => false
             }
-            _ => fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
+        }
+        if !copied_ok {
+            recycle_byte_buf(mut ctx, move new_bytes, total_bytes, new_bucket)
+            fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
         }
         for linear in 0u64..numel {
             let off = flat_index(dst_m.storage_offset, dst_m.shape, dst_m.strides, dst_m.rank, linear) * elem_sz
@@ -1230,10 +1315,29 @@ pub fn Context.copy_tensor_data_inplace(mut ctx: Context, dst: Tensor, src: Tens
             for b in 0u64..elem_sz { new_bytes[off + b] = raw[s_off + b] }
         }
         let new_ver: u32 = 0u32
-        let storages_mut = ctx.storages.values_mut()
-        storages_mut[s_idx].buf = StorageBuf.CpuBytes { data: move new_bytes }
-        storages_mut[s_idx].version += 1u32
-        new_ver = storages_mut[s_idx].version
+        let old_bucket: u64 = NUM_BUCKETS
+        let old_byte_len: u64 = 0u64
+        let old_buf = {
+            let storages_mut = ctx.storages.values_mut()
+            old_bucket = storages_mut[s_idx].bucket
+            old_byte_len = storages_mut[s_idx].byte_len
+            let replaced = std.mem.replace(mut storages_mut[s_idx].buf, StorageBuf.CpuBytes { data: move new_bytes })
+            storages_mut[s_idx].bucket = new_bucket
+            storages_mut[s_idx].version += 1u32
+            new_ver = storages_mut[s_idx].version
+            replaced
+        }
+        if old_bucket < NUM_BUCKETS {
+            recycle_storage(mut ctx, Storage {
+                buf: move old_buf,
+                byte_len: old_byte_len,
+                bucket: old_bucket,
+                device: Device.Cpu,
+                pinned: false,
+                version: 0u32,
+                ref_count: 0u32,
+            })
+        }
         let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(dst.key_raw) else {
             fail MarrowError.StaleHandle { key_raw: dst.key_raw }
         }
@@ -1252,14 +1356,21 @@ pub fn Context.copy_tensor_data_inplace(mut ctx: Context, dst: Tensor, src: Tens
     let elem_sz = dst_m.dtype.byte_size()
     let total_elems = ctx.storage_total_elems(dst_m.storage_key_raw, dst_m.dtype)?
     let total_bytes = total_elems * elem_sz
-    let (new_bytes, _bucket) = ctx.pop_byte_buf(total_bytes)
+    let (new_bytes, new_bucket) = ctx.pop_byte_buf(total_bytes)
     let s_idx = ctx.storage_index(dst_m.storage_key_raw)?
-    let sv = ctx.storages.values_view()
-    match sv[s_idx].buf {
-        StorageBuf.CpuBytes { data: old_bytes } => {
-            for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+    let copied_ok = {
+        let sv = ctx.storages.values_view()
+        match sv[s_idx].buf {
+            StorageBuf.CpuBytes { data: old_bytes } => {
+                for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+                true
+            }
+            _ => false
         }
-        _ => fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
+    }
+    if !copied_ok {
+        recycle_byte_buf(mut ctx, move new_bytes, total_bytes, new_bucket)
+        fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
     }
     for linear in 0u64..numel {
         let off = flat_index(dst_m.storage_offset, dst_m.shape, dst_m.strides, dst_m.rank, linear) * elem_sz
@@ -1283,10 +1394,29 @@ pub fn Context.copy_tensor_data_inplace(mut ctx: Context, dst: Tensor, src: Tens
         }
     }
     let new_ver: u32 = 0u32
-    let storages_mut = ctx.storages.values_mut()
-    storages_mut[s_idx].buf = StorageBuf.CpuBytes { data: move new_bytes }
-    storages_mut[s_idx].version += 1u32
-    new_ver = storages_mut[s_idx].version
+    let old_bucket: u64 = NUM_BUCKETS
+    let old_byte_len: u64 = 0u64
+    let old_buf = {
+        let storages_mut = ctx.storages.values_mut()
+        old_bucket = storages_mut[s_idx].bucket
+        old_byte_len = storages_mut[s_idx].byte_len
+        let replaced = std.mem.replace(mut storages_mut[s_idx].buf, StorageBuf.CpuBytes { data: move new_bytes })
+        storages_mut[s_idx].bucket = new_bucket
+        storages_mut[s_idx].version += 1u32
+        new_ver = storages_mut[s_idx].version
+        replaced
+    }
+    if old_bucket < NUM_BUCKETS {
+        recycle_storage(mut ctx, Storage {
+            buf: move old_buf,
+            byte_len: old_byte_len,
+            bucket: old_bucket,
+            device: Device.Cpu,
+            pinned: false,
+            version: 0u32,
+            ref_count: 0u32,
+        })
+    }
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(dst.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: dst.key_raw }
     }
@@ -1703,7 +1833,7 @@ pub fn Context.sgd_update_f32(
             }
             pv[j] = pv[j] - lr * dp
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?
@@ -1788,7 +1918,7 @@ pub fn Context.rmsprop_update_f32(
                 pv[j] = (pv[j].to_f64() - lr64 * g / avg).to_f32()
             }
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?
@@ -1858,7 +1988,7 @@ pub fn Context.adagrad_update_f32(
             sum_state[j] = s.to_f32()
             pv[j] = (pv[j].to_f64() - clr * g / (std.f64.sqrt(s) + eps)).to_f32()
         }
-        ctx.replace_f32_data(param, move pv)?
+        ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let pd = ctx.take_f32_vec_for_fill(param)?

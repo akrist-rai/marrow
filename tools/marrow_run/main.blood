@@ -65,6 +65,7 @@ extern service RunGpuSys {
         @ptr mut c: [f32], ldc: i64,
     ) -> i32 = "marrow_run_accel_gemm_f32"
     fn gpu_mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "marrow_run_gpu_mem_info"
+    fn gpu_sm() -> i32 = "marrow_run_gpu_sm"
     fn kv_create(
         depth: u64, dim: u64, hidden: u64,
         heads: u64, kv_heads: u64, vocab: u64,
@@ -390,7 +391,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool) -> str {
     if has_accel { devs.push_str(",\"accelerate\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.6\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.6\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -424,7 +425,17 @@ fn emit_error_with_fix(json_mode: bool, code: u8, msg: str, suggested_fix: str) 
 }
 
 fn usage_line() -> str {
-    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
+    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--view report.html] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
+}
+
+fn record_vram_sample(mut recorder: marrow_prof.TraceRecorder, ts_us: u64, peak_hint: u64) needs { RunGpuSys } {
+    let free_b: u64 = 0u64
+    let total_b: u64 = 0u64
+    if RunGpuSys.gpu_mem_info(mut free_b, mut total_b) == 0i32 && total_b >= free_b {
+        let used_b = total_b - free_b
+        let pk = if peak_hint > used_b { peak_hint } else { used_b }
+        recorder.record_vram_counter(ts_us, used_b, total_b, pk)
+    }
 }
 
 fn run_onnx_cli(
@@ -438,10 +449,11 @@ fn run_onnx_cli(
     iters: u64,
     bench_mode: bool,
     trace_path: str,
+    view_path: str,
     target_dev: marrow_core.Device,
     dev_name: str,
     backend_name: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, marrow_core.Backend } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, marrow_core.Backend, RunGpuSys } {
     let recorder = marrow_prof.TraceRecorder.new()
     let t0 = std.perf.now_ns()
     let raw = std.sys.Fs.read(model_path.clone()) catch {
@@ -457,6 +469,12 @@ fn run_onnx_cli(
         }
     }
     if inspect {
+        if !view_path.is_empty() {
+            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), "onnx", "inspect")
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "onnx_graph", kind: "ONNX", count: prog.nodes.len(), params: prog.input_names.len(), memory_bytes: 0u64, dur_us: 0u64, pct_time: 100.0f64 })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "onnx_graph", op_name: "nodes", shape: "opset=${prog.opset}", dtype: "mixed", dur_us: 0u64, bottleneck: false })
+            std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+        }
         if json_mode {
             std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"ir_version\":${prog.ir_version},\"opset\":${prog.opset},\"nodes\":${prog.nodes.len()},\"inputs\":${prog.input_names.len()},\"outputs\":${prog.output_names.len()}}\n") catch { _ => {} }
         } else {
@@ -475,17 +493,61 @@ fn run_onnx_cli(
         return 2u8
     }
     let inputs = Vec.new<marrow_io.OnnxTensor>()
+    let in_ctx = marrow_core.Context.default(0u64)
     for i in 0u64..input_paths.len() {
         let nb = std.sys.Fs.read(input_paths[i].clone()) catch {
             err => { emit_error(json_mode, 5u8, "failed reading ONNX input npy: ${std.text.show(err)}"); return 5u8 }
         }
-        let arr = marrow_io.read_npy_f32(nb.view_of()) catch {
+        let ten = marrow_io.read_npy_tensor(mut in_ctx, nb.view_of(), false) catch {
             err => { emit_error(json_mode, 6u8, "failed parsing ONNX input npy: ${std.text.show(err)}"); return 6u8 }
         }
-        let name = if i < prog.input_names.len() { prog.input_names[i].clone() } else { "x" }
+        let tm = in_ctx.resolve_meta(ten) catch {
+            err => { emit_error(json_mode, 6u8, "failed inspecting ONNX input tensor: ${std.text.show(err)}"); return 6u8 }
+        }
         let dims = Vec.new<u64>()
-        for ri in 0u64..arr.shape.len() { dims.push(arr.shape[ri]) }
-        inputs.push(marrow_io.OnnxTensor { name: name, dims: move dims, data: move arr.data })
+        for ri in 0u64..tm.rank.to_u64() { dims.push(tm.shape[ri]) }
+        let fdata = if tm.dtype == marrow_core.DType.F32 {
+            in_ctx.to_f32_vec(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX f32 input: ${std.text.show(err)}"); return 6u8 }
+            }
+        } else if tm.dtype == marrow_core.DType.I64 {
+            let iv = in_ctx.to_i64_vec(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX i64 input: ${std.text.show(err)}"); return 6u8 }
+            }
+            let fv = Vec.with_capacity<f32>(iv.len())
+            for j in 0u64..iv.len() { fv.push(iv[j].to_f32()) }
+            fv
+        } else {
+            let rb = in_ctx.to_raw_bytes(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX raw input: ${std.text.show(err)}"); return 6u8 }
+            }
+            let numel = marrow_core.compute_numel(tm.shape, tm.rank)
+            let fv = Vec.with_capacity<f32>(numel)
+            if tm.dtype == marrow_core.DType.I32 {
+                for j in 0u64..numel {
+                    let u = std.bytes.load_u32_le(rb.view_of(), j * 4u64)
+                    fv.push(u.to_i32().to_f32())
+                }
+            } else if tm.dtype == marrow_core.DType.U8 {
+                for j in 0u64..numel { fv.push(rb[j].to_f32()) }
+            } else if tm.dtype == marrow_core.DType.F16 {
+                for j in 0u64..numel {
+                    let h = std.bytes.load_u16_le(rb.view_of(), j * 2u64)
+                    fv.push(std.f16.to_f32(std.f16.from_bits(h)))
+                }
+            } else if tm.dtype == marrow_core.DType.Bf16 {
+                for j in 0u64..numel {
+                    let b = std.bytes.load_u16_le(rb.view_of(), j * 2u64)
+                    fv.push(std.f32.from_bits(b.to_u32() << 16u32))
+                }
+            } else {
+                emit_error(json_mode, 6u8, "unsupported ONNX input dtype: ${std.text.show(tm.dtype)}")
+                return 6u8
+            }
+            fv
+        }
+        let name = if i < prog.input_names.len() { prog.input_names[i].clone() } else { "x" }
+        inputs.push(marrow_io.OnnxTensor { name: name, dims: move dims, data: move fdata })
     }
     marrow_io.check_onnx_inputs(raw.view_of(), inputs.view_of()) catch {
         err => { emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
@@ -515,6 +577,7 @@ fn run_onnx_cli(
     }
     let t3 = std.perf.now_ns()
     recorder.record("onnx.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${prog.nodes.len()}")
+    record_vram_sample(mut recorder, (t3 - t0) / 1000u64, 0u64)
     for i in 0u64..outs.len() {
         if i < output_paths.len() {
             let npy = marrow_io.write_npy_f32(outs[i].data.view_of(), outs[i].dims.view_of()) catch {
@@ -531,6 +594,17 @@ fn run_onnx_cli(
                 emit_error(json_mode, 10u8, "failed to write ONNX trace: ${std.text.show(err)}")
                 return 10u8
             }
+        }
+    }
+    if !view_path.is_empty() {
+        let vp = marrow_prof.SemanticProfile.new(model_path.clone(), "onnx-opset-${prog.opset}", dev_name.clone())
+        vp.total_dur_us = (t3 - t0) / 1000u64
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "onnx_graph", kind: "ONNX", count: prog.nodes.len(), params: 0u64, memory_bytes: 0u64, dur_us: (t3 - t2) / 1000u64, pct_time: 100.0f64 })
+        vp.ops.push(marrow_prof.SemanticOp { block_name: "onnx_graph", op_name: "execute", shape: "nodes=${prog.nodes.len()}", dtype: "F32", dur_us: (t3 - t2) / 1000u64, bottleneck: true })
+        vp.kernels.push(marrow_prof.SemanticKernel { name: "onnx.run", stream_id: 0u32, ts_us: (t2 - t0) / 1000u64, dur_us: (t3 - t2) / 1000u64, grid: "-", block: "-", vram_bytes: recorder.peak_vram_bytes() })
+        for vi in 0u64..recorder.vram_samples.len() { vp.vram_samples.push(recorder.vram_samples[vi]) }
+        std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch {
+            err => { emit_error(json_mode, 10u8, "failed to write view html: ${std.text.show(err)}"); return 10u8 }
         }
     }
     if json_mode || bench_mode {
@@ -643,6 +717,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let input_paths = Vec.new<str>()
     let output_paths = Vec.new<str>()
     let trace_path = ""
+    let view_path = ""
     let warmup: u64 = 0u64
     let iters: u64 = 1u64
     let bench_mode = false
@@ -669,7 +744,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 return 2u8
             }
             let dv = args[idx + 1u64].clone()
-            let cuda_idx_ok = dv.starts_with("cuda:") && dv.len() > 5u64
+            let cuda_idx_ok = parse_cuda_device_index(dv.clone()).is_some()
             if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" && !cuda_idx_ok {
                 emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda[:N]|metal|accelerate)")
                 return 2u8
@@ -737,6 +812,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 return 2u8
             }
             trace_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--view" {
+            if idx + 1u64 >= args.len() {
+                emit_error(json_mode, 2u8, "missing value for --view")
+                return 2u8
+            }
+            view_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if arg == "--warmup" {
             if idx + 1u64 >= args.len() {
@@ -822,7 +904,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 return provide { RunGpuBackend } {
                     run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cuda { index: cuda_idx.to_u8() }, "cuda", "marrow_cuda")
+                        threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Cuda { index: cuda_idx.to_u8() }, "cuda", "marrow_cuda")
                 }
             }
             if device_req == "metal" {
@@ -832,7 +914,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 return provide { RunGpuBackend } {
                     run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Metal { index: 0u8 }, "metal", "marrow_metal")
+                        threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Metal { index: 0u8 }, "metal", "marrow_metal")
                 }
             }
             if device_req != "auto" && device_req != "cpu" {
@@ -842,12 +924,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             if threads == 1u64 {
                 return provide { marrow_core.Backend.CpuSimd } {
                     run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                        threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cpu, "cpu", "cpu_simd")
+                        threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Cpu, "cpu", "cpu_simd")
                 }
             }
             return provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } {
                 run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
-                    threads, warmup, iters, bench_mode, trace_path, marrow_core.Device.Cpu, "cpu", "marrow_cpu_mt")
+                    threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Cpu, "cpu", "marrow_cpu_mt")
             }
         }
         if inspect {
@@ -858,6 +940,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                         return 4u8
                     }
                 }
+            }
+            if !view_path.is_empty() {
+                let vp = marrow_prof.SemanticProfile.new(model_path.clone(), "pt2", "inspect")
+                vp.blocks.push(marrow_prof.SemanticBlock { name: "pt2_graph", kind: "PT2", count: summary.node_count, params: summary.weight_count, memory_bytes: 0u64, dur_us: 0u64, pct_time: 100.0f64 })
+                vp.ops.push(marrow_prof.SemanticOp { block_name: "pt2_graph", op_name: "weights", shape: "${summary.weight_count}", dtype: "mixed", dur_us: 0u64, bottleneck: false })
+                std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
             }
             std.sys.Stdio.write_out(summary_json(summary)) catch { _ => return 3u8 }
             return 0u8
@@ -931,7 +1019,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
         }
         let t1 = std.perf.now_ns()
-        recorder.record("pt2.load", "io", 0u64, (t1 - t0) / 1000u64, model_path)
+        recorder.record("pt2.load", "io", 0u64, (t1 - t0) / 1000u64, model_path.clone())
+        if use_gpu { record_vram_sample(mut recorder, (t1 - t0) / 1000u64, 0u64) }
 
         if input_paths.len() != program.user_input_slots.len() {
             let detail = "input count mismatch: expected ${program.user_input_slots.len()} --in input(s) vs got ${input_paths.len()}"
@@ -1027,10 +1116,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 let graph_exec: u64 = 0u64
                 if active_dev_name == "cuda" && RunGpuSys.graph_begin() == 0i32 {
+                    let prev_skip = ctx.skip_checked_classes
+                    ctx.skip_checked_classes = true
                     let cap_mark = ctx.begin_scope()
                     let cap_out = program.run(mut ctx, user_inputs.view_of()) catch {
                         _ => Vec.new<marrow_core.Tensor>()
                     }
+                    ctx.skip_checked_classes = prev_skip
                     let rc_end = RunGpuSys.graph_end(mut graph_exec)
                     if rc_end == 0i32 && graph_exec != 0u64 && cap_out.len() == program.output_slots.len() {
                         used_cuda_graph = true
@@ -1170,12 +1262,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
 
         if !trace_path.is_empty() {
+            if use_gpu { record_vram_sample(mut recorder, (std.perf.now_ns() - t0) / 1000u64, 0u64) }
             let trace_json = recorder.to_perfetto_json()
             std.sys.write_text(trace_path, trace_json) catch {
                 err => {
                     emit_error(json_mode, 10u8, "failed to write trace json: ${std.text.show(err)}")
                     return 10u8
                 }
+            }
+        }
+        if !view_path.is_empty() {
+            let total_us = (std.perf.now_ns() - t0) / 1000u64
+            let exec_us = if !times_ms.is_empty() { (times_ms[times_ms.len() - 1u64] * 1000.0f64).to_u64() } else { 0u64 }
+            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), "pt2", active_dev_name.clone())
+            vp.total_dur_us = total_us
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "pt2_load", kind: "IO", count: 1u64, params: program.weight_slots.len(), memory_bytes: 0u64, dur_us: (t1 - t0) / 1000u64, pct_time: 0.0f64 })
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "pt2_exec", kind: if used_cuda_graph { "CUDAGraph" } else { "Eager" }, count: program.nodes.len(), params: program.weight_slots.len(), memory_bytes: 0u64, dur_us: exec_us, pct_time: 100.0f64 })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "pt2_exec", op_name: "graph_forward", shape: "nodes=${program.nodes.len()}", dtype: "F32", dur_us: exec_us, bottleneck: true })
+            vp.kernels.push(marrow_prof.SemanticKernel { name: if used_cuda_graph { "cuda_graph.launch" } else { "pt2.run" }, stream_id: 0u32, ts_us: (t2 - t0) / 1000u64, dur_us: exec_us, grid: "-", block: "-", vram_bytes: recorder.peak_vram_bytes() })
+            for vi in 0u64..recorder.vram_samples.len() { vp.vram_samples.push(recorder.vram_samples[vi]) }
+            std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch {
+                err => { emit_error(json_mode, 10u8, "failed to write view html: ${std.text.show(err)}"); return 10u8 }
             }
         }
 

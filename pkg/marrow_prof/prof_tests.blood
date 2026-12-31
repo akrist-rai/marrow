@@ -12,3 +12,75 @@ test "TraceRecorder emits valid Perfetto JSON with escaped strings" {
     assert(std.text.contains(json, "\\\"2x4\\\""))
     assert(std.text.ends_with(json, "]}"))
 }
+
+test "render_semantic_html builds escaped 3-level view" {
+    let p = SemanticProfile.new("qwen<test>", "qwen3", "cuda")
+    p.total_params = 1024u64
+    p.weight_bytes = 2048u64
+    p.kv_bytes = 512u64
+    p.total_dur_us = 100u64
+    p.blocks.push(SemanticBlock {
+        name: "attention",
+        kind: "Transformer",
+        count: 4u64,
+        params: 512u64,
+        memory_bytes: 1024u64,
+        dur_us: 70u64,
+        pct_time: 70.0f64,
+    })
+    p.ops.push(SemanticOp {
+        block_name: "attention",
+        op_name: "sdpa</script>",
+        shape: "1x8x64",
+        dtype: "F16",
+        dur_us: 60u64,
+        bottleneck: true,
+    })
+    p.kernels.push(SemanticKernel {
+        name: "e4_flash",
+        stream_id: 0u32,
+        ts_us: 10u64,
+        dur_us: 60u64,
+        grid: "4,1,1",
+        block: "256,1,1",
+        vram_bytes: 2048u64,
+    })
+    p.vram_samples.push(VramCounterSample { ts_us: 0u64, allocated_bytes: 1024u64, reserved_bytes: 2048u64, peak_bytes: 2048u64 })
+    p.vram_samples.push(VramCounterSample { ts_us: 100u64, allocated_bytes: 2048u64, reserved_bytes: 2048u64, peak_bytes: 2048u64 })
+    let html = render_semantic_html(p)
+    assert(std.text.contains(html, "Level 1: Architecture Blocks"))
+    assert(std.text.contains(html, "Level 2: Expanded Block and Bottleneck Overlay"))
+    assert(std.text.contains(html, "Level 3: Kernel and Arena / VRAM Timeline"))
+    assert(std.text.contains(html, "qwen&lt;test&gt;"))
+    assert(!std.text.contains(html, "sdpa</script>"))
+    assert(std.text.contains(html, "\\u003c/script>"))
+    assert(std.text.contains(html, "const minTs="))
+    assert(!std.text.contains(html, "Math.max(1,..."))
+}
+
+test "render_semantic_html sanitizes non-finite pct_time to valid JSON" {
+    let p = SemanticProfile.new("nan_check", "llama", "cpu")
+    let zero = 0.0f64
+    p.blocks.push(SemanticBlock {
+        name: "b0",
+        kind: "MLP",
+        count: 1u64,
+        params: 10u64,
+        memory_bytes: 40u64,
+        dur_us: 0u64,
+        pct_time: zero / zero,
+    })
+    p.blocks.push(SemanticBlock {
+        name: "b1",
+        kind: "MLP",
+        count: 1u64,
+        params: 10u64,
+        memory_bytes: 40u64,
+        dur_us: 0u64,
+        pct_time: 1.0f64 / zero,
+    })
+    let html = render_semantic_html(p)
+    assert(!std.text.contains(html, "NaN"))
+    assert(!std.text.contains(html, "\"pct_time\":inf"))
+    assert(std.text.contains(html, "\"pct_time\":0.00"))
+}

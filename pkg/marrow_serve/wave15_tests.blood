@@ -38,3 +38,30 @@ test "wave15 HiCacheTierTable and new API response formatters" {
     let detok_j = format_detokenize_json("hello")
     assert(detok_j == "{\"text\":\"hello\"}")
 }
+
+test "wave2 B10a/b split think tags, flush, reasoning SSE, and oversized body closes keep-alive" {
+    let p = ReasoningStreamParser.new(0u64, false)
+    let (r0, c0) = p.push_delta("Hi <th")
+    assert(r0.is_empty() && c0 == "Hi ")
+    let (r1, c1) = p.push_delta("ink>ab")
+    assert(r1 == "ab" && c1.is_empty())
+    let (r2, c2) = p.push_delta("c</th")
+    assert(r2 == "c" && c2.is_empty())
+    let (r3, c3) = p.push_delta("ink>done")
+    assert(r3.is_empty() && c3 == "done")
+    let (rf, cf) = p.flush()
+    assert(rf.is_empty() && cf.is_empty())
+
+    let p2 = ReasoningStreamParser.new(0u64, false)
+    let (_r_a, c_a) = p2.push_delta("3 <")
+    assert(c_a == "3 ")
+    let (rf2, cf2) = p2.flush()
+    assert(rf2.is_empty() && cf2 == "<")
+
+    let rsse = format_sse_reasoning_chunk_for("id1", "m1", "step 1")
+    assert(std.text.contains(rsse, "\"reasoning_content\":\"step 1\""))
+
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 99999999\r\nConnection: keep-alive\r\n\r\n{}"
+    let req_opt = parse_http_request(std.bytes.of_str(raw))
+    assert(req_opt is .Some(req) && !req.keep_alive)
+}

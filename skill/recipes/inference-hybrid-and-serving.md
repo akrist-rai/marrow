@@ -18,7 +18,7 @@ Use `marrow_run generate --help` and `marrow_run hybrid --help` to check the act
 - `--mtp-draft-k <K>`: enables native MTP draft-head speculative decode with exact DeltaNet state snapshot/rollback and `MtpAdaptiveGate` auto-disable.
 - Standard chat accepts `/reset` and `/quit`. Hybrid commands include `/clear` (reset KV + DeltaNet state), `/think` (toggle thinking), `/stats` (KV length, last tok/s, free VRAM), `/exit` or `/quit`.
 
-With plain streaming, read generated text from stdout and diagnostics from stderr. For structured output, use `--json`. A generation constraint such as `--json-schema @schema.json` or `--grammar rules.gbnf` applies to the generated content.
+With plain streaming, read generated text from stdout and diagnostics from stderr. For structured output, use `--json`. A generation constraint such as `--json-schema @schema.json` or `--grammar schema.json` (JSON Schema file) applies to the generated content.
 
 ### Weight and cache memory
 

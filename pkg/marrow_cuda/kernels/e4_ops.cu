@@ -43,7 +43,9 @@ __device__ __forceinline__ float e4_block_sum_256(float v, float* smem) {
         if (lane == 0) smem[0] = t;
     }
     __syncthreads();
-    return smem[0];
+    float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ float e4_softcap(float x, float cap) {
@@ -178,7 +180,7 @@ extern "C" __global__ void e4_kv_paged_rope_append_i8(
         float rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j];
         float v1 = v_in[koff + j + half_d];
-        if (j < 128u) {
+        if (head_dim <= 256u) {
             sk[j] = rk0; sk[j + half_d] = rk1;
             sv[j] = v0;  sv[j + half_d] = v1;
         }
@@ -234,7 +236,9 @@ extern "C" __global__ void e4_kv_paged_rope_append_i8(
     }
 }
 
-/* Online-softmax O(kv_len * d) paged GQA SDPA (F32 KV) with softcap and sliding window. */
+/* 8-warp split-KV parallel online-softmax paged GQA SDPA (F32 KV):
+ * zero per-token __syncthreads(), 100% active lanes, 1 final merge barrier.
+ */
 extern "C" __global__ void e4_kv_paged_gqa_sdpa_f32(
     const float* q_rot,
     const float* k_pool,
@@ -263,43 +267,138 @@ extern "C" __global__ void e4_kv_paged_gqa_sdpa_f32(
     float* o = out + (b * heads + h) * head_dim;
     const int32_t* row_tbl = block_table + b * max_blocks;
 
-    __shared__ float smem[8];
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float m = -1.0e30f;
-    float l = 0.0f;
-    uint64_t d0 = threadIdx.x;
-    uint64_t d1 = threadIdx.x + 256u;
-    float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
-    float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8 * 256];
 
-    for (uint64_t t = start; t < kv_len; ++t) {
-        int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
-        if (pb < 0) continue;
-        uint64_t poff = (((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS)) * head_dim;
-        float dot = 0.0f;
-        float k0 = (d0 < head_dim) ? k_pool[poff + d0] : 0.0f;
-        float k1 = (d1 < head_dim) ? k_pool[poff + d1] : 0.0f;
-        dot = q0 * k0 + q1 * k1;
-        for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) {
-            dot += q[d] * k_pool[poff + d];
+    if (head_dim > 256u) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float m = -1.0e30f;
+        float l = 0.0f;
+        uint64_t d0 = threadIdx.x;
+        uint64_t d1 = threadIdx.x + 256u;
+        float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
+        float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+        for (uint64_t t = start; t < kv_len; ++t) {
+            int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
+            if (pb < 0) continue;
+            uint64_t poff = (((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS)) * head_dim;
+            float dot = q0 * ((d0 < head_dim) ? k_pool[poff + d0] : 0.0f) + q1 * ((d1 < head_dim) ? k_pool[poff + d1] : 0.0f);
+            for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) dot += q[d] * k_pool[poff + d];
+            float score = e4_softcap(e4_block_sum_256(dot, sm_m) * scale, softcap);
+            float m_new = fmaxf(m, score);
+            float alpha = (m > -1.0e29f) ? __expf(m - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            if (d0 < head_dim) acc0 = acc0 * alpha + p * v_pool[poff + d0];
+            if (d1 < head_dim) acc1 = acc1 * alpha + p * v_pool[poff + d1];
         }
-        float score = e4_block_sum_256(dot, smem) * scale;
-        score = e4_softcap(score, softcap);
-        float m_new = fmaxf(m, score);
-        float alpha = (m > -1.0e29f) ? expf(m - m_new) : 0.0f;
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        if (d0 < head_dim) acc0 = acc0 * alpha + p * v_pool[poff + d0];
-        if (d1 < head_dim) acc1 = acc1 * alpha + p * v_pool[poff + d1];
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (d0 < head_dim) o[d0] = acc0 * inv_l;
+        if (d1 < head_dim) o[d1] = acc1 * inv_l;
+        return;
     }
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    if (d0 < head_dim) o[d0] = acc0 * inv_l;
-    if (d1 < head_dim) o[d1] = acc1 * inv_l;
+
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t hd = (uint32_t)head_dim;
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (d < hd) ? q[d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    uint64_t first_blk = start / E4_PAGE_TOKENS;
+    uint64_t last_blk = (kv_len - 1u) / E4_PAGE_TOKENS;
+
+    for (uint64_t blk = first_blk + (uint64_t)wid; blk <= last_blk; blk += 8u) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        uint64_t t_base = blk * E4_PAGE_TOKENS;
+        uint32_t pt_begin = (t_base < start) ? (uint32_t)(start - t_base) : 0u;
+        uint32_t pt_end = (t_base + E4_PAGE_TOKENS > kv_len) ? (uint32_t)(kv_len - t_base) : E4_PAGE_TOKENS;
+        for (uint32_t pt = pt_begin; pt < pt_end; ++pt) {
+            uint64_t poff = pbase + (uint64_t)pt * head_dim;
+            float dot = 0.0f;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], k_pool[poff + d], dot);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], k_pool[poff + d], dot);
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            float score = e4_softcap(dot * scale, softcap);
+            float m_new = fmaxf(m_w, score);
+            float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l_w = l_w * alpha + p;
+            m_w = m_new;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(p, v_pool[poff + d], acc[c] * alpha);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(p, v_pool[poff + d], acc[c] * alpha);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        if (d < hd) sm_o[wid * 256u + d] = acc[c];
+    }
+    __syncthreads();
+
+    uint32_t d_out = threadIdx.x;
+    if (d_out < hd) {
+        float mg = -1.0e30f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
+        float lg = 0.0f;
+        float ov = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) {
+                float factor = __expf(sm_m[w] - mg);
+                lg += sm_l[w] * factor;
+                ov = fmaf(sm_o[w * 256u + d_out], factor, ov);
+            }
+        }
+        o[d_out] = (lg > 0.0f) ? (ov / lg) : 0.0f;
+    }
 }
 
-/* Online-softmax O(kv_len * d) paged GQA SDPA (FP16 KV) with softcap and sliding window. */
+/* 8-warp split-KV parallel online-softmax paged GQA SDPA (FP16 KV):
+ * zero per-token __syncthreads(), 100% active lanes, 1 final merge barrier.
+ */
 extern "C" __global__ void e4_kv_paged_gqa_sdpa_f16(
     const float* q_rot,
     const __half* k_pool,
@@ -328,42 +427,139 @@ extern "C" __global__ void e4_kv_paged_gqa_sdpa_f16(
     float* o = out + (b * heads + h) * head_dim;
     const int32_t* row_tbl = block_table + b * max_blocks;
 
-    __shared__ float smem[8];
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float m = -1.0e30f;
-    float l = 0.0f;
-    uint64_t d0 = threadIdx.x;
-    uint64_t d1 = threadIdx.x + 256u;
-    float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
-    float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8 * 256];
 
-    for (uint64_t t = start; t < kv_len; ++t) {
-        int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
-        if (pb < 0) continue;
-        uint64_t poff = (((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS)) * head_dim;
-        float k0 = (d0 < head_dim) ? __half2float(k_pool[poff + d0]) : 0.0f;
-        float k1 = (d1 < head_dim) ? __half2float(k_pool[poff + d1]) : 0.0f;
-        float dot = q0 * k0 + q1 * k1;
-        for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) {
-            dot += q[d] * __half2float(k_pool[poff + d]);
+    if (head_dim > 256u) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float m = -1.0e30f;
+        float l = 0.0f;
+        uint64_t d0 = threadIdx.x;
+        uint64_t d1 = threadIdx.x + 256u;
+        float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
+        float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+        for (uint64_t t = start; t < kv_len; ++t) {
+            int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
+            if (pb < 0) continue;
+            uint64_t poff = (((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS)) * head_dim;
+            float dot = q0 * ((d0 < head_dim) ? __half2float(k_pool[poff + d0]) : 0.0f)
+                      + q1 * ((d1 < head_dim) ? __half2float(k_pool[poff + d1]) : 0.0f);
+            for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) dot += q[d] * __half2float(k_pool[poff + d]);
+            float score = e4_softcap(e4_block_sum_256(dot, sm_m) * scale, softcap);
+            float m_new = fmaxf(m, score);
+            float alpha = (m > -1.0e29f) ? __expf(m - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            if (d0 < head_dim) acc0 = acc0 * alpha + p * __half2float(v_pool[poff + d0]);
+            if (d1 < head_dim) acc1 = acc1 * alpha + p * __half2float(v_pool[poff + d1]);
         }
-        float score = e4_block_sum_256(dot, smem) * scale;
-        score = e4_softcap(score, softcap);
-        float m_new = fmaxf(m, score);
-        float alpha = (m > -1.0e29f) ? expf(m - m_new) : 0.0f;
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        if (d0 < head_dim) acc0 = acc0 * alpha + p * __half2float(v_pool[poff + d0]);
-        if (d1 < head_dim) acc1 = acc1 * alpha + p * __half2float(v_pool[poff + d1]);
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (d0 < head_dim) o[d0] = acc0 * inv_l;
+        if (d1 < head_dim) o[d1] = acc1 * inv_l;
+        return;
     }
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    if (d0 < head_dim) o[d0] = acc0 * inv_l;
-    if (d1 < head_dim) o[d1] = acc1 * inv_l;
+
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t hd = (uint32_t)head_dim;
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (d < hd) ? q[d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    uint64_t first_blk = start / E4_PAGE_TOKENS;
+    uint64_t last_blk = (kv_len - 1u) / E4_PAGE_TOKENS;
+
+    for (uint64_t blk = first_blk + (uint64_t)wid; blk <= last_blk; blk += 8u) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        uint64_t t_base = blk * E4_PAGE_TOKENS;
+        uint32_t pt_begin = (t_base < start) ? (uint32_t)(start - t_base) : 0u;
+        uint32_t pt_end = (t_base + E4_PAGE_TOKENS > kv_len) ? (uint32_t)(kv_len - t_base) : E4_PAGE_TOKENS;
+        for (uint32_t pt = pt_begin; pt < pt_end; ++pt) {
+            uint64_t poff = pbase + (uint64_t)pt * head_dim;
+            float dot = 0.0f;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], __half2float(k_pool[poff + d]), dot);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], __half2float(k_pool[poff + d]), dot);
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            float score = e4_softcap(dot * scale, softcap);
+            float m_new = fmaxf(m_w, score);
+            float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l_w = l_w * alpha + p;
+            m_w = m_new;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(p, __half2float(v_pool[poff + d]), acc[c] * alpha);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(p, __half2float(v_pool[poff + d]), acc[c] * alpha);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        if (d < hd) sm_o[wid * 256u + d] = acc[c];
+    }
+    __syncthreads();
+
+    uint32_t d_out = threadIdx.x;
+    if (d_out < hd) {
+        float mg = -1.0e30f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
+        float lg = 0.0f;
+        float ov = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) {
+                float factor = __expf(sm_m[w] - mg);
+                lg += sm_l[w] * factor;
+                ov = fmaf(sm_o[w * 256u + d_out], factor, ov);
+            }
+        }
+        o[d_out] = (lg > 0.0f) ? (ov / lg) : 0.0f;
+    }
 }
 
-/* Online-softmax O(kv_len * d) paged GQA SDPA (INT8 KV) with softcap and sliding window. */
+/* 8-warp split-KV parallel online-softmax paged GQA SDPA (INT8 KV):
+ * zero per-token __syncthreads(), 100% active lanes, 1 final merge barrier.
+ */
 extern "C" __global__ void e4_kv_paged_gqa_sdpa_i8(
     const float* q_rot,
     const int8_t* k_pool,
@@ -394,42 +590,142 @@ extern "C" __global__ void e4_kv_paged_gqa_sdpa_i8(
     float* o = out + (b * heads + h) * head_dim;
     const int32_t* row_tbl = block_table + b * max_blocks;
 
-    __shared__ float smem[8];
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float m = -1.0e30f;
-    float l = 0.0f;
-    uint64_t d0 = threadIdx.x;
-    uint64_t d1 = threadIdx.x + 256u;
-    float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
-    float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8 * 256];
 
-    for (uint64_t t = start; t < kv_len; ++t) {
-        int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
-        if (pb < 0) continue;
-        uint64_t soff = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS);
-        uint64_t poff = soff * head_dim;
-        float ks = k_scale_pool[soff];
-        float vs = v_scale_pool[soff];
-        float k0 = (d0 < head_dim) ? ((float)k_pool[poff + d0] * ks) : 0.0f;
-        float k1 = (d1 < head_dim) ? ((float)k_pool[poff + d1] * ks) : 0.0f;
-        float dot = q0 * k0 + q1 * k1;
-        for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) {
-            dot += q[d] * ((float)k_pool[poff + d] * ks);
+    if (head_dim > 256u) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float m = -1.0e30f;
+        float l = 0.0f;
+        uint64_t d0 = threadIdx.x;
+        uint64_t d1 = threadIdx.x + 256u;
+        float q0 = (d0 < head_dim) ? q[d0] : 0.0f;
+        float q1 = (d1 < head_dim) ? q[d1] : 0.0f;
+        for (uint64_t t = start; t < kv_len; ++t) {
+            int32_t pb = row_tbl[t / E4_PAGE_TOKENS];
+            if (pb < 0) continue;
+            uint64_t soff = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS + (t % E4_PAGE_TOKENS);
+            uint64_t poff = soff * head_dim;
+            float ks = k_scale_pool[soff];
+            float vs = v_scale_pool[soff];
+            float dot = q0 * ((d0 < head_dim) ? ((float)k_pool[poff + d0] * ks) : 0.0f)
+                      + q1 * ((d1 < head_dim) ? ((float)k_pool[poff + d1] * ks) : 0.0f);
+            for (uint64_t d = threadIdx.x + 512u; d < head_dim; d += 256u) dot += q[d] * ((float)k_pool[poff + d] * ks);
+            float score = e4_softcap(e4_block_sum_256(dot, sm_m) * scale, softcap);
+            float m_new = fmaxf(m, score);
+            float alpha = (m > -1.0e29f) ? __expf(m - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            if (d0 < head_dim) acc0 = acc0 * alpha + p * ((float)v_pool[poff + d0] * vs);
+            if (d1 < head_dim) acc1 = acc1 * alpha + p * ((float)v_pool[poff + d1] * vs);
         }
-        float score = e4_block_sum_256(dot, smem) * scale;
-        score = e4_softcap(score, softcap);
-        float m_new = fmaxf(m, score);
-        float alpha = (m > -1.0e29f) ? expf(m - m_new) : 0.0f;
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        if (d0 < head_dim) acc0 = acc0 * alpha + p * ((float)v_pool[poff + d0] * vs);
-        if (d1 < head_dim) acc1 = acc1 * alpha + p * ((float)v_pool[poff + d1] * vs);
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (d0 < head_dim) o[d0] = acc0 * inv_l;
+        if (d1 < head_dim) o[d1] = acc1 * inv_l;
+        return;
     }
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    if (d0 < head_dim) o[d0] = acc0 * inv_l;
-    if (d1 < head_dim) o[d1] = acc1 * inv_l;
+
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t hd = (uint32_t)head_dim;
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (d < hd) ? q[d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    uint64_t first_blk = start / E4_PAGE_TOKENS;
+    uint64_t last_blk = (kv_len - 1u) / E4_PAGE_TOKENS;
+
+    for (uint64_t blk = first_blk + (uint64_t)wid; blk <= last_blk; blk += 8u) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t sbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS;
+        uint64_t pbase = sbase * head_dim;
+        uint64_t t_base = blk * E4_PAGE_TOKENS;
+        uint32_t pt_begin = (t_base < start) ? (uint32_t)(start - t_base) : 0u;
+        uint32_t pt_end = (t_base + E4_PAGE_TOKENS > kv_len) ? (uint32_t)(kv_len - t_base) : E4_PAGE_TOKENS;
+        for (uint32_t pt = pt_begin; pt < pt_end; ++pt) {
+            uint64_t soff = sbase + (uint64_t)pt;
+            uint64_t poff = pbase + (uint64_t)pt * head_dim;
+            float ks = k_scale_pool[soff];
+            float vs = v_scale_pool[soff];
+            float dot = 0.0f;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], (float)k_pool[poff + d], dot);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) dot = fmaf(q_reg[c], (float)k_pool[poff + d], dot);
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            float score = e4_softcap(dot * (ks * scale), softcap);
+            float m_new = fmaxf(m_w, score);
+            float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l_w = l_w * alpha + p;
+            m_w = m_new;
+            float pv = p * vs;
+            if (hd <= 128u) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(pv, (float)v_pool[poff + d], acc[c] * alpha);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    uint32_t d = lane + (uint32_t)(c * 32);
+                    if (d < hd) acc[c] = fmaf(pv, (float)v_pool[poff + d], acc[c] * alpha);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        if (d < hd) sm_o[wid * 256u + d] = acc[c];
+    }
+    __syncthreads();
+
+    uint32_t d_out = threadIdx.x;
+    if (d_out < hd) {
+        float mg = -1.0e30f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
+        float lg = 0.0f;
+        float ov = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (sm_l[w] > 0.0f) {
+                float factor = __expf(sm_m[w] - mg);
+                lg += sm_l[w] * factor;
+                ov = fmaf(sm_o[w * 256u + d_out], factor, ov);
+            }
+        }
+        o[d_out] = (lg > 0.0f) ? (ov / lg) : 0.0f;
+    }
 }
 
 /* MoE top-k softmax router: 1 block (32 threads) per token row. */
@@ -720,7 +1016,7 @@ extern "C" __global__ void e4_kv_paged_rope_chunk_i8(
         float rk1 = k0 * sn + k1 * cs;
         float v0 = v_in[koff + j];
         float v1 = v_in[koff + j + half_d];
-        if (j < 128u) {
+        if (head_dim <= 256u) {
             sk[j] = rk0; sk[j + half_d] = rk1;
             sv[j] = v0;  sv[j + half_d] = v1;
         }
@@ -956,3 +1252,664 @@ extern "C" __global__ void e4_kv_paged_causal_sdpa_i8(
     if (d0 < head_dim) o[d0] = acc0 * inv_l;
     if (d1 < head_dim) o[d1] = acc1 * inv_l;
 }
+
+/* On-GPU batched greedy argmax. Grid=(batch_n), Block=256. Ties break to lowest index. */
+extern "C" __global__ void e4_batched_argmax_f32(
+    const float* logits,
+    uint32_t* out_tokens,
+    uint64_t batch_n,
+    uint64_t vocab
+) {
+    uint64_t b = (uint64_t)blockIdx.x;
+    if (b >= batch_n || vocab == 0u) return;
+    const float* row = logits + b * vocab;
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    for (uint64_t v = (uint64_t)threadIdx.x; v < vocab; v += 256u) {
+        float val = row[v];
+        if (val > best_v || (val == best_v && (uint32_t)v < best_i)) {
+            best_v = val;
+            best_i = (uint32_t)v;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ uint32_t si[8];
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        best_v = (lane < 8) ? sv[lane] : -3.402823466e+38f;
+        best_i = (lane < 8) ? si[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) out_tokens[b] = best_i;
+    }
+}
+
+/* Tiled paged flash prefill: BR=16 queries share each 16-token KV page in smem.
+ * Block=512 (16 warps, 1 warp per query row). Warp-shuffle dot products eliminate
+ * per-token block barriers. Requires head_dim <= 256.
+ */
+template <int DMAX>
+__device__ __forceinline__ void e4_paged_flash_warp_step(
+    uint32_t lane,
+    uint32_t hd,
+    uint64_t q_abs,
+    uint64_t q_start,
+    uint64_t page_base_t,
+    const float* __restrict__ sk,
+    const float* __restrict__ sv,
+    const float q_reg[DMAX],
+    float acc[DMAX],
+    float& m,
+    float& l,
+    float scale,
+    float softcap,
+    int valid_q
+) {
+    if (!valid_q) return;
+    #pragma unroll
+    for (uint32_t pt = 0u; pt < E4_PAGE_TOKENS; ++pt) {
+        uint64_t t_abs = page_base_t + pt;
+        if (t_abs < q_start || t_abs > q_abs) continue;
+        const float* krow = sk + (uint64_t)pt * hd;
+        const float* vrow = sv + (uint64_t)pt * hd;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < DMAX; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) dot = fmaf(q_reg[c], krow[d], dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
+        score = e4_softcap(score, softcap);
+        float m_new = fmaxf(m, score);
+        float alpha = (m > -1.0e29f) ? __expf(m - m_new) : 0.0f;
+        float p = __expf(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        #pragma unroll
+        for (int c = 0; c < DMAX; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) acc[c] = fmaf(p, vrow[d], acc[c] * alpha);
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_f32(
+    const float* q_rot,
+    const float* k_pool,
+    const float* v_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            sk[idx] = k_pool[pbase + idx];
+            sv[idx] = v_pool[pbase + idx];
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_f16(
+    const float* q_rot,
+    const __half* k_pool,
+    const __half* v_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t pbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS * head_dim;
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            sk[idx] = __half2float(k_pool[pbase + idx]);
+            sv[idx] = __half2float(v_pool[pbase + idx]);
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void e4_kv_paged_flash_prefill_i8(
+    const float* q_rot,
+    const int8_t* k_pool,
+    const int8_t* v_pool,
+    const float* k_scale_pool,
+    const float* v_scale_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    uint64_t q_block = (uint64_t)blockIdx.x * E4_PAGE_TOKENS;
+    uint64_t h = (uint64_t)blockIdx.y;
+    if (q_block >= chunk_n || h >= heads || head_dim > 256u) return;
+    uint32_t wid = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+    uint32_t hd = (uint32_t)head_dim;
+    uint64_t kh = h / (heads / kv_heads);
+    uint64_t q_idx = q_block + (uint64_t)wid;
+    int valid_q = (q_idx < chunk_n);
+    uint64_t q_abs = start_pos + q_idx;
+    uint64_t q_start = (sliding_window > 0u && (q_abs + 1u) > sliding_window) ? (q_abs + 1u - sliding_window) : 0u;
+    uint64_t block_end_q = q_block + E4_PAGE_TOKENS - 1u;
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && (block_min_abs + 1u) > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / E4_PAGE_TOKENS;
+    uint64_t last_blk = block_max_abs / E4_PAGE_TOKENS;
+
+    __shared__ float sk[E4_PAGE_TOKENS * 256];
+    __shared__ float sv[E4_PAGE_TOKENS * 256];
+    __shared__ float s_ks[E4_PAGE_TOKENS];
+    __shared__ float s_vs[E4_PAGE_TOKENS];
+
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        uint32_t d = lane + (uint32_t)(c * 32);
+        q_reg[c] = (valid_q && d < hd) ? q_rot[(q_idx * heads + h) * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+    float m = -1.0e30f;
+    float l = 0.0f;
+    uint32_t total_kv = E4_PAGE_TOKENS * hd;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t sbase = ((uint64_t)pb * kv_heads + kh) * E4_PAGE_TOKENS;
+        uint64_t pbase = sbase * head_dim;
+        if (threadIdx.x < E4_PAGE_TOKENS) {
+            s_ks[threadIdx.x] = k_scale_pool[sbase + threadIdx.x];
+            s_vs[threadIdx.x] = v_scale_pool[sbase + threadIdx.x];
+        }
+        __syncthreads();
+        for (uint32_t idx = threadIdx.x; idx < total_kv; idx += 512u) {
+            uint32_t pt = idx / hd;
+            sk[idx] = (float)k_pool[pbase + idx] * s_ks[pt];
+            sv[idx] = (float)v_pool[pbase + idx] * s_vs[pt];
+        }
+        __syncthreads();
+        if (hd <= 128u) {
+            e4_paged_flash_warp_step<4>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        } else {
+            e4_paged_flash_warp_step<8>(lane, hd, q_abs, q_start, blk * E4_PAGE_TOKENS, sk, sv, q_reg, acc, m, l, scale, softcap, valid_q);
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* o = out + (q_idx * heads + h) * head_dim;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t d = lane + (uint32_t)(c * 32);
+            if (d < hd) o[d] = acc[c] * inv_l;
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ unsigned e4_pack_f16(float x, float y) {
+#if __CUDA_ARCH__ >= 800
+    unsigned bits;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(y), "f"(x));
+    return bits;
+#else
+    return __half_as_ushort(__float2half_rn(x)) | (unsigned(__half_as_ushort(__float2half_rn(y))) << 16);
+#endif
+}
+
+__device__ __forceinline__ void e4_mma_f16(
+    float4& o, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1
+) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(o.x), "+f"(o.y), "+f"(o.z), "+f"(o.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+        : "+f"(o.x), "+f"(o.y), "+f"(o.z), "+f"(o.w)
+        : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+        : "+f"(o.x), "+f"(o.y), "+f"(o.z), "+f"(o.w)
+        : "r"(a2), "r"(a3), "r"(b1));
+#endif
+}
+
+/* Tensor Core m16n8k16 paged FlashAttention-2 prefill body (BR=64, BC=16=page, 4 warps, 8.7 KB smem). */
+template <int D, bool IS_I8>
+__device__ __forceinline__ void e4_paged_fa2_tc_body(
+    const float* __restrict__ q_rot,
+    const void* __restrict__ k_pool_v,
+    const void* __restrict__ v_pool_v,
+    const float* __restrict__ k_scale_pool,
+    const float* __restrict__ v_scale_pool,
+    const int32_t* __restrict__ row_tbl,
+    uint64_t start_pos,
+    float* __restrict__ out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    float scale,
+    float softcap,
+    uint64_t sliding_window,
+    uint16_t* __restrict__ k_smem,
+    uint16_t* __restrict__ v_smem
+) {
+    constexpr int BR = 64;
+    constexpr int BC = 16;
+    constexpr int SMS = D + 8;
+    constexpr int VEC_PER_ROW = D / 8;
+    constexpr int TOTAL_VECS = BC * VEC_PER_ROW;
+
+    uint32_t q_tile = (uint32_t)(gridDim.x - 1u - blockIdx.x);
+    uint32_t h = (uint32_t)blockIdx.y;
+    uint64_t q_block = (uint64_t)q_tile * (uint64_t)BR;
+    if (q_block >= chunk_n || (uint64_t)h >= heads) return;
+
+    uint32_t kh = h / (uint32_t)(heads / kv_heads);
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t r = lane >> 2;
+    uint32_t a = (lane & 3u) << 1;
+
+    uint64_t sq_base = q_block + (uint64_t)wid * 16u;
+    uint64_t sq0 = sq_base + (uint64_t)r;
+    uint64_t sq1 = sq_base + (uint64_t)(r + 8u);
+    bool vq0 = (sq0 < chunk_n);
+    bool vq1 = (sq1 < chunk_n);
+    uint64_t q_abs0 = start_pos + sq0;
+    uint64_t q_abs1 = start_pos + sq1;
+    uint64_t q_start0 = (sliding_window > 0u && q_abs0 + 1u > sliding_window) ? (q_abs0 + 1u - sliding_window) : 0u;
+    uint64_t q_start1 = (sliding_window > 0u && q_abs1 + 1u > sliding_window) ? (q_abs1 + 1u - sliding_window) : 0u;
+
+    unsigned q_reg[D / 8][2];
+    uint64_t qb0 = (sq0 * heads + (uint64_t)h) * (uint64_t)D;
+    uint64_t qb1 = (sq1 * heads + (uint64_t)h) * (uint64_t)D;
+    #pragma unroll
+    for (int i = 0; i < D / 8; ++i) {
+        q_reg[i][0] = vq0 ? e4_pack_f16(q_rot[qb0 + i * 8 + a], q_rot[qb0 + i * 8 + a + 1u]) : 0u;
+        q_reg[i][1] = vq1 ? e4_pack_f16(q_rot[qb1 + i * 8 + a], q_rot[qb1 + i * 8 + a + 1u]) : 0u;
+    }
+
+    float4 o_acc[D / 8];
+    #pragma unroll
+    for (int j = 0; j < D / 8; ++j) o_acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m0 = -INFINITY;
+    float m1 = -INFINITY;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+
+    uint64_t block_end_q = q_block + (uint64_t)(BR - 1);
+    if (block_end_q >= chunk_n) block_end_q = chunk_n - 1u;
+    uint64_t block_max_abs = start_pos + block_end_q;
+    uint64_t block_min_abs = start_pos + q_block;
+    uint64_t block_min_start = (sliding_window > 0u && block_min_abs + 1u > sliding_window) ? (block_min_abs + 1u - sliding_window) : 0u;
+    uint64_t first_blk = block_min_start / (uint64_t)BC;
+    uint64_t last_blk = block_max_abs / (uint64_t)BC;
+
+    for (uint64_t blk = first_blk; blk <= last_blk; ++blk) {
+        int32_t pb = row_tbl[blk];
+        if (pb < 0) continue;
+        uint64_t sbase = ((uint64_t)pb * kv_heads + (uint64_t)kh) * (uint64_t)BC;
+        uint64_t pbase = sbase * (uint64_t)D;
+
+        if constexpr (!IS_I8) {
+            const __half* kp = reinterpret_cast<const __half*>(k_pool_v) + pbase;
+            const __half* vp = reinterpret_cast<const __half*>(v_pool_v) + pbase;
+            #pragma unroll
+            for (uint32_t vidx = tid; vidx < (uint32_t)TOTAL_VECS; vidx += 128u) {
+                uint32_t row = vidx / (uint32_t)VEC_PER_ROW;
+                uint32_t col8 = (vidx - row * (uint32_t)VEC_PER_ROW) * 8u;
+                *reinterpret_cast<uint4*>(k_smem + row * SMS + col8) =
+                    *reinterpret_cast<const uint4*>(kp + row * D + col8);
+                *reinterpret_cast<uint4*>(v_smem + row * SMS + col8) =
+                    *reinterpret_cast<const uint4*>(vp + row * D + col8);
+            }
+        } else {
+            const int8_t* kp = reinterpret_cast<const int8_t*>(k_pool_v) + pbase;
+            const int8_t* vp = reinterpret_cast<const int8_t*>(v_pool_v) + pbase;
+            #pragma unroll
+            for (uint32_t vidx = tid; vidx < (uint32_t)TOTAL_VECS; vidx += 128u) {
+                uint32_t row = vidx / (uint32_t)VEC_PER_ROW;
+                uint32_t col8 = (vidx - row * (uint32_t)VEC_PER_ROW) * 8u;
+                float ks = k_scale_pool[sbase + row];
+                float vs = v_scale_pool[sbase + row];
+                uint2 kq = *reinterpret_cast<const uint2*>(kp + row * D + col8);
+                uint2 vq = *reinterpret_cast<const uint2*>(vp + row * D + col8);
+                char4 k0 = *reinterpret_cast<const char4*>(&kq.x);
+                char4 k1 = *reinterpret_cast<const char4*>(&kq.y);
+                char4 v0 = *reinterpret_cast<const char4*>(&vq.x);
+                char4 v1 = *reinterpret_cast<const char4*>(&vq.y);
+                *reinterpret_cast<uint4*>(k_smem + row * SMS + col8) = make_uint4(
+                    e4_pack_f16((float)k0.x * ks, (float)k0.y * ks),
+                    e4_pack_f16((float)k0.z * ks, (float)k0.w * ks),
+                    e4_pack_f16((float)k1.x * ks, (float)k1.y * ks),
+                    e4_pack_f16((float)k1.z * ks, (float)k1.w * ks));
+                *reinterpret_cast<uint4*>(v_smem + row * SMS + col8) = make_uint4(
+                    e4_pack_f16((float)v0.x * vs, (float)v0.y * vs),
+                    e4_pack_f16((float)v0.z * vs, (float)v0.w * vs),
+                    e4_pack_f16((float)v1.x * vs, (float)v1.y * vs),
+                    e4_pack_f16((float)v1.z * vs, (float)v1.w * vs));
+            }
+        }
+        __syncthreads();
+
+        float4 logits[2];
+        float mt0 = -INFINITY;
+        float mt1 = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (int t = 0; t < D / 8; t += 2) {
+                const uint16_t* kb = k_smem + (j * 8 + (lane & 7u)) * SMS + t * 8 + (lane & 8u);
+                unsigned addr = (unsigned)__cvta_generic_to_shared(kb);
+                unsigned b0, b1;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                    : "=r"(b0), "=r"(b1) : "r"(addr) : "memory");
+                e4_mma_f16(z, q_reg[t][0], q_reg[t][1], q_reg[t + 1][0], q_reg[t + 1][1], b0, b1);
+            }
+            uint64_t sk_x = blk * (uint64_t)BC + (uint64_t)(j * 8u + a);
+            uint64_t sk_y = sk_x + 1u;
+            bool m_x = !vq0 || sk_x < q_start0 || sk_x > q_abs0;
+            bool m_y = !vq0 || sk_y < q_start0 || sk_y > q_abs0;
+            bool m_z = !vq1 || sk_x < q_start1 || sk_x > q_abs1;
+            bool m_w = !vq1 || sk_y < q_start1 || sk_y > q_abs1;
+            z.x = m_x ? -INFINITY : e4_softcap(z.x * scale, softcap);
+            z.y = m_y ? -INFINITY : e4_softcap(z.y * scale, softcap);
+            z.z = m_z ? -INFINITY : e4_softcap(z.z * scale, softcap);
+            z.w = m_w ? -INFINITY : e4_softcap(z.w * scale, softcap);
+            mt0 = fmaxf(mt0, fmaxf(z.x, z.y));
+            mt1 = fmaxf(mt1, fmaxf(z.z, z.w));
+            logits[j] = z;
+        }
+
+        #pragma unroll
+        for (int off = 1; off <= 2; off <<= 1) {
+            mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, off));
+            mt1 = fmaxf(mt1, __shfl_xor_sync(0xFFFFFFFFu, mt1, off));
+        }
+        float new_m0 = fmaxf(m0, mt0);
+        float new_m1 = fmaxf(m1, mt1);
+        float alpha0 = (m0 == -INFINITY) ? 0.0f : ((new_m0 == -INFINITY) ? 1.0f : __expf(m0 - new_m0));
+        float alpha1 = (m1 == -INFINITY) ? 0.0f : ((new_m1 == -INFINITY) ? 1.0f : __expf(m1 - new_m1));
+        s0 *= alpha0;
+        s1 *= alpha1;
+        #pragma unroll
+        for (int j = 0; j < D / 8; ++j) {
+            o_acc[j].x *= alpha0;
+            o_acc[j].y *= alpha0;
+            o_acc[j].z *= alpha1;
+            o_acc[j].w *= alpha1;
+        }
+        float st0 = 0.0f;
+        float st1 = 0.0f;
+        unsigned p_frag[2][2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 z = logits[j];
+            float px = (z.x == -INFINITY || new_m0 == -INFINITY) ? 0.0f : __expf(z.x - new_m0);
+            float py = (z.y == -INFINITY || new_m0 == -INFINITY) ? 0.0f : __expf(z.y - new_m0);
+            float pz = (z.z == -INFINITY || new_m1 == -INFINITY) ? 0.0f : __expf(z.z - new_m1);
+            float pw = (z.w == -INFINITY || new_m1 == -INFINITY) ? 0.0f : __expf(z.w - new_m1);
+            st0 += px + py;
+            st1 += pz + pw;
+            p_frag[j][0] = e4_pack_f16(px, py);
+            p_frag[j][1] = e4_pack_f16(pz, pw);
+        }
+        #pragma unroll
+        for (int off = 1; off <= 2; off <<= 1) {
+            st0 += __shfl_xor_sync(0xFFFFFFFFu, st0, off);
+            st1 += __shfl_xor_sync(0xFFFFFFFFu, st1, off);
+        }
+        s0 += st0;
+        s1 += st1;
+        m0 = new_m0;
+        m1 = new_m1;
+
+        #pragma unroll
+        for (int j = 0; j < D / 8; ++j) {
+            const uint16_t* vb = v_smem + (lane & 15u) * SMS + j * 8;
+            unsigned addr = (unsigned)__cvta_generic_to_shared(vb);
+            unsigned b0, b1;
+            asm volatile(
+                "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                : "=r"(b0), "=r"(b1) : "r"(addr) : "memory");
+            e4_mma_f16(o_acc[j], p_frag[0][0], p_frag[0][1], p_frag[1][0], p_frag[1][1], b0, b1);
+        }
+        __syncthreads();
+    }
+
+    float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+    float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+    if (vq0) {
+        float* ob = out + qb0;
+        #pragma unroll
+        for (int j = 0; j < D / 8; ++j) {
+            *reinterpret_cast<float2*>(ob + j * 8 + a) = make_float2(o_acc[j].x * inv0, o_acc[j].y * inv0);
+        }
+    }
+    if (vq1) {
+        float* ob = out + qb1;
+        #pragma unroll
+        for (int j = 0; j < D / 8; ++j) {
+            *reinterpret_cast<float2*>(ob + j * 8 + a) = make_float2(o_acc[j].z * inv1, o_acc[j].w * inv1);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+e4_kv_paged_flash_tc_f16(
+    const float* q_rot,
+    const __half* k_pool,
+    const __half* v_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    __shared__ __align__(16) uint16_t smem[2 * 16 * 136];
+    uint16_t* ks = smem;
+    uint16_t* vs = smem + 16 * 136;
+    if (head_dim == 128u) {
+        e4_paged_fa2_tc_body<128, false>(
+            q_rot, k_pool, v_pool, NULL, NULL, row_tbl, start_pos, out,
+            chunk_n, heads, kv_heads, scale, softcap, sliding_window, ks, vs);
+    } else if (head_dim == 64u) {
+        e4_paged_fa2_tc_body<64, false>(
+            q_rot, k_pool, v_pool, NULL, NULL, row_tbl, start_pos, out,
+            chunk_n, heads, kv_heads, scale, softcap, sliding_window, ks, vs);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+e4_kv_paged_flash_tc_i8(
+    const float* q_rot,
+    const int8_t* k_pool,
+    const int8_t* v_pool,
+    const float* k_scale_pool,
+    const float* v_scale_pool,
+    const int32_t* row_tbl,
+    uint64_t start_pos,
+    float* out,
+    uint64_t chunk_n,
+    uint64_t heads,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    float scale,
+    float softcap,
+    uint64_t sliding_window
+) {
+    __shared__ __align__(16) uint16_t smem[2 * 16 * 136];
+    uint16_t* ks = smem;
+    uint16_t* vs = smem + 16 * 136;
+    if (head_dim == 128u) {
+        e4_paged_fa2_tc_body<128, true>(
+            q_rot, k_pool, v_pool, k_scale_pool, v_scale_pool, row_tbl, start_pos, out,
+            chunk_n, heads, kv_heads, scale, softcap, sliding_window, ks, vs);
+    } else if (head_dim == 64u) {
+        e4_paged_fa2_tc_body<64, true>(
+            q_rot, k_pool, v_pool, k_scale_pool, v_scale_pool, row_tbl, start_pos, out,
+            chunk_n, heads, kv_heads, scale, softcap, sliding_window, ks, vs);
+    }
+}
+#endif

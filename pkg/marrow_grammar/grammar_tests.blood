@@ -224,3 +224,120 @@ test "grammar_object_key_escapes_additional_properties" {
     let dup = GrammarState.new(schema)
     assert(!dup.accept_bytes(schema, std.bytes.of_str("{\"A\":1,\"\\u0041\":2}")))
 }
+
+test "wave2 B11a whitespace allowed in structural JSON masks" {
+    let schema = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    let m0 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m0, 32u8) && mask_has_byte(m0, 10u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str("{")))
+    let m1 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m1, 32u8) && mask_has_byte(m1, 10u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str(" \"a\"")))
+    let m2 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m2, 32u8) && mask_has_byte(m2, 58u8))
+    assert(st.accept_bytes(schema, std.bytes.of_str(": [")))
+    let m3 = compute_first_byte_mask(schema, st)
+    assert(mask_has_byte(m3, 32u8) && mask_has_byte(m3, 10u8))
+}
+
+test "wave2 M18a top-level integer bounds and is_closed" {
+    let schema = compile_json_schema_str("{\"type\":\"integer\",\"minimum\":10,\"maximum\":99}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let s1 = GrammarState.new(schema)
+    assert(s1.accept_bytes(schema, std.bytes.of_str("1")))
+    assert(!s1.is_complete(schema) && !s1.is_closed())
+    assert(s1.accept_bytes(schema, std.bytes.of_str("5")))
+    assert(s1.is_complete(schema) && !s1.is_closed())
+    assert(s1.accept_bytes(schema, std.bytes.of_str("0")))
+    assert(!s1.is_complete(schema))
+}
+
+test "wave2 M18b nested union inside multi-tool schema accepts string and null" {
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"find\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"q\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let schema = compile_openai_tools_json(std.bytes.of_str(tools_json)) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let s_str = GrammarState.new(schema)
+    assert(s_str.accept_bytes(schema, std.bytes.of_str("{\"name\":\"find\",\"arguments\":{\"q\":\"hello\"}}")))
+    assert(s_str.is_complete(schema))
+    let s_null = GrammarState.new(schema)
+    assert(s_null.accept_bytes(schema, std.bytes.of_str("{\"name\":\"find\",\"arguments\":{\"q\":null}}")))
+    assert(s_null.is_complete(schema))
+}
+
+test "wave1 unknown JSON schema type rejected and whitespace runs bounded" {
+    let bad = try {
+        let _s = compile_json_schema_str("{\"type\":\"not_a_real_type\"}")?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(bad)
+
+    let schema = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_byte(schema, 32u8))
+    assert(st.accept_byte(schema, 32u8))
+    let m = compute_first_byte_mask(schema, st)
+    assert(!mask_has_byte(m, 32u8) && !mask_has_byte(m, 10u8))
+    assert(mask_has_byte(m, 123u8))
+    assert(!st.accept_byte(schema, 32u8))
+}
+
+test "grammar P0 fast_forward refresh, ws_run cache key, UTF-8 max_len, escaped pattern, union probe, and capped logits" {
+    // 1. Precomputed schema_hash is non-zero
+    let obj_s = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"}},\"required\":[\"a\"],\"additionalProperties\":false}") catch { _ => { assert(false); return } }
+    assert(obj_s.schema_hash != 0u64)
+
+    // 2. compute_fast_forward_tokens refreshes first_byte_mask across multiple forced tokens
+    let ff_pieces = ["{", "\"a\"", ":", "true", "false", "}"]
+    let vm_ff = CompiledVocabMask.build(ff_pieces)
+    let st_ff = GrammarState.new(obj_s)
+    let ff = compute_fast_forward_tokens(mut vm_ff, obj_s, st_ff, ff_pieces, 8u64)
+    assert(ff.len() == 3u64 && ff[0u64] == 0u32 && ff[1u64] == 1u32 && ff[2u64] == 2u32)
+
+    // 3. ws_run is enforced by accept_bytes and distinguished in LRU cache fingerprint
+    let ws_pieces = [" ", "   ", "{", "}"]
+    let vm_ws = CompiledVocabMask.build(ws_pieces)
+    let st0 = GrammarState.new(obj_s)
+    let st2 = GrammarState.new(obj_s)
+    assert(st2.accept_bytes(obj_s, std.bytes.of_str("  ")))
+    assert(!st2.accept_bytes(obj_s, std.bytes.of_str(" ")))
+    let st2_fresh = GrammarState.new(obj_s)
+    assert(st2_fresh.accept_bytes(obj_s, std.bytes.of_str("  ")))
+    assert(state_fingerprint(st0, obj_s) != state_fingerprint(st2_fresh, obj_s))
+    let logits0 = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let logits2 = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let _a0 = mask_logits_fast(mut vm_ws, obj_s, st0, ws_pieces, mut logits0)
+    let _a2 = mask_logits_fast(mut vm_ws, obj_s, st2_fresh, ws_pieces, mut logits2)
+    assert(logits0[0u64] > -1.0e20f32 && logits0[1u64] < -1.0e20f32)
+    assert(logits2[0u64] < -1.0e20f32 && logits2[2u64] > -1.0e20f32)
+
+    // 4. InString max_len counts UTF-8 characters (lead bytes), not continuation bytes
+    let str_s = compile_json_schema_str("{\"type\":\"string\",\"maxLength\":1}") catch { _ => { assert(false); return } }
+    let st_u8 = GrammarState.new(str_s)
+    assert(st_u8.accept_bytes(str_s, std.bytes.of_str("\"é\"")))
+    assert(st_u8.is_complete(str_s))
+
+    // 5. pattern_matches skips escaped '|' instead of splitting alternation
+    assert(pattern_matches("a\\|b", std.bytes.of_str("a|b"), false))
+    assert(!pattern_matches("a\\|b", std.bytes.of_str("a"), false))
+
+    // 6. can_accept_piece_scratch union-expands after byte 0 (e.g., ":true")
+    let u_s = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"v\":{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"integer\"}]}},\"required\":[\"v\"],\"additionalProperties\":false}") catch { _ => { assert(false); return } }
+    let st_u = GrammarState.new(u_s)
+    assert(st_u.accept_bytes(u_s, std.bytes.of_str("{\"v\"")))
+    let sc = ProbeScratch.new()
+    assert(can_accept_piece_scratch(mut sc, u_s, st_u, std.bytes.of_str(":true")))
+    assert(can_accept_piece_scratch(mut sc, u_s, st_u, std.bytes.of_str(":42")))
+    assert(!can_accept_piece_scratch(mut sc, u_s, st_u, std.bytes.of_str(":\"no\"")))
+
+    // 7. mask_logits_fast caps allowed count when logits.len() < vocab_size
+    let plain_s = compile_json_schema_str("{\"type\":\"string\"}") catch { _ => { assert(false); return } }
+    let st_p = GrammarState.new(plain_s)
+    assert(st_p.accept_byte(plain_s, 34u8))
+    let p_pieces = ["a", "b", "c", "d", "\""]
+    let vm_p = CompiledVocabMask.build(p_pieces)
+    let short_logits = [1.0f32, 1.0f32]
+    let al_short = mask_logits_fast(mut vm_p, plain_s, st_p, p_pieces, mut short_logits)
+    assert(al_short == 2u64)
+}

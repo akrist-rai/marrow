@@ -119,6 +119,7 @@ pub fn geglu_f32(gate: [f32], up: [f32], mut out: [f32]) {
 /// Gemma-style unit-offset RMSNorm: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
 pub fn rmsnorm_unit_offset_f32(x: [f32], w: [f32], eps: f32, mut out: [f32]) {
     let n = w.len()
+    if n == 0u64 { return () }
     let rows = x.len() / n
     for r in 0u64..rows {
         let base = r * n
@@ -202,6 +203,9 @@ pub fn chunked_cross_entropy_f32(
     chunk_size: u64,
     mut d_hidden: [f32],
 ) -> f32 {
+    if rows == 0u64 || vocab == 0u64 {
+        return 0.0f32
+    }
     let cs = if chunk_size == 0u64 { rows } else { chunk_size }
     let total_loss: f32 = 0.0f32
     let inv_rows = if rows > 0u64 { 1.0f32 / rows.to_f32() } else { 0.0f32 }

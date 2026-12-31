@@ -150,6 +150,10 @@ int32_t marrow_run_gpu_mem_info(uint64_t* out_free, uint64_t* out_total) {
     return 0;
 }
 
+int32_t marrow_run_gpu_sm(void) {
+    return 0;
+}
+
 int32_t marrow_run_kv_create(
     uint64_t depth, uint64_t dim, uint64_t hidden,
     uint64_t heads, uint64_t kv_heads, uint64_t vocab,
@@ -175,6 +179,10 @@ static uint64_t g_marrow_run_kv_quant_start = 0u;
 
 void marrow_run_kv_set_default_quant_start(uint64_t quant_start) {
     g_marrow_run_kv_quant_start = quant_start;
+}
+
+void marrow_run_kv_set_default_paged_only(int32_t on) {
+    marrow_metal_kv_set_default_paged_only(on);
 }
 
 int32_t marrow_run_kv_set_kv_dtype(uint64_t handle, int32_t kv_dtype) {
@@ -256,6 +264,11 @@ int32_t marrow_run_kv_batch_reset_slot(uint64_t pool_handle, uint64_t slot) {
 }
 int32_t marrow_run_kv_batch_decode_step(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out) {
     return marrow_metal_kv_batch_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
+}
+
+int32_t marrow_run_kv_batch_decode_greedy(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, uint32_t* out_tokens) {
+    (void)pool_handle; (void)tokens; (void)slots; (void)batch_n; (void)out_tokens;
+    return -1;
 }
 int32_t marrow_run_kv_batch_step_no_logits(uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n) {
     return marrow_metal_kv_batch_step_no_logits(pool_handle, tokens, slots, batch_n);

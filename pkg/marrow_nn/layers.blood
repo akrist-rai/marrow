@@ -130,17 +130,30 @@ pub struct RMSNorm {
     pub mod_id: u32
     pub weight: marrow_core.Tensor
     pub eps: f32
+    pub unit_offset: bool = false
 }
 
 pub fn RMSNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, eps: f32) -> RMSNorm fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
     let w = ctx.ones_f32([dim], true)?
     reg.register_param(mut ctx, mod_id, "weight", w)?
-    RMSNorm { mod_id: mod_id, weight: w, eps: eps }
+    RMSNorm { mod_id: mod_id, weight: w, eps: eps, unit_offset: false }
+}
+
+pub fn RMSNorm.new_unit_offset(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, eps: f32) -> RMSNorm fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.zeros([dim], marrow_core.DType.F32, true)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    RMSNorm { mod_id: mod_id, weight: w, eps: eps, unit_offset: true }
 }
 
 pub fn RMSNorm.forward(layer: RMSNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(layer.weight), layer.eps)?
+    let w = if layer.unit_offset {
+        marrow_autograd.ag_add_scalar(mut ctx, mut tape, layer.weight, 1.0f32)?
+    } else {
+        layer.weight
+    }
+    marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(w), layer.eps)?
 }
 
 @derive(Copy)
@@ -360,6 +373,7 @@ pub struct TransformerBlockConfig {
     pub qkv_bias: bool
     pub qk_norm: bool
     pub use_gelu: bool
+    pub unit_offset_norm: bool = false
 }
 
 pub fn TransformerBlockConfig.llama(dim: u64, hidden: u64, heads: u64, kv_heads: u64) -> TransformerBlockConfig {
@@ -404,12 +418,27 @@ pub fn TransformerBlockConfig.gemma(dim: u64, hidden: u64, heads: u64, kv_heads:
         qkv_bias: false,
         qk_norm: true,
         use_gelu: true,
+        unit_offset_norm: true,
     }
 }
 
 pub fn TransformerBlock.from_config(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, cfg: TransformerBlockConfig) -> TransformerBlock needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let b = TransformerBlock.new_with_config(mut ctx, mut reg, move name, cfg.dim, cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.eps, cfg.qkv_bias, cfg.qk_norm)?
     b.use_gelu = cfg.use_gelu
+    if cfg.unit_offset_norm {
+        b.norm1.unit_offset = true
+        zeros_(mut ctx, b.norm1.weight)?
+        b.norm2.unit_offset = true
+        zeros_(mut ctx, b.norm2.weight)?
+        if b.q_norm is .Some(qn) {
+            zeros_(mut ctx, qn.weight)?
+            b.q_norm = .Some(RMSNorm { mod_id: qn.mod_id, weight: qn.weight, eps: qn.eps, unit_offset: true })
+        }
+        if b.k_norm is .Some(kn) {
+            zeros_(mut ctx, kn.weight)?
+            b.k_norm = .Some(RMSNorm { mod_id: kn.mod_id, weight: kn.weight, eps: kn.eps, unit_offset: true })
+        }
+    }
     b
 }
 

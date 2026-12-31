@@ -243,8 +243,9 @@ pub fn gguf_tensor_byte_len(elem_type: u32, numel: u64) -> Option<u64> {
 
 /// Decodes repacked `Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8` tiles into row-major F32 (`interleave` = 4 or 8).
 pub fn dequant_q4_0_repacked(raw: [u8], numel: u64, elem_type: u32, mut out: [f32]) fails { marrow_core.MarrowError } {
-    if numel % 32u64 != 0u64 {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "repacked Q4_0 numel not divisible by 32" }
+    check_gguf_raw_len(raw.len(), numel, 32u64, Q4_0_BLOCK_BYTES)?
+    if out.len() < numel {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "repacked Q4_0 output buffer too small" }
     }
     let nr = if elem_type == GGML_TYPE_Q4_0_8_8 { 8u64 } else { 4u64 }
     let nb = numel / 32u64
@@ -835,67 +836,102 @@ fn gguf_get_i64_default(buf: [u8], key: str, fallback: i64) -> i64 {
     fallback
 }
 
+fn check_gguf_raw_len(raw_len: u64, numel: u64, blk_elems: u64, blk_bytes: u64) fails { marrow_core.MarrowError } {
+    if blk_elems == 0u64 || (numel % blk_elems) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "GGUF tensor numel ${numel} not divisible by block size ${blk_elems}" }
+    }
+    let blocks = numel / blk_elems
+    if blk_bytes > 0u64 && blocks > 0xFFFF_FFFF_FFFF_FFFFu64 / blk_bytes {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor byte size overflow" }
+    }
+    let need = blocks * blk_bytes
+    if raw_len < need {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "GGUF tensor raw bytes truncated: have ${raw_len}, need ${need}" }
+    }
+}
+
 /// Decodes raw bytes of any supported GGUF tensor (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`) into `Vec<f32>`.
 pub fn decode_gguf_raw_to_f32(raw: [u8], elem_type: u32, numel: u64) -> Vec<f32> fails { marrow_core.MarrowError } {
     let out_f32 = Vec.with_capacity<f32>(numel)
     if elem_type == GGML_TYPE_F32 {
+        check_gguf_raw_len(raw.len(), numel, 1u64, 4u64)?
         for i in 0u64..numel { out_f32.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))) }
     } else if elem_type == GGML_TYPE_F16 {
+        check_gguf_raw_len(raw.len(), numel, 1u64, 2u64)?
         for i in 0u64..numel { out_f32.push(std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(raw, i * 2u64)))) }
     } else if elem_type == GGML_TYPE_BF16 {
+        check_gguf_raw_len(raw.len(), numel, 1u64, 2u64)?
         for i in 0u64..numel { out_f32.push(std.f32.from_bits(std.bytes.load_u16_le(raw, i * 2u64).to_u32() << 16u32)) }
     } else if elem_type == GGML_TYPE_Q4_0 {
+        check_gguf_raw_len(raw.len(), numel, Q4_0_BLOCK_ELEMS, Q4_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / Q4_0_BLOCK_ELEMS) { dequant_q4_0_block(raw, b * Q4_0_BLOCK_BYTES, mut out_f32, b * Q4_0_BLOCK_ELEMS) }
     } else if elem_type == GGML_TYPE_Q8_0 {
+        check_gguf_raw_len(raw.len(), numel, Q8_0_BLOCK_ELEMS, Q8_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / Q8_0_BLOCK_ELEMS) { dequant_q8_0_block(raw, b * Q8_0_BLOCK_BYTES, mut out_f32, b * Q8_0_BLOCK_ELEMS) }
     } else if elem_type == GGML_TYPE_Q4_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q4_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q4_k_block(raw, b * Q4_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_Q5_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q5_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q5_k_block(raw, b * Q5_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_IQ4_XS {
+        check_gguf_raw_len(raw.len(), numel, QK_K, IQ4_XS_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_iq4_xs_block(raw, b * IQ4_XS_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_Q6_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q6_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q6_k_block(raw, b * Q6_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_Q5_0 {
+        check_gguf_raw_len(raw.len(), numel, 32u64, Q5_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_q5_0_block(raw, b * Q5_0_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_Q2_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q2_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q2_k_block(raw, b * Q2_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_Q3_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q3_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q3_k_block(raw, b * Q3_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_IQ4_NL {
+        check_gguf_raw_len(raw.len(), numel, 32u64, IQ4_NL_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_iq4_nl_block(raw, b * IQ4_NL_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_MXFP4 {
+        check_gguf_raw_len(raw.len(), numel, 32u64, MXFP4_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_mxfp4_block(raw, b * MXFP4_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_Q4_1 {
+        check_gguf_raw_len(raw.len(), numel, 32u64, Q4_1_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_q4_1_block(raw, b * Q4_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_Q5_1 {
+        check_gguf_raw_len(raw.len(), numel, 32u64, Q5_1_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_q5_1_block(raw, b * Q5_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_Q8_1 {
+        check_gguf_raw_len(raw.len(), numel, 32u64, Q8_1_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / 32u64) { dequant_q8_1_block(raw, b * Q8_1_BLOCK_BYTES, mut out_f32, b * 32u64) }
     } else if elem_type == GGML_TYPE_Q8_K {
+        check_gguf_raw_len(raw.len(), numel, QK_K, Q8_K_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_q8_k_block(raw, b * Q8_K_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_TQ1_0 {
+        check_gguf_raw_len(raw.len(), numel, QK_K, TQ1_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_tq1_0_block(raw, b * TQ1_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if elem_type == GGML_TYPE_TQ2_0 {
+        check_gguf_raw_len(raw.len(), numel, QK_K, TQ2_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         for b in 0u64..(numel / QK_K) { dequant_tq2_0_block(raw, b * TQ2_0_BLOCK_BYTES, mut out_f32, b * QK_K) }
     } else if is_gguf_repacked_q4_0(elem_type) {
+        check_gguf_raw_len(raw.len(), numel, 32u64, Q4_0_BLOCK_BYTES)?
         for _i in 0u64..numel { out_f32.push(0.0f32) }
         dequant_q4_0_repacked(raw, numel, elem_type, mut out_f32)?
     } else {
@@ -949,8 +985,14 @@ pub fn read_gguf_metadata_with_size(bytes: [u8], file_size: u64) -> GgufModelMet
     let rope_orig_ctx = gguf_get_u64_default(bytes, "${arch}.rope.scaling.original_context_length", 0u64)
     let eos_token_id = gguf_get_i64_default(bytes, "tokenizer.ggml.eos_token_id", -1i64)
     let bos_token_id = gguf_get_i64_default(bytes, "tokenizer.ggml.bos_token_id", -1i64)
-    let has_qk_norm = gguf.find_tensor(bytes, info, "blk.0.attn_q_norm.weight").is_some()
-    let has_qkv_bias = gguf.find_tensor(bytes, info, "blk.0.attn_q.bias").is_some()
+    let has_qk_norm = false
+    let has_qkv_bias = false
+    let check_layers = if depth > 0u64 && depth < 16u64 { depth } else if depth >= 16u64 { 16u64 } else { 1u64 }
+    for li in 0u64..check_layers {
+        if !has_qk_norm && gguf.find_tensor(bytes, info, "blk.${li}.attn_q_norm.weight").is_some() { has_qk_norm = true }
+        if !has_qkv_bias && gguf.find_tensor(bytes, info, "blk.${li}.attn_q.bias").is_some() { has_qkv_bias = true }
+        if has_qk_norm && has_qkv_bias { break }
+    }
     let tied_lm_head = gguf.find_tensor(bytes, info, "output.weight").is_none()
     let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma4"
     let ffn_act: u8 = if is_gemma { 1u8 } else { 0u8 }
@@ -1124,6 +1166,13 @@ pub fn read_gguf_header_streaming(path: str) -> (Vec<u8>, u64) needs { ByteSourc
         for _i in 0u64..n { hdr.push(0u8) }
         if !ByteSource.pread_bytes(path.clone(), 0u64, mut hdr.view_of_mut()) {
             fail marrow_core.MarrowError.Io { detail: "cannot read GGUF header" }
+        }
+        if hdr[0u64] != 0x47u8 || hdr[1u64] != 0x47u8 || hdr[2u64] != 0x55u8 || hdr[3u64] != 0x46u8 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid GGUF magic" }
+        }
+        let ver = std.bytes.load_u32_le(hdr.view_of(), 4u64)
+        if ver != 2u32 && ver != 3u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported GGUF version ${ver}" }
         }
         if gguf.inspect(hdr.view_of(), fsize).is_ok() || n == fsize {
             return (move hdr, fsize)

@@ -226,6 +226,18 @@ def run_suite(exe: Path, work: Path) -> None:
     (work / "red" / shard).write_bytes((work / "blue" / shard).read_bytes())
     train("--resume", "red", "--data", "red.jsonl", success=False)
     train("--demo", "--save-ckpt", "one", "--telemetry", "one.log", "--lr", "5e-4", steps=2)
+    train("--demo", "--trace", "train.trace.json", "--lr", "5e-4", steps=2)
+    trace_doc = read_json(work / "train.trace.json")
+    assert "traceEvents" in trace_doc and len(trace_doc["traceEvents"]) >= 1, trace_doc
+    err = train("--data", "red.jsonl", "--trace", "red.jsonl", success=False)
+    assert err["code"] == 2 and "--trace" in err["message"]
+    err = cli("finetune", "base", "--device", "cpu", "--data", "red.jsonl",
+              "--out", "empty", "--trace", "red.jsonl", success=False)
+    assert err["code"] == 2 and "--trace" in err["message"]
+    err = cli("merge-lora", "base", "--adapter", "empty", "--out", "base", success=False)
+    assert err["code"] == 2 and "--out" in err["message"]
+    err = cli("merge-lora", "base", "--adapter", "empty", "--out", "empty", success=False)
+    assert err["code"] == 2 and "--out" in err["message"]
     result = train("--grad-accum", "4", "--save-ckpt", "four", "--telemetry", "four.log", "--lr", "5e-4", steps=2)
     assert result["step"] == 2 and result["microbatches"] == 8 and result["first_loss"] > 0
     assert abs(history(work / "one.log")[0]["grad_norm"] - history(work / "four.log")[0]["grad_norm"]) < 1e-4

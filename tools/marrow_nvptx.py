@@ -102,7 +102,19 @@ def main() -> int:
     ir_dir = REPO_ROOT / "build" / "nvptx_ir"
     ptx_path = REPO_ROOT / "build" / "marrow_cuda_kernels.ptx"
     cubin_path = REPO_ROOT / "build" / "marrow_cuda_kernels.cubin"
-    gpu_arch = os.environ.get("MARROW_GPU_ARCH", "sm_86")
+    gpu_arch = os.environ.get("MARROW_GPU_ARCH", "native")
+    if gpu_arch == "native":
+        try:
+            cap = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "--id=0"],
+                text=True,
+            ).strip()
+            major, minor = cap.split(".")
+            gpu_arch = f"sm_{int(major)}{int(minor)}"
+        except Exception:
+            gpu_arch = "sm_86"
+    is_fatbin = gpu_arch == "fatbin"
+    llc_arch = "sm_75" if is_fatbin else gpu_arch
 
     if ir_dir.exists():
         shutil.rmtree(ir_dir)
@@ -113,6 +125,12 @@ def main() -> int:
     llc_exe = find_tool("llc.exe" if os.name == "nt" else "llc", ["D:/tools/llvm-21.1.8/bin"])
     cuda_root = os.environ.get("CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5")
     ptxas_exe = find_tool("ptxas.exe" if os.name == "nt" else "ptxas", [str(Path(cuda_root) / "bin")])
+    fatbin_exe = None
+    if is_fatbin:
+        try:
+            fatbin_exe = find_tool("fatbinary.exe" if os.name == "nt" else "fatbinary", [str(Path(cuda_root) / "bin")])
+        except FileNotFoundError:
+            fatbin_exe = None
 
     run_tool([str(blood_exe), "build", "marrow_cuda_kernels.main", "--emit", "ir", "-o", str(ir_dir)], cwd=kernels_dir)
 
@@ -198,11 +216,21 @@ def main() -> int:
         stdin_bytes=combined,
     )
     ptx_bytes = run_tool(
-        [str(llc_exe), "-march=nvptx64", f"-mcpu={gpu_arch}", "-O3"],
+        [str(llc_exe), "-march=nvptx64", f"-mcpu={llc_arch}", "-O3"],
         stdin_bytes=opt_ir,
     )
     ptx_path.write_bytes(ptx_bytes)
-    run_tool([str(ptxas_exe), f"--gpu-name={gpu_arch}", str(ptx_path), "-o", str(cubin_path)])
+    if is_fatbin:
+        if fatbin_exe is not None:
+            run_tool([
+                str(fatbin_exe), "--64", "--create", str(cubin_path),
+                f"--image3=kind=ptx,sm=75,file={ptx_path}",
+            ])
+        else:
+            # cuModuleLoadData accepts NUL-terminated PTX directly when fatbinary is absent.
+            cubin_path.write_bytes(ptx_bytes + b"\x00")
+    else:
+        run_tool([str(ptxas_exe), f"--gpu-name={llc_arch}", str(ptx_path), "-o", str(cubin_path)])
 
     print(
         f"NVPTX PASS: arch={gpu_arch} kernels={sorted(kernel_entries)} "

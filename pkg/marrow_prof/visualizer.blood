@@ -1,0 +1,246 @@
+/// Self-contained 3-level semantic HTML visualizer for marrow models and traces (`caps: []`, zero `unsafe`).
+namespace marrow_prof
+
+pub struct SemanticBlock {
+    pub name: str
+    pub kind: str
+    pub count: u64
+    pub params: u64
+    pub memory_bytes: u64
+    pub dur_us: u64
+    pub pct_time: f64
+}
+
+pub struct SemanticOp {
+    pub block_name: str
+    pub op_name: str
+    pub shape: str
+    pub dtype: str
+    pub dur_us: u64
+    pub bottleneck: bool
+}
+
+pub struct SemanticKernel {
+    pub name: str
+    pub stream_id: u32
+    pub ts_us: u64
+    pub dur_us: u64
+    pub grid: str
+    pub block: str
+    pub vram_bytes: u64
+}
+
+pub struct SemanticProfile {
+    pub model_name: str
+    pub arch: str
+    pub device: str
+    pub total_params: u64
+    pub weight_bytes: u64
+    pub kv_bytes: u64
+    pub total_dur_us: u64
+    pub blocks: Vec<SemanticBlock>
+    pub ops: Vec<SemanticOp>
+    pub kernels: Vec<SemanticKernel>
+    pub vram_samples: Vec<VramCounterSample>
+}
+
+pub fn SemanticProfile.new(move model_name: str, move arch: str, move device: str) -> SemanticProfile {
+    SemanticProfile {
+        model_name: move model_name,
+        arch: move arch,
+        device: move device,
+        total_params: 0u64,
+        weight_bytes: 0u64,
+        kv_bytes: 0u64,
+        total_dur_us: 0u64,
+        blocks: Vec.new<SemanticBlock>(),
+        ops: Vec.new<SemanticOp>(),
+        kernels: Vec.new<SemanticKernel>(),
+        vram_samples: Vec.new<VramCounterSample>(),
+    }
+}
+
+fn push_html_escaped(mut out: std.bytes.Bytes, text: str) {
+    let b = std.bytes.of_str(text)
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch == 38u8 { out.push_str("&amp;") }
+        else if ch == 60u8 { out.push_str("&lt;") }
+        else if ch == 62u8 { out.push_str("&gt;") }
+        else if ch == 34u8 { out.push_str("&quot;") }
+        else if ch == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(ch) }
+    }
+}
+
+fn push_json_data(mut out: std.bytes.Bytes, profile: view SemanticProfile) {
+    out.push_str("{\"model\":\"")
+    marrow_core.push_json_escaped(mut out, profile.model_name)
+    out.push_str("\",\"arch\":\"")
+    marrow_core.push_json_escaped(mut out, profile.arch)
+    out.push_str("\",\"device\":\"")
+    marrow_core.push_json_escaped(mut out, profile.device)
+    out.push_str("\",\"total_params\":")
+    out.push_u64(profile.total_params)
+    out.push_str(",\"weight_bytes\":")
+    out.push_u64(profile.weight_bytes)
+    out.push_str(",\"kv_bytes\":")
+    out.push_u64(profile.kv_bytes)
+    out.push_str(",\"total_dur_us\":")
+    out.push_u64(profile.total_dur_us)
+    out.push_str(",\"blocks\":[")
+    for i in 0u64..profile.blocks.len() {
+        if i > 0u64 { out.push_str(",") }
+        if profile.blocks.get_view(i) is .Some(bl) {
+            let safe_pct = if (bl.pct_time - bl.pct_time) == 0.0f64 { bl.pct_time } else { 0.0f64 }
+            let pct = ""
+            std.text.push_f64(mut pct, safe_pct, 2u8)
+            out.push_str("{\"name\":\"")
+            marrow_core.push_json_escaped(mut out, bl.name)
+            out.push_str("\",\"kind\":\"")
+            marrow_core.push_json_escaped(mut out, bl.kind)
+            out.push_str("\",\"count\":")
+            out.push_u64(bl.count)
+            out.push_str(",\"params\":")
+            out.push_u64(bl.params)
+            out.push_str(",\"memory_bytes\":")
+            out.push_u64(bl.memory_bytes)
+            out.push_str(",\"dur_us\":")
+            out.push_u64(bl.dur_us)
+            out.push_str(",\"pct_time\":${pct}}")
+        }
+    }
+    out.push_str("],\"ops\":[")
+    for i in 0u64..profile.ops.len() {
+        if i > 0u64 { out.push_str(",") }
+        if profile.ops.get_view(i) is .Some(op) {
+            let b_str = if op.bottleneck { "true" } else { "false" }
+            out.push_str("{\"block\":\"")
+            marrow_core.push_json_escaped(mut out, op.block_name)
+            out.push_str("\",\"op\":\"")
+            marrow_core.push_json_escaped(mut out, op.op_name)
+            out.push_str("\",\"shape\":\"")
+            marrow_core.push_json_escaped(mut out, op.shape)
+            out.push_str("\",\"dtype\":\"")
+            marrow_core.push_json_escaped(mut out, op.dtype)
+            out.push_str("\",\"dur_us\":")
+            out.push_u64(op.dur_us)
+            out.push_str(",\"bottleneck\":${b_str}}")
+        }
+    }
+    out.push_str("],\"kernels\":[")
+    for i in 0u64..profile.kernels.len() {
+        if i > 0u64 { out.push_str(",") }
+        if profile.kernels.get_view(i) is .Some(k) {
+            out.push_str("{\"name\":\"")
+            marrow_core.push_json_escaped(mut out, k.name)
+            out.push_str("\",\"stream\":")
+            out.push_u64(k.stream_id.to_u64())
+            out.push_str(",\"ts_us\":")
+            out.push_u64(k.ts_us)
+            out.push_str(",\"dur_us\":")
+            out.push_u64(k.dur_us)
+            out.push_str(",\"grid\":\"")
+            marrow_core.push_json_escaped(mut out, k.grid)
+            out.push_str("\",\"block\":\"")
+            marrow_core.push_json_escaped(mut out, k.block)
+            out.push_str("\",\"vram_bytes\":")
+            out.push_u64(k.vram_bytes)
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"vram\":[")
+    for i in 0u64..profile.vram_samples.len() {
+        if i > 0u64 { out.push_str(",") }
+        let s = profile.vram_samples[i]
+        out.push_str("{\"ts_us\":")
+        out.push_u64(s.ts_us)
+        out.push_str(",\"alloc\":")
+        out.push_u64(s.allocated_bytes)
+        out.push_str(",\"reserved\":")
+        out.push_u64(s.reserved_bytes)
+        out.push_str(",\"peak\":")
+        out.push_u64(s.peak_bytes)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+}
+
+fn push_script_safe_json(mut out: std.bytes.Bytes, profile: view SemanticProfile) {
+    let tmp = std.bytes.Bytes.new()
+    push_json_data(mut tmp, profile)
+    let raw = tmp.view_of()
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        // Prevent </script> premature close inside inline JSON data block.
+        if ch == 60u8 { out.push_str("\\u003c") }
+        else { out.push_byte(ch) }
+    }
+}
+
+pub fn render_semantic_html(profile: view SemanticProfile) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push_str("<title>marrow view: ")
+    push_html_escaped(mut out, profile.model_name)
+    out.push_str("</title><style>")
+    out.push_str(":root{--bg:#fafafa;--fg:#111114;--muted:#63636e;--card:#ffffff;--line:#e4e4e8;--accent:#111114;--hot:#b91c1c;--hotbg:#fef2f2;--bar:#27272a}")
+    out.push_str("*{box-sizing:border-box}body{margin:0;padding:24px;font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}")
+    out.push_str(".wrap{max-width:1120px;margin:0 auto}header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:12px;border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:20px}")
+    out.push_str("h1{margin:0;font-size:20px;font-weight:600;letter-spacing:-0.02em}.meta{color:var(--muted);font-size:13px}")
+    out.push_str(".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}")
+    out.push_str(".kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.kpi .k{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.04em}.kpi .v{font-size:18px;font-weight:600;margin-top:2px}")
+    out.push_str("section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:16px}")
+    out.push_str("h2{margin:0 0 12px 0;font-size:14px;font-weight:600;display:flex;justify-content:space-between;align-items:center}.badge{font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}")
+    out.push_str(".blocks{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}")
+    out.push_str(".blk{border:1px solid var(--line);border-radius:10px;padding:10px 12px;cursor:pointer;background:#fff;text-align:left;width:100%;font:inherit}")
+    out.push_str(".blk:hover,.blk.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.blk-title{font-weight:600;display:flex;justify-content:space-between}.blk-sub{font-size:12px;color:var(--muted);margin:4px 0 8px}")
+    out.push_str(".track{height:6px;background:#f0f0f3;border-radius:999px;overflow:hidden}.fill{height:100%;background:var(--bar)}")
+    out.push_str("table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left}th{font-size:11px;text-transform:uppercase;color:var(--muted)}")
+    out.push_str("tr.hot{background:var(--hotbg)}tr.hot td.opname{color:var(--hot);font-weight:600}.pill{font-size:11px;padding:1px 7px;border-radius:999px;background:#111114;color:#fff;cursor:pointer;border:0}")
+    out.push_str(".timeline{display:flex;flex-direction:column;gap:6px}.trow{display:grid;grid-template-columns:190px 1fr 80px;gap:10px;align-items:center;font-size:12px}")
+    out.push_str(".tbar-bg{position:relative;height:14px;background:#f0f0f3;border-radius:4px;overflow:hidden}.tbar{position:absolute;top:0;height:100%;background:var(--bar);border-radius:4px}")
+    out.push_str("svg{width:100%;height:140px;display:block;margin-top:12px;background:#fafafa;border:1px solid var(--line);border-radius:8px}")
+    out.push_str("</style></head><body><div class=\"wrap\">")
+    out.push_str("<header><h1>marrow Semantic View: ")
+    push_html_escaped(mut out, profile.model_name)
+    out.push_str("</h1><div class=\"meta\">arch: ")
+    push_html_escaped(mut out, profile.arch)
+    out.push_str(" | device: ")
+    push_html_escaped(mut out, profile.device)
+    out.push_str("</div></header>")
+    out.push_str("<div class=\"kpis\" id=\"kpis\"></div>")
+    out.push_str("<section id=\"level-1\"><h2>Level 1: Architecture Blocks <span class=\"badge\">click a block to zoom</span></h2><div class=\"blocks\" id=\"blocks\"></div></section>")
+    out.push_str("<section id=\"level-2\"><h2><span>Level 2: Expanded Block and Bottleneck Overlay</span><span id=\"l2-filter\"><button class=\"pill\" id=\"btn-all\" type=\"button\">Show all ops</button></span></h2><table><thead><tr><th>Block</th><th>Op</th><th>Shape</th><th>DType</th><th>Time (us)</th><th>Share</th></tr></thead><tbody id=\"ops-body\"></tbody></table></section>")
+    out.push_str("<section id=\"level-3\"><h2>Level 3: Kernel and Arena / VRAM Timeline <span class=\"badge\">execution spans</span></h2><div class=\"timeline\" id=\"kernels\"></div><svg id=\"vram-svg\" viewBox=\"0 0 800 140\" preserveAspectRatio=\"none\"></svg></section>")
+    out.push_str("</div><script id=\"profile-data\" type=\"application/json\">")
+    push_script_safe_json(mut out, profile)
+    out.push_str("</script><script>")
+    out.push_str("const D=JSON.parse(document.getElementById('profile-data').textContent);")
+    out.push_str("const fmtB=b=>b>=1e9?(b/1e9).toFixed(2)+' GB':b>=1e6?(b/1e6).toFixed(2)+' MB':b>=1e3?(b/1e3).toFixed(1)+' KB':b+' B';")
+    out.push_str("const esc=s=>String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));")
+    out.push_str("const kpis=[['Total Params',D.total_params.toLocaleString()],['Weights',fmtB(D.weight_bytes)],['KV Cache',fmtB(D.kv_bytes)],['Total Time',D.total_dur_us+' us']];")
+    out.push_str("document.getElementById('kpis').innerHTML=kpis.map(([k,v])=>'<div class=\"kpi\"><div class=\"k\">'+k+'</div><div class=\"v\">'+v+'</div></div>').join('');")
+    out.push_str("let sel='';")
+    out.push_str("const maxOf=(arr,fn,init)=>{let m=init;for(let i=0;i<arr.length;i++){const v=fn(arr[i]);if(v>m)m=v;}return m;};")
+    out.push_str("const minOf=(arr,fn,init)=>{let m=init;for(let i=0;i<arr.length;i++){const v=fn(arr[i]);if(v<m)m=v;}return m;};")
+    out.push_str("function renderBlocks(){const maxP=maxOf(D.blocks,b=>b.params||b.dur_us||1,1);")
+    out.push_str("document.getElementById('blocks').innerHTML=D.blocks.length?D.blocks.map(b=>{const w=Math.max(4,Math.min(100,b.pct_time>0?b.pct_time:((b.params||b.dur_us||0)/maxP*100)));")
+    out.push_str("return '<button type=\"button\" class=\"blk'+(sel===b.name?' active':'')+'\" data-b=\"'+esc(b.name)+'\"><div class=\"blk-title\"><span>'+esc(b.name)+'</span><span>x'+b.count+'</span></div><div class=\"blk-sub\">'+esc(b.kind)+' | '+fmtB(b.memory_bytes)+' | '+b.dur_us+' us</div><div class=\"track\"><div class=\"fill\" style=\"width:'+w.toFixed(1)+'%\"></div></div></button>';}).join(''):'<div class=\"meta\">No architecture blocks recorded.</div>';")
+    out.push_str("document.querySelectorAll('.blk').forEach(el=>el.onclick=()=>{sel=sel===el.dataset.b?'':el.dataset.b;renderBlocks();renderOps();});}")
+    out.push_str("function renderOps(){const rows=sel?D.ops.filter(o=>o.block===sel):D.ops;const maxD=maxOf(D.ops,o=>o.dur_us||0,1);")
+    out.push_str("document.getElementById('ops-body').innerHTML=rows.length?rows.map(o=>'<tr class=\"'+(o.bottleneck?'hot':'')+'\"><td>'+esc(o.block)+'</td><td class=\"opname\">'+esc(o.op)+(o.bottleneck?' [bottleneck]':'')+'</td><td>'+esc(o.shape)+'</td><td>'+esc(o.dtype)+'</td><td>'+o.dur_us+'</td><td><div class=\"track\"><div class=\"fill\" style=\"width:'+Math.max(2,o.dur_us/maxD*100).toFixed(1)+'%\"></div></div></td></tr>').join(''):'<tr><td colspan=\"6\" class=\"meta\">No ops matching selection.</td></tr>';}")
+    out.push_str("function renderKernels(){const minTs=D.kernels.length?minOf(D.kernels,k=>k.ts_us,Infinity):0;const maxEnd=D.kernels.length?maxOf(D.kernels,k=>k.ts_us+k.dur_us,minTs+1):1;const span=Math.max(1,maxEnd-minTs);")
+    out.push_str("document.getElementById('kernels').innerHTML=D.kernels.length?D.kernels.map(k=>{const l=((k.ts_us-minTs)/span*100).toFixed(2);const w=Math.max(1.5,k.dur_us/span*100).toFixed(2);")
+    out.push_str("return '<div class=\"trow\"><span>'+esc(k.name)+' (s'+k.stream+')</span><div class=\"tbar-bg\"><div class=\"tbar\" style=\"left:'+l+'%;width:'+w+'%\"></div></div><span>'+k.dur_us+' us</span></div>';}).join(''):'<div class=\"meta\">No kernel timeline spans recorded.</div>';")
+    out.push_str("const svg=document.getElementById('vram-svg');if(!D.vram.length){svg.innerHTML='<text x=\"16\" y=\"75\" fill=\"#63636e\" font-size=\"12\">No VRAM samples recorded.</text>';return;}")
+    out.push_str("const maxT=maxOf(D.vram,v=>v.ts_us,1);const minT=minOf(D.vram,v=>v.ts_us,Infinity);const spanT=Math.max(1,maxT-minT);")
+    out.push_str("const maxM=maxOf(D.vram,v=>Math.max(v.alloc,v.reserved,v.peak),1);")
+    out.push_str("const pts=D.vram.map(v=>((v.ts_us-minT)/spanT*760+20).toFixed(1)+','+(124-(v.alloc/maxM)*100).toFixed(1)).join(' ');")
+    out.push_str("svg.innerHTML='<polyline fill=\"none\" stroke=\"#111114\" stroke-width=\"2\" points=\"'+pts+'\"/><text x=\"12\" y=\"16\" fill=\"#63636e\" font-size=\"11\">Peak: '+fmtB(maxM)+'</text>';}")
+    out.push_str("document.getElementById('btn-all').onclick=()=>{sel='';renderBlocks();renderOps();};")
+    out.push_str("renderBlocks();renderOps();renderKernels();")
+    out.push_str("</script></body></html>")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

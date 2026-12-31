@@ -181,7 +181,7 @@ def build_b1_driver(blood_bin: str) -> Path:
         shutil.rmtree(ws_dir)
     (ws_dir / "pkg").mkdir(parents=True, exist_ok=True)
     is_mac = sys.platform == "darwin"
-    pkgs = ["marrow_core", "marrow_autograd", "marrow_nn", "marrow_io", "marrow_tokenizer"]
+    pkgs = ["marrow_core", "marrow_autograd", "marrow_optim", "marrow_nn", "marrow_io", "marrow_tokenizer"]
     if is_mac:
         pkgs.extend(["marrow_metal", "marrow_metal_nn"])
     else:
@@ -263,6 +263,7 @@ int32_t b1_fs_pread_f32(const uint8_t* p, uint64_t n, uint64_t off, float* dst, 
             '        Dep { name: "marrow_tokenizer" }\n'
             '        Dep { name: "marrow_metal", allow_ffi: true }\n'
             '        Dep { name: "marrow_metal_nn" }\n'
+            '        Dep { name: "gguf", source: .Blood }\n'
         )
         backend_mod = "marrow_metal"
         backend_nn = "marrow_metal_nn"
@@ -279,6 +280,7 @@ int32_t b1_fs_pread_f32(const uint8_t* p, uint64_t n, uint64_t off, float* dst, 
             '        Dep { name: "marrow_cuda", allow_ffi: true }\n'
             '        Dep { name: "marrow_cuda_nn" }\n'
             '        Dep { name: "marrow_swage", allow_ffi: true }\n'
+            '        Dep { name: "gguf", source: .Blood }\n'
         )
         backend_mod = "marrow_cuda"
         backend_nn = "marrow_cuda_nn"
@@ -854,6 +856,7 @@ pub fn main() -> u8 needs {{ std.sys.Stdio, std.sys.Fs, std.sys.Env }} {{
         'Workspace {\n    members: [\n'
         '        "pkg/marrow_core",\n'
         '        "pkg/marrow_autograd",\n'
+        '        "pkg/marrow_optim",\n'
         '        "pkg/marrow_nn",\n'
         '        "pkg/marrow_io",\n'
         '        "pkg/marrow_tokenizer",\n'

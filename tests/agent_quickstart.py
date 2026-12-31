@@ -56,6 +56,19 @@ def check(build: Path, work: Path) -> None:
     assert json.loads(invoke("marrow_hub", "inspect", weights))["tensor_count"] > 0
     assert run(*train, "--resume", "first-run", "--json")["step"] == 2
 
+    sys.path.insert(0, str(ROOT / "python"))
+    import marrow as marrow_py
+    old_default = marrow_py.default_binary
+    try:
+        suffix = ".exe" if os.name == "nt" else ""
+        marrow_py.default_binary = lambda name="marrow_run": build / f"{name}{suffix}"
+        py_doc = marrow_py.doctor()
+        assert py_doc["status"] == "ok" and "cuda_sm" in py_doc, py_doc
+        py_models = marrow_py.models()
+        assert py_models["status"] == "ok" and isinstance(py_models["models"], list), py_models
+    finally:
+        marrow_py.default_binary = old_default
+
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

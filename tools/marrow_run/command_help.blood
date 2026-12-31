@@ -24,9 +24,9 @@ fn help_text() -> str {
     out.push("  quantize     Compress weights\n")
     out.push("\n")
     out.push("Graphs\n")
-    out.push("  marrow_run MODEL.pt2|MODEL.onnx --inspect\n")
+    out.push("  marrow_run MODEL.pt2|MODEL.onnx --inspect [--view FILE.html]\n")
     out.push("  --in FILE.npy   --out FILE.npy   --device MODE   --threads N\n")
-    out.push("  --trace FILE    --warmup N       --iters N       --bench\n")
+    out.push("  --trace FILE    --view FILE      --warmup N      --iters N       --bench\n")
     out.push("\n")
     out.push("Try it\n")
     out.push("  marrow_run train --data train.jsonl --steps 20 --save-ckpt run\n")
@@ -63,6 +63,7 @@ fn command_usage(cmd: str) -> str {
         out.push("  --interactive         Terminal controls, requires --save-ckpt\n")
         out.push("  --telemetry FILE      Write JSONL when training finishes\n")
         out.push("  --live-telemetry FILE Flush each step to a new JSONL file\n")
+        out.push("  --trace FILE          Write Perfetto JSON trace\n")
         out.push("  --json                Machine output (alias for --format json)\n")
         out.push("\n")
         out.push("Without --data the demo uses synthetic inputs. Use real JSONL to generate\n")
@@ -85,6 +86,7 @@ fn command_usage(cmd: str) -> str {
         out.push("  --chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain\n")
         out.push("  --no-think          --system TEXT   --stop STR (repeatable)\n")
         out.push("  --json-schema JSON|@FILE            --grammar FILE\n")
+        out.push("  --trace FILE        --view FILE\n")
         out.push("\n")
         out.push("Sampling\n")
         out.push("  --temp F        --top-k K       --top-p P       --min-p M    --seed N\n")
@@ -105,9 +107,19 @@ fn command_usage(cmd: str) -> str {
         return out
     }
     if cmd == "fit" {
-        out.push("usage: marrow_run fit MODEL [--vram-mb N] [--max-seq N] [--json]\n")
+        out.push("usage: marrow_run fit MODEL [--vram-mb N] [--max-seq N] [--view FILE] [--json]\n")
         out.push("Estimate GPU memory. Supply --vram-mb for an offline estimate.\n")
         out.push("Check generation support separately from memory capacity.\n")
+        return out
+    }
+    if cmd == "hybrid" {
+        out.push("usage: marrow_run hybrid MODEL.gguf [options]\n")
+        out.push("Run Qwen3.5 / Qwen3.5-MoE hybrid DeltaNet GGUF models on GPU.\n")
+        out.push("  --prompt TEXT | -p TEXT   --system TEXT   --tokens CSV   --chat\n")
+        out.push("  --max-tokens N | -n N     --max-seq N     --no-think     --ignore-eos\n")
+        out.push("  --temp F | --temperature F   --top-k K    --top-p P      --seed N\n")
+        out.push("  --mtp-draft-k K   --tokenizer PATH   --trace FILE   --view FILE\n")
+        out.push("  --bench   --deterministic   --json   --format text|json\n")
         return out
     }
     if cmd == "perplexity" {
@@ -133,7 +145,8 @@ fn command_usage(cmd: str) -> str {
         out.push("  --grad-accum N     --grad-checkpoint    --bf16 | --fp16    --chunk-ce N\n")
         out.push("  --progress | --no-progress\n")
         out.push("  --live-telemetry FILE   Flush each step to a new JSONL file\n")
-        out.push("  --telemetry FILE   --device auto|cuda|metal|cpu   --format text|json\n")
+        out.push("  --telemetry FILE        --trace FILE\n")
+        out.push("  --device auto|cuda|metal|cpu   --format text|json\n")
         return out
     }
     if cmd == "merge-lora" {

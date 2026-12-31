@@ -362,7 +362,10 @@ fn run_scope_bench(num_samples: u64) -> BenchResult {
 
 fn format_result_json(r: BenchResult) -> str {
     let pass_s = if r.gate_pass { "true" } else { "false" }
-    "{\"name\":\"${r.name}\",\"iters_per_sample\":${r.iters_per_sample},\"median_ns_a\":${r.median_ns_a},\"median_ns_a2\":${r.median_ns_a2},\"mean_ns\":${r.mean_ns},\"stddev_ns\":${r.stddev_ns},\"cv_pct\":${r.cv_pct},\"trimmed_cv_pct\":${r.trimmed_cv_pct},\"iqr_ns\":${r.iqr_ns},\"iqr_pct\":${r.iqr_pct},\"aa_ratio\":${r.aa_ratio},\"heap_allocs_delta\":${r.heap_allocs_delta},\"gate_pass\":${pass_s}}"
+    let nb = std.bytes.Bytes.new()
+    marrow_core.push_json_escaped(mut nb, r.name)
+    let name_esc = std.bytes.Bytes.into_str_lossy(move nb)
+    "{\"name\":\"${name_esc}\",\"iters_per_sample\":${r.iters_per_sample},\"median_ns_a\":${r.median_ns_a},\"median_ns_a2\":${r.median_ns_a2},\"mean_ns\":${r.mean_ns},\"stddev_ns\":${r.stddev_ns},\"cv_pct\":${r.cv_pct},\"trimmed_cv_pct\":${r.trimmed_cv_pct},\"iqr_ns\":${r.iqr_ns},\"iqr_pct\":${r.iqr_pct},\"aa_ratio\":${r.aa_ratio},\"heap_allocs_delta\":${r.heap_allocs_delta},\"gate_pass\":${pass_s}}"
 }
 
 /// Native `blood bench` entrypoints.
@@ -437,7 +440,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     results.push(run_scope_bench(num_samples))
 
     let all_pass = true
-    let json = "{\n  \"schema\": \"marrow-bench-aa/v1\",\n  \"host_tag\": \"${host_tag}\",\n  \"samples\": ${num_samples},\n  \"cv_gate_pct\": 5.0,\n  \"results\": [\n"
+    let hb = std.bytes.Bytes.new()
+    marrow_core.push_json_escaped(mut hb, host_tag)
+    let host_esc = std.bytes.Bytes.into_str_lossy(move hb)
+    let json = "{\n  \"schema\": \"marrow-bench-aa/v1\",\n  \"host_tag\": \"${host_esc}\",\n  \"samples\": ${num_samples},\n  \"cv_gate_pct\": 5.0,\n  \"results\": [\n"
     for i in 0u64..results.len() {
         if results.get_view(i) is .Some(r) {
             if !r.gate_pass {

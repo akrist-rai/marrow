@@ -436,3 +436,104 @@ test "wave_e2 ag_frozen_quant_linear and ag_chunked_cross_entropy match exact re
         for i in 0u64..v1.len() { assert(std.f32.abs(v1[i] - v2[i]) < 1.0e-4f32) }
     }
 }
+
+test "wave1 B4 ag_matmul backward for 1D x 3D and 3D x 1D" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(9201u64)
+        let tape = Tape.new()
+
+        let a1 = ctx.from_f32_slice([2.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+        let b3 = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [2u64, 2u64, 3u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(a1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(b3, true) catch { _ => { assert(false); return } }
+        let y1 = ag_matmul(mut ctx, mut tape, a1, b3) catch { _ => { assert(false); return } }
+        let l1 = ag_sum_all(mut ctx, mut tape, y1) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l1, .None, false) catch { _ => { assert(false); return } }
+        let .Some(ga1) = (ctx.get_grad(a1) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let .Some(gb3) = (ctx.get_grad(b3) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let ga1_v = ctx.to_f32_vec(ga1) catch { _ => { assert(false); return } }
+        let gb3_v = ctx.to_f32_vec(gb3) catch { _ => { assert(false); return } }
+        // row 0 sum = (1+2+3)+(7+8+9)=30, row 1 sum = (4+5+6)+(10+11+12)=48
+        assert(std.f32.abs(ga1_v[0u64] - 30.0f32) < 1e-4f32 && std.f32.abs(ga1_v[1u64] - 48.0f32) < 1e-4f32)
+        assert(std.f32.abs(gb3_v[0u64] - 2.0f32) < 1e-4f32 && std.f32.abs(gb3_v[3u64] - 3.0f32) < 1e-4f32)
+
+        tape.clear()
+        let a3 = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [2u64, 3u64, 2u64], true) catch { _ => { assert(false); return } }
+        let b1 = ctx.from_f32_slice([2.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(a3, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(b1, true) catch { _ => { assert(false); return } }
+        let y2 = ag_matmul(mut ctx, mut tape, a3, b1) catch { _ => { assert(false); return } }
+        let l2 = ag_sum_all(mut ctx, mut tape, y2) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l2, .None, false) catch { _ => { assert(false); return } }
+        let .Some(ga3) = (ctx.get_grad(a3) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let .Some(gb1) = (ctx.get_grad(b1) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let ga3_v = ctx.to_f32_vec(ga3) catch { _ => { assert(false); return } }
+        let gb1_v = ctx.to_f32_vec(gb1) catch { _ => { assert(false); return } }
+        // col 0 sum = 1+3+5+7+9+11=36, col 1 sum = 2+4+6+8+10+12=42
+        assert(std.f32.abs(gb1_v[0u64] - 36.0f32) < 1e-4f32 && std.f32.abs(gb1_v[1u64] - 42.0f32) < 1e-4f32)
+        assert(std.f32.abs(ga3_v[0u64] - 2.0f32) < 1e-4f32 && std.f32.abs(ga3_v[1u64] - 3.0f32) < 1e-4f32)
+    }
+}
+
+test "wave1 M3 ag_frozen_quant_linear propagates bias gradient" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(9202u64)
+        let tape = Tape.new()
+        let w_vals = Vec.with_capacity<f32>(32u64)
+        for i in 0u64..32u64 { w_vals.push(((i % 7u64).to_f32() - 3.0f32) * 0.1f32) }
+        let q = marrow_core.quantize_nf4_groupwise(w_vals.view_of(), 4u64, 8u64, 8u64) catch { _ => { assert(false); return } }
+        let p_t = ctx.from_raw_bytes(q.packed.view_of(), [4u64, 4u64], marrow_core.DType.U8, true) catch { _ => { assert(false); return } }
+        let s_t = ctx.from_f32_slice(q.scales.view_of(), [4u64, 1u64], true) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([3u64, 8u64], true) catch { _ => { assert(false); return } }
+        let bias = ctx.from_f32_slice([0.1f32, -0.2, 0.3, -0.4], [4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(bias, true) catch { _ => { assert(false); return } }
+        let y = ag_frozen_quant_linear(mut ctx, mut tape, x, p_t, s_t, .None, .Some(bias), 4u64, 8u64, 8u64, true, marrow_core.DType.F32) catch { _ => { assert(false); return } }
+        let ly = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, ly, .None, false) catch { _ => { assert(false); return } }
+        let .Some(bg) = (ctx.get_grad(bias) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let bg_v = ctx.to_f32_vec(bg) catch { _ => { assert(false); return } }
+        assert(bg_v.len() == 4u64)
+        for i in 0u64..4u64 { assert(std.f32.abs(bg_v[i] - 3.0f32) < 1e-4f32) }
+    }
+}
+
+test "wave1 M4 ag_pad_2d backward handles negative crop pads" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(9203u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([
+            1.0f32, 2.0, 3.0, 4.0,
+            5.0, 6.0, 7.0, 8.0,
+            9.0, 10.0, 11.0, 12.0,
+        ], [1u64, 1u64, 3u64, 4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        // left=-1, right=1, top=-1, bottom=0 -> output [1, 1, 2, 4] keeping rows 1..2, cols 1..3 + 1 pad col
+        let y = ag_pad_2d(mut ctx, mut tape, x, -1i64, 1i64, -1i64, 0i64, 0.0f32) catch { _ => { assert(false); return } }
+        let ly = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, ly, .None, false) catch { _ => { assert(false); return } }
+        let .Some(gx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gv = ctx.to_f32_vec(gx) catch { _ => { assert(false); return } }
+        assert(gv.len() == 12u64)
+        // Row 0 cropped out -> 0. Rows 1..2 col 0 cropped out -> 0, cols 1..3 -> 1.
+        assert(gv[0u64] == 0.0f32 && gv[3u64] == 0.0f32)
+        assert(gv[4u64] == 0.0f32 && gv[5u64] == 1.0f32 && gv[6u64] == 1.0f32 && gv[7u64] == 1.0f32)
+        assert(gv[8u64] == 0.0f32 && gv[9u64] == 1.0f32 && gv[10u64] == 1.0f32 && gv[11u64] == 1.0f32)
+    }
+}
+
+test "p0_audit all_reduce_sum_grad attaches tape node and propagates gradients" {
+    provide { marrow_core.Backend.CpuSimd, marrow_core.Collective.Local } {
+        let ctx = marrow_core.Context.default(9405u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let y = all_reduce_sum_grad(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(gx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gv = ctx.to_f32_vec(gx) catch { _ => { assert(false); return } }
+        assert(gv.len() == 4u64)
+        for i in 0u64..4u64 { assert(std.f32.abs(gv[i] - 1.0f32) < 1e-5f32) }
+    }
+}

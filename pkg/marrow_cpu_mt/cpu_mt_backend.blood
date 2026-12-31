@@ -761,6 +761,74 @@ fn compute_sdpa_head(
     out
 }
 
+@overflow(wrap)
+fn quant_ggml_row_dot(is_q4: bool, w_bytes: [u8], rbase: u64, x: [f32], xbase: u64, nb: u64, blk_sz: u64) -> f32 {
+    let acc: f32 = 0.0f32
+    let eight = std.simd.f32x8.splat(8.0f32)
+    for b in 0u64..nb {
+        let boff = rbase + b * blk_sz
+        let d_bits = w_bytes[boff].to_u16() | (w_bytes[boff + 1u64].to_u16() << 8u16)
+        let scale = std.f16.to_f32(std.f16.from_bits(d_bits))
+        let xb = xbase + b * 32u64
+        let v_sum = std.simd.f32x8.splat(0.0f32)
+        if is_q4 {
+            let p0 = boff + 2u64
+            let b0 = w_bytes[p0]; let b1 = w_bytes[p0 + 1u64]; let b2 = w_bytes[p0 + 2u64]; let b3 = w_bytes[p0 + 3u64]
+            let b4 = w_bytes[p0 + 4u64]; let b5 = w_bytes[p0 + 5u64]; let b6 = w_bytes[p0 + 6u64]; let b7 = w_bytes[p0 + 7u64]
+            let lo0 = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                (b0 & 15u8).to_f32(), (b1 & 15u8).to_f32(), (b2 & 15u8).to_f32(), (b3 & 15u8).to_f32(),
+                (b4 & 15u8).to_f32(), (b5 & 15u8).to_f32(), (b6 & 15u8).to_f32(), (b7 & 15u8).to_f32(),
+            ]), eight)
+            let hi0 = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                (b0 >> 4u8).to_f32(), (b1 >> 4u8).to_f32(), (b2 >> 4u8).to_f32(), (b3 >> 4u8).to_f32(),
+                (b4 >> 4u8).to_f32(), (b5 >> 4u8).to_f32(), (b6 >> 4u8).to_f32(), (b7 >> 4u8).to_f32(),
+            ]), eight)
+            v_sum = std.simd.f32x8.fma(lo0, std.simd.f32x8.load_slice(x, xb), v_sum)
+            v_sum = std.simd.f32x8.fma(hi0, std.simd.f32x8.load_slice(x, xb + 16u64), v_sum)
+
+            let p1 = boff + 10u64
+            let c0 = w_bytes[p1]; let c1 = w_bytes[p1 + 1u64]; let c2 = w_bytes[p1 + 2u64]; let c3 = w_bytes[p1 + 3u64]
+            let c4 = w_bytes[p1 + 4u64]; let c5 = w_bytes[p1 + 5u64]; let c6 = w_bytes[p1 + 6u64]; let c7 = w_bytes[p1 + 7u64]
+            let lo1 = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                (c0 & 15u8).to_f32(), (c1 & 15u8).to_f32(), (c2 & 15u8).to_f32(), (c3 & 15u8).to_f32(),
+                (c4 & 15u8).to_f32(), (c5 & 15u8).to_f32(), (c6 & 15u8).to_f32(), (c7 & 15u8).to_f32(),
+            ]), eight)
+            let hi1 = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                (c0 >> 4u8).to_f32(), (c1 >> 4u8).to_f32(), (c2 >> 4u8).to_f32(), (c3 >> 4u8).to_f32(),
+                (c4 >> 4u8).to_f32(), (c5 >> 4u8).to_f32(), (c6 >> 4u8).to_f32(), (c7 >> 4u8).to_f32(),
+            ]), eight)
+            v_sum = std.simd.f32x8.fma(lo1, std.simd.f32x8.load_slice(x, xb + 8u64), v_sum)
+            v_sum = std.simd.f32x8.fma(hi1, std.simd.f32x8.load_slice(x, xb + 24u64), v_sum)
+        } else {
+            let qa = std.simd.i8x16.to_array(std.simd.i8x16.load(w_bytes, boff + 2u64))
+            let q0 = std.simd.f32x8.from_array([
+                qa[0].to_f32(), qa[1].to_f32(), qa[2].to_f32(), qa[3].to_f32(),
+                qa[4].to_f32(), qa[5].to_f32(), qa[6].to_f32(), qa[7].to_f32(),
+            ])
+            let q1 = std.simd.f32x8.from_array([
+                qa[8].to_f32(), qa[9].to_f32(), qa[10].to_f32(), qa[11].to_f32(),
+                qa[12].to_f32(), qa[13].to_f32(), qa[14].to_f32(), qa[15].to_f32(),
+            ])
+            v_sum = std.simd.f32x8.fma(q0, std.simd.f32x8.load_slice(x, xb), v_sum)
+            v_sum = std.simd.f32x8.fma(q1, std.simd.f32x8.load_slice(x, xb + 8u64), v_sum)
+
+            let qb = std.simd.i8x16.to_array(std.simd.i8x16.load(w_bytes, boff + 18u64))
+            let q2 = std.simd.f32x8.from_array([
+                qb[0].to_f32(), qb[1].to_f32(), qb[2].to_f32(), qb[3].to_f32(),
+                qb[4].to_f32(), qb[5].to_f32(), qb[6].to_f32(), qb[7].to_f32(),
+            ])
+            let q3 = std.simd.f32x8.from_array([
+                qb[8].to_f32(), qb[9].to_f32(), qb[10].to_f32(), qb[11].to_f32(),
+                qb[12].to_f32(), qb[13].to_f32(), qb[14].to_f32(), qb[15].to_f32(),
+            ])
+            v_sum = std.simd.f32x8.fma(q2, std.simd.f32x8.load_slice(x, xb + 16u64), v_sum)
+            v_sum = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(x, xb + 24u64), v_sum)
+        }
+        acc += scale * std.simd.f32x8.reduce_add(v_sum)
+    }
+    acc
+}
+
 /// Row-parallel Q8_0 / Q4_0 quantized GEMM helper (`w_bytes`: GGML blocks, `x`: `[m, k]`, `out`: `[m, n]`).
 @overflow(wrap)
 pub fn quant_gemm_f32_mt(
@@ -776,44 +844,32 @@ pub fn quant_gemm_f32_mt(
     let nb = k / 32u64
     let blk_sz: u64 = if is_q4 { 18u64 } else { 34u64 }
     let row_bytes = nb * blk_sz
-    let rids = Vec.with_capacity<u64>(n)
-    for r in 0u64..n { rids.push(r) }
-    let cols = std.tasks.par_map(rids.view_of(), |row: u64| {
-        let res = Vec.with_capacity<f32>(m)
-        let rbase = row * row_bytes
-        for mi in 0u64..m {
-            let xbase = mi * k
-            let acc: f32 = 0.0f32
-            for b in 0u64..nb {
-                let boff = rbase + b * blk_sz
-                let d_bits = w_bytes[boff].to_u16() | (w_bytes[boff + 1u64].to_u16() << 8u16)
-                let scale = std.f16.to_f32(std.f16.from_bits(d_bits))
-                let xb = xbase + b * 32u64
-                let bsum: f32 = 0.0f32
-                if is_q4 {
-                    for j in 0u64..16u64 {
-                        let byte_v = w_bytes[boff + 2u64 + j]
-                        let q0 = (byte_v & 0x0Fu8).to_i32() - 8i32
-                        let q1 = (byte_v >> 4u8).to_i32() - 8i32
-                        bsum += q0.to_f32() * x[xb + j] + q1.to_f32() * x[xb + 16u64 + j]
-                    }
-                } else {
-                    for j in 0u64..32u64 {
-                        let qv = w_bytes[boff + 2u64 + j].to_i8().to_f32()
-                        bsum += qv * x[xb + j]
-                    }
-                }
-                acc += scale * bsum
+    let chunk_n: u64 = 64u64
+    if m == 1u64 {
+        std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_n, |ci: u64, mut dst: [f32]| {
+            let j0 = ci * chunk_n
+            for jj in 0u64..dst.len() {
+                let rbase = (j0 + jj) * row_bytes
+                dst[jj] = quant_ggml_row_dot(is_q4, w_bytes, rbase, x, 0u64, nb, blk_sz)
             }
-            res.push(acc)
-        }
-        res
-    })
-    for row in 0u64..n {
-        if cols.get_view(row) is .Some(rv) {
+        })
+        return ()
+    }
+    let tiles = Vec.filled<f32>(n * m, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), chunk_n * m, |ci: u64, mut dst: [f32]| {
+        let j0 = ci * chunk_n
+        let jn = dst.len() / m
+        for jj in 0u64..jn {
+            let rbase = (j0 + jj) * row_bytes
             for mi in 0u64..m {
-                out[mi * n + row] = rv[mi]
+                dst[jj * m + mi] = quant_ggml_row_dot(is_q4, w_bytes, rbase, x, mi * k, nb, blk_sz)
             }
+        }
+    })
+    for mi in 0u64..m {
+        let ob = mi * n
+        for row in 0u64..n {
+            out[ob + row] = tiles[row * m + mi]
         }
     }
 }
@@ -1071,6 +1127,43 @@ fn quant_i8_prefill(
     }
 }
 
+@overflow(wrap)
+fn quant_i8_row_dot(w_q: [u8], rbase: u64, x: [f32], xbase: u64, k: u64) -> f32 {
+    let acc: f32 = 0.0f32
+    let kk: u64 = 0u64
+    while kk + 16u64 <= k {
+        let q = std.simd.i8x16.to_array(std.simd.i8x16.load(w_q, rbase + kk))
+        let lo = std.simd.f32x8.from_array([
+            q[0].to_f32(), q[1].to_f32(), q[2].to_f32(), q[3].to_f32(),
+            q[4].to_f32(), q[5].to_f32(), q[6].to_f32(), q[7].to_f32(),
+        ])
+        let hi = std.simd.f32x8.from_array([
+            q[8].to_f32(), q[9].to_f32(), q[10].to_f32(), q[11].to_f32(),
+            q[12].to_f32(), q[13].to_f32(), q[14].to_f32(), q[15].to_f32(),
+        ])
+        let p0 = std.simd.f32x8.to_array(std.simd.f32x8.mul(lo, std.simd.f32x8.load_slice(x, xbase + kk)))
+        let p1 = std.simd.f32x8.to_array(std.simd.f32x8.mul(hi, std.simd.f32x8.load_slice(x, xbase + kk + 8u64)))
+        acc += ((p0[0] + p0[1]) + p0[2]) + p0[3]
+        acc += ((p0[4] + p0[5]) + p0[6]) + p0[7]
+        acc += ((p1[0] + p1[1]) + p1[2]) + p1[3]
+        acc += ((p1[4] + p1[5]) + p1[6]) + p1[7]
+        kk += 16u64
+    }
+    while kk + 4u64 <= k {
+        let s = w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
+            + w_q[rbase + kk + 1u64].to_i8().to_f32() * x[xbase + kk + 1u64]
+            + w_q[rbase + kk + 2u64].to_i8().to_f32() * x[xbase + kk + 2u64]
+            + w_q[rbase + kk + 3u64].to_i8().to_f32() * x[xbase + kk + 3u64]
+        acc += s
+        kk += 4u64
+    }
+    while kk < k {
+        acc += w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
+        kk += 1u64
+    }
+    acc
+}
+
 /// Row-parallel SIMD INT8 per-channel GEMM (`w_q`: `[n, k]` i8 bytes, `scales`: `[n]`, `x`: `[m, k]`, `out`: `[m, n]`).
 @overflow(wrap)
 pub fn quant_gemm_i8_per_channel_f32_mt(
@@ -1088,47 +1181,83 @@ pub fn quant_gemm_i8_per_channel_f32_mt(
         return ()
     }
     let chunk_n: u64 = 64u64
-    let n_chunks = (n + chunk_n - 1u64) / chunk_n
-    let cids = Vec.with_capacity<u64>(n_chunks)
-    for ci in 0u64..n_chunks { cids.push(ci) }
-    let cols = std.tasks.par_map(cids.view_of(), |ci: u64| {
+    if m == 1u64 {
+        std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_n, |ci: u64, mut dst: [f32]| {
+            let j0 = ci * chunk_n
+            for jj in 0u64..dst.len() {
+                let row = j0 + jj
+                dst[jj] = quant_i8_row_dot(w_q, row * k, x, 0u64, k) * scales[row]
+            }
+        })
+        return ()
+    }
+    let tiles = Vec.filled<f32>(n * m, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), chunk_n * m, |ci: u64, mut dst: [f32]| {
         let j0 = ci * chunk_n
-        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
-        let res = Vec.with_capacity<f32>(m * jn)
-        for _z in 0u64..(m * jn) { res.push(0.0f32) }
+        let jn = dst.len() / m
         for jj in 0u64..jn {
             let row = j0 + jj
             let rbase = row * k
             let sc = scales[row]
             for mi in 0u64..m {
-                let xbase = mi * k
-                let acc: f32 = 0.0f32
-                let kk: u64 = 0u64
-                while kk + 4u64 <= k {
-                    acc += w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
-                        + w_q[rbase + kk + 1u64].to_i8().to_f32() * x[xbase + kk + 1u64]
-                        + w_q[rbase + kk + 2u64].to_i8().to_f32() * x[xbase + kk + 2u64]
-                        + w_q[rbase + kk + 3u64].to_i8().to_f32() * x[xbase + kk + 3u64]
-                    kk += 4u64
-                }
-                while kk < k {
-                    acc += w_q[rbase + kk].to_i8().to_f32() * x[xbase + kk]
-                    kk += 1u64
-                }
-                res[mi * jn + jj] = acc * sc
+                dst[jj * m + mi] = quant_i8_row_dot(w_q, rbase, x, mi * k, k) * sc
             }
         }
-        res
     })
-    for ci in 0u64..n_chunks {
-        let j0 = ci * chunk_n
-        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
-        if cols.get_view(ci) is .Some(rv) {
-            for mi in 0u64..m {
-                for jj in 0u64..jn { out[mi * n + j0 + jj] = rv[mi * jn + jj] }
-            }
+    for mi in 0u64..m {
+        let ob = mi * n
+        for row in 0u64..n {
+            out[ob + row] = tiles[row * m + mi]
         }
     }
+}
+
+@overflow(wrap)
+fn quant_q4_groupwise_row_dot(
+    packed: [u8], scales: [f32], zeros: [f32], x: [f32],
+    pbase: u64, sbase: u64, xbase: u64, gpr: u64, group_size: u64,
+) -> f32 {
+    let acc: f32 = 0.0f32
+    let pairs = group_size / 2u64
+    for g in 0u64..gpr {
+        let sc = scales[sbase + g]
+        let zv = zeros[sbase + g]
+        let col0 = g * group_size
+        let pair0 = col0 / 2u64
+        let v_q = std.simd.f32x8.splat(0.0f32)
+        let v_x = std.simd.f32x8.splat(0.0f32)
+        let p: u64 = 0u64
+        while p + 4u64 <= pairs {
+            let b0 = packed[pbase + pair0 + p]
+            let b1 = packed[pbase + pair0 + p + 1u64]
+            let b2 = packed[pbase + pair0 + p + 2u64]
+            let b3 = packed[pbase + pair0 + p + 3u64]
+            let qv = std.simd.f32x8.from_array([
+                (b0 & 15u8).to_f32(), (b0 >> 4u8).to_f32(),
+                (b1 & 15u8).to_f32(), (b1 >> 4u8).to_f32(),
+                (b2 & 15u8).to_f32(), (b2 >> 4u8).to_f32(),
+                (b3 & 15u8).to_f32(), (b3 >> 4u8).to_f32(),
+            ])
+            let xv = std.simd.f32x8.load_slice(x, xbase + col0 + p * 2u64)
+            v_q = std.simd.f32x8.fma(qv, xv, v_q)
+            v_x = std.simd.f32x8.add(v_x, xv)
+            p += 4u64
+        }
+        let gsum_q = std.simd.f32x8.reduce_add(v_q)
+        let gsum_x = std.simd.f32x8.reduce_add(v_x)
+        while p < pairs {
+            let bv = packed[pbase + pair0 + p]
+            let q0 = (bv & 0x0Fu8).to_f32()
+            let q1 = (bv >> 4u8).to_f32()
+            let x0 = x[xbase + col0 + p * 2u64]
+            let x1 = x[xbase + col0 + p * 2u64 + 1u64]
+            gsum_q += q0 * x0 + q1 * x1
+            gsum_x += x0 + x1
+            p += 1u64
+        }
+        acc += sc * gsum_q + zv * gsum_x
+    }
+    acc
 }
 
 /// Row-parallel groupwise INT4 GEMM (`packed`: `[n, k/2]`, `scales/zeros`: `[n, k/group_size]`, `x`: `[m, k]`, `out`: `[m, n]`).
@@ -1148,52 +1277,33 @@ pub fn quant_gemm_q4_groupwise_f32_mt(
     let packed_cols = k / 2u64
     let gpr = k / group_size
     let chunk_n: u64 = 64u64
-    let n_chunks = (n + chunk_n - 1u64) / chunk_n
-    let cids = Vec.with_capacity<u64>(n_chunks)
-    for ci in 0u64..n_chunks { cids.push(ci) }
-    let cols = std.tasks.par_map(cids.view_of(), |ci: u64| {
+    if m == 1u64 {
+        std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_n, |ci: u64, mut dst: [f32]| {
+            let j0 = ci * chunk_n
+            for jj in 0u64..dst.len() {
+                let row = j0 + jj
+                dst[jj] = quant_q4_groupwise_row_dot(packed, scales, zeros, x, row * packed_cols, row * gpr, 0u64, gpr, group_size)
+            }
+        })
+        return ()
+    }
+    let tiles = Vec.filled<f32>(n * m, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), chunk_n * m, |ci: u64, mut dst: [f32]| {
         let j0 = ci * chunk_n
-        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
-        let res = Vec.with_capacity<f32>(m * jn)
-        for _z in 0u64..(m * jn) { res.push(0.0f32) }
+        let jn = dst.len() / m
         for jj in 0u64..jn {
             let row = j0 + jj
             let pbase = row * packed_cols
             let sbase = row * gpr
             for mi in 0u64..m {
-                let xbase = mi * k
-                let acc: f32 = 0.0f32
-                for g in 0u64..gpr {
-                    let sc = scales[sbase + g]
-                    let zv = zeros[sbase + g]
-                    let col0 = g * group_size
-                    let pair0 = col0 / 2u64
-                    let pairs = group_size / 2u64
-                    let gsum_q: f32 = 0.0f32
-                    let gsum_x: f32 = 0.0f32
-                    for p in 0u64..pairs {
-                        let bv = packed[pbase + pair0 + p]
-                        let q0 = (bv & 0x0Fu8).to_f32()
-                        let q1 = (bv >> 4u8).to_f32()
-                        let x0 = x[xbase + col0 + p * 2u64]
-                        let x1 = x[xbase + col0 + p * 2u64 + 1u64]
-                        gsum_q += q0 * x0 + q1 * x1
-                        gsum_x += x0 + x1
-                    }
-                    acc += sc * gsum_q + zv * gsum_x
-                }
-                res[mi * jn + jj] = acc
+                dst[jj * m + mi] = quant_q4_groupwise_row_dot(packed, scales, zeros, x, pbase, sbase, mi * k, gpr, group_size)
             }
         }
-        res
     })
-    for ci in 0u64..n_chunks {
-        let j0 = ci * chunk_n
-        let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
-        if cols.get_view(ci) is .Some(rv) {
-            for mi in 0u64..m {
-                for jj in 0u64..jn { out[mi * n + j0 + jj] = rv[mi * jn + jj] }
-            }
+    for mi in 0u64..m {
+        let ob = mi * n
+        for row in 0u64..n {
+            out[ob + row] = tiles[row * m + mi]
         }
     }
 }
@@ -1272,6 +1382,144 @@ pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
         }
     }
     fn layernorm_f32(input: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32], mut mean_out: [f32], mut rstd_out: [f32]) {
+        let total = input.len()
+        if total == 0u64 { return () }
+        let cols = weight.len()
+        if cols > 0u64 && total > cols && (total % cols) == 0u64 {
+            let rows = total / cols
+            if rows >= 4u64 && total >= 16384u64 {
+                let has_b = bias.len() >= cols
+                let chunk_rows: u64 = 16u64
+                std.tasks.par_for_chunks_mut(mut out[0u64..total], chunk_rows * cols, |ci: u64, mut dst: [f32]| {
+                    let r0 = ci * chunk_rows
+                    let rn = dst.len() / cols
+                    let inv_c = 1.0f32 / cols.to_f32()
+                    for rr in 0u64..rn {
+                        let base = (r0 + rr) * cols
+                        let sum_acc = std.simd.f32x8.splat(0.0f32)
+                        let c: u64 = 0u64
+                        while c + 8u64 <= cols {
+                            sum_acc = std.simd.f32x8.add(sum_acc, std.simd.f32x8.load_slice(input, base + c))
+                            c += 8u64
+                        }
+                        let sm = std.simd.f32x8.reduce_add(sum_acc)
+                        while c < cols { sm += input[base + c]; c += 1u64 }
+                        let mean = sm * inv_c
+                        let mv = std.simd.f32x8.splat(mean)
+                        let var_acc = std.simd.f32x8.splat(0.0f32)
+                        let vc: u64 = 0u64
+                        while vc + 8u64 <= cols {
+                            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, base + vc), mv)
+                            var_acc = std.simd.f32x8.fma(d, d, var_acc)
+                            vc += 8u64
+                        }
+                        let vs = std.simd.f32x8.reduce_add(var_acc)
+                        while vc < cols { let d = input[base + vc] - mean; vs += d * d; vc += 1u64 }
+                        let rstd = 1.0f32 / std.f32.sqrt(vs * inv_c + eps)
+                        let rv = std.simd.f32x8.splat(rstd)
+                        let dbase = rr * cols
+                        let oc: u64 = 0u64
+                        while oc + 8u64 <= cols {
+                            let x8 = std.simd.f32x8.load_slice(input, base + oc)
+                            let w8 = std.simd.f32x8.load_slice(weight, oc)
+                            let y8 = std.simd.f32x8.mul(std.simd.f32x8.mul(std.simd.f32x8.sub(x8, mv), rv), w8)
+                            if has_b { y8 = std.simd.f32x8.add(y8, std.simd.f32x8.load_slice(bias, oc)) }
+                            std.simd.f32x8.store_slice(y8, mut dst, dbase + oc)
+                            oc += 8u64
+                        }
+                        while oc < cols {
+                            let yv = (input[base + oc] - mean) * rstd * weight[oc]
+                            dst[dbase + oc] = if has_b { yv + bias[oc] } else { yv }
+                            oc += 1u64
+                        }
+                    }
+                })
+                if mean_out.len() > 0u64 || rstd_out.len() > 0u64 {
+                    let n_st = if mean_out.len() >= rows { rows } else { mean_out.len() }
+                    let n_rs = if rstd_out.len() >= rows { rows } else { rstd_out.len() }
+                    let n_need = if n_st > n_rs { n_st } else { n_rs }
+                    let inv_c = 1.0f32 / cols.to_f32()
+                    for r in 0u64..n_need {
+                        let base = r * cols
+                        let sm: f32 = 0.0f32
+                        for c in 0u64..cols { sm += input[base + c] }
+                        let mean = sm * inv_c
+                        let vs: f32 = 0.0f32
+                        for c in 0u64..cols { let d = input[base + c] - mean; vs += d * d }
+                        if r < mean_out.len() { mean_out[r] = mean }
+                        if r < rstd_out.len() { rstd_out[r] = 1.0f32 / std.f32.sqrt(vs * inv_c + eps) }
+                    }
+                }
+                return ()
+            }
+        }
+        if total >= 65536u64 {
+            let chunk: u64 = 16384u64
+            let n_chunks = (total + chunk - 1u64) / chunk
+            let ids = Vec.with_capacity<u64>(n_chunks)
+            for ci in 0u64..n_chunks { ids.push(ci) }
+            let sums = std.tasks.par_map(ids.view_of(), |ci: u64| {
+                let s0 = ci * chunk
+                let s1 = if total - s0 < chunk { total } else { s0 + chunk }
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let i = s0
+                while i + 8u64 <= s1 {
+                    acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(input, i))
+                    i += 8u64
+                }
+                let part = std.simd.f32x8.reduce_add(acc)
+                while i < s1 { part += input[i]; i += 1u64 }
+                part
+            })
+            let sum: f32 = 0.0f32
+            for ci in 0u64..n_chunks { sum += sums[ci] }
+            let inv_n = 1.0f32 / total.to_f32()
+            let mean = sum * inv_n
+            let vars = std.tasks.par_map(ids.view_of(), |ci: u64| {
+                let s0 = ci * chunk
+                let s1 = if total - s0 < chunk { total } else { s0 + chunk }
+                let mv = std.simd.f32x8.splat(mean)
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let i = s0
+                while i + 8u64 <= s1 {
+                    let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, i), mv)
+                    acc = std.simd.f32x8.fma(d, d, acc)
+                    i += 8u64
+                }
+                let part = std.simd.f32x8.reduce_add(acc)
+                while i < s1 { let d = input[i] - mean; part += d * d; i += 1u64 }
+                part
+            })
+            let var_sum: f32 = 0.0f32
+            for ci in 0u64..n_chunks { var_sum += vars[ci] }
+            let rstd = 1.0f32 / std.f32.sqrt(var_sum * inv_n + eps)
+            if mean_out.len() > 0u64 { mean_out[0u64] = mean }
+            if rstd_out.len() > 0u64 { rstd_out[0u64] = rstd }
+            let has_w = weight.len() >= total
+            let has_b = bias.len() >= total
+            std.tasks.par_for_chunks_mut(mut out[0u64..total], chunk, |ci: u64, mut dst: [f32]| {
+                let s0 = ci * chunk
+                let sl = dst.len()
+                let mv = std.simd.f32x8.splat(mean)
+                let rv = std.simd.f32x8.splat(rstd)
+                let i: u64 = 0u64
+                while i + 8u64 <= sl {
+                    let y8 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, s0 + i), mv), rv)
+                    if has_w { y8 = std.simd.f32x8.mul(y8, std.simd.f32x8.load_slice(weight, s0 + i)) }
+                    if has_b { y8 = std.simd.f32x8.add(y8, std.simd.f32x8.load_slice(bias, s0 + i)) }
+                    std.simd.f32x8.store_slice(y8, mut dst, i)
+                    i += 8u64
+                }
+                while i < sl {
+                    let yv = (input[s0 + i] - mean) * rstd
+                    if has_w { yv = yv * weight[s0 + i] }
+                    if has_b { yv = yv + bias[s0 + i] }
+                    dst[i] = yv
+                    i += 1u64
+                }
+            })
+            return ()
+        }
         provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.layernorm_f32(input, weight, bias, eps, mut out, mut mean_out, mut rstd_out) }
     }
     fn softmax_f32(input: [f32], rows: u64, cols: u64, mut out: [f32]) {

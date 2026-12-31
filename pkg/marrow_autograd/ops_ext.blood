@@ -61,7 +61,7 @@ pub fn ag_softplus(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.
     wrap_act_ext(mut ctx, mut tape, x, out, ActExtKind.Softplus { beta: beta, threshold: threshold })?
 }
 
-pub fn ag_sdpa(
+pub fn ag_sdpa_window(
     mut ctx: marrow_core.Context,
     mut tape: Tape,
     q: marrow_core.Tensor,
@@ -69,14 +69,17 @@ pub fn ag_sdpa(
     v: marrow_core.Tensor,
     attn_mask: Option<marrow_core.Tensor>,
     is_causal: bool,
+    window_size: u64,
     scale: f32,
 ) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let qm = ctx.resolve_meta(q)?
     let need_grad = tape.grad_enabled && needs_grad_any(ctx, [q, k, v])?
     let on_cuda_masked = attn_mask.is_some() && qm.device is marrow_core.Device.Cuda { .. }
     let (out, saved_out, saved_lse): (marrow_core.Tensor, Option<SavedTensor>, Option<SavedTensor>) = if need_grad && marrow_core.dev_is_gpu(qm.device) && !on_cuda_masked {
-        let (o, lse) = ctx.dev_sdpa(q, k, v, attn_mask, is_causal, scale)?
+        let (o, lse) = ctx.dev_sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?
         (o, .Some(save_tensor(ctx, o)?), .Some(save_tensor(ctx, lse)?))
+    } else if window_size > 0u64 {
+        (ctx.sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?, .None, .None)
     } else {
         (ctx.sdpa_masked(q, k, v, attn_mask, is_causal, scale)?, .None, .None)
     }
@@ -93,8 +96,22 @@ pub fn ag_sdpa(
         out: saved_out,
         lse: saved_lse,
         is_causal: is_causal,
+        window_size: window_size,
         scale: scale,
     })?
+}
+
+pub fn ag_sdpa(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    q: marrow_core.Tensor,
+    k: marrow_core.Tensor,
+    v: marrow_core.Tensor,
+    attn_mask: Option<marrow_core.Tensor>,
+    is_causal: bool,
+    scale: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ag_sdpa_window(mut ctx, mut tape, q, k, v, attn_mask, is_causal, 0u64, scale)?
 }
 
 pub fn ag_rope_offset(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.Tensor, theta: f32, pos_offset: u64) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -920,7 +937,11 @@ pub fn ag_frozen_quant_linear(
         let wt = ctx.from_f32_slice(w_f32.view_of(), [rows, cols], false)?
         ctx.linear(input, wt, bias)?
     }
-    if !tape.grad_enabled || !xm.requires_grad {
+    let need_bias = match bias {
+        .Some(bt) => ctx.resolve_meta(bt)?.requires_grad
+        .None => false
+    }
+    if !tape.grad_enabled || (!xm.requires_grad && !need_bias) {
         return out
     }
     let _lx = tape.ensure_leaf_node(mut ctx, input)?
@@ -928,11 +949,19 @@ pub fn ag_frozen_quant_linear(
         .Some(zt) => .Some(save_tensor(ctx, zt)?)
         .None => .None
     }
+    let sb: Option<SavedTensor> = match bias {
+        .Some(bt) => {
+            if need_bias { let _lb = tape.ensure_leaf_node(mut ctx, bt)? }
+            .Some(save_tensor(ctx, bt)?)
+        }
+        .None => .None
+    }
     mark_output_grad(mut ctx, mut tape, out, GradNode.FrozenQuantLinear {
         input: save_tensor(ctx, input)?,
         packed: save_tensor(ctx, packed)?,
         scales: save_tensor(ctx, scales)?,
         zeros: sz,
+        bias: sb,
         rows: rows,
         cols: cols,
         group_size: group_size,
@@ -1133,8 +1162,8 @@ pub fn ag_linear_cross_entropy_fwd_bwd(
         }
         let cs_gpu = if chunk_size == 0u64 { 128u64 } else { chunk_size }
         let denom_f = if reduction == 1u8 { 1.0f32 } else { total_valid.to_f32() }
-        let h_2d = ctx.dev_ensure_contiguous(ctx.view(hidden, [rows, dim])?)?
-        let t_1d = ctx.dev_ensure_contiguous(ctx.view(t_i64, [rows])?)?
+        let h_2d = ctx.view(ctx.dev_ensure_contiguous(hidden)?, [rows, dim])?
+        let t_1d = ctx.view(ctx.dev_ensure_contiguous(t_i64)?, [rows])?
         let loss_acc = ctx.alloc_device_tensor([0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 0u8, marrow_core.DType.F32, dev, false)?
         ctx.dev_fill_scalar(loss_acc, 0.0f32)?
         let dh_2d_opt: Option<marrow_core.Tensor> = if compute_grads {
@@ -1157,56 +1186,62 @@ pub fn ag_linear_cross_entropy_fwd_bwd(
             let r1 = if r0 + cs_gpu <= rows { r0 + cs_gpu } else { rows }
             let c = r1 - r0
             let cscope = ctx.begin_scope()
-            let h_chunk = ctx.dev_slice_copy(h_2d, h_2d, 0i64, 0i64, r0.to_i64(), r1.to_i64(), 1i64)?
-            let t_chunk = ctx.dev_slice_copy(t_1d, t_1d, 0i64, 0i64, r0.to_i64(), r1.to_i64(), 1i64)?
-            let logits_c = ctx.dev_linear(h_chunk, weight, bias_opt)?
-            let (lptr, _ldev, _lm) = ctx.dev_ptr_contig(logits_c)?
-            let (tptr, _tdev, _tm) = ctx.dev_ptr_contig(t_chunk)?
-            let loss_c = ctx.alloc_device_tensor([0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 0u8, marrow_core.DType.F32, dev, false)?
-            let (lc_ptr, _lcd, _lcm) = ctx.dev_tensor_ptr(loss_c)?
-            let dl_c_opt: Option<marrow_core.Tensor> = if compute_grads {
-                .Some(ctx.alloc_device_tensor([c, vocab, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 2u8, hm.dtype, dev, false)?)
-            } else { .None }
-            let dl_ptr = match dl_c_opt { .Some(dl_t) => (ctx.dev_tensor_ptr(dl_t)?).0, .None => 0u64 }
-            let ndl_i = if compute_grads { 1i64 } else { 0i64 }
-            match marrow_core.Backend.dev_exec(
-                dev,
-                marrow_core.DEV_OP_CROSS_ENTROPY_FWD_BWD,
-                hm.dtype,
-                [lptr, tptr, dl_ptr, lc_ptr],
-                [c.to_i64(), vocab.to_i64(), ignore_index, ndl_i],
-                [label_smoothing, 1.0f32, denom_f],
-            ) {
-                .Ok(_) => {}
-                .Err(err) => fail err
-            }
-            let l_sum = ctx.dev_binary(loss_acc, loss_c, marrow_core.DEV_BIN_ADD)?
-            ctx.dev_copy_into_inplace(loss_acc, l_sum)?
-            if compute_grads {
-                let .Some(dl_c) = dl_c_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dl_c" } }
-                let .Some(dh_2d) = dh_2d_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dh_2d" } }
-                let .Some(dw_acc) = dw_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dw_acc" } }
-                let dh_c = ctx.dev_gemm(dl_c, weight, false, false, 1.0f32)?
-                let (dhc_ptr, _dhcd, _dhcm) = ctx.dev_ptr_contig(dh_c)?
-                let (dh_ptr, _dhd, _dhm) = ctx.dev_tensor_ptr(dh_2d)?
+            try {
+                let h_chunk = ctx.dev_slice_copy(h_2d, h_2d, 0i64, 0i64, r0.to_i64(), r1.to_i64(), 1i64)?
+                let t_chunk = ctx.dev_slice_copy(t_1d, t_1d, 0i64, 0i64, r0.to_i64(), r1.to_i64(), 1i64)?
+                let logits_c = ctx.dev_linear(h_chunk, weight, bias_opt)?
+                let (lptr, _ldev, _lm) = ctx.dev_ptr_contig(logits_c)?
+                let (tptr, _tdev, _tm) = ctx.dev_ptr_contig(t_chunk)?
+                let loss_c = ctx.alloc_device_tensor([0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 0u8, marrow_core.DType.F32, dev, false)?
+                let (lc_ptr, _lcd, _lcm) = ctx.dev_tensor_ptr(loss_c)?
+                let dl_c_opt: Option<marrow_core.Tensor> = if compute_grads {
+                    .Some(ctx.alloc_device_tensor([c, vocab, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 2u8, hm.dtype, dev, false)?)
+                } else { .None }
+                let dl_ptr = match dl_c_opt { .Some(dl_t) => (ctx.dev_tensor_ptr(dl_t)?).0, .None => 0u64 }
+                let ndl_i = if compute_grads { 1i64 } else { 0i64 }
                 match marrow_core.Backend.dev_exec(
                     dev,
-                    marrow_core.DEV_OP_SLICE_COPY,
+                    marrow_core.DEV_OP_CROSS_ENTROPY_FWD_BWD,
                     hm.dtype,
-                    [dhc_ptr, dh_ptr],
-                    [1i64, 1i64, rows.to_i64(), c.to_i64(), r0.to_i64(), 1i64, dim.to_i64()],
-                    [],
+                    [lptr, tptr, dl_ptr, lc_ptr],
+                    [c.to_i64(), vocab.to_i64(), ignore_index, ndl_i],
+                    [label_smoothing, 1.0f32, denom_f],
                 ) {
                     .Ok(_) => {}
                     .Err(err) => fail err
                 }
-                let dw_c = ctx.dev_gemm(dl_c, h_chunk, true, false, 1.0f32)?
-                let dw_sum = ctx.dev_binary(dw_acc, dw_c, marrow_core.DEV_BIN_ADD)?
-                ctx.dev_copy_into_inplace(dw_acc, dw_sum)?
-                if db_opt is .Some(db_acc) {
-                    let db_c = ctx.dev_sum_rows(dl_c)?
-                    let db_sum = ctx.dev_binary(db_acc, db_c, marrow_core.DEV_BIN_ADD)?
-                    ctx.dev_copy_into_inplace(db_acc, db_sum)?
+                let l_sum = ctx.dev_binary(loss_acc, loss_c, marrow_core.DEV_BIN_ADD)?
+                ctx.dev_copy_into_inplace(loss_acc, l_sum)?
+                if compute_grads {
+                    let .Some(dl_c) = dl_c_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dl_c" } }
+                    let .Some(dh_2d) = dh_2d_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dh_2d" } }
+                    let .Some(dw_acc) = dw_opt else { fail marrow_core.MarrowError.UnsupportedOp { name: "missing dw_acc" } }
+                    let dh_c = ctx.dev_gemm(dl_c, weight, false, false, 1.0f32)?
+                    let (dhc_ptr, _dhcd, _dhcm) = ctx.dev_ptr_contig(dh_c)?
+                    let (dh_ptr, _dhd, _dhm) = ctx.dev_tensor_ptr(dh_2d)?
+                    match marrow_core.Backend.dev_exec(
+                        dev,
+                        marrow_core.DEV_OP_SLICE_COPY,
+                        hm.dtype,
+                        [dhc_ptr, dh_ptr],
+                        [1i64, 1i64, rows.to_i64(), c.to_i64(), r0.to_i64(), 1i64, dim.to_i64()],
+                        [],
+                    ) {
+                        .Ok(_) => {}
+                        .Err(err) => fail err
+                    }
+                    ctx.dev_gemm_into(dl_c, h_chunk, dw_acc, true, false, 1.0f32, 1.0f32)?
+                    if db_opt is .Some(db_acc) {
+                        let db_c = ctx.dev_sum_rows(dl_c)?
+                        let db_sum = ctx.dev_binary(db_acc, db_c, marrow_core.DEV_BIN_ADD)?
+                        ctx.dev_copy_into_inplace(db_acc, db_sum)?
+                    }
+                }
+            } catch {
+                err => {
+                    ctx.end_scope_backend(cscope)
+                    ctx.drain_external_frees_backend()
+                    fail clone_marrow_error(err)
                 }
             }
             ctx.end_scope_backend(cscope)
@@ -1221,6 +1256,9 @@ pub fn ag_linear_cross_entropy_fwd_bwd(
             dh_2d_final
         }
         return (loss_acc, .Some(dh_final), dw_opt, db_opt)
+    }
+    if on_gpu || marrow_core.dev_is_gpu(wm.device) {
+        ctx.dev_fallback_check("ag_linear_cross_entropy_fwd_bwd", if on_gpu { hm.device } else { wm.device })?
     }
     let scope = ctx.begin_scope()
     let h_cpu = if on_gpu { ctx.to_device_backend(hidden, marrow_core.Device.Cpu)? } else { hidden }
@@ -1389,4 +1427,20 @@ pub fn ag_tiled_mlp(
         return ag_reshape(mut ctx, mut tape, cat, [xm.shape[0u64], xm.shape[1u64], dim])?
     }
     cat
+}
+
+/// Differentiable AllReduce sum across tensor-parallel ranks (identity backward for RowParallelLinear).
+pub fn all_reduce_sum_grad(
+    mut ctx: marrow_core.Context,
+    mut tape: Tape,
+    x: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let out = marrow_core.Collective.all_reduce_f32(mut ctx, x, marrow_core.ReduceOp.Sum) catch {
+        err => fail err
+    }
+    if !tape.grad_enabled || !needs_grad_any(ctx, [x])? {
+        return out
+    }
+    let _lx = tape.ensure_leaf_node(mut ctx, x)?
+    mark_output_grad(mut ctx, mut tape, out, GradNode.AllReduce { input: save_tensor(ctx, x)? })?
 }

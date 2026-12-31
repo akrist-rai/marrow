@@ -42,6 +42,73 @@ pub struct SchemaNode {
 pub struct GrammarSchema {
     pub nodes: Vec<SchemaNode>
     pub root: u64
+    pub schema_hash: u64 = 0u64
+}
+
+fn schema_hash_mix(h: u64, x: u64) -> u64 {
+    let v = h ^ x
+    v.wrapping_mul(1099511628211u64)
+}
+
+fn schema_hash_bytes(h: u64, s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let out = schema_hash_mix(h, bs.len())
+    for i in 0u64..bs.len() { out = schema_hash_mix(out, bs[i].to_u64()) }
+    out
+}
+
+pub fn schema_fingerprint(schema: view GrammarSchema) -> u64 {
+    let h: u64 = 2166136261u64
+    h = schema_hash_mix(h, schema.root)
+    h = schema_hash_mix(h, schema.nodes.len())
+    for i in 0u64..schema.nodes.len() {
+        let nd = schema.nodes[i]
+        let kc = match nd.kind {
+            SchemaKind.Any => 1u64
+            SchemaKind.Null => 2u64
+            SchemaKind.Bool => 3u64
+            SchemaKind.Integer => 4u64
+            SchemaKind.Number => 5u64
+            SchemaKind.String => 6u64
+            SchemaKind.EnumStr => 7u64
+            SchemaKind.Array => 8u64
+            SchemaKind.Object => 9u64
+            SchemaKind.Union => 10u64
+        }
+        h = schema_hash_mix(h, kc)
+        h = schema_hash_mix(h, nd.item_idx)
+        h = schema_hash_mix(h, if nd.allow_additional { 1u64 } else { 0u64 })
+        h = schema_hash_mix(h, nd.min_len.to_u64())
+        h = schema_hash_mix(h, nd.max_len.to_u64())
+        h = schema_hash_mix(h, nd.min_items.to_u64())
+        h = schema_hash_mix(h, nd.max_items.to_u64())
+        h = schema_hash_mix(h, if nd.has_min_num { nd.min_num.to_bits() } else { 0xCAFEu64 })
+        h = schema_hash_mix(h, if nd.has_max_num { nd.max_num.to_bits() } else { 0xBEEFu64 })
+        h = schema_hash_bytes(h, nd.pattern)
+        h = schema_hash_mix(h, nd.props.len())
+        for pi in 0u64..nd.props.len() {
+            let pr = nd.props[pi]
+            h = schema_hash_bytes(h, pr.name)
+            h = schema_hash_mix(h, pr.schema_idx)
+            h = schema_hash_mix(h, if pr.required { 1u64 } else { 0u64 })
+        }
+        h = schema_hash_mix(h, nd.enum_values.len())
+        for ei in 0u64..nd.enum_values.len() {
+            h = schema_hash_bytes(h, nd.enum_values[ei])
+        }
+        h = schema_hash_mix(h, nd.union_branches.len())
+        for bi in 0u64..nd.union_branches.len() {
+            h = schema_hash_mix(h, nd.union_branches[bi])
+        }
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn finalize_grammar_schema(move nodes: Vec<SchemaNode>, root: u64) -> GrammarSchema {
+    let s = GrammarSchema { nodes: move nodes, root: root, schema_hash: 0u64 }
+    let h = schema_fingerprint(s)
+    s.schema_hash = h
+    s
 }
 
 pub fn SchemaNode.empty(kind: SchemaKind) -> SchemaNode {
@@ -67,7 +134,7 @@ pub fn SchemaNode.empty(kind: SchemaKind) -> SchemaNode {
 pub fn GrammarSchema.any_json() -> GrammarSchema {
     let nodes = Vec.new<SchemaNode>()
     nodes.push(SchemaNode.empty(SchemaKind.Any))
-    GrammarSchema { nodes: move nodes, root: 0u64 }
+    finalize_grammar_schema(move nodes, 0u64)
 }
 
 struct JsonCursor {
@@ -245,7 +312,7 @@ fn skip_json_value(mut c: JsonCursor) fails { marrow_core.MarrowError } {
     }
 }
 
-fn kind_from_type_name(name: str) -> SchemaKind {
+fn kind_from_type_name(name: str) -> SchemaKind fails { marrow_core.MarrowError } {
     if name == "object" { return SchemaKind.Object }
     if name == "array" { return SchemaKind.Array }
     if name == "string" { return SchemaKind.String }
@@ -253,7 +320,7 @@ fn kind_from_type_name(name: str) -> SchemaKind {
     if name == "number" { return SchemaKind.Number }
     if name == "boolean" { return SchemaKind.Bool }
     if name == "null" { return SchemaKind.Null }
-    SchemaKind.Any
+    fail marrow_core.MarrowError.InvalidArchive { detail: "unknown JSON schema type: ${name}" }
 }
 
 fn collect_defs_object(mut c: JsonCursor, mut defs: Vec<DefEntry>) fails { marrow_core.MarrowError } {
@@ -378,7 +445,7 @@ fn parse_schema_node_ext(
                         while true {
                             let tname = parse_json_string(mut c)?
                             let bi = nodes.len()
-                            nodes.push(SchemaNode.empty(kind_from_type_name(tname)))
+                            nodes.push(SchemaNode.empty(kind_from_type_name(tname)?))
                             union_branches.push(bi)
                             skip_ws(mut c)
                             if expect_byte(mut c, 44u8) { continue }
@@ -388,7 +455,7 @@ fn parse_schema_node_ext(
                     }
                 } else {
                     let tname = parse_json_string(mut c)?
-                    parsed_kind = kind_from_type_name(tname)
+                    parsed_kind = kind_from_type_name(tname)?
                     has_type = true
                 }
             } else if key == "properties" {
@@ -619,7 +686,7 @@ pub fn compile_json_schema(schema_json: [u8]) -> GrammarSchema fails { marrow_co
     if c.pos != c.data.len() {
         fail marrow_core.MarrowError.InvalidArchive { detail: "trailing data in JSON schema" }
     }
-    GrammarSchema { nodes: move nodes, root: root }
+    finalize_grammar_schema(move nodes, root)
 }
 
 pub fn compile_json_schema_str(schema_json: str) -> GrammarSchema fails { marrow_core.MarrowError } {
