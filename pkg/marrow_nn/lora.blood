@@ -644,11 +644,17 @@ pub fn LoraCausalLM.forward_backward_step(
     grad_checkpoint: bool,
     loss_scale: f32,
 ) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if lm.cfg.attn_logit_softcap != 0.0f32 || lm.cfg.final_logit_softcap != 0.0f32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "LoraCausalLM does not yet support non-zero logit softcapping" }
+    }
     let head_w = match lm.lm_head_w { .Some(hw) => hw, .None => lm.tok_emb }
     if !grad_checkpoint {
         let local = ctx.begin_scope()
         tape.clear()
         let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
+        if lm.cfg.scale_embeddings {
+            h = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h, std.f32.sqrt(lm.cfg.dim.to_f32()))?
+        }
         for i in 0u64..lm.blocks.len() {
             if lm.blocks.get_view(i) is .Some(blk) {
                 h = blk.forward(mut ctx, mut tape, h)?
@@ -677,6 +683,9 @@ pub fn LoraCausalLM.forward_backward_step(
     let h_cur_res = try {
         let emark = ctx.begin_scope()
         let h_emb = ctx.embedding(lm.tok_emb, input_ids)?
+        if lm.cfg.scale_embeddings {
+            h_emb = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h_emb, std.f32.sqrt(lm.cfg.dim.to_f32()))?
+        }
         let hm_e = ctx.resolve_meta(h_emb)?
         let h_cur = if marrow_core.dev_is_gpu(hm_e.device) { ctx.dev_clone_tensor(h_emb)? } else { ctx.clone_tensor(h_emb)? }
         ctx.pin(h_cur)?
@@ -786,11 +795,17 @@ pub fn LoraCausalLM.eval_loss(
     ignore_index: i64,
     chunk_ce_size: u64,
 ) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if lm.cfg.attn_logit_softcap != 0.0f32 || lm.cfg.final_logit_softcap != 0.0f32 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "LoraCausalLM does not yet support non-zero logit softcapping" }
+    }
     let head_w = match lm.lm_head_w { .Some(hw) => hw, .None => lm.tok_emb }
     let local = ctx.begin_scope()
     let ng = tape.no_grad()
     let loss_val = try {
         let h = marrow_autograd.ag_embedding(mut ctx, mut tape, lm.tok_emb, input_ids)?
+        if lm.cfg.scale_embeddings {
+            h = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, h, std.f32.sqrt(lm.cfg.dim.to_f32()))?
+        }
         for i in 0u64..lm.blocks.len() {
             if lm.blocks.get_view(i) is .Some(blk) {
                 h = blk.forward(mut ctx, mut tape, h)?
@@ -848,16 +863,20 @@ pub fn LoraCausalLM.export_peft_tensors(lm: LoraCausalLM, mut ctx: marrow_core.C
 fn load_lora_pair(mut ctx: marrow_core.Context, tensors: Map<str, marrow_core.Tensor>, prefix: str, layer: view LoraLinear) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if !layer.has_lora { return () }
     if layer.lora_a is .Some(at) {
-        if tensors.lookup("${prefix}.lora_A.weight") is .Some(src) {
-            let v = ctx.to_f32_vec(src)?
-            ctx.write_f32_inplace_backend(at, v.view_of())?
+        let ka = "${prefix}.lora_A.weight"
+        let .Some(src) = tensors.lookup(ka) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing PEFT adapter tensor: ${ka}" }
         }
+        let v = ctx.to_f32_vec(src)?
+        ctx.write_f32_inplace_backend(at, v.view_of())?
     }
     if layer.lora_b is .Some(bt) {
-        if tensors.lookup("${prefix}.lora_B.weight") is .Some(src) {
-            let v = ctx.to_f32_vec(src)?
-            ctx.write_f32_inplace_backend(bt, v.view_of())?
+        let kb = "${prefix}.lora_B.weight"
+        let .Some(src) = tensors.lookup(kb) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing PEFT adapter tensor: ${kb}" }
         }
+        let v = ctx.to_f32_vec(src)?
+        ctx.write_f32_inplace_backend(bt, v.view_of())?
     }
 }
 
@@ -905,7 +924,11 @@ pub fn LoraCausalLM.encode_peft_config_json(lm: LoraCausalLM, base_model_name: s
         if !first { out.push_str(",") }
         out.push_str("\"gate_proj\",\"up_proj\",\"down_proj\"")
     }
-    out.push_str("]}")
+    out.push_str("]")
+    if lm.lora_cfg.use_rslora {
+        out.push_str(",\"use_rslora\":true")
+    }
+    out.push_str("}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 

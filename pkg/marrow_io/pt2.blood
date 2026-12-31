@@ -162,6 +162,9 @@ fn stream_read_entry_bytes(file_path: str, index: view ZipSpanIndex, target: str
     if !ByteSource.pread_bytes(file_path, entry.data_off, mut out.view_of_mut()) {
         fail marrow_core.MarrowError.InvalidArchive { detail: "stream pread failed: ${target}" }
     }
+    if entry.crc32 != 0u32 && std.hash.crc32(out.view_of()) != entry.crc32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "zip crc32 mismatch: ${target}" }
+    }
     out
 }
 
@@ -246,16 +249,33 @@ fn parse_zip_span_index_streaming(file_path: str, max_entries: u64) -> ZipSpanIn
             }
         }
         if method != 0u16 { has_compressed = true }
+        let rem_cd = cd_size - (pos + 46u64)
+        if name_len > rem_cd {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip cd name out of bounds" }
+        }
+        let rem_after_name = rem_cd - name_len
+        if extra_len > rem_after_name || comment_len > rem_after_name - extra_len {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip cd extra/comment out of bounds" }
+        }
         let name_slice = cd_buf.view_of()[(pos + 46u64)..(pos + 46u64 + name_len)]
         let entry_path = std.text.from_utf8_slice(name_slice) catch {
             std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad utf8 path" }
+        }
+        if local_off > fsize || 30u64 > fsize - local_off {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip local header out of bounds" }
         }
         if !ByteSource.pread_bytes(file_path, local_off, mut lh_buf) {
             fail marrow_core.MarrowError.InvalidArchive { detail: "pread local header failed" }
         }
         let lh_name_len = std.bytes.load_u16_le(lh_buf, 26u64).to_u64()
         let lh_extra_len = std.bytes.load_u16_le(lh_buf, 28u64).to_u64()
+        if local_off + 30u64 > fsize || lh_name_len > fsize - (local_off + 30u64) || lh_extra_len > fsize - (local_off + 30u64 + lh_name_len) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip local header span out of bounds" }
+        }
         let data_off = local_off + 30u64 + lh_name_len + lh_extra_len
+        if comp_size > fsize - data_off {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "zip entry data out of bounds" }
+        }
         entries.push(ZipSpanEntry {
             path: entry_path,
             method: method,
@@ -286,6 +306,11 @@ fn load_weights_streaming_direct(
     let fields_it = cfg_obj.fields()
     while fields_it.next(cfg_obj) is .Some(field) {
         let val = field.value
+        if val.get("use_pickle") is .Some(up) {
+            if up.as_bool() == .Some(true) {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 pickle weights unsupported" }
+            }
+        }
         let .Some(pn_node) = val.get("path_name") else { continue }
         let .Some(path_name) = pn_node.as_str() else { continue }
         let .Some(tm) = val.get("tensor_meta") else { continue }
@@ -322,6 +347,20 @@ fn load_weights_streaming_direct(
             if !ByteSource.pread_f32(file_path, entry.data_off, mut vec_f32.view_of_mut()) {
                 ctx.put_back_f32_vec(t_f32, move vec_f32)?
                 fail marrow_core.MarrowError.InvalidArchive { detail: "pread_f32 failed" }
+            }
+            if entry.crc32 != 0u32 {
+                let raw_check = Vec.with_capacity<u8>(entry.comp_size)
+                for i in 0u64..numel {
+                    let bits = std.f32.to_bits(vec_f32[i])
+                    raw_check.push((bits & 0xFFu32).to_u8())
+                    raw_check.push(((bits >> 8u32) & 0xFFu32).to_u8())
+                    raw_check.push(((bits >> 16u32) & 0xFFu32).to_u8())
+                    raw_check.push(((bits >> 24u32) & 0xFFu32).to_u8())
+                }
+                if std.hash.crc32(raw_check.view_of()) != entry.crc32 {
+                    ctx.put_back_f32_vec(t_f32, move vec_f32)?
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "zip crc32 mismatch: ${full_entry}" }
+                }
             }
             ctx.put_back_f32_vec(t_f32, move vec_f32)?
             t_f32

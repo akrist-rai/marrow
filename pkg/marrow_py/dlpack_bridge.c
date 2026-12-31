@@ -304,6 +304,10 @@ static void mpy_dlpack_deleter(DLManagedTensor* managed) {
     free(managed);
 }
 
+MPY_API void marrow_py_dlpack_release(DLManagedTensor* managed) {
+    if (managed && managed->deleter) managed->deleter(managed);
+}
+
 MPY_API DLManagedTensor* marrow_py_to_dlpack(uint64_t handle) {
     DLManagedTensor* managed = (DLManagedTensor*)calloc(1, sizeof(DLManagedTensor));
     MpyDlPackCtx* ctx = (MpyDlPackCtx*)calloc(1, sizeof(MpyDlPackCtx));

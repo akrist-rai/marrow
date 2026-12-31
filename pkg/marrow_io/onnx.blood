@@ -9,6 +9,7 @@ pub struct OnnxAttr {
     pub ints: Vec<i64>
     pub has_i: bool
     pub has_f: bool
+    pub t_val: Option<OnnxTensor> = .None
 }
 
 pub struct OnnxNode {
@@ -226,6 +227,10 @@ fn parse_onnx_attr(data: [u8], start: u64, end: u64) -> OnnxAttr fails { marrow_
         } else if field == 4u64 && wire == 2u64 {
             let (s, e) = pb_read_len_span(mut c)?
             a.s_val = pb_slice_str(data, s, e)
+        } else if field == 5u64 && wire == 2u64 {
+            let (s, e) = pb_read_len_span(mut c)?
+            let (ten, _iv) = parse_onnx_tensor(data, s, e)?
+            a.t_val = .Some(move ten)
         } else if field == 8u64 && wire == 0u64 {
             a.ints.push(pb_read_varint(mut c)?.to_i64())
         } else if field == 8u64 && wire == 2u64 {
@@ -897,6 +902,12 @@ fn onnx_eval_node_ext(
                     return true
                 }
                 if node.attrs[ai].name == "value" {
+                    if node.attrs[ai].t_val is .Some(tv) {
+                        let copy_t = clone_onnx_tensor(tv)
+                        copy_t.name = out_name.clone()
+                        env.insert(out_name, move copy_t)
+                        return true
+                    }
                     if node.attrs[ai].has_f {
                         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: Vec.new<u64>(), data: [node.attrs[ai].f_val] })
                         return true
@@ -954,6 +965,13 @@ fn onnx_eval_node_ext(
     if op == "ConstantOfShape" {
         let .Some(sh) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ConstantOfShape shape" } }
         let fill_v = attr_f(node, "value", 0.0f32)
+        for ai in 0u64..node.attrs.len() {
+            if node.attrs[ai].name == "value" {
+                if node.attrs[ai].t_val is .Some(tv) {
+                    if !tv.data.is_empty() { fill_v = tv.data[0u64] }
+                }
+            }
+        }
         let dims = Vec.with_capacity<u64>(sh.data.len())
         let total: u64 = 1u64
         for i in 0u64..sh.data.len() {
@@ -1531,8 +1549,24 @@ pub fn run_onnx_device(
                 env.insert(in0.clone(), onnx_tensor_from_ctx(ctx, in0.clone(), hc)?)
                 on_dev.insert(in0.clone(), false)
             }
+            let in1 = node.inputs[1u64].clone()
+            if on_dev.lookup(in1.clone()) is .Some(true) {
+                let td = dev_env.get(in1.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev Conv W" } }
+                let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
+                env.insert(in1.clone(), onnx_tensor_from_ctx(ctx, in1.clone(), hc)?)
+                on_dev.insert(in1.clone(), false)
+            }
+            if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+                let in2 = node.inputs[2u64].clone()
+                if on_dev.lookup(in2.clone()) is .Some(true) {
+                    let td = dev_env.get(in2.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev Conv B" } }
+                    let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
+                    env.insert(in2.clone(), onnx_tensor_from_ctx(ctx, in2.clone(), hc)?)
+                    on_dev.insert(in2.clone(), false)
+                }
+            }
             let x_in = env.get(in0) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv X" } }
-            let w_in = env.get(node.inputs[1u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv W" } }
+            let w_in = env.get(in1) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv W" } }
             let groups = attr_i(node, "group", 1i64)
             let (source, h, w) = onnx_conv_input(mut ctx, node, x_in, w_in)?
             let tx = ctx.to_device_backend(source, target)?

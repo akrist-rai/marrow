@@ -337,3 +337,38 @@ test "wave_e2 LoraCausalLM QLoRA grad_checkpoint parity, PEFT roundtrip, and Uni
         assert(std.text.contains(tr.telemetry_jsonl(), "\"loss\":"))
     }
 }
+
+test "wave3 M21-LoRA load_peft_tensors rejects missing adapter keys and softcaps" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let sctx = marrow_core.Context.default(810u64)
+        let sreg = ModuleRegistry.new()
+        let cfg = CausalLMConfig.qwen3(16u64, 16u64, 32u64, 1u64, 2u64, 1u64, 8u64)
+        let base = CausalLM.new(mut sctx, mut sreg, "base", cfg) catch { _ => { assert(false); return } }
+        let lcfg = LoraConfig.default(2u64)
+        let ctx = marrow_core.Context.default(811u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let lm = LoraCausalLM.from_causal_lm(mut ctx, mut reg, "lora", mut sctx, base, cfg, lcfg, marrow_core.Device.Cpu) catch { _ => { assert(false); return } }
+        let empty = Map.new<str, marrow_core.Tensor>()
+        let missing_err = try {
+            lm.load_peft_tensors(mut ctx, empty)?
+            false
+        } catch {
+            marrow_core.MarrowError.InvalidArchive { .. } => true
+            _ => false
+        }
+        assert(missing_err)
+
+        lm.cfg.final_logit_softcap = 30.0f32
+        let ids = ctx.from_i64_slice([1i64, 2i64], [1u64, 2u64], true) catch { _ => { assert(false); return } }
+        let tgt = ctx.from_i64_slice([2i64, 3i64], [1u64, 2u64], true) catch { _ => { assert(false); return } }
+        let cap_err = try {
+            let _l = lm.forward_backward_step(mut ctx, mut tape, ids, tgt, -100i64, 0.0f32, 2u64, false, 1.0f32)?
+            false
+        } catch {
+            marrow_core.MarrowError.UnsupportedOp { .. } => true
+            _ => false
+        }
+        assert(cap_err)
+    }
+}

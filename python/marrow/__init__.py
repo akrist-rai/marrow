@@ -3,11 +3,52 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
 
 __version__ = "0.3.6"
+
+_active_bridge: ctypes.CDLL | None = None
+_DLPACK_NAME = b"dltensor"
+_DLPACK_USED_NAME = b"used_dltensor"
+
+_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+_PyCapsule_New.restype = ctypes.py_object
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+_PyCapsule_SetName = ctypes.pythonapi.PyCapsule_SetName
+_PyCapsule_SetName.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_SetName.restype = ctypes.c_int
+
+_PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+_PyCapsule_IsValid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_IsValid.restype = ctypes.c_int
+
+_PyCapsule_IsValid_Ptr = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
+    ctypes.cast(ctypes.pythonapi.PyCapsule_IsValid, ctypes.c_void_p).value
+)
+_PyCapsule_GetPointer_Ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
+    ctypes.cast(ctypes.pythonapi.PyCapsule_GetPointer, ctypes.c_void_p).value
+)
+
+
+def _dlpack_capsule_destructor(cap_ptr: int) -> None:
+    if _active_bridge is None or not cap_ptr:
+        return
+    if _PyCapsule_IsValid_Ptr(cap_ptr, _DLPACK_NAME):
+        ptr = _PyCapsule_GetPointer_Ptr(cap_ptr, _DLPACK_NAME)
+        if ptr:
+            _active_bridge.marrow_py_dlpack_release(ctypes.c_void_p(ptr))
+
+
+_CAPSULE_DESTRUCTOR_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(_dlpack_capsule_destructor)
+_CAPSULE_DESTRUCTOR_PTR = ctypes.cast(_CAPSULE_DESTRUCTOR_CB, ctypes.c_void_p)
 
 
 def default_binary(name: str = "marrow_run") -> Path:
@@ -55,6 +96,10 @@ def load_dlpack_bridge(lib_path: str | Path | None = None) -> ctypes.CDLL:
     lib.marrow_py_to_dlpack.restype = ctypes.c_void_p
     lib.marrow_py_from_dlpack.argtypes = [ctypes.c_void_p]
     lib.marrow_py_from_dlpack.restype = ctypes.c_uint64
+    lib.marrow_py_dlpack_release.argtypes = [ctypes.c_void_p]
+    lib.marrow_py_dlpack_release.restype = None
+    global _active_bridge
+    _active_bridge = lib
     return lib
 
 
@@ -148,6 +193,11 @@ class Tensor:
 
     @classmethod
     def from_f32(cls, data: list[float], shape: list[int] | tuple[int, ...], lib: ctypes.CDLL | None = None) -> "Tensor":
+        if any(int(d) < 0 for d in shape):
+            raise ValueError(f"negative dimension in shape {tuple(shape)}")
+        expected = math.prod(int(d) for d in shape) if shape else 1
+        if len(data) != expected:
+            raise ValueError(f"data length {len(data)} does not match shape {tuple(shape)} ({expected} elements)")
         bridge = lib if lib is not None else load_dlpack_bridge()
         c_data = (ctypes.c_float * len(data))(*data)
         c_shape = (ctypes.c_int64 * len(shape))(*shape)
@@ -163,7 +213,7 @@ class Tensor:
             return ()
         buf = (ctypes.c_int64 * ndim)()
         rc = int(self._lib.marrow_py_tensor_shape(self._handle, buf, ndim))
-        if rc != 0:
+        if rc != ndim:
             raise RuntimeError(f"marrow_py_tensor_shape failed: {rc}")
         return tuple(int(buf[i]) for i in range(ndim))
 
@@ -194,16 +244,25 @@ class Tensor:
 
     def __dlpack__(self, stream: int | None = None):
         _ = stream
-        cap = self._lib.marrow_py_to_dlpack(self._handle)
-        if not cap:
+        global _active_bridge
+        _active_bridge = self._lib
+        ptr = self._lib.marrow_py_to_dlpack(self._handle)
+        if not ptr:
             raise RuntimeError("marrow_py_to_dlpack returned null")
-        return cap
+        return _PyCapsule_New(ctypes.c_void_p(ptr), _DLPACK_NAME, _CAPSULE_DESTRUCTOR_PTR)
 
     @classmethod
     def from_dlpack(cls, external, lib: ctypes.CDLL | None = None) -> "Tensor":
         bridge = lib if lib is not None else load_dlpack_bridge()
         cap = external.__dlpack__() if hasattr(external, "__dlpack__") else external
-        h = int(bridge.marrow_py_from_dlpack(cap))
+        if isinstance(cap, int):
+            h = int(bridge.marrow_py_from_dlpack(ctypes.c_void_p(cap)))
+        else:
+            if not _PyCapsule_IsValid(cap, _DLPACK_NAME):
+                raise ValueError("invalid or already-consumed DLPack capsule")
+            ptr = _PyCapsule_GetPointer(cap, _DLPACK_NAME)
+            _PyCapsule_SetName(cap, _DLPACK_USED_NAME)
+            h = int(bridge.marrow_py_from_dlpack(ctypes.c_void_p(ptr)))
         if h == 0:
             raise RuntimeError("marrow_py_from_dlpack failed")
         return cls(h, bridge)

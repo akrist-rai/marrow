@@ -294,3 +294,55 @@ test "pt2 zero-copy load and inspect_only match on stored and deflated archives"
         }
     }
 }
+
+fn wave3_pt2_fixture_bytes(kind: str) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    archive.put("hello.txt", std.bytes.of_str("abcdef").view_of(), zip.Method.Stored) catch { _ => return Vec.new<u8>() }
+    let packed = archive.to_bytes()
+    if kind == "trunc_cd" {
+        // Shrink central directory entry length field in EOCD or truncate a byte from CD offset region
+        let out = Vec.with_capacity<u8>(packed.len())
+        for i in 0u64..packed.len() { out.push(packed[i]) }
+        // In stored ZIP with 1 entry, CD starts at local header (30 + 9 + 6 = 45)
+        // Corrupt CD entry name_len (at cd_off + 28) to 0xFFFF so bounds check rejects it
+        out[45u64 + 28u64] = 0xFFu8
+        out[45u64 + 29u64] = 0xFFu8
+        return out
+    }
+    if kind == "bad_crc" {
+        let out = Vec.with_capacity<u8>(packed.len())
+        for i in 0u64..packed.len() { out.push(packed[i]) }
+        // Flip 1 byte in stored payload (offset 30 + 9 = 39) while leaving CD CRC32 intact
+        out[39u64] = out[39u64] ^ 0xFFu8
+        return out
+    }
+    let out = Vec.with_capacity<u8>(packed.len())
+    for i in 0u64..packed.len() { out.push(packed[i]) }
+    out
+}
+
+layer Wave3Pt2Fixture: ByteSource {
+    fn file_size(path: str) -> u64 { wave3_pt2_fixture_bytes(path).len() }
+    fn pread_bytes(path: str, off: u64, mut dst: [u8]) -> bool {
+        let blob = wave3_pt2_fixture_bytes(path)
+        if off + dst.len() > blob.len() { return false }
+        for i in 0u64..dst.len() { dst[i] = blob[off + i] }
+        true
+    }
+    fn pread_f32(_path: str, _off: u64, mut _dst: [f32]) -> bool { false }
+}
+
+test "wave3 M21-PT2 streaming rejects truncated CD entry and CRC32 mismatch" {
+    provide { Wave3Pt2Fixture } {
+        let bad_cd = try { let _ = parse_zip_span_index_streaming("trunc_cd", 64u64)?; false } catch { _ => true }
+        assert(bad_cd)
+
+        let idx = parse_zip_span_index_streaming("bad_crc", 64u64) catch { _ => { assert(false); return } }
+        let bad_crc = try { let _ = stream_read_entry_bytes("bad_crc", idx, "hello.txt")?; false } catch { _ => true }
+        assert(bad_crc)
+
+        let ok_idx = parse_zip_span_index_streaming("ok", 64u64) catch { _ => { assert(false); return } }
+        let ok_bytes = stream_read_entry_bytes("ok", ok_idx, "hello.txt") catch { _ => { assert(false); return } }
+        assert(ok_bytes.len() == 6u64)
+    }
+}

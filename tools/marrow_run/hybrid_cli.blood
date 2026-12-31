@@ -489,6 +489,7 @@ fn run_hybrid_subcommand_mode(
     let top_p: f32 = 1.0f32
     let seed: u64 = 42u64
     let ignore_eos = false
+    let deterministic = false
     let bench_mode = false
     let json_mode = wants_json_output(args)
     let idx: u64 = 1u64
@@ -512,7 +513,10 @@ fn run_hybrid_subcommand_mode(
         } else if arg == "--ignore-eos" {
             ignore_eos = true
             idx += 1u64
-        } else if arg == "--stream" || arg == "--deterministic" {
+        } else if arg == "--stream" {
+            idx += 1u64
+        } else if arg == "--deterministic" {
+            deterministic = true
             idx += 1u64
         } else if arg == "--format" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --format"); return 2u8 }
@@ -589,19 +593,55 @@ fn run_hybrid_subcommand_mode(
             }
             seed = pv
             idx += 2u64
-        } else if arg == "--device" || arg == "--quant" || arg == "--kv-dtype" || arg == "--chat-format" {
-            if idx + 1u64 < args.len() { idx += 2u64 } else { idx += 1u64 }
+        } else if arg == "--device" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --device"); return 2u8 }
+            let dv = args[idx + 1u64].clone()
+            if dv != "auto" && dv != "cuda" {
+                emit_error(json_mode, 2u8, "hybrid mode only supports --device auto|cuda (got '${dv}')")
+                return 2u8
+            }
+            idx += 2u64
+        } else if arg == "--quant" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --quant"); return 2u8 }
+            let qv = args[idx + 1u64].clone()
+            if qv != "auto" && qv != "gguf" && qv != "native" {
+                emit_error(json_mode, 2u8, "hybrid mode uses native GGUF weights; unsupported --quant '${qv}' (expected auto|gguf|native)")
+                return 2u8
+            }
+            idx += 2u64
+        } else if arg == "--kv-dtype" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --kv-dtype"); return 2u8 }
+            let kv = args[idx + 1u64].clone()
+            if kv != "auto" && kv != "f16" && kv != "fp16" {
+                emit_error(json_mode, 2u8, "hybrid mode uses fixed FP16 KV cache; unsupported --kv-dtype '${kv}' (expected auto|fp16)")
+                return 2u8
+            }
+            idx += 2u64
+        } else if arg == "--chat-format" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --chat-format"); return 2u8 }
+            let cf = args[idx + 1u64].clone()
+            if cf != "auto" && cf != "qwen3" && cf != "qwen35" && cf != "chatml" {
+                emit_error(json_mode, 2u8, "hybrid mode only supports Qwen3.5 chat format; unsupported --chat-format '${cf}' (expected auto|qwen3|qwen35|chatml)")
+                return 2u8
+            }
+            idx += 2u64
         } else if arg == "--model" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --model"); return 2u8 }
             model_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if !arg.starts_with("-") {
-            if model_path.is_empty() { model_path = arg }
+            if deterministic {
+        temp = 0.0f32
+    }
+    if model_path.is_empty() { model_path = arg }
             idx += 1u64
         } else {
             emit_error(json_mode, 2u8, "unknown hybrid argument: ${arg}")
             return 2u8
         }
+    }
+    if deterministic {
+        temp = 0.0f32
     }
     if model_path.is_empty() {
         emit_error(json_mode, 2u8, hybrid_help_text())
@@ -704,8 +744,8 @@ fn run_hybrid_subcommand_mode(
             prompt_ids = move parsed
         } else if !prompt_text.is_empty() {
             if tok_opt is .Some(tok) {
-                let encoded_i32 = if no_think {
-                    hybrid_build_qwen35_turn_ids(tok, system_text.clone(), prompt_text.clone(), true, true, meta.vocab >= 248070u64)
+                let encoded_i32 = if no_think || !system_text.is_empty() {
+                    hybrid_build_qwen35_turn_ids(tok, system_text.clone(), prompt_text.clone(), no_think, true, meta.vocab >= 248070u64)
                 } else {
                     hybrid_encode_ids(tok, prompt_text.clone())
                 }

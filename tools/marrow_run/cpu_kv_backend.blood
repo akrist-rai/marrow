@@ -908,6 +908,13 @@ fn upload_hybrid_prefix(
         hcfg.attn_logit_softcap, hcfg.final_logit_softcap, hcfg.sliding_window, hcfg.swa_pattern,
     )
     hybrid_gpu_check(flags, "architecture flags")?
+    if hcfg.rope_scale_type != 0u8 {
+        let rrc = RunGpuSys.kv_set_rope_scaling(
+            handle, hcfg.rope_scale_type.to_i32(), hcfg.rope_factor,
+            hcfg.rope_low_freq_factor, hcfg.rope_high_freq_factor, hcfg.rope_orig_ctx,
+        )
+        hybrid_gpu_check(rrc, "rope scaling")?
+    }
     let q_dim = hcfg.heads * eff_hd
     let kv_dim = hcfg.kv_heads * eff_hd
     let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())
@@ -916,9 +923,26 @@ fn upload_hybrid_prefix(
         let pfx = "model.layers.${li}"
         let base_slot = 1u64 + li * 9u64
         let n1 = kv_dense_f32(store, "${pfx}.input_layernorm.weight", [hcfg.dim])?
-        let n2 = kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        let has_pre_ffn = store.entries.lookup("${pfx}.pre_feedforward_layernorm.weight").is_some()
+        let n2 = if has_pre_ffn {
+            kv_dense_f32(store, "${pfx}.pre_feedforward_layernorm.weight", [hcfg.dim])?
+        } else {
+            kv_dense_f32(store, "${pfx}.post_attention_layernorm.weight", [hcfg.dim])?
+        }
         hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot, n1.view_of(), n1.len()), "${pfx} input norm")?
-        hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot + 5u64, n2.view_of(), n2.len()), "${pfx} post-attention norm")?
+        hybrid_gpu_check(RunGpuSys.kv_set_weight_f32(handle, base_slot + 5u64, n2.view_of(), n2.len()), "${pfx} ffn norm")?
+        if has_pre_ffn {
+            let pan = kv_aux_f32(store, "${pfx}.post_attention_layernorm.weight", hcfg.dim, true)?
+            if !pan.is_empty() {
+                hybrid_gpu_check(RunGpuSys.kv_set_layer_aux(handle, li, 5i32, pan.view_of(), pan.len()), "${pfx} post-attention norm")?
+            }
+        }
+        if store.entries.lookup("${pfx}.post_feedforward_layernorm.weight").is_some() {
+            let pfn = kv_aux_f32(store, "${pfx}.post_feedforward_layernorm.weight", hcfg.dim, true)?
+            if !pfn.is_empty() {
+                hybrid_gpu_check(RunGpuSys.kv_set_layer_aux(handle, li, 6i32, pfn.view_of(), pfn.len()), "${pfx} post-feedforward norm")?
+            }
+        }
         gpu_upload_hf_weight(handle, base_slot + 1u64, store, "${pfx}.self_attn.q_proj.weight", q_dim, hcfg.dim, dmode, group_size)?
         gpu_upload_hf_weight(handle, base_slot + 2u64, store, "${pfx}.self_attn.k_proj.weight", kv_dim, hcfg.dim, dmode, group_size)?
         gpu_upload_hf_weight(handle, base_slot + 3u64, store, "${pfx}.self_attn.v_proj.weight", kv_dim, hcfg.dim, dmode, group_size)?

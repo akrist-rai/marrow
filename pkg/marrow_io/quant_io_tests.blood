@@ -161,3 +161,60 @@ test "Q5_K, IQ4_XS dequantizers, HfConfig, and safetensors index parse cleanly" 
         assert(ycfg.rope_scale_type == 3u8 && ycfg.rope_low_freq_factor == 2.0f32 && ycfg.rope_high_freq_factor == 16.0f32 && ycfg.rope_orig_ctx == 4096u64)
     } catch { _ => { assert(false) } }
 }
+
+test "wave3 M21-GGUF decode_gguf_raw_to_f32 rejects truncated and indivisible buffers" {
+    let short_q40 = Vec.new<u8>()
+    for _i in 0u64..17u64 { short_q40.push(0u8) }
+    let r1 = try { let _ = decode_gguf_raw_to_f32(short_q40.view_of(), GGML_TYPE_Q4_0, 32u64)?; false } catch { _ => true }
+    assert(r1)
+    let indiv_q80 = Vec.new<u8>()
+    for _i in 0u64..34u64 { indiv_q80.push(0u8) }
+    let r2 = try { let _ = decode_gguf_raw_to_f32(indiv_q80.view_of(), GGML_TYPE_Q8_0, 33u64)?; false } catch { _ => true }
+    assert(r2)
+    let short_f32 = [0u8, 0u8, 0u8, 0u8]
+    let r3 = try { let _ = decode_gguf_raw_to_f32(short_f32, GGML_TYPE_F32, 2u64)?; false } catch { _ => true }
+    assert(r3)
+}
+
+test "wave3 B8 hf_to_gguf_name, write_gguf_v3_typed, and preserve_kv roundtrip" {
+    assert(hf_to_gguf_name("model.embed_tokens.weight") == "token_embd.weight")
+    assert(hf_to_gguf_name("model.layers.3.self_attn.q_proj.weight") == "blk.3.attn_q.weight")
+    assert(hf_to_gguf_name("model.layers.0.post_feedforward_layernorm.weight") == "blk.0.post_ffw_norm.weight")
+    assert(hf_to_gguf_name("lm_head.weight") == "output.weight")
+
+    let kvs = [
+        GgufKvTyped { key: "general.architecture", vtype: 8u32, s_val: "llama", u64_val: 0u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.block_count", vtype: 4u32, s_val: "", u64_val: 2u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.embedding_length", vtype: 4u32, s_val: "", u64_val: 4u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.attention.head_count", vtype: 4u32, s_val: "", u64_val: 2u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.attention.head_count_kv", vtype: 4u32, s_val: "", u64_val: 2u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.vocab_size", vtype: 4u32, s_val: "", u64_val: 4u64, f32_val: 0.0f32 },
+        GgufKvTyped { key: "llama.attention.layer_norm_rms_epsilon", vtype: 6u32, s_val: "", u64_val: 0u64, f32_val: 1.0e-5f32 },
+    ]
+    let fvals = [1.0f32, -2.0f32, 3.5f32, 4.25f32]
+    let raw = f32_slice_to_le_bytes(fvals)
+    let emb_vals = Vec.filled<f32>(16u64, 0.25f32)
+    let emb_raw = f32_slice_to_le_bytes(emb_vals.view_of())
+    let tensors = [
+        GgufTensorOut { name: "output_norm.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw },
+        GgufTensorOut { name: "token_embd.weight", dims: [4u64, 4u64], elem_type: GGML_TYPE_F32, raw_bytes: move emb_raw },
+    ]
+    let bytes = write_gguf_v3_typed(kvs, tensors)
+    let meta = read_gguf_metadata(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(meta.arch == "llama" && meta.depth == 2u64 && meta.dim == 4u64 && meta.vocab == 4u64)
+
+    let raw2 = f32_slice_to_le_bytes([2.0f32, 4.0f32, 6.0f32, 8.0f32])
+    let emb_raw2 = f32_slice_to_le_bytes(emb_vals.view_of())
+    let tensors2 = [
+        GgufTensorOut { name: "output_norm.weight", dims: [4u64], elem_type: GGML_TYPE_F32, raw_bytes: move raw2 },
+        GgufTensorOut { name: "token_embd.weight", dims: [4u64, 4u64], elem_type: GGML_TYPE_F32, raw_bytes: move emb_raw2 },
+    ]
+    let bytes2 = write_gguf_v3_preserve_kv(bytes.view_of(), tensors2) catch { _ => { assert(false); return } }
+    let meta2 = read_gguf_metadata(bytes2.view_of()) catch { _ => { assert(false); return } }
+    assert(meta2.arch == "llama" && meta2.depth == 2u64 && meta2.dim == 4u64)
+    let ctx = marrow_core.Context.default(91u64)
+    let loaded = read_gguf_all_tensors_f32(mut ctx, bytes2.view_of(), true) catch { _ => { assert(false); return } }
+    let t = loaded.get("output_norm.weight") catch { _ => { assert(false); return } }
+    let tv = ctx.to_f32_vec(t) catch { _ => { assert(false); return } }
+    assert(tv[0u64] == 2.0f32 && tv[3u64] == 8.0f32)
+}
