@@ -478,6 +478,8 @@ __global__ void d_gdn_chunk_bwd_gen_f32(
     uint64_t num_chunks = (seq + 15u) / 16u;
     __shared__ float s_db[128];
     __shared__ float s_dlg[128];
+    __shared__ float s_delta[512];
+    __shared__ float s_dkv[512];
 
     float* my_base = s_chunk_scratch + bh * 18u * dd;
     float* s_cur = my_base + 16u * dd;
@@ -575,6 +577,10 @@ __global__ void d_gdn_chunk_bwd_gen_f32(
                 float err = vt[r] - kv_mem;
                 dv[qkv_base + r] = eff_beta * d_delta;
                 db_acc += d_delta * err;
+                if (d <= 512u) {
+                    s_delta[r] = eff_beta * err;
+                    s_dkv[r] = -eff_beta * d_delta;
+                }
             }
             s_db[tid] = db_acc;
             __syncthreads();
@@ -584,23 +590,29 @@ __global__ void d_gdn_chunk_bwd_gen_f32(
                 dbeta[gb_idx] = (shift_key && t == 0u) ? 0.0f : sum;
             }
 
-            // Compute dx_t in parallel over column c (recomputing per-row delta & d_kv_mem on the fly from sp/s_ds).
+            // Compute dx_t in parallel over column c using cached per-row delta & dkv_r (O(D^2) for D<=512).
             for (uint64_t c = tid; c < d; c += blockDim.x) {
                 float dx_val = 0.0f;
                 if (!zero_k) {
-                    for (uint64_t r = 0; r < d; ++r) {
-                        float kv_mem = 0.0f;
-                        float d_delta = 0.0f;
-                        const float* spr = sp + r * d;
-                        const float* dsr = s_ds + r * d;
-                        for (uint64_t j = 0; j < d; ++j) {
-                            float xj = kt[j];
-                            kv_mem += (g_t * spr[j]) * xj;
-                            d_delta += dsr[j] * xj;
+                    if (d <= 512u) {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            dx_val += s_ds[r * d + c] * s_delta[r] + (g_t * sp[r * d + c]) * s_dkv[r];
                         }
-                        float delta_r = eff_beta * (vt[r] - kv_mem);
-                        float dkv_r = -eff_beta * d_delta;
-                        dx_val += dsr[c] * delta_r + (g_t * spr[c]) * dkv_r;
+                    } else {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            float kv_mem = 0.0f;
+                            float d_delta = 0.0f;
+                            const float* spr = sp + r * d;
+                            const float* dsr = s_ds + r * d;
+                            for (uint64_t j = 0; j < d; ++j) {
+                                float xj = kt[j];
+                                kv_mem += (g_t * spr[j]) * xj;
+                                d_delta += dsr[j] * xj;
+                            }
+                            float delta_r = eff_beta * (vt[r] - kv_mem);
+                            float dkv_r = -eff_beta * d_delta;
+                            dx_val += dsr[c] * delta_r + (g_t * spr[c]) * dkv_r;
+                        }
                     }
                 }
                 if (shift_key) {
@@ -613,13 +625,18 @@ __global__ void d_gdn_chunk_bwd_gen_f32(
 
             float dlg_acc = 0.0f;
             for (uint64_t r = tid; r < d; r += blockDim.x) {
-                float d_delta = 0.0f;
                 const float* spr = sp + r * d;
                 float* dsr = s_ds + r * d;
-                if (!zero_k) {
-                    for (uint64_t c = 0; c < d; ++c) d_delta += dsr[c] * kt[c];
+                float dkv_r = 0.0f;
+                if (d <= 512u) {
+                    dkv_r = s_dkv[r];
+                } else {
+                    float d_delta = 0.0f;
+                    if (!zero_k) {
+                        for (uint64_t c = 0; c < d; ++c) d_delta += dsr[c] * kt[c];
+                    }
+                    dkv_r = -eff_beta * d_delta;
                 }
-                float dkv_r = -eff_beta * d_delta;
                 for (uint64_t c = 0; c < d; ++c) {
                     float xc = zero_k ? 0.0f : kt[c];
                     float dsd = dsr[c] + dkv_r * xc;
@@ -1068,6 +1085,8 @@ __global__ void d_mom_gdn_chunk_bwd_gen_f32(
     uint64_t num_chunks = (seq + 15u) / 16u;
     __shared__ float s_r1[128];
     __shared__ float s_r2[128];
+    __shared__ float s_delta[512];
+    __shared__ float s_dkv[512];
 
     float* my_base = chunk_scratch + bh * 36u * dd;
     float* my_s = my_base;
@@ -1198,6 +1217,10 @@ __global__ void d_mom_gdn_chunk_bwd_gen_f32(
                 }
                 dv[qkv_base + r] = eff_beta * d_delta;
                 db_acc += d_delta * (vt[r] - kv_mem);
+                if (d <= 512u) {
+                    s_delta[r] = eff_beta * (vt[r] - kv_mem);
+                    s_dkv[r] = -eff_beta * d_delta;
+                }
             }
             s_r1[tid] = db_acc;
             __syncthreads();
@@ -1210,18 +1233,24 @@ __global__ void d_mom_gdn_chunk_bwd_gen_f32(
             for (uint64_t c = tid; c < d; c += blockDim.x) {
                 float dx_val = 0.0f;
                 if (!zero_k) {
-                    for (uint64_t r = 0; r < d; ++r) {
-                        float kv_mem = 0.0f, d_delta = 0.0f;
-                        const float* spr = sp + r * d;
-                        const float* dmr = s_dm + r * d;
-                        for (uint64_t j = 0; j < d; ++j) {
-                            float xj = kt[j];
-                            kv_mem += spr[j] * xj;
-                            d_delta += dmr[j] * xj;
+                    if (d <= 512u) {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            dx_val += s_dm[r * d + c] * s_delta[r] + sp[r * d + c] * s_dkv[r];
                         }
-                        float delta_r = eff_beta * (vt[r] - kv_mem);
-                        float dkv_r = -eff_beta * d_delta;
-                        dx_val += dmr[c] * delta_r + spr[c] * dkv_r;
+                    } else {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            float kv_mem = 0.0f, d_delta = 0.0f;
+                            const float* spr = sp + r * d;
+                            const float* dmr = s_dm + r * d;
+                            for (uint64_t j = 0; j < d; ++j) {
+                                float xj = kt[j];
+                                kv_mem += spr[j] * xj;
+                                d_delta += dmr[j] * xj;
+                            }
+                            float delta_r = eff_beta * (vt[r] - kv_mem);
+                            float dkv_r = -eff_beta * d_delta;
+                            dx_val += dmr[c] * delta_r + spr[c] * dkv_r;
+                        }
                     }
                 }
                 if (shift_key) {
@@ -1233,14 +1262,19 @@ __global__ void d_mom_gdn_chunk_bwd_gen_f32(
             __syncthreads();
 
             for (uint64_t r = tid; r < d; r += blockDim.x) {
-                float d_delta = 0.0f;
                 const float* spr = sp + r * d;
                 float* dsr = s_ds + r * d;
                 float* dmr = s_dm + r * d;
-                if (!zero_k) {
-                    for (uint64_t c = 0; c < d; ++c) d_delta += dmr[c] * kt[c];
+                float dkv_r = 0.0f;
+                if (d <= 512u) {
+                    dkv_r = s_dkv[r];
+                } else {
+                    float d_delta = 0.0f;
+                    if (!zero_k) {
+                        for (uint64_t c = 0; c < d; ++c) d_delta += dmr[c] * kt[c];
+                    }
+                    dkv_r = -eff_beta * d_delta;
                 }
-                float dkv_r = -eff_beta * d_delta;
                 for (uint64_t c = 0; c < d; ++c) {
                     float xc = zero_k ? 0.0f : kt[c];
                     dsr[c] += dkv_r * xc;
@@ -1262,6 +1296,15 @@ __global__ void d_mom_gdn_chunk_bwd_gen_f32(
 // Phase 1: Chunk-Parallel WY Kernels (C=16, D<=32, seq>=32)
 // Grid-parallel across all B*H*N_c chunks; zero division in backward.
 // =====================================================================
+
+__device__ __forceinline__ float wy_warp_sum_f32(float v) {
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    return v;
+}
 
 // ---- 1A. GDN WY Forward (3 passes) ----
 __global__ void d_gdn_wy_prep_d32_f32(
@@ -2140,7 +2183,6 @@ __global__ void d_mom_wy_out_d32_f32(
     __shared__ float s_ue[16][32];
     __shared__ float s_g[16], s_th[16], s_gp[16], s_thp[16], s_hp[16];
     __shared__ float s_H[16][16], s_Th[16][16], s_P[16][16];
-    __shared__ float s_red[32];
 
     uint64_t xbase = (bh * n_chunks + cid) * 16u * d;
     for (uint64_t i = 0; i < clen; ++i) {
@@ -2168,6 +2210,11 @@ __global__ void d_mom_wy_out_d32_f32(
                 float dqx = 0.0f;
                 for (uint64_t c = 0; c < d; ++c) dqx += s_q[i][c] * s_x[r][c];
                 s_P[i][r] = s_H[i][r] * dqx;
+            }
+            if (save_rn && r < i) {
+                float dxx = 0.0f;
+                for (uint64_t c = 0; c < d; ++c) dxx += s_x[i][c] * s_x[r][c];
+                s_Th[i][r] = s_H[i - 1u][r] * dxx;
             }
         }
     }
@@ -2204,22 +2251,12 @@ __global__ void d_mom_wy_out_d32_f32(
                     pm += mr[c] * s_x[i][c];
                 }
                 float pi = 0.0f;
-                for (uint64_t j = 0; j < i; ++j) {
-                    float dxx = 0.0f;
-                    for (uint64_t c = 0; c < d; ++c) dxx += s_x[i][c] * s_x[j][c];
-                    pi += s_H[i - 1u][j] * dxx * s_ue[j][r];
-                }
+                for (uint64_t j = 0; j < i; ++j) pi += s_Th[i][j] * s_ue[j][r];
                 float err = v[((b * seq + (t0 + i)) * heads + h) * d + r] - (gpp * ps + hpp * pm + pi);
                 e2 = err * err;
             }
-            s_red[r] = e2;
-            __syncthreads();
-            if (r == 0u) {
-                float sum = 0.0f;
-                for (uint64_t rr = 0; rr < d; ++rr) sum += s_red[rr];
-                r_norm[(b * seq + (t0 + i)) * heads + h] = sqrtf(sum + 1.0e-12f);
-            }
-            __syncthreads();
+            float sum = wy_warp_sum_f32(e2);
+            if (r == 0u) r_norm[(b * seq + (t0 + i)) * heads + h] = sqrtf(sum + 1.0e-12f);
         }
     }
 }
@@ -3237,11 +3274,11 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
     __shared__ float s_dO[16][32];
     __shared__ float s_U[16][32];
     __shared__ float s_Z[16][32];
+    __shared__ float s_dsx[16][32];
     __shared__ float s_G[16][16], s_L[16][16], s_P[16][16];
     __shared__ float s_dP[16][16], s_dL[16][16], s_dG[16][16];
     __shared__ float s_dot_qx[16][16], s_dot_xx[16][16];
     __shared__ float s_lg[16], s_g[16], s_gp[16], s_beta[16], s_rw[16], s_dgp[16];
-    __shared__ float s_red[32];
 
     uint64_t cbase = (bhe * n_chunks + cid) * dd;
     if (active) {
@@ -3272,26 +3309,29 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
 
     if (!hw) {
         // Fast path: no writes or decay in this chunk (beta==0, g==1), but partial derivatives
-        // wrt log_g, beta, and r_weights are still nonzero! Reverse sweep maintains exact dS_cur.
+        // wrt log_g, beta, and r_weights are still nonzero! Keep thread r's row in registers
+        // and reduce across the single warp with shuffle (0 barriers inside loop).
+        float ds_r[32];
+        if (active) {
+            for (uint64_t c = 0; c < d; ++c) ds_r[c] = s_dSe[r][c];
+        }
         for (int ii = (int)clen - 1; ii >= 0; --ii) {
             uint64_t i = (uint64_t)ii;
             uint64_t t = t0 + i;
             uint64_t qkv_base = ((b * seq + t) * heads + h) * d;
             uint64_t gb = ((b * seq + t) * heads + h) * eb + e;
-            if (active && s_rw[i] != 0.0f) {
-                float dor = s_dO[i][r];
-                for (uint64_t c = 0; c < d; ++c) s_dSe[r][c] += dor * s_Q[i][c];
-            }
-            __syncthreads();
-
             float rw_dot = 0.0f;
             float dlg_row = 0.0f;
             float db_row = 0.0f;
             if (active) {
+                if (s_rw[i] != 0.0f) {
+                    float dor = s_dO[i][r];
+                    for (uint64_t c = 0; c < d; ++c) ds_r[c] += dor * s_Q[i][c];
+                }
                 float oe = 0.0f, sx = 0.0f, dsx = 0.0f, ds_s = 0.0f;
                 for (uint64_t c = 0; c < d; ++c) {
                     float s0v = s_S0[r][c];
-                    float dsv = s_dSe[r][c];
+                    float dsv = ds_r[c];
                     oe += s0v * s_Q[i][c];
                     sx += s0v * s_X[i][c];
                     dsx += dsv * s_X[i][c];
@@ -3301,39 +3341,19 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
                 dlg_row = ds_s;
                 db_row = dsx * (v[qkv_base + r] - sx);
             }
-            s_red[r] = rw_dot;
-            __syncthreads();
+            float rw_sum = wy_warp_sum_f32(rw_dot);
+            float dlg_sum = wy_warp_sum_f32(dlg_row);
+            float db_sum = wy_warp_sum_f32(db_row);
             if (r == 0u) {
-                float sum = 0.0f;
-                for (uint64_t rr = 0; rr < d; ++rr) sum += s_red[rr];
-                drw[gb] = has_dout ? sum : 0.0f;
+                drw[gb] = has_dout ? rw_sum : 0.0f;
+                dlog_g[gb] = (s_g[i] > 0.0f && s_lg[i] <= 0.0f) ? (s_g[i] * dlg_sum) : 0.0f;
+                dbeta[gb] = (shift_key && t == 0u) ? 0.0f : db_sum;
             }
-            __syncthreads();
-
-            s_red[r] = dlg_row;
-            __syncthreads();
-            if (r == 0u) {
-                float sum = 0.0f;
-                for (uint64_t rr = 0; rr < d; ++rr) sum += s_red[rr];
-                dlog_g[gb] = (s_g[i] > 0.0f && s_lg[i] <= 0.0f) ? (s_g[i] * sum) : 0.0f;
-            }
-            __syncthreads();
-
-            s_red[r] = db_row;
-            __syncthreads();
-            if (r == 0u) {
-                float sum = 0.0f;
-                for (uint64_t rr = 0; rr < d; ++rr) sum += s_red[rr];
-                dbeta[gb] = (shift_key && t == 0u) ? 0.0f : sum;
-            }
-            __syncthreads();
-
             if (active && s_rw[i] != 0.0f) {
                 float dqv = 0.0f;
                 for (uint64_t rr = 0; rr < d; ++rr) dqv += s_dO[i][rr] * s_S0[rr][r];
                 atomicAdd(&dq[qkv_base + r], dqv);
             }
-            __syncthreads();
         }
         return;
     }
@@ -3384,6 +3404,7 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
             for (uint64_t i = j; i < clen; ++i) acc += s_P[i][j] * s_dO[i][r];
             float dsx = 0.0f;
             for (uint64_t c = 0; c < d; ++c) dsx += s_dSe[r][c] * s_X[j][c];
+            s_dsx[j][r] = dsx;
             du_col[j] = acc + s_G[clen - 1u][j] * dsx;
         }
         for (int i = (int)clen - 1; i >= 0; --i) {
@@ -3405,7 +3426,7 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
     }
     __syncthreads();
 
-    // Compute exact drw[i] = dot(dout[i], o_e[i]) + reductions for d_gp[i], dbeta_rhs[i].
+    // Compute exact drw[i] = dot(dout[i], o_e[i]) + warp-shuffle reductions for d_gp[i], dbeta_rhs[i].
     for (uint64_t i = 0; i < clen; ++i) {
         uint64_t t = t0 + i;
         uint64_t qkv_base = ((b * seq + t) * heads + h) * d;
@@ -3417,23 +3438,20 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
             for (uint64_t j = 0; j <= i; ++j) oi += s_P[i][j] * s_U[j][r];
             rw_part = dout[qkv_base + r] * (s_gp[i] * oh + oi);
         }
-        s_red[r] = rw_part; __syncthreads();
-        if (r == 0u) { float s = 0.0f; for (uint64_t rr = 0; rr < d; ++rr) s += s_red[rr]; drw[gb] = has_dout ? s : 0.0f; }
-        __syncthreads();
-
-        s_red[r] = active ? ue_col[i] : 0.0f; __syncthreads();
-        if (r == 0u) { float s = 0.0f; for (uint64_t rr = 0; rr < d; ++rr) s += s_red[rr]; s_dgp[i] = s; }
-        __syncthreads();
-
-        s_red[r] = active ? err_col[i] : 0.0f; __syncthreads();
-        if (r == 0u) { float s = 0.0f; for (uint64_t rr = 0; rr < d; ++rr) s += s_red[rr]; dbeta[gb] = s; }
-        __syncthreads();
+        float rw_sum = wy_warp_sum_f32(rw_part);
+        float dgp_sum = wy_warp_sum_f32(active ? ue_col[i] : 0.0f);
+        float db_sum = wy_warp_sum_f32(active ? err_col[i] : 0.0f);
+        if (r == 0u) {
+            drw[gb] = has_dout ? rw_sum : 0.0f;
+            s_dgp[i] = dgp_sum;
+            dbeta[gb] = db_sum;
+        }
     }
 
     float ds0 = 0.0f;
     if (active) { for (uint64_t c = 0; c < d; ++c) ds0 += s_dSe[r][c] * s_S0[r][c]; }
-    s_red[r] = ds0; __syncthreads();
-    if (r == 0u) { float s = 0.0f; for (uint64_t rr = 0; rr < d; ++rr) s += s_red[rr]; s_dgp[clen - 1u] += s; }
+    float ds0_sum = wy_warp_sum_f32(ds0);
+    if (r == 0u) s_dgp[clen - 1u] += ds0_sum;
     __syncthreads();
 
     if (r < 16u) {
@@ -3450,11 +3468,7 @@ __global__ void d_sp_wy_bwd_chunk_d32_f32(
                 float dg = s_dP[i][r] * s_dot_qx[i][r] + dl * s_beta[i] * s_dot_xx[i][r];
                 if (i == clen - 1u) {
                     float term = 0.0f;
-                    for (uint64_t c = 0; c < d; ++c) {
-                        float ds_u = 0.0f;
-                        for (uint64_t rr = 0; rr < d; ++rr) ds_u += s_dSe[rr][c] * s_U[r][rr];
-                        term += ds_u * s_X[r][c];
-                    }
+                    for (uint64_t rr = 0; rr < d; ++rr) term += s_dsx[r][rr] * s_U[r][rr];
                     dg += term;
                 }
                 s_dG[i][r] = dg;
@@ -3591,6 +3605,7 @@ __global__ void d_sp_gdn_seq_bwd_gen_f32(
     uint64_t dd = d * d;
     uint64_t n_ck = (seq + 15u) / 16u;
     __shared__ float s_db[128], s_dlg[128], s_drw[128];
+    __shared__ float s_delta[512], s_dkv[512];
 
     float* my_base = s_chunk_scratch + bhe * 18u * dd;
     float* s_cur = my_base + 16u * dd;
@@ -3668,16 +3683,26 @@ __global__ void d_sp_gdn_seq_bwd_gen_f32(
                 float dvv = eff_beta * d_delta;
                 if (dvv != 0.0f) atomicAdd(&dv[qkv_base + r], dvv);
                 db_a += d_delta * err_v;
+                if (d <= 512u) {
+                    s_delta[r] = eff_beta * err_v;
+                    s_dkv[r] = -eff_beta * d_delta;
+                }
             }
             s_db[tid] = db_a; __syncthreads();
             if (tid == 0u) { float s = 0.0f; for (uint32_t j = 0; j < blockDim.x; ++j) s += s_db[j]; dbeta[gb] = (shift_key && t == 0u) ? 0.0f : s; }
             for (uint64_t c = tid; c < d; c += blockDim.x) {
                 float dxv = 0.0f;
                 if (!zero_k) {
-                    for (uint64_t r = 0; r < d; ++r) {
-                        float kv_mem = 0.0f, d_delta = 0.0f;
-                        for (uint64_t j = 0; j < d; ++j) { kv_mem += (g_t * sp[r * d + j]) * kt[j]; d_delta += s_ds[r * d + j] * kt[j]; }
-                        dxv += s_ds[r * d + c] * (eff_beta * (vt[r] - kv_mem)) + (g_t * sp[r * d + c]) * (-eff_beta * d_delta);
+                    if (d <= 512u) {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            dxv += s_ds[r * d + c] * s_delta[r] + (g_t * sp[r * d + c]) * s_dkv[r];
+                        }
+                    } else {
+                        for (uint64_t r = 0; r < d; ++r) {
+                            float kv_mem = 0.0f, d_delta = 0.0f;
+                            for (uint64_t j = 0; j < d; ++j) { kv_mem += (g_t * sp[r * d + j]) * kt[j]; d_delta += s_ds[r * d + j] * kt[j]; }
+                            dxv += s_ds[r * d + c] * (eff_beta * (vt[r] - kv_mem)) + (g_t * sp[r * d + c]) * (-eff_beta * d_delta);
+                        }
                     }
                 }
                 if (dxv != 0.0f) {
@@ -3687,9 +3712,14 @@ __global__ void d_sp_gdn_seq_bwd_gen_f32(
             }
             __syncthreads();
             for (uint64_t r = tid; r < d; r += blockDim.x) {
-                float d_delta = 0.0f;
-                if (!zero_k) { for (uint64_t c = 0; c < d; ++c) d_delta += s_ds[r * d + c] * kt[c]; }
-                float dkv_r = -eff_beta * d_delta;
+                float dkv_r = 0.0f;
+                if (d <= 512u) {
+                    dkv_r = s_dkv[r];
+                } else {
+                    float d_delta = 0.0f;
+                    if (!zero_k) { for (uint64_t c = 0; c < d; ++c) d_delta += s_ds[r * d + c] * kt[c]; }
+                    dkv_r = -eff_beta * d_delta;
+                }
                 for (uint64_t c = 0; c < d; ++c) {
                     float dsd = s_ds[r * d + c] + dkv_r * (zero_k ? 0.0f : kt[c]);
                     float spv = sp[r * d + c];

@@ -203,8 +203,21 @@ static int32_t dev_scratch_reserve(size_t total_bytes) {
         g_ops.scratch = 0;
         g_ops.scratch_cap = 0;
     }
-    size_t alloc_sz = total_bytes < (16u << 20) ? (16u << 20) : dev_align256(total_bytes * 2u);
-    if (p_cuMemAlloc_v2(&g_ops.scratch, alloc_sz) != 0) return -12;
+    size_t exact_sz = dev_align256(total_bytes > 0 ? total_bytes : 256u);
+    size_t extra = exact_sz >> 2;
+    if (extra > (64u << 20)) extra = (64u << 20);
+    size_t alloc_sz = (exact_sz < (16u << 20)) ? (16u << 20) : dev_align256(exact_sz + extra);
+    if (p_cuMemAlloc_v2(&g_ops.scratch, alloc_sz) != 0) {
+        p_cuStreamSynchronize(g_train.stream);
+        tr_pool_flush_free_slabs();
+        if (p_cuMemAlloc_v2(&g_ops.scratch, alloc_sz) != 0) {
+            if (alloc_sz > exact_sz && p_cuMemAlloc_v2(&g_ops.scratch, exact_sz) == 0) {
+                alloc_sz = exact_sz;
+            } else {
+                return -12;
+            }
+        }
+    }
     g_ops.scratch_cap = alloc_sz;
     return 0;
 }
