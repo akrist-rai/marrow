@@ -166,6 +166,45 @@ static cublasStatus_t (*p_cublasLtMatmul)(cublasLtHandle_t, cublasLtMatmulDesc_t
     void*, cublasLtMatrixLayout_t,
     const cublasLtMatmulAlgo_t*, void*, size_t, CUstream) = NULL;
 
+static int (*p_nvtxRangePushA)(const char*) = NULL;
+static int (*p_nvtxRangePop)(void) = NULL;
+static int g_nvtx_tried = 0;
+
+static void marrow_nvtx_init(void) {
+    if (g_nvtx_tried) return;
+    g_nvtx_tried = 1;
+    void* mod = NULL;
+#ifdef _WIN32
+    mod = shim_dlopen("nvToolsExt64_1.dll");
+    if (!mod) {
+        const char* cp = getenv("CUDA_PATH");
+        if (cp && cp[0]) {
+            char buf[512];
+            int n = snprintf(buf, sizeof(buf), "%s\\bin\\nvToolsExt64_1.dll", cp);
+            if (n > 0 && (size_t)n < sizeof(buf)) mod = shim_dlopen(buf);
+        }
+    }
+#else
+    mod = shim_dlopen("libnvToolsExt.so");
+    if (!mod) mod = shim_dlopen("libnvToolsExt.so.1");
+#endif
+    if (!mod) return;
+    p_nvtxRangePushA = (int (*)(const char*))shim_dlsym(mod, "nvtxRangePushA");
+    p_nvtxRangePop = (int (*)(void))shim_dlsym(mod, "nvtxRangePop");
+    if (!p_nvtxRangePushA || !p_nvtxRangePop) {
+        p_nvtxRangePushA = NULL;
+        p_nvtxRangePop = NULL;
+    }
+}
+
+static void marrow_nvtx_push(const char* name) {
+    if (p_nvtxRangePushA && name) (void)p_nvtxRangePushA(name);
+}
+
+static void marrow_nvtx_pop(void) {
+    if (p_nvtxRangePop) (void)p_nvtxRangePop();
+}
+
 static void log_cu_err(const char* op, CUresult cr) {
     if (cr == 0) return;
     const char* err_str = NULL;
@@ -331,6 +370,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     g_dev_ctxs[0] = g_ctx;
     g_active_dev_idx = 0;
     if (p_cublasLtCreate(&g_lt) != 0) return 17;
+    marrow_nvtx_init();
     g_initialized = 1;
     return 0;
 }

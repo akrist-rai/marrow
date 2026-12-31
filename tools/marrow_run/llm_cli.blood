@@ -603,6 +603,7 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
     let model_path = ""
     let vram_mb: u64 = 0u64
     let target_seq: u64 = 4096u64
+    let view_path = ""
     let json_mode = wants_json_output(args)
     let idx: u64 = 1u64
     while idx < args.len() {
@@ -624,6 +625,10 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
                 return 2u8
             }
             target_seq = v
+            idx += 2u64
+        } else if arg == "--view" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --view"); return 2u8 }
+            view_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if arg == "--json" {
             json_mode = true
@@ -718,6 +723,18 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
     let arch_out = std.bytes.Bytes.new()
     json_string(mut arch_out, arch.clone())
     let arch_json = std.bytes.Bytes.into_str_lossy(move arch_out)
+    if !view_path.is_empty() {
+        let vp = marrow_prof.SemanticProfile.new(model_path.clone(), arch.clone(), "fit")
+        vp.weight_bytes = rec.report.weight_bytes
+        vp.kv_bytes = rec.report.kv_bytes
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "weights", kind: weight_mode_name(rec.weight_mode), count: 1u64, params: 0u64, memory_bytes: rec.report.weight_bytes, dur_us: 0u64, pct_time: 0.0f64 })
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "kv_cache", kind: kv_dtype_name(rec.kv_dtype), count: rec.max_seq, params: 0u64, memory_bytes: rec.report.kv_bytes, dur_us: 0u64, pct_time: 0.0f64 })
+        vp.ops.push(marrow_prof.SemanticOp { block_name: "kv_cache", op_name: "kv_budget", shape: "max_seq=${rec.max_seq}", dtype: kv_dtype_name(rec.kv_dtype), dur_us: 0u64, bottleneck: !rec.fits })
+        if total_b >= free_b {
+            vp.vram_samples.push(marrow_prof.VramCounterSample { ts_us: 0u64, allocated_bytes: total_b - free_b, reserved_bytes: total_b, peak_bytes: rec.report.total_bytes })
+        }
+        std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+    }
     if json_mode {
         std.sys.Stdio.write_out("{\"status\":\"ok\",\"architecture\":${arch_json},\"generation\":\"${route}\",\"weight_layout\":\"${layout}\",\"fits\":${rec.fits},\"weight_mode\":\"${weight_mode_name(rec.weight_mode)}\",\"kv_dtype\":\"${kv_dtype_name(rec.kv_dtype)}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"scratch_bytes\":${rec.report.scratch_bytes},\"total_bytes\":${rec.report.total_bytes},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b}}\n") catch { _ => {} }
     } else {
@@ -1315,6 +1332,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     let json_schema_req = ""
     let grammar_file_req = ""
     let no_think = false
+    let trace_path = ""
+    let view_path = ""
     let stop_strings = Vec.new<str>()
 
     let idx: u64 = 1u64
@@ -1407,6 +1426,14 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         } else if arg == "--stop" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --stop"); return 2u8 }
             stop_strings.push(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if arg == "--trace" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --trace"); return 2u8 }
+            trace_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--view" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --view"); return 2u8 }
+            view_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if arg == "--stream" {
             stream_out = true
@@ -1757,6 +1784,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return 2u8
     }
 
+    let gen_rec = marrow_prof.TraceRecorder.new()
     RunGpuSys.kv_set_default_quant_start(kv_quant_start)
     let t_load0 = std.perf.now_ns()
     let load_res = provide { DiskByteSource, RunKvInferBackend, RunPackedUpload } {
@@ -1790,6 +1818,9 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     }
     let t_load1 = std.perf.now_ns()
     let load_ms = (t_load1 - t_load0).to_f64() / 1.0e6f64
+    let load_us = (t_load1 - t_load0) / 1000u64
+    gen_rec.record("generate.load", "io", 0u64, load_us, model_path.clone())
+    record_vram_sample(mut gen_rec, load_us, 0u64)
     let g = load_res.0
     let meta = load_res.1
 
@@ -1908,6 +1939,31 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                     g.record_cached_tokens(full_cached.view_of())
                 }
                 (gi, gt, gpm, gtps)
+            }
+            if !trace_path.is_empty() || !view_path.is_empty() {
+                let pf_us = (prefill_ms * 1000.0f64).to_u64()
+                let dec_us = if tps > 0.0f64 { (gen_ids.len().to_f64() / tps * 1.0e6f64).to_u64() } else { 0u64 }
+                gen_rec.record("generate.prefill", "exec", load_us, pf_us, "prompt=${p_ids.len()}")
+                gen_rec.record("generate.decode", "exec", load_us + pf_us, dec_us, "gen=${gen_ids.len()}")
+                record_vram_sample(mut gen_rec, load_us + pf_us + dec_us, meta.weight_bytes + meta.kv_bytes)
+                if !trace_path.is_empty() {
+                    std.sys.write_text(trace_path, gen_rec.to_perfetto_json()) catch { _ => {} }
+                }
+                if !view_path.is_empty() {
+                    let vp = marrow_prof.SemanticProfile.new(model_path.clone(), meta.model_type.clone(), active_dev_name.clone())
+                    vp.weight_bytes = meta.weight_bytes
+                    vp.kv_bytes = meta.kv_bytes
+                    vp.total_dur_us = load_us + pf_us + dec_us
+                    let den = if (pf_us + dec_us) > 0u64 { (pf_us + dec_us).to_f64() } else { 1.0f64 }
+                    vp.blocks.push(marrow_prof.SemanticBlock { name: "prefill", kind: "Attention+FFN", count: p_ids.len(), params: 0u64, memory_bytes: meta.weight_bytes, dur_us: pf_us, pct_time: pf_us.to_f64() * 100.0f64 / den })
+                    vp.blocks.push(marrow_prof.SemanticBlock { name: "decode", kind: "KV-Decode", count: gen_ids.len(), params: 0u64, memory_bytes: meta.kv_bytes, dur_us: dec_us, pct_time: dec_us.to_f64() * 100.0f64 / den })
+                    vp.ops.push(marrow_prof.SemanticOp { block_name: "prefill", op_name: "prompt_forward", shape: "seq=${p_ids.len()}", dtype: kv_dtype_req.clone(), dur_us: pf_us, bottleneck: pf_us > dec_us })
+                    vp.ops.push(marrow_prof.SemanticOp { block_name: "decode", op_name: "autoregressive_decode", shape: "tokens=${gen_ids.len()}", dtype: kv_dtype_req.clone(), dur_us: dec_us, bottleneck: dec_us >= pf_us })
+                    vp.kernels.push(marrow_prof.SemanticKernel { name: "generate.prefill", stream_id: 0u32, ts_us: load_us, dur_us: pf_us, grid: "-", block: "-", vram_bytes: meta.weight_bytes + meta.kv_bytes })
+                    vp.kernels.push(marrow_prof.SemanticKernel { name: "generate.decode", stream_id: 0u32, ts_us: load_us + pf_us, dur_us: dec_us, grid: "-", block: "-", vram_bytes: meta.weight_bytes + meta.kv_bytes })
+                    for vi in 0u64..gen_rec.vram_samples.len() { vp.vram_samples.push(gen_rec.vram_samples[vi]) }
+                    std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+                }
             }
             if machine {
                 let ls = ""; std.text.push_f64(mut ls, load_ms, 2u8)

@@ -1336,7 +1336,9 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             int32_t is_nf4 = (int32_t)ints[3];
             uint64_t total = rows * cols;
             void* params[9] = { &packed, &scales, &zeros, &out, &rows, &cols, &group_size, &is_nf4, &dtype_code };
+            marrow_nvtx_push("marrow.qlora_dequant");
             dev_launch_1d(g_ops.dfn_dequant_4bit, total, params);
+            marrow_nvtx_pop();
             return 0;
         }
         case 53: { /* MOE_TOPK_ROUTER */

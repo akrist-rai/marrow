@@ -1121,10 +1121,44 @@ static int mh_project_position(MhSession* s, int32_t pos_idx) {
     return 0;
 }
 
+static int (*mh_p_nvtxRangePushA)(const char*) = NULL;
+static int (*mh_p_nvtxRangePop)(void) = NULL;
+static int g_mh_nvtx_tried = 0;
+
+static void mh_nvtx_init(void) {
+    if (g_mh_nvtx_tried) return;
+    g_mh_nvtx_tried = 1;
+    void* mod = NULL;
+#ifdef _WIN32
+    mod = mh_open_lib("nvToolsExt64_1.dll");
+    if (!mod) {
+        const char* cp = getenv("CUDA_PATH");
+        if (cp && cp[0]) {
+            char buf[512];
+            int n = snprintf(buf, sizeof(buf), "%s\\bin\\nvToolsExt64_1.dll", cp);
+            if (n > 0 && (size_t)n < sizeof(buf)) mod = mh_open_lib(buf);
+        }
+    }
+#else
+    mod = mh_open_lib("libnvToolsExt.so");
+    if (!mod) mod = mh_open_lib("libnvToolsExt.so.1");
+#endif
+    if (!mod) return;
+    mh_p_nvtxRangePushA = (int (*)(const char*))mh_sym(mod, "nvtxRangePushA");
+    mh_p_nvtxRangePop = (int (*)(void))mh_sym(mod, "nvtxRangePop");
+    if (!mh_p_nvtxRangePushA || !mh_p_nvtxRangePop) {
+        mh_p_nvtxRangePushA = NULL;
+        mh_p_nvtxRangePop = NULL;
+    }
+}
+
 static int mh_forward(MhSession* s, const int32_t* ids, int32_t m) {
+    mh_nvtx_init();
+    if (mh_p_nvtxRangePushA) (void)mh_p_nvtxRangePushA("marrow.hybrid_step");
     int rc = mh_forward_body(s, ids, m);
-    if (rc != 0) return rc;
-    return mh_project_position(s, m - 1);
+    if (rc == 0) rc = mh_project_position(s, m - 1);
+    if (mh_p_nvtxRangePop) (void)mh_p_nvtxRangePop();
+    return rc;
 }
 
 static int mh_snapshot_state(MhSession* s) {

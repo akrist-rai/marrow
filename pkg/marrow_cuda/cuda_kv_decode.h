@@ -2512,10 +2512,13 @@ MARROW_API int32_t marrow_cuda_kv_forward_logits(uint64_t handle, const uint32_t
     CudaKvSession* s = kv_get_session(handle);
     if (!s || s->paged_only || !logits_out || !tokens || seq_q == 0u) return -1;
     CUstream st = kv_stream(s);
+    marrow_nvtx_push(seq_q == 1u ? "marrow.decode_step" : "marrow.prefill");
     int32_t rc = (seq_q == 1u) ? kv_run_decode_1(s, tokens[0], 0) : kv_run_prefill(s, tokens, seq_q);
-    if (rc != 0) return rc;
+    if (rc != 0) { marrow_nvtx_pop(); return rc; }
     p_cuStreamSynchronize(st);
-    return (int32_t)p_cuMemcpyDtoH_v2(logits_out, (CUdeviceptr)s->d_logits, (size_t)(s->vocab * sizeof(float)));
+    CUresult cr = p_cuMemcpyDtoH_v2(logits_out, (CUdeviceptr)s->d_logits, (size_t)(s->vocab * sizeof(float)));
+    marrow_nvtx_pop();
+    return (int32_t)cr;
 }
 
 MARROW_API int32_t marrow_cuda_kv_forward_greedy(uint64_t handle, const uint32_t* tokens, uint64_t seq_q, uint32_t* out_token) {
@@ -2523,23 +2526,30 @@ MARROW_API int32_t marrow_cuda_kv_forward_greedy(uint64_t handle, const uint32_t
     if (!s || s->paged_only || !out_token || !tokens || seq_q == 0u) return -1;
     CUstream st = kv_stream(s);
     if (seq_q == 1u) {
+        marrow_nvtx_push("marrow.decode_step");
         int32_t rc = kv_run_decode_1(s, tokens[0], 1);
-        if (rc != 0) return rc;
+        if (rc != 0) { marrow_nvtx_pop(); return rc; }
         p_cuStreamSynchronize(st);
-        return (int32_t)p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
+        CUresult cr = p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
+        marrow_nvtx_pop();
+        return (int32_t)cr;
     }
+    marrow_nvtx_push("marrow.prefill");
     int32_t rc = kv_run_prefill_mode(s, tokens, seq_q, 1);
-    if (rc != 0) return rc;
+    if (rc != 0) { marrow_nvtx_pop(); return rc; }
     if (s->h_argmax_pin && p_cuMemcpyDtoHAsync_v2) {
         CUresult dr = p_cuMemcpyDtoHAsync_v2(s->h_argmax_pin, (CUdeviceptr)s->d_argmax, sizeof(uint32_t), st);
         CUresult sr = p_cuStreamSynchronize(st);
+        marrow_nvtx_pop();
         if (dr != 0) return (int32_t)dr;
         if (sr != 0) return (int32_t)sr;
         *out_token = *s->h_argmax_pin;
         return 0;
     }
     p_cuStreamSynchronize(st);
-    return (int32_t)p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
+    CUresult cr = p_cuMemcpyDtoH_v2(out_token, (CUdeviceptr)s->d_argmax, sizeof(uint32_t));
+    marrow_nvtx_pop();
+    return (int32_t)cr;
 }
 
 MARROW_API int32_t marrow_cuda_kv_forward_sample(
@@ -2578,23 +2588,26 @@ MARROW_API int32_t marrow_cuda_kv_decode_greedy_steps(
     }
     CUresult tr = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, &first_token, sizeof(uint32_t), st);
     if (tr != 0) return (int32_t)tr;
+    marrow_nvtx_push("marrow.decode_step");
     kv_ensure_decode_graph(s, 1);
     for (uint64_t step = 0u; step < n_steps; ++step) {
         if (s->graph_greedy) {
             CUresult lrc = p_cuGraphLaunch(s->graph_greedy, st);
-            if (lrc != 0) return (int32_t)lrc;
+            if (lrc != 0) { marrow_nvtx_pop(); return (int32_t)lrc; }
         } else {
             int32_t erc = kv_enqueue_decode_step(s, 1);
-            if (erc != 0) return erc;
+            if (erc != 0) { marrow_nvtx_pop(); return erc; }
         }
         void* cp[4] = { &s->d_argmax, &s->d_tokens, &s->d_out_tokens, &step };
         CUresult crc = p_cuLaunchKernel(g_train.fn_kv_step_chain, 1, 1, 1, 1, 1, 1, 0, st, cp, NULL);
-        if (crc != 0) return (int32_t)crc;
+        if (crc != 0) { marrow_nvtx_pop(); return (int32_t)crc; }
         s->pos += 1u;
     }
     CUresult sr = p_cuStreamSynchronize(st);
-    if (sr != 0) return (int32_t)sr;
-    return (int32_t)p_cuMemcpyDtoH_v2(out_tokens, (CUdeviceptr)s->d_out_tokens, (size_t)(n_steps * sizeof(uint32_t)));
+    if (sr != 0) { marrow_nvtx_pop(); return (int32_t)sr; }
+    CUresult cr = p_cuMemcpyDtoH_v2(out_tokens, (CUdeviceptr)s->d_out_tokens, (size_t)(n_steps * sizeof(uint32_t)));
+    marrow_nvtx_pop();
+    return (int32_t)cr;
 }
 
 MARROW_API uint64_t marrow_cuda_kv_pos(uint64_t handle) {

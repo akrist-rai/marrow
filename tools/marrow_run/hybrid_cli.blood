@@ -491,6 +491,7 @@ fn run_hybrid_subcommand_mode(
     let ignore_eos = false
     let deterministic = false
     let bench_mode = false
+    let trace_path = ""
     let json_mode = wants_json_output(args)
     let idx: u64 = 1u64
     while idx < args.len() {
@@ -501,6 +502,10 @@ fn run_hybrid_subcommand_mode(
         } else if arg == "--bench" {
             bench_mode = true
             idx += 1u64
+        } else if arg == "--trace" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --trace"); return 2u8 }
+            trace_path = args[idx + 1u64].clone()
+            idx += 2u64
         } else if arg == "--json" {
             json_mode = true
             idx += 1u64
@@ -1081,6 +1086,16 @@ fn run_hybrid_subcommand_mode(
     }
 
     RunGpuSys.hybrid_close(handle)
+
+    if !trace_path.is_empty() {
+        let hrec = marrow_prof.TraceRecorder.new()
+        let pf_us = (pf_ms * 1000.0f64).to_u64()
+        let dec_us = (dec_ms * 1000.0f64).to_u64()
+        hrec.record("hybrid.prefill", "exec", 0u64, pf_us, "kv=${kv_len}")
+        hrec.record("hybrid.decode", "exec", pf_us, dec_us, "gen=${out_ids.len()}")
+        record_vram_sample(mut hrec, pf_us + dec_us, 0u64)
+        std.sys.write_text(trace_path, hrec.to_perfetto_json()) catch { _ => {} }
+    }
 
     let decoded_text = ""
     if tok_opt is .Some(tok) {

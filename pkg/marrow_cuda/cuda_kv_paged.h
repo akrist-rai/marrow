@@ -629,14 +629,20 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_greedy(
     uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, uint32_t* out_tokens
 ) {
     if (!out_tokens) return -1;
-    return kv_paged_decode_step_impl(pool_handle, tokens, slots, batch_n, NULL, out_tokens);
+    marrow_nvtx_push("marrow.paged_decode");
+    int32_t rc = kv_paged_decode_step_impl(pool_handle, tokens, slots, batch_n, NULL, out_tokens);
+    marrow_nvtx_pop();
+    return rc;
 }
 
 MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
     uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out
 ) {
     if (!logits_out) return -1;
-    return kv_paged_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
+    marrow_nvtx_push("marrow.paged_decode");
+    int32_t rc = kv_paged_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
+    marrow_nvtx_pop();
+    return rc;
 }
 
 MARROW_API int32_t marrow_cuda_kv_batch_step_no_logits(
@@ -812,7 +818,9 @@ MARROW_API int32_t marrow_cuda_kv_batch_prefill_slot(
     if (!s || !s->finalized) return -2;
     if ((uint64_t)p->h_slot_pos[slot] + seq_q > p->max_seq) return -5;
     if (seq_q >= 2u && !s->single_prompt) {
+        marrow_nvtx_push("marrow.paged_prefill");
         int32_t rc = kv_paged_prefill_chunk_internal(p, s, slot, tokens, seq_q);
+        marrow_nvtx_pop();
         if (rc != -99) {
             if (rc == 0) {
                 CUresult sr = p_cuStreamSynchronize(kv_stream(s));

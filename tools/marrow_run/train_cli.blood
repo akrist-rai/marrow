@@ -516,6 +516,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
     let out_dir = ""
     let telemetry_path = ""
     let live_path = ""
+    let trace_path = ""
     let device_req = "auto"
     let json_mode = wants_json_output(args)
     let progress = train_display(args, json_mode)
@@ -545,6 +546,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
         if a == "--out" && idx + 1u64 < args.len() { out_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--live-telemetry" && idx + 1u64 < args.len() { live_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--trace" && idx + 1u64 < args.len() { trace_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
         if a == "--progress" || a == "--no-progress" { idx += 1u64; continue }
@@ -603,13 +605,23 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
     let reg = marrow_nn.ModuleRegistry.new()
     let amp = if use_bf16 { marrow_nn.AmpContext.bf16() } else if use_fp16 { marrow_nn.AmpContext.fp16() } else { marrow_nn.AmpContext.disabled() }
 
-    if use_gpu {
+    let ft_rec = marrow_prof.TraceRecorder.new()
+    let ft_t0 = std.perf.now_ns()
+    if use_gpu { record_vram_sample(mut ft_rec, 0u64, 0u64) }
+    let ft_rc = if use_gpu {
         provide { RunGpuBackend } {
             run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, true, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
         }
     } else {
         run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
     }
+    if !trace_path.is_empty() {
+        let ft_us = (std.perf.now_ns() - ft_t0) / 1000u64
+        ft_rec.record("finetune.run", "train", 0u64, ft_us, "steps=${steps} qlora=${use_qlora}")
+        if use_gpu { record_vram_sample(mut ft_rec, ft_us, RunGpuSys.training_peak_bytes()) }
+        std.sys.write_text(trace_path, ft_rec.to_perfetto_json()) catch { _ => {} }
+    }
+    ft_rc
 }
 
 fn scratch_config(arch: str, demo: bool) -> marrow_nn.CausalLMConfig {
@@ -790,6 +802,7 @@ fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.St
     let resume_dir = ""
     let telemetry_path = ""
     let live_path = ""
+    let trace_path = ""
     let device_req = "auto"
     let json_mode = wants_json_output(args)
     let steps: u64 = 12u64
@@ -810,6 +823,7 @@ fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.St
         if a == "--resume" && idx + 1u64 < args.len() { resume_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--live-telemetry" && idx + 1u64 < args.len() { live_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--trace" && idx + 1u64 < args.len() { trace_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
         if a == "--steps" && idx + 1u64 < args.len() { steps = parse_u64_strict(args[idx + 1u64].clone()) ?? 12u64; idx += 2u64; continue }
@@ -864,13 +878,23 @@ fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.St
         return 4u8
     }
     let lcfg = scratch_config(arch, stream.demo)
-    if use_gpu {
+    let tr_rec = marrow_prof.TraceRecorder.new()
+    let tr_t0 = std.perf.now_ns()
+    if use_gpu { record_vram_sample(mut tr_rec, 0u64, 0u64) }
+    let tr_rc = if use_gpu {
         provide { RunGpuBackend } {
             run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
         }
     } else {
         run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
     }
+    if !trace_path.is_empty() {
+        let tr_us = (std.perf.now_ns() - tr_t0) / 1000u64
+        tr_rec.record("train.run", "train", 0u64, tr_us, "arch=${arch} steps=${steps}")
+        if use_gpu { record_vram_sample(mut tr_rec, tr_us, RunGpuSys.training_peak_bytes()) }
+        std.sys.write_text(trace_path, tr_rec.to_perfetto_json()) catch { _ => {} }
+    }
+    tr_rc
 }
 
 fn run_merge_lora_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
