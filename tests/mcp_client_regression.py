@@ -24,9 +24,12 @@ def check(binary: Path) -> None:
         ("marrow_generate", {"model_path": "x"}, "tokenizer_path"),
         ("marrow_generate", {"model_path": "x", "tokenizer_path": "y"}, "prompt"),
         ("marrow_quantize", {"model_path": "missing.gguf"}, "out_path"),
+        ("marrow_quantize", {"model_path": "x", "out_path": "x", "mode": "i8"}, "distinct"),
+        ("marrow_quantize", {"model_path": "x", "out_path": "y", "mode": "i4", "group_size": 3}, "even"),
         ("marrow_quantize", {"model_path": "x", "out_path": "y", "mode": "fp16"}, "mode"),
         ("marrow_quantize", {"model_path": "x", "out_path": "y", "group_size": 0}, "group_size"),
         ("marrow_inspect", [], "arguments"),
+        ("marrow_inspect", None, "arguments"),
         ('unknown "name"', {}, "unknown"),
     ]
     base = {"model_path": "x", "tokenizer_path": "y", "prompt": "hello"}
@@ -39,8 +42,9 @@ def check(binary: Path) -> None:
     for name, arguments, _ in cases:
         requests.append(("tools/call", {"name": name, "arguments": arguments}))
     requests.append(("tools/call", {"name": "marrow_info"}))
-    requests.append(("tools/call", {"name": "marrow_doctor"}))
-    requests.append(("tools/call", {"name": "marrow_models"}))
+    requests.append(("tools/call", {"name": "marrow_info", "arguments": None}))
+    requests.append(("tools/call", {"name": "marrow_doctor", "arguments": None}))
+    requests.append(("tools/call", {"name": "marrow_models", "arguments": None}))
     ckpt_dir_name = "sample_ckpt"
     requests.append(("tools/call", {"name": "marrow_inspect", "arguments": {"model_path": ckpt_dir_name}}))
     requests.append(("ping", {}))
@@ -73,10 +77,12 @@ def check(binary: Path) -> None:
         assert result["isError"], response
         payload = json.loads(result["content"][0]["text"])
         assert payload["status"] == "error" and expected in payload["error"], response
-    info_res = replies[-6]["result"]
+    info_res = replies[-7]["result"]
     assert not info_res["isError"]
     info_json = json.loads(info_res["content"][0]["text"])
     assert "cuda_sm" in info_json and "recommended_backend" in info_json, info_json
+    info_null_res = replies[-6]["result"]
+    assert not info_null_res["isError"]
     doc_res = replies[-5]["result"]
     assert not doc_res["isError"]
     doc_json = json.loads(doc_res["content"][0]["text"])

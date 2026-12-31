@@ -193,12 +193,27 @@ pub struct HubLocation {
     pub revision: str
 }
 
+fn validate_hf_endpoint(raw: str) -> str fails { marrow_core.MarrowError } {
+    if raw.is_empty() { return "" }
+    if !std.text.starts_with(raw.clone(), "https://") || raw.len() <= 8u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "HF_ENDPOINT must start with https://" }
+    }
+    let bs = std.bytes.of_str(raw)
+    for i in 0u64..bs.len() {
+        if bs[i] <= 32u8 || bs[i] == 127u8 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "HF_ENDPOINT must not contain whitespace or control characters" }
+        }
+    }
+    raw.clone()
+}
+
 pub fn resolve_hf_file(uri: str, revision: str) -> HubLocation needs { std.sys.Env } fails { marrow_core.MarrowError } {
     let h = parse_hf_uri(uri)?
     let rev = if revision.is_empty() { h.revision.clone() } else { normalize_revision(revision)? }
+    let endpoint = validate_hf_endpoint(std.sys.Env.var("HF_ENDPOINT") ?? "")?
     HubLocation {
         path: snapshot_path(hub_base(), h, rev),
-        url: file_url(h, rev),
+        url: hf_download_url_with_endpoint(h, endpoint, rev),
         revision: move rev,
     }
 }

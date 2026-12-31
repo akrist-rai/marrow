@@ -391,7 +391,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool) -> str {
     if has_accel { devs.push_str(",\"accelerate\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.6\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.6\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -425,7 +425,7 @@ fn emit_error_with_fix(json_mode: bool, code: u8, msg: str, suggested_fix: str) 
 }
 
 fn usage_line() -> str {
-    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
+    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--view report.html] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
 }
 
 fn record_vram_sample(mut recorder: marrow_prof.TraceRecorder, ts_us: u64, peak_hint: u64) needs { RunGpuSys } {
@@ -469,6 +469,12 @@ fn run_onnx_cli(
         }
     }
     if inspect {
+        if !view_path.is_empty() {
+            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), "onnx", "inspect")
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "onnx_graph", kind: "ONNX", count: prog.nodes.len(), params: prog.input_names.len(), memory_bytes: 0u64, dur_us: 0u64, pct_time: 100.0f64 })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "onnx_graph", op_name: "nodes", shape: "opset=${prog.opset}", dtype: "mixed", dur_us: 0u64, bottleneck: false })
+            std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+        }
         if json_mode {
             std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"ir_version\":${prog.ir_version},\"opset\":${prog.opset},\"nodes\":${prog.nodes.len()},\"inputs\":${prog.input_names.len()},\"outputs\":${prog.output_names.len()}}\n") catch { _ => {} }
         } else {
@@ -738,7 +744,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 return 2u8
             }
             let dv = args[idx + 1u64].clone()
-            let cuda_idx_ok = dv.starts_with("cuda:") && dv.len() > 5u64
+            let cuda_idx_ok = parse_cuda_device_index(dv.clone()).is_some()
             if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" && !cuda_idx_ok {
                 emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda[:N]|metal|accelerate)")
                 return 2u8
@@ -783,7 +789,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             idx += 2u64
             continue
         }
-        if arg == "--in" || arg == "--out" || arg == "--bench" || arg == "--trace" || arg == "--view" || arg == "--iters" || arg == "--warmup" {
+        if arg == "--in" || arg == "--out" || arg == "--bench" || arg == "--trace" || arg == "--iters" || arg == "--warmup" {
             run_options = true
         }
         if arg == "--in" {

@@ -168,9 +168,6 @@ fn GrammarState.accept_bytes(mut st, schema: view GrammarSchema, bs: [u8]) -> bo
 fn GrammarState.is_complete(st: view GrammarState, schema: view GrammarSchema) -> bool
 fn mask_logits(schema: view GrammarSchema, st: view GrammarState, pieces: [str], mut logits: [f32]) -> u64
 
-// marrow_serve (caps: [.Net, .Fs, .Stdio, .Env, .Scheduler], 0 unsafe)
-// Routes: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/embeddings, POST /v1/batch_decode, POST /v1/batch_fork, POST /v1/batch_reset
-
 // marrow_hub (caps: [.Fs, .Env, .Process], 0 unsafe)
 fn parse_hf_uri(uri: str) -> HfRef fails { MarrowError }
 fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env }
@@ -189,7 +186,7 @@ fn warmup_cosine_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, tota
 fn wsd_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, stable_steps: u64, decay_steps: u64) -> f32
 fn GradScaler.unscale_and_check_backend(mut scaler: GradScaler, mut ctx: Context, params: [Tensor]) -> bool needs { Backend } fails { MarrowError }
 struct AmpContext { enabled: bool, dtype: DType, scaler: GradScaler }
-struct LoraConfig { rank: u64, alpha: f32, dropout: f32, target_qkv: bool, target_o: bool, target_ffn: bool, use_qlora: bool, qlora_nf4: bool, qlora_group_size: u64, compute_dtype: DType }
+struct LoraConfig { rank: u64, alpha: f32, dropout: f32, target_qkv: bool, target_o: bool, target_ffn: bool, use_qlora: bool, qlora_nf4: bool, qlora_group_size: u64, use_rslora: bool, compute_dtype: DType }
 struct LoraLinear
 struct LoraCausalLM
 fn LoraCausalLM.forward_backward_step(lm: LoraCausalLM, mut ctx: Context, mut tape: Tape, input_ids: Tensor, targets: Tensor, ignore_index: i64, label_smoothing: f32, chunk_ce_size: u64, grad_checkpoint: bool, loss_scale: f32) -> f32 needs { Backend } fails { MarrowError }
@@ -254,8 +251,8 @@ fn simulate_ring_all_reduce_f32(ranks_data: [Vec<f32>], op: ReduceOp) -> Vec<Vec
 fn simulate_all_gather_f32(ranks_data: [Vec<f32>]) -> Vec<f32>
 
 package marrow_nn // (caps: [], 0 unsafe)
-struct OffloadPlan { total_layers: u64, gpu_layers: u64, cpu_layers: u64, gpu_weight_bytes: u64, cpu_weight_bytes: u64 }
-fn plan_layer_offload(total_layers: u64, per_layer_bytes: u64, embed_and_norm_bytes: u64, free_vram_bytes: u64, kv_budget_bytes: u64, requested_gpu_layers: i64) -> OffloadPlan
+struct OffloadPlan { depth: u64, gpu_layers: u64, cpu_layers: u64, est_gpu_bytes: u64, est_cpu_bytes: u64, kv_on_gpu: bool }
+fn plan_layer_offload(depth: u64, dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64, vocab: u64, max_seq: u64, mode: DecodeMode, kv_dtype: KvDType, vram_budget_bytes: u64, requested_gpu_layers: i64) -> OffloadPlan
 struct ColumnParallelLinear
 struct RowParallelLinear
 fn ddp_sync_grads(mut ctx: Context, params: [Tensor], world_size: u32) fails { MarrowError }

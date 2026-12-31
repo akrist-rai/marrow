@@ -369,6 +369,7 @@ fn hybrid_run_chat_repl(
     max_time: u64,
     system_text: str,
     mut no_think: bool,
+    use_qwen_specials: bool,
     temp: f32,
     top_k: u64,
     top_p: f32,
@@ -407,13 +408,13 @@ fn hybrid_run_chat_repl(
             continue
         }
         let user_msg = raw_line.clone()
-        let turn_ids = hybrid_build_qwen35_turn_ids(tok, system_text.clone(), user_msg.clone(), no_think, !has_history, true)
+        let turn_ids = hybrid_build_qwen35_turn_ids(tok, system_text.clone(), user_msg.clone(), no_think, !has_history, use_qwen_specials)
         let kv_cur = RunGpuSys.hybrid_kv_len(handle).to_u64()
         if kv_cur + turn_ids.len() + 2u64 >= max_time {
             std.sys.Stdio.eprintln("[context full (${kv_cur}/${max_time}), resetting state]")
             let _rc = RunGpuSys.hybrid_reset(handle)
             has_history = false
-            turn_ids = hybrid_build_qwen35_turn_ids(tok, system_text.clone(), user_msg, no_think, true, true)
+            turn_ids = hybrid_build_qwen35_turn_ids(tok, system_text.clone(), user_msg, no_think, true, use_qwen_specials)
             kv_cur = 0u64
         }
         let tp0 = std.perf.now_ns()
@@ -492,6 +493,7 @@ fn run_hybrid_subcommand_mode(
     let deterministic = false
     let bench_mode = false
     let trace_path = ""
+    let view_path = ""
     let json_mode = wants_json_output(args)
     let idx: u64 = 1u64
     while idx < args.len() {
@@ -505,6 +507,10 @@ fn run_hybrid_subcommand_mode(
         } else if arg == "--trace" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --trace"); return 2u8 }
             trace_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--view" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --view"); return 2u8 }
+            view_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if arg == "--json" {
             json_mode = true
@@ -546,7 +552,7 @@ fn run_hybrid_subcommand_mode(
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --tokens"); return 2u8 }
             tokens_raw = args[idx + 1u64].clone()
             idx += 2u64
-        } else if arg == "--max-new-tokens" || arg == "--max-tokens" {
+        } else if arg == "--max-new-tokens" || arg == "--max-tokens" || arg == "-n" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for ${arg}"); return 2u8 }
             let rv = args[idx + 1u64].clone()
             let .Some(pv) = parse_u64_strict(rv.clone()) else {
@@ -570,16 +576,24 @@ fn run_hybrid_subcommand_mode(
             }
             mtp_draft_k = pv
             idx += 2u64
-        } else if arg == "--temp" {
-            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --temp"); return 2u8 }
+        } else if arg == "--temp" || arg == "--temperature" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for ${arg}"); return 2u8 }
             let rv = args[idx + 1u64].clone()
-            let pv = std.num.parse_f64(rv) catch { _ => { emit_error(json_mode, 2u8, "invalid --temp"); return 2u8 } }
+            let pv = std.num.parse_f64(rv) catch { _ => { emit_error(json_mode, 2u8, "invalid ${arg}"); return 2u8 } }
+            if !std.f64.is_finite(pv) || pv < 0.0f64 {
+                emit_error(json_mode, 2u8, "${arg} must be finite and >= 0")
+                return 2u8
+            }
             temp = pv.to_f32()
             idx += 2u64
         } else if arg == "--top-p" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --top-p"); return 2u8 }
             let rv = args[idx + 1u64].clone()
             let pv = std.num.parse_f64(rv) catch { _ => { emit_error(json_mode, 2u8, "invalid --top-p"); return 2u8 } }
+            if !std.f64.is_finite(pv) || pv <= 0.0f64 || pv > 1.0f64 {
+                emit_error(json_mode, 2u8, "--top-p must be finite in (0, 1]")
+                return 2u8
+            }
             top_p = pv.to_f32()
             idx += 2u64
         } else if arg == "--top-k" {
@@ -906,6 +920,7 @@ fn run_hybrid_subcommand_mode(
         let rc = hybrid_run_chat_repl(
             handle, tok, mut logits, meta.eos_token_id,
             max_new, max_time, system_text, mut no_think,
+            meta.vocab >= 248070u64,
             temp, top_k, top_p, mut rng_state,
         )
         RunGpuSys.hybrid_close(handle)
@@ -942,14 +957,16 @@ fn run_hybrid_subcommand_mode(
             hybrid_argmax_f32(logits.view_of())
         }
         out_ids.push(cur)
-        out_u32.push(cur.to_u32())
         let hit_eos = stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt)
-        if stream_text {
-            if tok_opt is .Some(tok) {
-                let (delta, next_len, hit_marker) = hybrid_stream_chunk(tok, out_u32.view_of(), prev_text_len, false)
-                prev_text_len = next_len
-                if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
-                if stop_on_eos && hit_marker { hit_eos = true }
+        if !hit_eos {
+            out_u32.push(cur.to_u32())
+            if stream_text {
+                if tok_opt is .Some(tok) {
+                    let (delta, next_len, hit_marker) = hybrid_stream_chunk(tok, out_u32.view_of(), prev_text_len, false)
+                    prev_text_len = next_len
+                    if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+                    if stop_on_eos && hit_marker { hit_eos = true }
+                }
             }
         }
         while !hit_eos && out_ids.len() < max_new {
@@ -982,6 +999,10 @@ fn run_hybrid_subcommand_mode(
                     if out_ids.len() >= max_new { break }
                     cur = verified_out[vi]
                     out_ids.push(cur)
+                    if stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) {
+                        hit_eos = true
+                        break
+                    }
                     out_u32.push(cur.to_u32())
                     if stream_text {
                         if tok_opt is .Some(tok) {
@@ -990,10 +1011,6 @@ fn run_hybrid_subcommand_mode(
                             if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
                             if stop_on_eos && hit_marker { hit_eos = true; break }
                         }
-                    }
-                    if stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) {
-                        hit_eos = true
-                        break
                     }
                 }
             } else {
@@ -1007,16 +1024,19 @@ fn run_hybrid_subcommand_mode(
                 }
                 cur = nxt
                 out_ids.push(cur)
-                out_u32.push(cur.to_u32())
-                if stream_text {
-                    if tok_opt is .Some(tok) {
-                        let (delta, next_len, hit_marker) = hybrid_stream_chunk(tok, out_u32.view_of(), prev_text_len, false)
-                        prev_text_len = next_len
-                        if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
-                        if stop_on_eos && hit_marker { hit_eos = true }
+                if stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) {
+                    hit_eos = true
+                } else {
+                    out_u32.push(cur.to_u32())
+                    if stream_text {
+                        if tok_opt is .Some(tok) {
+                            let (delta, next_len, hit_marker) = hybrid_stream_chunk(tok, out_u32.view_of(), prev_text_len, false)
+                            prev_text_len = next_len
+                            if !delta.is_empty() { std.sys.Stdio.write_out(delta) catch { _ => {} } }
+                            if stop_on_eos && hit_marker { hit_eos = true }
+                        }
                     }
                 }
-                if !hit_eos && stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) { hit_eos = true }
             }
         }
         if stream_text && !hit_eos {
@@ -1087,14 +1107,27 @@ fn run_hybrid_subcommand_mode(
 
     RunGpuSys.hybrid_close(handle)
 
-    if !trace_path.is_empty() {
+    if !trace_path.is_empty() || !view_path.is_empty() {
         let hrec = marrow_prof.TraceRecorder.new()
         let pf_us = (pf_ms * 1000.0f64).to_u64()
         let dec_us = (dec_ms * 1000.0f64).to_u64()
         hrec.record("hybrid.prefill", "exec", 0u64, pf_us, "kv=${kv_len}")
         hrec.record("hybrid.decode", "exec", pf_us, dec_us, "gen=${out_ids.len()}")
         record_vram_sample(mut hrec, pf_us + dec_us, 0u64)
-        std.sys.write_text(trace_path, hrec.to_perfetto_json()) catch { _ => {} }
+        if !trace_path.is_empty() {
+            std.sys.write_text(trace_path, hrec.to_perfetto_json()) catch { _ => {} }
+        }
+        if !view_path.is_empty() {
+            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), meta.arch.clone(), "cuda")
+            vp.weight_bytes = fsize
+            vp.total_dur_us = pf_us + dec_us
+            let den = if (pf_us + dec_us) > 0u64 { (pf_us + dec_us).to_f64() } else { 1.0f64 }
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "prefill", kind: "Hybrid-DeltaNet", count: prompt_ids.len(), params: 0u64, memory_bytes: fsize, dur_us: pf_us, pct_time: pf_us.to_f64() * 100.0f64 / den })
+            vp.blocks.push(marrow_prof.SemanticBlock { name: "decode", kind: "Hybrid-Decode", count: out_ids.len(), params: 0u64, memory_bytes: 0u64, dur_us: dec_us, pct_time: dec_us.to_f64() * 100.0f64 / den })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "prefill", op_name: "hybrid_prefill", shape: "seq=${prompt_ids.len()}", dtype: "gguf", dur_us: pf_us, bottleneck: pf_us > dec_us })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "decode", op_name: "hybrid_decode", shape: "tokens=${out_ids.len()}", dtype: "gguf", dur_us: dec_us, bottleneck: dec_us >= pf_us })
+            std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
+        }
     }
 
     let decoded_text = ""

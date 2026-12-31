@@ -215,6 +215,38 @@ static int ms_contains_ci(const char* hay, const char* needle) {
     return 0;
 }
 
+static uint64_t ms_sum_safetensors_dir(const char* dir) {
+    uint64_t total = 0;
+#ifdef _WIN32
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*.safetensors", dir);
+    MsWin32FindDataA fd;
+    void* h = FindFirstFileA(pattern, &fd);
+    if (h == MS_INVALID_HANDLE) return 0;
+    do {
+        if (fd.dwFileAttributes & MS_FILE_ATTR_DIR) continue;
+        total += ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* dp = opendir(dir);
+    if (!dp) return 0;
+    struct dirent* ent;
+    while ((ent = readdir(dp)) != NULL) {
+        const char* name = ent->d_name;
+        if (!ms_ends_with_ci(name, ".safetensors")) continue;
+        char child[1024];
+        snprintf(child, sizeof(child), "%s/%s", dir, name);
+        struct stat st;
+        if (stat(child, &st) == 0 && S_ISREG(st.st_mode)) {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(dp);
+#endif
+    return total;
+}
+
 static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth) {
     if (!dir || !dir[0] || depth > max_depth) return;
     char st_path[1024], idx_path[1024], cfg_path[1024];
@@ -230,7 +262,8 @@ static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth
             }
         }
         if (ms_file_exists(idx_path)) {
-            uint64_t sz = ms_file_size_path(idx_path);
+            uint64_t sz = ms_sum_safetensors_dir(dir);
+            if (sz == 0) sz = ms_file_size_path(idx_path);
             ms_emit(sb, "hf", sz, dir, 1);
             return;
         }

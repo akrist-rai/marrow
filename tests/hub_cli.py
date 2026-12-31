@@ -17,13 +17,15 @@ COMMIT = "f171d7baecaf37b5da5a3616d8833b9969753535"
 SHA256 = "965f02b6a7e5520fc12f710e4e3b6132f697f1c8f648819553c5ade86752d2de"
 
 
-def call(exe, cache, *args, offline=False, error=None):
+def call(exe, cache, *args, offline=False, endpoint=None, error=None):
     env = os.environ.copy()
-    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE"):
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "HF_ENDPOINT"):
         env.pop(name, None)
     env["MARROW_CACHE_DIR"] = str(cache)
     if offline:
         env["HF_HUB_OFFLINE"] = "YES"
+    if endpoint is not None:
+        env["HF_ENDPOINT"] = endpoint
     result = subprocess.run([exe, *args], env=env, text=True, encoding="utf-8", capture_output=True, timeout=90)
     if error is not None:
         assert result.returncode in (2, 5), (args, result.returncode, result.stderr)
@@ -49,6 +51,12 @@ def check_local(exe, cache):
     pin = call(exe, cache, "resolve", "--revision", COMMIT.upper(), MODEL)
     assert pin["revision"] == COMMIT and pin["cache_path"] != location["cache_path"]
     assert pin["url"].endswith(f"/resolve/{COMMIT}/model.safetensors")
+    inline_pin = call(exe, cache, "resolve", f"{MODEL}@{COMMIT}:model.safetensors")
+    assert inline_pin["revision"] == COMMIT and inline_pin["cache_path"] == pin["cache_path"]
+    assert inline_pin["url"] == pin["url"]
+    mirror = call(exe, cache, "resolve", MODEL, endpoint="https://hf-mirror.example/")
+    assert mirror["url"].startswith("https://hf-mirror.example/hf-internal-testing/tiny-random-bert/resolve/main/")
+    call(exe, cache, "resolve", MODEL, endpoint="http://insecure.example", error="https://")
     call(exe, cache, "pull", "--offline", MODEL, error="offline cache miss")
     call(exe, cache, "pull", MODEL, offline=True, error="offline cache miss")
     call(exe, cache, "inspect", MODEL, error="cannot stat")

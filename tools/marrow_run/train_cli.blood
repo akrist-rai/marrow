@@ -574,7 +574,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys
         emit_error(json_mode, 2u8, "usage: marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [options]")
         return 2u8
     }
-    let conflict = training_path_error(data_path, telemetry_path, out_dir, "", model_dir, live_path)
+    let conflict = training_path_error(data_path, telemetry_path, out_dir, "", model_dir, live_path, trace_path)
     if !conflict.is_empty() {
         emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for inputs, adapter files and telemetry.")
         return 2u8
@@ -834,7 +834,7 @@ fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.St
         if a == "--fp16" { use_fp16 = true; idx += 1u64; continue }
         idx += 1u64
     }
-    let conflict = training_path_error(data_path, telemetry_path, save_ckpt, resume_dir, "", live_path)
+    let conflict = training_path_error(data_path, telemetry_path, save_ckpt, resume_dir, "", live_path, trace_path)
     if !conflict.is_empty() {
         emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for --data, checkpoint files and --telemetry.")
         return 2u8
@@ -918,6 +918,14 @@ fn run_merge_lora_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, Disk
         emit_error(json_mode, 2u8, "usage: marrow_run merge-lora <base_hf_dir> --adapter <adapter_dir> --out <merged_dir>")
         return 2u8
     }
+    if train_paths_overlap(base_dir, out_dir) {
+        emit_error(json_mode, 2u8, "--out must not overlap base model directory")
+        return 2u8
+    }
+    if train_paths_overlap(adapter_dir, out_dir) {
+        emit_error(json_mode, 2u8, "--out must not overlap --adapter directory")
+        return 2u8
+    }
     let acfg_bytes = std.sys.Fs.read("${adapter_dir}/adapter_config.json") catch {
         err => { emit_error(json_mode, 5u8, "missing adapter_config.json: ${std.text.show(err)}"); return 5u8 }
     }
@@ -980,7 +988,15 @@ fn run_merge_lora_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, Disk
                     }
                     let rows = se.entry.shape[0u64]
                     let cols = se.entry.shape[1u64]
+                    if rows == 0u64 || cols == 0u64 || av.len() == 0u64 || (av.len() % cols != 0u64) {
+                        emit_error(json_mode, 6u8, "adapter LoRA A shape mismatch for ${name}")
+                        return 6u8
+                    }
                     let r = av.len() / cols
+                    if r == 0u64 || bv.len() != rows * r || w_f32.len() != rows * cols {
+                        emit_error(json_mode, 6u8, "adapter LoRA B shape mismatch for ${name}")
+                        return 6u8
+                    }
                     for row in 0u64..rows {
                         for col in 0u64..cols {
                             let s: f32 = 0.0f32

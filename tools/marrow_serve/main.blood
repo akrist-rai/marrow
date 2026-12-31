@@ -269,6 +269,12 @@ fn format_error_json(msg: str) -> str {
 
 fn extract_content_text(node: std.json.DocNode) -> str {
     if node.as_str() is .Some(s) { return s.clone() }
+    if node.kind() == std.json.Kind.Object {
+        if node.get("text") is .Some(tv) {
+            if tv.as_str() is .Some(ts) { return ts.clone() }
+        }
+        return ""
+    }
     if node.kind() != std.json.Kind.Array { return "" }
     let out = std.bytes.Bytes.new()
     let it = node.elems()
@@ -350,6 +356,9 @@ struct ActiveGen {
     ttft_ms: f64
     start_ns: u64
     first_tok_ns: u64
+    choice_first_tok_ns: u64
+    total_decode_ns: u64
+    total_decode_steps: u64
     finish_reason: str
 }
 
@@ -363,19 +372,21 @@ enum ReadState {
     Open
     Eof
     Failed
+    Oversized
 }
 
 // recv_upto appends to the inbox. EOF still permits a response to a half-closed writer.
 fn read_inbox(raw_fd: i32, mut inbox: std.bytes.Bytes) -> ReadState needs { std.sys.Net } {
     let fd = std.os.from_raw(raw_fd)
     let state: ReadState = .Open
+    let max_inbox = marrow_serve.MAX_HTTP_BODY_BYTES + marrow_serve.MAX_HTTP_HEADER_BYTES
     for _rd in 0u64..8u64 {
         let n = std.sys.Net.recv_upto(fd, mut inbox, 16384u64) catch { err => {
             if !(err.kind is .WouldBlock) { state = .Failed }
             break
         } }
         if n == 0u64 { state = .Eof; break }
-        if inbox.len() > marrow_serve.MAX_HTTP_BODY_BYTES { state = .Failed; break }
+        if inbox.len() > max_inbox { state = .Oversized; break }
     }
     let _ = std.os.into_raw(move fd)
     state
@@ -424,22 +435,63 @@ fn contains_str(haystack: str, needle: str) -> bool {
     false
 }
 
-fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net } {
+fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let total = tx.len()
+    if total == 0u64 { return true }
     let f = std.os.from_raw(raw_fd)
-    let bs = std.bytes.of_str(text)
-    let retries: u64 = 0u64
+    let offset: u64 = 0u64
+    let deadline_ns = std.perf.now_ns() + 5_000_000_000u64
+    let wp_opt: Option<std.sys.Poller> = .None
+    let w_evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
     let ok = true
-    while true {
-        let sent_ok = true
-        std.sys.Net.send(f, bs) catch {
+    while offset < total {
+        let would_block = false
+        let n = std.sys.Net.send_from(f, tx, offset) catch {
             err => {
-                sent_ok = false
-                if !(err.kind is .WouldBlock) { ok = false; break }
-                retries += 1u64
-                if retries > 64u64 { ok = false; break }
+                if err.kind is .WouldBlock {
+                    would_block = true
+                    0u64
+                } else {
+                    ok = false
+                    break
+                }
             }
         }
-        if sent_ok { break }
+        if !would_block {
+            if n == 0u64 { ok = false; break }
+            offset += n
+            continue
+        }
+        if std.perf.now_ns() >= deadline_ns { ok = false; break }
+        match move wp_opt {
+            .Some(p) => {
+                w_evs.clear()
+                let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(50_000_000u64)) catch { _ => 0u64 }
+                wp_opt = .Some(move p)
+            }
+            .None => {
+                let opened: Option<std.sys.Poller> = try {
+                    let p = std.sys.Poll.open()?
+                    std.sys.Poll.register(mut p, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+                    w_evs.clear()
+                    let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(50_000_000u64)) catch { _ => 0u64 }
+                    .Some(move p)
+                } catch {
+                    _ => .None
+                }
+                wp_opt = move opened
+                if wp_opt.is_none() { ok = false; break }
+            }
+        }
+    }
+    match move wp_opt {
+        .Some(p) => {
+            std.sys.Poll.deregister(mut p, raw_fd) catch { _ => {} }
+            std.sys.Poll.close(mut p) catch { _ => {} }
+        }
+        .None => {}
     }
     let _ = std.os.into_raw(move f)
     ok
@@ -450,10 +502,6 @@ fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
     let f = std.os.from_raw(raw_fd)
     std.sys.Net.shutdown_write(f) catch { _ => {} }
     std.sys.Net.close_quiet(move f)
-}
-
-fn parse_u64_arg(s: str) -> u64 {
-    std.num.parse_u64(s) catch { _ => 0u64 }
 }
 
 fn compute_token_logprob(logits: [f32], chosen: u64) -> f64 {
@@ -611,9 +659,8 @@ fn format_final_completion_json(model: str, ag: view ActiveGen, text_out: str) -
     if ag.api_format == 3u8 {
         return marrow_serve.format_openai_response_json(ag.request_id.clone(), model, text_out, pt, ct)
     }
-    let now_ns = std.perf.now_ns()
-    let dec_ns = if ag.first_tok_ns > 0u64 && now_ns > ag.first_tok_ns { now_ns - ag.first_tok_ns } else { 0u64 }
-    let dec_steps = if ct > 1u64 { ct - 1u64 } else { 0u64 }
+    let dec_ns = ag.total_decode_ns
+    let dec_steps = ag.total_decode_steps
     let tps = if dec_steps > 0u64 && dec_ns > 0u64 { dec_steps.to_f64() / (dec_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
     let ttft_s = ""; std.text.push_f64(mut ttft_s, ag.ttft_ms, 2u8)
     let tps_s = ""; std.text.push_f64(mut tps_s, tps, 2u8)
@@ -833,35 +880,165 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let idx: u64 = 0u64
     while idx < args.len() {
         let arg = args[idx].clone()
-        if arg == "--host" && idx + 1u64 < args.len() { host = args[idx + 1u64].clone(); idx += 2u64 }
-        else if arg == "--port" && idx + 1u64 < args.len() { port = parse_u64_arg(args[idx + 1u64].clone()).to_u16(); idx += 2u64 }
-        else if arg == "--tokenizer" && idx + 1u64 < args.len() { tok_path = args[idx + 1u64].clone(); idx += 2u64 }
-        else if arg == "--max-seq" && idx + 1u64 < args.len() { max_seq = parse_u64_arg(args[idx + 1u64].clone()); idx += 2u64 }
-        else if arg == "--max-batch" && idx + 1u64 < args.len() { max_batch = parse_u64_arg(args[idx + 1u64].clone()); idx += 2u64 }
-        else if arg == "--max-requests" && idx + 1u64 < args.len() { max_requests = parse_u64_arg(args[idx + 1u64].clone()); idx += 2u64 }
-        else if arg == "--api-key" && idx + 1u64 < args.len() { api_key = args[idx + 1u64].clone(); idx += 2u64 }
-        else if arg == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64 }
-        else if arg == "--quant" && idx + 1u64 < args.len() {
+        if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--device auto|cuda[:N]|metal] [--tokenizer PATH] [--max-seq 2048] [--max-batch 8] [--quant f32|fp16|int8|int4] [--kv-dtype fp16|f32|int8|q4_0] [--kv-quant-start N] [--reasoning-budget N] [--lora name=path] [--api-key KEY] [--max-requests N]\n") catch { _ => {} }
+            return 0u8
+        } else if arg == "--host" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --host\n") catch { _ => {} }
+                return 2u8
+            }
+            host = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--port" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --port\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_p = args[idx + 1u64].clone()
+            let pv = std.num.parse_u64(raw_p.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --port '${raw_p}' (expected 1..65535)\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
+            if pv == 0u64 || pv > 65535u64 {
+                std.sys.Stdio.write_err_bytes("marrow_serve: invalid --port '${raw_p}' (expected 1..65535)\n") catch { _ => {} }
+                return 2u8
+            }
+            port = pv.to_u16()
+            idx += 2u64
+        } else if arg == "--tokenizer" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --tokenizer\n") catch { _ => {} }
+                return 2u8
+            }
+            tok_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--max-seq" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --max-seq\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_v = args[idx + 1u64].clone()
+            let v = std.num.parse_u64(raw_v.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --max-seq '${raw_v}'\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
+            if v == 0u64 {
+                std.sys.Stdio.write_err_bytes("marrow_serve: --max-seq must be positive\n") catch { _ => {} }
+                return 2u8
+            }
+            max_seq = v
+            idx += 2u64
+        } else if arg == "--max-batch" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --max-batch\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_v = args[idx + 1u64].clone()
+            let v = std.num.parse_u64(raw_v.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --max-batch '${raw_v}'\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
+            if v == 0u64 {
+                std.sys.Stdio.write_err_bytes("marrow_serve: --max-batch must be positive\n") catch { _ => {} }
+                return 2u8
+            }
+            max_batch = v
+            idx += 2u64
+        } else if arg == "--max-requests" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --max-requests\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_v = args[idx + 1u64].clone()
+            max_requests = std.num.parse_u64(raw_v.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --max-requests '${raw_v}'\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
+            idx += 2u64
+        } else if arg == "--api-key" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --api-key\n") catch { _ => {} }
+                return 2u8
+            }
+            api_key = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--device" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --device\n") catch { _ => {} }
+                return 2u8
+            }
+            device_req = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--quant" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --quant\n") catch { _ => {} }
+                return 2u8
+            }
             let q = args[idx + 1u64].clone()
             if q == "f32" { dmode = marrow_nn.DecodeMode.F32 }
             else if q == "fp16" || q == "f16" { dmode = marrow_nn.DecodeMode.Fp16 }
             else if q == "int8" || q == "i8" { dmode = marrow_nn.DecodeMode.Int8 }
             else if q == "int4" || q == "i4" { dmode = marrow_nn.DecodeMode.Int4 }
+            else {
+                std.sys.Stdio.write_err_bytes("marrow_serve: invalid --quant '${q}' (expected f32|fp16|int8|int4)\n") catch { _ => {} }
+                return 2u8
+            }
             idx += 2u64
-        } else if arg == "--kv-dtype" && idx + 1u64 < args.len() {
+        } else if arg == "--kv-dtype" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --kv-dtype\n") catch { _ => {} }
+                return 2u8
+            }
             let k = args[idx + 1u64].clone()
             if k == "f32" { kv_dt = marrow_nn.KvDType.F32 }
+            else if k == "fp16" || k == "f16" { kv_dt = marrow_nn.KvDType.Fp16 }
             else if k == "int8" || k == "i8" { kv_dt = marrow_nn.KvDType.Int8 }
             else if k == "q4_0" || k == "q4" || k == "int4" || k == "i4" { kv_dt = marrow_nn.KvDType.Q4 }
-            else { kv_dt = marrow_nn.KvDType.Fp16 }
+            else {
+                std.sys.Stdio.write_err_bytes("marrow_serve: invalid --kv-dtype '${k}' (expected fp16|f32|int8|q4_0)\n") catch { _ => {} }
+                return 2u8
+            }
             idx += 2u64
-        } else if arg == "--kv-quant-start" && idx + 1u64 < args.len() {
-            kv_quant_start = parse_u64_arg(args[idx + 1u64].clone())
+        } else if arg == "--kv-quant-start" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --kv-quant-start\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_v = args[idx + 1u64].clone()
+            kv_quant_start = std.num.parse_u64(raw_v.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --kv-quant-start '${raw_v}'\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
             idx += 2u64
-        } else if arg == "--reasoning-budget" && idx + 1u64 < args.len() {
-            reasoning_budget = parse_u64_arg(args[idx + 1u64].clone())
+        } else if arg == "--reasoning-budget" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --reasoning-budget\n") catch { _ => {} }
+                return 2u8
+            }
+            let raw_v = args[idx + 1u64].clone()
+            reasoning_budget = std.num.parse_u64(raw_v.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: invalid --reasoning-budget '${raw_v}'\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
             idx += 2u64
-        } else if arg == "--lora" && idx + 1u64 < args.len() {
+        } else if arg == "--lora" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: missing value for --lora\n") catch { _ => {} }
+                return 2u8
+            }
             let spec = args[idx + 1u64].clone()
             let sp_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(spec, "=")?) } catch { _ => .None }
             let .Some(pair) = sp_opt else {
@@ -876,31 +1053,27 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
             }
             lora_reg.register(pair.before.clone(), pair.after.clone())
             idx += 2u64
-        } else if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--tokenizer PATH] [--max-seq 2048] [--max-batch 8] [--quant f32|fp16|int8|int4] [--kv-dtype fp16|f32|int8|q4_0] [--kv-quant-start N] [--reasoning-budget N] [--lora name=path] [--api-key KEY] [--max-requests N]\n") catch { _ => {} }
-            return 0u8
+        } else if std.text.starts_with(arg.clone(), "-") {
+            std.sys.Stdio.write_err_bytes("marrow_serve: unknown option '${arg}'. Run marrow_serve --help.\n") catch { _ => {} }
+            return 2u8
         } else {
+            if !model_path.is_empty() {
+                std.sys.Stdio.write_err_bytes("marrow_serve: unexpected extra argument '${arg}'\n") catch { _ => {} }
+                return 2u8
+            }
             model_path = arg
             idx += 1u64
         }
     }
-    if max_batch == 0u64 { max_batch = 1u64 }
     if max_batch > 32u64 { max_batch = 32u64 }
     if model_path.is_empty() {
-        std.sys.Stdio.write_err_bytes("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080]\n") catch { _ => {} }
+        std.sys.Stdio.write_err_bytes("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--device auto|cuda[:N]|metal]\n") catch { _ => {} }
         return 2u8
     }
 
-    model_path = match resolve_model_arg(model_path.clone()) {
-        .Ok(path) => move path
-        .Err(message) => {
-            std.sys.Stdio.write_err_bytes("marrow_serve: ${message}\n") catch { _ => {} }
-            return 2u8
-        }
-    }
-    let model_id = marrow_serve.served_model_id(model_path.clone())
-    let model_json = marrow_serve.quoted_model_id(model_id.clone())
-    let cuda_dev_opt: Option<i32> = if device_req == "cuda" {
+    let cuda_dev_opt: Option<i32> = if device_req == "auto" || device_req == "metal" {
+        .None
+    } else if device_req == "cuda" {
         .Some(0i32)
     } else if std.bytes.of_str(device_req.clone()).len() > 5u64 &&
         std.bytes.of_str(device_req.clone())[0u64] == 99u8 &&
@@ -919,12 +1092,23 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         if ok && dv >= 0i32 && dv <= 7i32 {
             .Some(dv)
         } else {
-            std.sys.Stdio.write_err_bytes("marrow_serve: invalid --device ${device_req}\n") catch { _ => {} }
+            std.sys.Stdio.write_err_bytes("marrow_serve: invalid --device '${device_req}' (expected auto|cuda[:N]|metal)\n") catch { _ => {} }
             return 2u8
         }
     } else {
-        .None
+        std.sys.Stdio.write_err_bytes("marrow_serve: invalid --device '${device_req}' (expected auto|cuda[:N]|metal)\n") catch { _ => {} }
+        return 2u8
     }
+
+    model_path = match resolve_model_arg(model_path.clone()) {
+        .Ok(path) => move path
+        .Err(message) => {
+            std.sys.Stdio.write_err_bytes("marrow_serve: ${message}\n") catch { _ => {} }
+            return 2u8
+        }
+    }
+    let model_id = marrow_serve.served_model_id(model_path.clone())
+    let model_json = marrow_serve.quoted_model_id(model_id.clone())
     if cuda_dev_opt is .Some(dv) {
         let src = ServeGpuSys.set_device(dv)
         if src != 0i32 {
@@ -1080,6 +1264,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
 
     let poller_opt: Option<std.sys.Poller> = try {
         let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable)) catch { _ => {} }
         .Some(move p)
     } catch {
         _ => .None
@@ -1130,6 +1315,14 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 let fd_raw = idles[ii].raw_fd
                 let state = read_inbox(fd_raw, mut idles[ii].inbox)
                 let closed = state is .Eof
+                if state is .Oversized {
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(413u32, "Payload Too Large", "application/json", format_error_json("request exceeds 16 MiB body limit"), false))
+                    serve_metrics.http_errors_total += 1u64
+                    handled += 1u64
+                    close_raw_fd(fd_raw)
+                    try { let _ = idles.remove(ii)? } catch { _ => {} }
+                    continue
+                }
                 if (state is .Failed) || (closed && idles[ii].inbox.is_empty()) {
                     close_raw_fd(fd_raw)
                     try { let _ = idles.remove(ii)? } catch { _ => {} }
@@ -1138,7 +1331,33 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
 
                 let drop_conn = false
                 let move_to_gen = false
-                if marrow_serve.request_total_len(idles[ii].inbox.view_of()) is .Some(req_len) {
+                let ready_len: Option<u64> = match marrow_serve.check_request_framing(idles[ii].inbox.view_of()) {
+                    .Ready { len } => .Some(len)
+                    .BadRequest => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("malformed HTTP framing"), false))
+                        serve_metrics.http_errors_total += 1u64
+                        handled += 1u64
+                        drop_conn = true
+                        .None
+                    }
+                    .PayloadTooLarge => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(413u32, "Payload Too Large", "application/json", format_error_json("request body exceeds 16 MiB limit"), false))
+                        serve_metrics.http_errors_total += 1u64
+                        handled += 1u64
+                        drop_conn = true
+                        .None
+                    }
+                    .Incomplete => {
+                        if closed && !idles[ii].inbox.is_empty() {
+                            let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("incomplete HTTP request"), false))
+                            serve_metrics.http_errors_total += 1u64
+                            handled += 1u64
+                            drop_conn = true
+                        }
+                        .None
+                    }
+                }
+                if ready_len is .Some(req_len) {
                     let req_slice = idles[ii].inbox.view_of()[0u64..req_len]
                     let req_opt = marrow_serve.parse_http_request(req_slice)
                     if req_opt is .Some(req) {
@@ -1445,13 +1664,24 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                             msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: "system", content: st, tool_call_id: "", tool_calls_json: "" })
                                         }
                                     }
+                                    let anth_msg_count: u64 = 0u64
                                     if xr.get("messages") is .Some(mv) {
-                                        let mit = mv.elems()
-                                        while mit.next(mv) is .Some(mitem) {
-                                            let role = if mitem.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
-                                            let content = if mitem.get("content") is .Some(cv) { extract_content_text(cv) } else { "" }
-                                            msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role.clone(), content: content, tool_call_id: "", tool_calls_json: "" })
+                                        if mv.kind() == std.json.Kind.Array {
+                                            let mit = mv.elems()
+                                            while mit.next(mv) is .Some(mitem) {
+                                                let role = if mitem.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
+                                                let content = if mitem.get("content") is .Some(cv) { extract_content_text(cv) } else { "" }
+                                                msgs_ext.push(marrow_tokenizer.ChatMessageExt { role: role.clone(), content: content, tool_call_id: "", tool_calls_json: "" })
+                                                anth_msg_count += 1u64
+                                            }
                                         }
+                                    }
+                                    if anth_msg_count == 0u64 {
+                                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("messages must be a non-empty array"), ka))
+                                        serve_metrics.http_errors_total += 1u64
+                                        handled += 1u64
+                                        if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                        continue
                                     }
                                 } else {
                                     if xr.get("instructions") is .Some(iv) {
@@ -1582,6 +1812,9 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         ttft_ms: 0.0f64,
                                         start_ns: std.perf.now_ns(),
                                         first_tok_ns: 0u64,
+                                        choice_first_tok_ns: 0u64,
+                                        total_decode_ns: 0u64,
+                                        total_decode_steps: 0u64,
                                         finish_reason: "length",
                                     })
                                     move_to_gen = true
@@ -1755,6 +1988,9 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         ttft_ms: 0.0f64,
                                         start_ns: std.perf.now_ns(),
                                         first_tok_ns: 0u64,
+                                        choice_first_tok_ns: 0u64,
+                                        total_decode_ns: 0u64,
+                                        total_decode_steps: 0u64,
                                         finish_reason: "length",
                                     })
                                     move_to_gen = true
@@ -1859,6 +2095,9 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         ttft_ms: 0.0f64,
                                         start_ns: std.perf.now_ns(),
                                         first_tok_ns: 0u64,
+                                        choice_first_tok_ns: 0u64,
+                                        total_decode_ns: 0u64,
+                                        total_decode_steps: 0u64,
                                         finish_reason: "length",
                                     })
                                     move_to_gen = true
@@ -1877,6 +2116,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         }
                     } else {
                         let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response(400u32, "Bad Request", "application/json", "{\"error\":\"bad request\"}"))
+                        serve_metrics.http_errors_total += 1u64
                         handled += 1u64
                         drop_conn = true
                     }
@@ -2006,9 +2246,12 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         if is_first {
                             gens[gi].prefill_idx += 1u64
                             let now_ns = std.perf.now_ns()
-                            gens[gi].first_tok_ns = now_ns
-                            gens[gi].ttft_ms = (now_ns - gens[gi].start_ns).to_f64() / 1.0e6f64
-                            serve_metrics.ttft.observe(gens[gi].ttft_ms / 1000.0f64)
+                            gens[gi].choice_first_tok_ns = now_ns
+                            if gens[gi].choice_idx == 0u64 {
+                                gens[gi].first_tok_ns = now_ns
+                                gens[gi].ttft_ms = (now_ns - gens[gi].start_ns).to_f64() / 1.0e6f64
+                                serve_metrics.ttft.observe(gens[gi].ttft_ms / 1000.0f64)
+                            }
                         }
                         let next_tok: i64 = if used_gpu_greedy {
                             greedy_toks[bi].to_i64()
@@ -2148,31 +2391,60 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
 
                         if done {
                             let fin_ns = std.perf.now_ns()
-                            if fin_ns >= gens[gi].start_ns {
-                                serve_metrics.e2e.observe((fin_ns - gens[gi].start_ns).to_f64() / 1.0e9f64)
+                            if gens[gi].gen_u.len() > 1u64 && gens[gi].choice_first_tok_ns > 0u64 && fin_ns >= gens[gi].choice_first_tok_ns {
+                                let choice_dec_ns = fin_ns - gens[gi].choice_first_tok_ns
+                                let choice_steps = gens[gi].gen_u.len() - 1u64
+                                gens[gi].total_decode_ns += choice_dec_ns
+                                gens[gi].total_decode_steps += choice_steps
+                                let dec_s = choice_dec_ns.to_f64() / 1.0e9f64
+                                serve_metrics.tpot.observe(dec_s / choice_steps.to_f64())
                             }
-                            if gens[gi].gen_u.len() > 1u64 && gens[gi].first_tok_ns > 0u64 && fin_ns >= gens[gi].first_tok_ns {
-                                let dec_s = (fin_ns - gens[gi].first_tok_ns).to_f64() / 1.0e9f64
-                                serve_metrics.tpot.observe(dec_s / (gens[gi].gen_u.len() - 1u64).to_f64())
+                            if (gens[gi].stream_sse || gens[gi].extra_n_left == 0u64) && fin_ns >= gens[gi].start_ns {
+                                serve_metrics.e2e.observe((fin_ns - gens[gi].start_ns).to_f64() / 1.0e9f64)
                             }
                             if gens[gi].stream_sse {
                                 park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
-                                if gens[gi].buffer_tools && !text_out.is_empty() {
-                                    if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
-                                        let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
-                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(tc_chunk))
-                                        gens[gi].finish_reason = "tool_calls"
+                                if (gens[gi].buffer_tools || !gens[gi].tool_stream_decided) && !text_out.is_empty() {
+                                    if gens[gi].buffer_tools {
+                                        if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
+                                            let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(tc_chunk))
+                                            gens[gi].finish_reason = "tool_calls"
+                                        } else {
+                                            let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
+                                        }
                                     } else {
                                         let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
                                         let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
                                     }
-                                } else if gens[gi].api_format == 0u8 {
-                                    let (rf, cf) = gens[gi].reasoning_parser.flush()
-                                    if !rf.is_empty() {
-                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), rf)))
+                                } else {
+                                    let detok_tail = gens[gi].stream_detok.flush()
+                                    if !detok_tail.is_empty() {
+                                        if gens[gi].api_format == 0u8 {
+                                            let (r_tail, c_tail) = gens[gi].reasoning_parser.push_delta(detok_tail)
+                                            if !r_tail.is_empty() {
+                                                let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), r_tail)))
+                                            }
+                                            if !c_tail.is_empty() {
+                                                let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), c_tail)))
+                                            }
+                                        } else if gens[gi].api_format == 1u8 {
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_text_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), detok_tail)))
+                                        } else if gens[gi].api_format == 2u8 {
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.format_anthropic_sse_delta(detok_tail))
+                                        } else {
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.format_responses_sse_delta(gens[gi].request_id.clone(), detok_tail))
+                                        }
                                     }
-                                    if !cf.is_empty() {
-                                        let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), cf)))
+                                    if gens[gi].api_format == 0u8 {
+                                        let (rf, cf) = gens[gi].reasoning_parser.flush()
+                                        if !rf.is_empty() {
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), rf)))
+                                        }
+                                        if !cf.is_empty() {
+                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), cf)))
+                                        }
                                     }
                                 }
                                 let terminal = if gens[gi].api_format == 2u8 {
@@ -2204,6 +2476,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     let (ns, cn) = checkout_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
                                     gens[gi].slot = ns
                                     gens[gi].prefill_idx = cn
+                                    gens[gi].choice_first_tok_ns = 0u64
                                     gens[gi].gen_u.clear()
                                     gens[gi].history.clear()
                                     for hi in 0u64..gens[gi].prompt_ids.len() { gens[gi].history.push(gens[gi].prompt_ids[hi].to_i64()) }
@@ -2211,7 +2484,12 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gens[gi].emitted_bytes = 0u64
                                     gens[gi].grammar_bytes = 0u64
                                     gens[gi].finish_reason = "length"
+                                    gens[gi].stream_detok = marrow_tokenizer.StreamDetokenizer.new()
+                                    gens[gi].reasoning_parser = marrow_serve.ReasoningStreamParser.new(reasoning_budget, false)
                                     gens[gi].rng = marrow_core.PhiloxState { seed: gens[gi].base_seed + gens[gi].choice_idx, offset: 0u64 }
+                                    if gens[gi].extra_samp.mirostat_mode == 1i64 || gens[gi].extra_samp.mirostat_mode == 2i64 {
+                                        gens[gi].mirostat_state = .Some(marrow_nn.MirostatV2State.new(gens[gi].extra_samp.mirostat_tau, gens[gi].extra_samp.mirostat_eta))
+                                    }
                                     if gens[gi].use_grammar {
                                         gens[gi].gstate = marrow_grammar.GrammarState.new(gens[gi].schema)
                                     }
@@ -2233,14 +2511,30 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     }
                 }
             } else if !did_prefill {
-                // Idle: yield briefly via poller timeout (2 ms) so CPU stays cool.
-                match move poller_opt {
-                    .Some(p) => {
-                        poll_events.clear()
-                        let _ = std.sys.Poll.wait(mut p, mut poll_events, .Some(2000000u64)) catch { _ => 0u64 }
-                        poller_opt = .Some(move p)
+                // Idle: wait on listener + idle client FDs for readable events (50 ms max timeout).
+                let has_buffered = false
+                for ki in 0u64..idles.len() {
+                    if !idles[ki].waiting && !idles[ki].inbox.is_empty() {
+                        has_buffered = true
+                        break
                     }
-                    .None => { poller_opt = .None }
+                }
+                if !has_buffered {
+                    match move poller_opt {
+                        .Some(p) => {
+                            for ki in 0u64..idles.len() {
+                                let rfd = idles[ki].raw_fd
+                                std.sys.Poll.register(mut p, rfd, std.sys.Token { raw: ki + 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable)) catch { _ => {} }
+                            }
+                            poll_events.clear()
+                            let _ = std.sys.Poll.wait(mut p, mut poll_events, .Some(50_000_000u64)) catch { _ => 0u64 }
+                            for ki in 0u64..idles.len() {
+                                std.sys.Poll.deregister(mut p, idles[ki].raw_fd) catch { _ => {} }
+                            }
+                            poller_opt = .Some(move p)
+                        }
+                        .None => { poller_opt = .None }
+                    }
                 }
             }
             // A reset can cancel the entire batch before decode.

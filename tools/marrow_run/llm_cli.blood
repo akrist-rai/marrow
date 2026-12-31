@@ -1010,6 +1010,37 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
                                     for ti in 0u64..vlen { tok_arr.push(tok.id_to_token_vec[ti].clone()) }
                                     kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.model", vtype: 8u32, s_val: "gpt2", u64_val: 0u64, f32_val: 0.0f32 })
                                     kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.tokens", vtype: 9u32, s_val: "", u64_val: 0u64, f32_val: 0.0f32, str_arr: move tok_arr })
+                                    let merge_entries = tok.bpe_merges.entries()
+                                    if !merge_entries.is_empty() {
+                                        let max_rank: u64 = 0u64
+                                        for mi in 0u64..merge_entries.len() {
+                                            let rk = merge_entries[mi].1.to_u64()
+                                            if rk > max_rank { max_rank = rk }
+                                        }
+                                        let slots = max_rank + 1u64
+                                        if slots <= 2_000_000u64 {
+                                            let ordered = Vec.with_capacity<str>(slots)
+                                            for _si in 0u64..slots { ordered.push("") }
+                                            for mi in 0u64..merge_entries.len() {
+                                                let rk = merge_entries[mi].1.to_u64()
+                                                let kb = std.bytes.of_str(merge_entries[mi].0)
+                                                let pair_b = std.bytes.Bytes.with_capacity(kb.len())
+                                                for bi in 0u64..kb.len() {
+                                                    pair_b.push_byte(if kb[bi] == 0u8 { 32u8 } else { kb[bi] })
+                                                }
+                                                if rk < slots {
+                                                    ordered[rk] = std.bytes.Bytes.into_str_lossy(move pair_b)
+                                                }
+                                            }
+                                            let merges_arr = Vec.with_capacity<str>(merge_entries.len())
+                                            for oi in 0u64..ordered.len() {
+                                                if !ordered[oi].is_empty() { merges_arr.push(ordered[oi].clone()) }
+                                            }
+                                            if !merges_arr.is_empty() {
+                                                kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.merges", vtype: 9u32, s_val: "", u64_val: 0u64, f32_val: 0.0f32, str_arr: move merges_arr })
+                                            }
+                                        }
+                                    }
                                     if hcfg.bos_token_id >= 0i64 {
                                         kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.bos_token_id", vtype: 4u32, s_val: "", u64_val: hcfg.bos_token_id.to_u64(), f32_val: 0.0f32 })
                                     }
@@ -1221,8 +1252,20 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
             let cb = std.sys.Fs.read("${model_path}/config.json") catch {
                 err => { emit_error(json_mode, 5u8, "failed reading config.json: ${std.text.show(err)}"); return 5u8 }
             }
-            marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .None, max_seq, marrow_nn.DecodeMode.Fp16, 64u64, kv_dt) catch {
-                err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+            let idx_opt: Option<Vec<u8>> = try {
+                let ib = std.sys.Fs.read("${model_path}/model.safetensors.index.json")?
+                .Some(move ib)
+            } catch {
+                _ => .None
+            }
+            if idx_opt is .Some(ib) {
+                marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .Some(ib.view_of()), max_seq, marrow_nn.DecodeMode.Fp16, 64u64, kv_dt) catch {
+                    err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+                }
+            } else {
+                marrow_nn.load_hf_generator(model_path.clone(), cb.view_of(), .None, max_seq, marrow_nn.DecodeMode.Fp16, 64u64, kv_dt) catch {
+                    err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
+                }
             }
         }
     }
@@ -1235,6 +1278,13 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
     let nll_sum: f64 = 0.0f64
     let scored: u64 = 0u64
     let vocab = g.plan.shape.vocab
+    for ci in 0u64..limit {
+        if ids_u[ci].to_u64() >= vocab {
+            provide { RunKvInferBackend } { g.close() catch { _ => {} } }
+            emit_error(json_mode, 6u8, "token id ${ids_u[ci]} out of model vocab range [0, ${vocab})")
+            return 6u8
+        }
+    }
     provide { RunKvInferBackend } {
         let win_start: u64 = 0u64
         let prev_end: u64 = 0u64
@@ -1255,6 +1305,11 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
                 let nxt_tok = ids_u[pos + 1u64].to_u64()
                 let lv = g.step_logits([cur_tok]) catch {
                     err => { g.close() catch { _ => {} }; emit_error(json_mode, 7u8, "perplexity forward failed: ${std.text.show(err)}"); return 7u8 }
+                }
+                if nxt_tok >= vocab || nxt_tok >= lv.len() || vocab > lv.len() {
+                    g.close() catch { _ => {} }
+                    emit_error(json_mode, 6u8, "target token id ${nxt_tok} out of logits range [0, ${lv.len()})")
+                    return 6u8
                 }
                 let mval: f64 = -1.0e38f64
                 for vi in 0u64..vocab {
@@ -1692,7 +1747,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return run_generate_cpu(
             model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
             max_tokens, explicit_limit, max_seq, dmode, group_size, cpu_cfg, stop_strings.view_of(),
-            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think, mut run_gram,
+            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+            trace_path, view_path, mut run_gram,
         )
     }
 
@@ -1732,7 +1788,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             return run_generate_cpu(
                 model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, group_size, hyb_cfg, stop_strings.view_of(),
-                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think, mut run_gram,
+                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+                trace_path, view_path, mut run_gram,
             )
         }
         if plan.gpu_layers < plan.depth {
@@ -1743,7 +1800,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             return run_generate_hybrid_offload(
                 model_path, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, kv_dt, group_size, plan.gpu_layers, plan.depth,
-                hyb_cfg, stop_strings.view_of(), stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, no_think, mut run_gram,
+                hyb_cfg, stop_strings.view_of(), stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, no_think,
+                trace_path, view_path, mut run_gram,
             )
         }
     }

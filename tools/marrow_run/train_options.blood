@@ -18,11 +18,20 @@ fn train_paths_overlap(a: str, b: str) -> bool needs { std.sys.Fs } {
     x == y || (flavor == std.path.PathFlavor.Windows && std.text.eq_ignore_ascii_case(x, y)) || same_train_file(x, y)
 }
 
-fn training_path_error(data: str, log: str, output: str, resume: str, base: str, live: str) -> str needs { std.sys.Fs } {
+fn training_path_error(data: str, log: str, output: str, resume: str, base: str, live: str, trace: str) -> str needs { std.sys.Fs } {
     if train_paths_overlap(log, live) { return "--live-telemetry and --telemetry need distinct files" }
+    if train_paths_overlap(log, trace) { return "--trace and --telemetry need distinct files" }
+    if train_paths_overlap(live, trace) { return "--trace and --live-telemetry need distinct files" }
     let err = train_output_error(data, log, output, resume, base, "--telemetry")
-    if !err.is_empty() || live.is_empty() { return err }
-    train_output_error(data, live, output, resume, base, "--live-telemetry")
+    if !err.is_empty() { return err }
+    if !live.is_empty() {
+        let lerr = train_output_error(data, live, output, resume, base, "--live-telemetry")
+        if !lerr.is_empty() { return lerr }
+    }
+    if !trace.is_empty() {
+        return train_output_error(data, trace, output, resume, base, "--trace")
+    }
+    ""
 }
 
 fn train_output_error(data: str, log: str, output: str, resume: str, base: str, flag: str) -> str needs { std.sys.Fs } {
@@ -67,7 +76,7 @@ fn train_flag(cmd: str, option: str) -> bool {
 fn train_value(cmd: str, option: str) -> bool {
     if option == "--format" { return true }
     if cmd != "merge-lora" && (option == "--device" || option == "--data" || option == "--seq-len") { return true }
-    if (cmd == "train" || cmd == "finetune") && (option == "--steps" || option == "--grad-accum" || option == "--lr" || option == "--telemetry" || option == "--live-telemetry") { return true }
+    if (cmd == "train" || cmd == "finetune") && (option == "--steps" || option == "--grad-accum" || option == "--lr" || option == "--telemetry" || option == "--live-telemetry" || option == "--trace") { return true }
     if cmd == "train" { return option == "--arch" || option == "--resume" || option == "--save-ckpt" }
     if cmd == "eval" { return option == "--adapter" || option == "--chunk-ce" }
     if cmd == "merge-lora" { return option == "--adapter" || option == "--out" || option == "--dtype" }

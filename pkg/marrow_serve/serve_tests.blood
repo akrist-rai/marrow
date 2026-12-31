@@ -344,3 +344,56 @@ test "serve_router_auth_completions_and_sse_role_chunk" {
         assert(str_has(resp_200, "\"object\":\"text_completion\""))
     }
 }
+
+test "serve_json_accepts_openai_sdk_null_fields_and_escapes_control_chars" {
+    let chat_body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"tool_call_id\":null,\"tool_calls\":null}],\"max_tokens\":null,\"max_completion_tokens\":null,\"temperature\":null,\"top_p\":null,\"top_k\":null,\"min_p\":null,\"seed\":null,\"logprobs\":null,\"top_logprobs\":null,\"n\":null,\"presence_penalty\":null,\"frequency_penalty\":null,\"repetition_penalty\":null,\"repeat_last_n\":null,\"tool_choice\":null,\"tools\":null}"
+    let creq = parse_chat_completion_req(chat_body)?
+    assert(creq.max_tokens == 128u64 && creq.n == 1u64 && creq.seed == -1i64)
+    assert(creq.tools_json.is_empty() && creq.tool_choice.is_empty())
+    assert(creq.messages.len() == 1u64 && creq.messages[0u64].tool_call_id.is_empty())
+
+    let txt_body = "{\"model\":\"m\",\"prompt\":\"hi\",\"max_tokens\":null,\"temperature\":null,\"top_p\":null,\"top_k\":null,\"min_p\":null,\"seed\":null,\"logprobs\":null,\"top_logprobs\":null,\"n\":null,\"presence_penalty\":null,\"frequency_penalty\":null,\"repetition_penalty\":null,\"repeat_last_n\":null}"
+    let treq = parse_text_completion_req(txt_body)?
+    assert(treq.prompt == "hi" && treq.max_tokens == 128u64 && !treq.logprobs && treq.n == 1u64)
+
+    let out = std.bytes.Bytes.new()
+    let ctrl_in = std.bytes.Bytes.new()
+    ctrl_in.push_byte(0u8)
+    ctrl_in.push_byte(8u8)
+    ctrl_in.push_byte(12u8)
+    ctrl_in.push_byte(31u8)
+    push_json_string(mut out, std.bytes.Bytes.into_str_lossy(move ctrl_in))
+    let escaped = std.bytes.Bytes.into_str_lossy(move out)
+    assert(escaped == "\"\\u0000\\b\\f\\u001f\"")
+}
+
+test "serve_http_framing_rejects_bad_content_length_and_malformed_chunks" {
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n12345")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n")) is .PayloadTooLarge)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzzzz\r\nhi\r\n0\r\n\r\n")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1000001\r\n0\r\n\r\n")) is .PayloadTooLarge)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")) is .BadRequest)
+    assert(check_request_framing(std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")) is .Ready { .. })
+}
+
+test "serve_tool_calls_string_args_think_strip_and_reasoning_budget_no_close_leak" {
+    let tc_str = format_tool_calls_array("{\"name\":\"lookup\",\"arguments\":\"{\\\"id\\\":7}\"}", "call_s").get()?
+    assert(str_has(tc_str, "\"name\":\"lookup\""))
+    assert(str_has(tc_str, "\\\"id\\\":7"))
+
+    let tc_think = format_tool_calls_array("<think>checking tool</think>\n{\"name\":\"ping\",\"arguments\":{\"ok\":true}}", "call_t").get()?
+    assert(str_has(tc_think, "\"name\":\"ping\""))
+    assert(str_has(tc_think, "ok"))
+
+    let rp = ReasoningStreamParser.new(1u64, false)
+    let (r0, c0) = rp.push_delta("<think>first")
+    assert(r0 == "first" && c0.is_empty() && rp.saw_close)
+    let (r1, c1) = rp.push_delta("more</th")
+    assert(r1.is_empty() && c1 == "more")
+    let (r2, c2) = rp.push_delta("ink>Answer")
+    assert(r2.is_empty() && c2 == "Answer")
+    assert(!str_has("${c0}${c1}${c2}", "</think>"))
+}

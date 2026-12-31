@@ -287,7 +287,7 @@ fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { st
     if free_b == 0u64 { free_b = 8192u64 * 1024u64 * 1024u64 }
     let rec = marrow_io.recommend_fit_with_storage(fshape, free_b, max_seq, weights, scratch)
     let wm = if rec.weight_mode == 0u8 { "f32" } else if rec.weight_mode == 1u8 { "fp16" } else if rec.weight_mode == 2u8 { "int8" } else { "int4" }
-    let kv = if rec.kv_dtype == 0u8 { "f32" } else if rec.kv_dtype == 1u8 { "fp16" } else { "int8" }
+    let kv = if rec.kv_dtype == 0u8 { "f32" } else if rec.kv_dtype == 1u8 { "fp16" } else if rec.kv_dtype == 3u8 { "q4_0" } else { "int8" }
     .Ok("{\"status\":\"ok\",\"fits\":${rec.fits},\"weight_mode\":\"${wm}\",\"kv_dtype\":\"${kv}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"total_bytes\":${rec.report.total_bytes}}")
 }
 
@@ -595,7 +595,29 @@ fn contains_ci(hay: str, needle: str) -> bool {
     false
 }
 
+fn mcp_paths_overlap(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let flavor = std.path.host_flavor()
+    let x = std.sys.Fs.resolve(a.clone()) catch { _ => std.path.normalize_in(flavor, a) }
+    let y = std.sys.Fs.resolve(b.clone()) catch { _ => std.path.normalize_in(flavor, b) }
+    if x == y || (flavor == std.path.PathFlavor.Windows && std.text.eq_ignore_ascii_case(x.clone(), y.clone())) {
+        return true
+    }
+    let left = std.sys.Fs.stat(x) catch { _ => return false }
+    let right = std.sys.Fs.stat(y) catch { _ => return false }
+    let .Some(id) = left.file_id() else { return false }
+    right.file_id() == .Some(id)
+}
+
 fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_size: u64) -> Result<str, str> needs { std.sys.Fs, McpDiskFs } {
+    if mcp_paths_overlap(model_path.clone(), out_path.clone()) {
+        return .Err("out_path must be distinct from model_path")
+    }
+    let is_i4 = mode_req == "i4" || mode_req == "int4"
+    if is_i4 && (group_size % 2u64 != 0u64) {
+        return .Err("group_size must be even for i4 quantization")
+    }
     let fsize = mcp_file_size(model_path.clone())
     if fsize > 4294967296u64 {
         return .Err("model exceeds 4 GiB in-memory quantize limit; use marrow_run quantize for streaming quantization")
@@ -618,33 +640,32 @@ fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_siz
     }
     let out_map = Map.new<str, marrow_core.Tensor>()
     let quantized_count: u64 = 0u64
-    let is_i4 = mode_req == "i4" || mode_req == "int4"
     let ents = loaded.entries()
     for ei in 0u64..ents.len() {
         let name = ents[ei].0.clone()
         let t = ents[ei].1
-        let meta = src_ctx.resolve_meta(t) catch { _ => continue }
-        let fdata = src_ctx.to_f32_vec(t) catch { _ => continue }
+        let meta = src_ctx.resolve_meta(t) catch { err => return .Err("cannot quantize ${name}: ${std.text.show(err)}") }
+        let fdata = src_ctx.to_f32_vec(t) catch { err => return .Err("cannot quantize ${name}: ${std.text.show(err)}") }
         let is_skip = meta.rank != 2u8 || contains_ci(name.clone(), "norm") || contains_ci(name.clone(), "emb")
         if is_skip {
             let sh = Vec.with_capacity<u64>(meta.rank.to_u64())
             for ri in 0u64..meta.rank.to_u64() { sh.push(meta.shape[ri]) }
-            let nt = out_ctx.from_f32_slice(fdata.view_of(), sh.view_of(), false) catch { _ => continue }
+            let nt = out_ctx.from_f32_slice(fdata.view_of(), sh.view_of(), false) catch { err => return .Err("cannot copy ${name}: ${std.text.show(err)}") }
             out_map.insert(name, nt)
         } else if is_i4 && group_size > 0u64 && (meta.shape[1u64] % group_size == 0u64) && (meta.shape[1u64] % 2u64 == 0u64) {
-            let qw = marrow_core.quantize_int4_groupwise(fdata.view_of(), meta.shape[0u64], meta.shape[1u64], group_size) catch { _ => continue }
+            let qw = marrow_core.quantize_int4_groupwise(fdata.view_of(), meta.shape[0u64], meta.shape[1u64], group_size) catch { err => return .Err("i4 quantize failed for ${name}: ${std.text.show(err)}") }
             let groups = qw.cols / qw.group_size
-            let qt = out_ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, false) catch { _ => continue }
-            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], false) catch { _ => continue }
-            let zt = out_ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], false) catch { _ => continue }
+            let qt = out_ctx.from_raw_bytes(qw.packed.view_of(), [qw.rows, qw.cols / 2u64], marrow_core.DType.U8, false) catch { err => return .Err("i4 qweight failed for ${name}: ${std.text.show(err)}") }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows, groups], false) catch { err => return .Err("i4 scales failed for ${name}: ${std.text.show(err)}") }
+            let zt = out_ctx.from_f32_slice(qw.zeros.view_of(), [qw.rows, groups], false) catch { err => return .Err("i4 zeros failed for ${name}: ${std.text.show(err)}") }
             out_map.insert("${name}.qweight", qt)
             out_map.insert("${name}.scales", st)
             out_map.insert("${name}.zeros", zt)
             quantized_count += 1u64
         } else {
-            let qw = marrow_core.quantize_int8_per_channel(fdata.view_of(), meta.shape[0u64], meta.shape[1u64]) catch { _ => continue }
-            let qt = out_ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, false) catch { _ => continue }
-            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], false) catch { _ => continue }
+            let qw = marrow_core.quantize_int8_per_channel(fdata.view_of(), meta.shape[0u64], meta.shape[1u64]) catch { err => return .Err("i8 quantize failed for ${name}: ${std.text.show(err)}") }
+            let qt = out_ctx.from_raw_bytes(qw.qdata.view_of(), [qw.rows, qw.cols], marrow_core.DType.I8, false) catch { err => return .Err("i8 qweight failed for ${name}: ${std.text.show(err)}") }
+            let st = out_ctx.from_f32_slice(qw.scales.view_of(), [qw.rows], false) catch { err => return .Err("i8 scales failed for ${name}: ${std.text.show(err)}") }
             out_map.insert("${name}.qweight", qt)
             out_map.insert("${name}.scales", st)
             quantized_count += 1u64
@@ -654,7 +675,7 @@ fn tool_marrow_quantize(model_path: str, out_path: str, mode_req: str, group_siz
         _ => return .Err("failed serializing safetensors")
     }
     let out_len = st_bytes.len()
-    std.sys.Fs.write(out_path.clone(), st_bytes) catch {
+    std.sys.Fs.write_atomic(out_path.clone(), st_bytes.view_of()) catch {
         _ => return .Err("failed writing output file")
     }
     let out = std.bytes.Bytes.new()
@@ -758,10 +779,22 @@ fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio,
         let .Some(params) = root.get("params") else { return reply_tool_error(id_raw, "missing params") }
         let .Some(tname) = text_arg(params, "name", "") else { return reply_tool_error(id_raw, "name must be a string") }
         if tname.is_empty() { return reply_tool_error(id_raw, "missing tool name") }
-        if params.get("arguments").is_none() && tname != "marrow_info" && tname != "marrow_doctor" && tname != "marrow_models" {
-            return reply_tool_error(id_raw, "missing arguments")
+        let args_opt = params.get("arguments")
+        let is_zero_arg = tname == "marrow_info" || tname == "marrow_doctor" || tname == "marrow_models"
+        let args = match args_opt {
+            .None => {
+                if !is_zero_arg { return reply_tool_error(id_raw, "missing arguments") }
+                params
+            }
+            .Some(node) => {
+                if node.kind() == std.json.Kind.Null {
+                    if !is_zero_arg { return reply_tool_error(id_raw, "missing arguments") }
+                    params
+                } else {
+                    node
+                }
+            }
         }
-        let args = params.get("arguments") ?? params
         match call_tool(mut cache, tname, args) {
             .Ok(payload) => mcp_reply_text(id_raw, payload, false)
             .Err(message) => reply_tool_error(id_raw, message)

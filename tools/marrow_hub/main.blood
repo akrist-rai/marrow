@@ -6,7 +6,7 @@ const HELP: str = "marrow_hub resolve hf://org/repo[:file] [--revision COMMIT]\n
 fn run(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
     let action = args[0u64]
     let uri = ""
-    let revision = "main"
+    let revision = ""
     let pinned = false
     let offline = false
     let i = 1u64

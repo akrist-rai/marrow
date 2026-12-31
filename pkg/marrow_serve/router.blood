@@ -184,53 +184,88 @@ pub fn format_metrics_prometheus_full(
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+fn strip_leading_think_block(text: str) -> str {
+    let bs = std.bytes.of_str(text.clone())
+    let start: u64 = 0u64
+    while start < bs.len() && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 10u8 || bs[start] == 13u8) {
+        start += 1u64
+    }
+    let trimmed = if start > 0u64 {
+        let out = std.bytes.Bytes.new()
+        for i in start..bs.len() { out.push_byte(bs[i]) }
+        std.bytes.Bytes.into_str_lossy(move out)
+    } else {
+        text.clone()
+    }
+    if !trimmed.starts_with("<think>") { return trimmed }
+    let pair_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(trimmed.clone(), "</think>")?) } catch { _ => .None }
+    match pair_opt {
+        .Some(pair) => {
+            let ab = std.bytes.of_str(pair.after.clone())
+            let s2: u64 = 0u64
+            while s2 < ab.len() && (ab[s2] == 32u8 || ab[s2] == 9u8 || ab[s2] == 10u8 || ab[s2] == 13u8) {
+                s2 += 1u64
+            }
+            let out2 = std.bytes.Bytes.new()
+            for i in s2..ab.len() { out2.push_byte(ab[i]) }
+            std.bytes.Bytes.into_str_lossy(move out2)
+        }
+        .None => trimmed
+    }
+}
+
 /// Extract `{"name":"...","arguments":{...}}` into OpenAI `tool_calls` JSON when valid.
 pub fn format_tool_calls_array(raw_json: str, call_id: str) -> Option<str> {
-    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(raw_json)) catch { _ => return .None }
+    let clean_json = strip_leading_think_block(raw_json)
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(clean_json.clone())) catch { _ => return .None }
     let root = doc.root()
     let .Some(nv) = root.get("name") else { return .None }
     let .Some(fname) = nv.as_str() else { return .None }
     let args_s = "{}"
-    let raw_bs = std.bytes.of_str(raw_json)
-    // Locate raw arguments JSON span for lossless forwarding.
-    if root.get("arguments") is .Some(_av) {
-        let key_tag = "\"arguments\""
-        let kb = std.bytes.of_str(key_tag)
-        if raw_bs.len() > kb.len() {
-            for i in 0u64..(raw_bs.len() - kb.len()) {
-                let ok = true
-                for j in 0u64..kb.len() {
-                    if raw_bs[i + j] != kb[j] { ok = false; break }
-                }
-                if ok {
-                    let p = i + kb.len()
-                    while p < raw_bs.len() && (raw_bs[p] == 32u8 || raw_bs[p] == 9u8 || raw_bs[p] == 10u8 || raw_bs[p] == 13u8 || raw_bs[p] == 58u8) { p += 1u64 }
-                    if p < raw_bs.len() && raw_bs[p] == 123u8 {
-                        let depth: i64 = 0i64
-                        let in_s = false
-                        let esc = false
-                        let s0 = p
-                        while p < raw_bs.len() {
-                            let ch = raw_bs[p]
-                            if in_s {
-                                if esc { esc = false }
-                                else if ch == 92u8 { esc = true }
-                                else if ch == 34u8 { in_s = false }
-                            } else {
-                                if ch == 34u8 { in_s = true }
-                                else if ch == 123u8 { depth += 1i64 }
-                                else if ch == 125u8 {
-                                    depth -= 1i64
-                                    if depth == 0i64 { p += 1u64; break }
-                                }
-                            }
-                            p += 1u64
-                        }
-                        let ab = std.bytes.Bytes.new()
-                        for k in s0..p { ab.push_byte(raw_bs[k]) }
-                        args_s = std.bytes.Bytes.into_str_lossy(move ab)
+    let raw_bs = std.bytes.of_str(clean_json)
+    // Locate raw arguments JSON span for lossless forwarding, or accept stringified JSON arguments.
+    if root.get("arguments") is .Some(av) {
+        if av.as_str() is .Some(str_args) {
+            args_s = str_args.clone()
+        } else {
+            let key_tag = "\"arguments\""
+            let kb = std.bytes.of_str(key_tag)
+            if raw_bs.len() > kb.len() {
+                for i in 0u64..(raw_bs.len() - kb.len()) {
+                    let ok = true
+                    for j in 0u64..kb.len() {
+                        if raw_bs[i + j] != kb[j] { ok = false; break }
                     }
-                    break
+                    if ok {
+                        let p = i + kb.len()
+                        while p < raw_bs.len() && (raw_bs[p] == 32u8 || raw_bs[p] == 9u8 || raw_bs[p] == 10u8 || raw_bs[p] == 13u8 || raw_bs[p] == 58u8) { p += 1u64 }
+                        if p < raw_bs.len() && raw_bs[p] == 123u8 {
+                            let depth: i64 = 0i64
+                            let in_s = false
+                            let esc = false
+                            let s0 = p
+                            while p < raw_bs.len() {
+                                let ch = raw_bs[p]
+                                if in_s {
+                                    if esc { esc = false }
+                                    else if ch == 92u8 { esc = true }
+                                    else if ch == 34u8 { in_s = false }
+                                } else {
+                                    if ch == 34u8 { in_s = true }
+                                    else if ch == 123u8 { depth += 1i64 }
+                                    else if ch == 125u8 {
+                                        depth -= 1i64
+                                        if depth == 0i64 { p += 1u64; break }
+                                    }
+                                }
+                                p += 1u64
+                            }
+                            let ab = std.bytes.Bytes.new()
+                            for k in s0..p { ab.push_byte(raw_bs[k]) }
+                            args_s = std.bytes.Bytes.into_str_lossy(move ab)
+                        }
+                        break
+                    }
                 }
             }
         }
@@ -707,6 +742,7 @@ pub fn serve_tcp(host: str, port: u16, max_requests: u64) needs { std.sys.Net, s
 pub struct ReasoningStreamParser {
     pub in_think: bool
     pub saw_close: bool
+    pub strip_close_tag: bool
     pub budget_chunks: u64
     pub think_chunks: u64
     pub carry: str
@@ -716,6 +752,7 @@ pub fn ReasoningStreamParser.new(budget_chunks: u64, starts_in_think: bool) -> R
     ReasoningStreamParser {
         in_think: starts_in_think,
         saw_close: false,
+        strip_close_tag: false,
         budget_chunks: budget_chunks,
         think_chunks: 0u64,
         carry: "",
@@ -757,6 +794,21 @@ pub fn ReasoningStreamParser.push_delta(mut p: ReasoningStreamParser, delta: str
     let text = "${p.carry}${delta}"
     p.carry = ""
     if p.saw_close {
+        if p.strip_close_tag {
+            let close_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(text.clone(), "</think>")?) } catch { _ => .None }
+            match close_opt {
+                .Some(pair) => {
+                    p.strip_close_tag = false
+                    return ("", "${pair.before}${pair.after}")
+                }
+                .None => {
+                    let hold = partial_tag_prefix_len(text.clone(), "</think>")
+                    let (emit, keep) = split_suffix_str(text, hold)
+                    p.carry = keep
+                    return ("", emit)
+                }
+            }
+        }
         return ("", text)
     }
     if !p.in_think {
@@ -790,9 +842,8 @@ pub fn ReasoningStreamParser.push_delta(mut p: ReasoningStreamParser, delta: str
             if p.budget_chunks > 0u64 && p.think_chunks >= p.budget_chunks {
                 p.in_think = false
                 p.saw_close = true
-                let full_r = "${emit}${p.carry}"
-                p.carry = ""
-                return (full_r, "")
+                p.strip_close_tag = true
+                return (emit, "")
             }
             return (emit, "")
         }
@@ -804,7 +855,7 @@ pub fn ReasoningStreamParser.flush(mut p: ReasoningStreamParser) -> (str, str) {
     let rem = p.carry.clone()
     p.carry = ""
     if rem.is_empty() { return ("", "") }
-    if p.in_think { (rem, "") } else { ("", rem) }
+    if p.in_think { (rem, "") } else if p.strip_close_tag && rem == "</think>" { ("", "") } else { ("", rem) }
 }
 
 /// Registry mapping named LoRA adapters to local paths for hot-swappable Multi-LoRA routing.

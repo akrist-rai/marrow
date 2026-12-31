@@ -2,6 +2,21 @@
 namespace marrow_serve
 
 pub const MAX_HTTP_BODY_BYTES: u64 = 16777216u64 // 16 MiB
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65536u64 // 64 KiB
+
+pub enum ChunkedStatus {
+    Incomplete
+    Complete { end_pos: u64 }
+    Malformed
+    TooLarge
+}
+
+pub enum RequestFraming {
+    Incomplete
+    Ready { len: u64 }
+    BadRequest
+    PayloadTooLarge
+}
 
 pub struct HttpRequest {
     pub method: str
@@ -75,19 +90,39 @@ pub fn find_header_end(data: [u8]) -> Option<u64> {
     .None
 }
 
-/// Parse Content-Length from raw HTTP header bytes.
-pub fn parse_content_length(data: [u8], header_end: u64) -> u64 {
+/// Parse Content-Length from raw HTTP header bytes with strict validation.
+/// Returns `Ok(None)` when absent, `Ok(Some(n))` when valid, or `Err` on malformed/conflicting values.
+pub fn parse_content_length_checked(data: [u8], header_end: u64) -> Result<Option<u64>, str> {
     let pos: u64 = 0u64
+    let found: Option<u64> = .None
     while pos < header_end {
         let line_end = pos
         while line_end < header_end && data[line_end] != 10u8 { line_end += 1u64 }
         if starts_with_ci_slice(data, pos, line_end, "content-length:") {
             let val_s = trim_ascii(data, pos + 15u64, line_end)
-            return std.num.parse_u64(val_s) catch { _ => 0u64 }
+            if val_s.is_empty() { return .Err("empty Content-Length") }
+            let vbs = std.bytes.of_str(val_s.clone())
+            for vi in 0u64..vbs.len() {
+                if vbs[vi] < 48u8 || vbs[vi] > 57u8 { return .Err("invalid Content-Length") }
+            }
+            let val = std.num.parse_u64(val_s) catch { _ => return .Err("invalid Content-Length") }
+            if found is .Some(prev) {
+                if prev != val { return .Err("conflicting Content-Length") }
+            } else {
+                found = .Some(val)
+            }
         }
         pos = line_end + 1u64
     }
-    0u64
+    .Ok(found)
+}
+
+/// Parse Content-Length from raw HTTP header bytes.
+pub fn parse_content_length(data: [u8], header_end: u64) -> u64 {
+    match parse_content_length_checked(data, header_end) {
+        .Ok(.Some(v)) => v
+        _ => 0u64
+    }
 }
 
 pub fn parse_header_value(data: [u8], header_end: u64, name: str) -> str {
@@ -103,26 +138,48 @@ pub fn parse_header_value(data: [u8], header_end: u64, name: str) -> str {
     ""
 }
 
-pub fn is_chunked_complete(raw: [u8], body_start: u64) -> bool {
+pub fn check_chunked_body(raw: [u8], body_start: u64) -> ChunkedStatus {
     let pos = body_start
     let total: u64 = 0u64
     while pos < raw.len() {
         let le = pos
         while le < raw.len() && raw[le] != 10u8 { le += 1u64 }
-        if le >= raw.len() { return false }
-        let .Some(sz) = parse_hex_u64_checked(trim_ascii(raw, pos, le)) else { return false }
+        if le >= raw.len() {
+            if raw.len() - pos > 1024u64 { return .Malformed }
+            return .Incomplete
+        }
+        let .Some(sz) = parse_hex_u64_checked(trim_ascii(raw, pos, le)) else { return .Malformed }
         pos = le + 1u64
         if sz == 0u64 {
-            return pos < raw.len() && (raw[pos] == 10u8 || (pos + 1u64 < raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8))
+            if pos >= raw.len() { return .Incomplete }
+            if raw[pos] == 10u8 { return .Complete { end_pos: pos + 1u64 } }
+            if raw[pos] == 13u8 {
+                if pos + 1u64 >= raw.len() { return .Incomplete }
+                if raw[pos + 1u64] == 10u8 { return .Complete { end_pos: pos + 2u64 } }
+                return .Malformed
+            }
+            return .Malformed
         }
-        if sz > MAX_HTTP_BODY_BYTES || total > MAX_HTTP_BODY_BYTES - sz { return false }
-        if pos > raw.len() || sz > raw.len() - pos || raw.len() - pos - sz < 2u64 { return false }
+        if sz > MAX_HTTP_BODY_BYTES || total > MAX_HTTP_BODY_BYTES - sz { return .TooLarge }
+        if pos > raw.len() || sz > raw.len() - pos { return .Incomplete }
         total += sz
         pos = pos + sz
-        if pos < raw.len() && raw[pos] == 13u8 { pos += 1u64 }
-        if pos < raw.len() && raw[pos] == 10u8 { pos += 1u64 }
+        if pos >= raw.len() { return .Incomplete }
+        if raw[pos] == 13u8 {
+            if pos + 1u64 >= raw.len() { return .Incomplete }
+            if raw[pos + 1u64] != 10u8 { return .Malformed }
+            pos += 2u64
+        } else if raw[pos] == 10u8 {
+            pos += 1u64
+        } else {
+            return .Malformed
+        }
     }
-    false
+    .Incomplete
+}
+
+pub fn is_chunked_complete(raw: [u8], body_start: u64) -> bool {
+    check_chunked_body(raw, body_start) is .Complete { .. }
 }
 
 fn parse_hex_u64_checked(s: str) -> Option<u64> {
@@ -220,20 +277,44 @@ pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
     })
 }
 
+/// Inspect framing at the front of `raw`, distinguishing incomplete data from malformed/oversized requests.
+pub fn check_request_framing(raw: [u8]) -> RequestFraming {
+    let .Some(body_start) = find_header_end(raw) else {
+        if raw.len() > MAX_HTTP_HEADER_BYTES { return .PayloadTooLarge }
+        return .Incomplete
+    }
+    if body_start > MAX_HTTP_HEADER_BYTES { return .PayloadTooLarge }
+    let te_h = parse_header_value(raw, body_start, "transfer-encoding:")
+    let is_chunked = contains_ci_str(te_h, "chunked")
+    let cl_res = parse_content_length_checked(raw, body_start)
+    let cl_opt = match cl_res {
+        .Ok(opt) => opt
+        .Err(_) => return .BadRequest
+    }
+    if is_chunked {
+        if cl_opt.is_some() { return .BadRequest }
+        return match check_chunked_body(raw, body_start) {
+            .Incomplete => .Incomplete
+            .Complete { end_pos } => .Ready { len: end_pos }
+            .Malformed => .BadRequest
+            .TooLarge => .PayloadTooLarge
+        }
+    }
+    let cl = cl_opt ?? 0u64
+    if cl > MAX_HTTP_BODY_BYTES || cl > 0xFFFF_FFFF_FFFF_FFFFu64 - body_start {
+        return .PayloadTooLarge
+    }
+    let need = body_start + cl
+    if raw.len() >= need { .Ready { len: need } } else { .Incomplete }
+}
+
 /// Returns total consumed bytes if a complete HTTP request sits at the front of `raw`.
 pub fn request_total_len(raw: [u8]) -> Option<u64> {
-    let .Some(body_start) = find_header_end(raw) else { return .None }
-    let te_h = parse_header_value(raw, body_start, "transfer-encoding:")
-    if contains_ci_str(te_h, "chunked") {
-        if !is_chunked_complete(raw, body_start) { return .None }
-        let (_b, end_pos) = decode_chunked_body(raw, body_start)
-        return .Some(end_pos)
+    match check_request_framing(raw) {
+        .Ready { len } => .Some(len)
+        .PayloadTooLarge => .Some(raw.len())
+        _ => .None
     }
-    let cl = parse_content_length(raw, body_start)
-    if cl > MAX_HTTP_BODY_BYTES { return .Some(raw.len()) }
-    if cl > 0xFFFF_FFFF_FFFF_FFFFu64 - body_start { return .Some(raw.len()) }
-    let need = body_start + cl
-    if raw.len() >= need { .Some(need) } else { .None }
 }
 
 pub fn build_http_response_ka(status_code: u32, status_text: str, content_type: str, body: str, keep_alive: bool) -> str {
