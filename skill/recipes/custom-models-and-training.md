@@ -26,16 +26,16 @@ for _step in 0u64..10u64 {
     let loss = marrow_nn.cross_entropy_loss(mut m.ctx, mut m.tape, logits, targets, -100i64, 0.0f32)?
     let _lv = opt.backward_step(mut m.ctx, mut m.tape, loss)?
 }
-opt.release_device_state(mut m.ctx)
+opt.release_device_state(mut m.ctx)?
 ```
 
-Remember to call `opt.release_device_state(mut m.ctx)` and `ema.release(mut ctx)` before exiting GPU contexts to keep live allocations at `0`.
+Remember to call `opt.release_device_state(mut m.ctx)?` and `ema.release(mut ctx)` before exiting GPU contexts to keep live allocations at `0`.
 
 ## 2. Model Zoo (`pkg/marrow_nn/`)
 
 - **Vision** (`models_vision.blood`): `ResNet`, `ConvNeXt`, `ViT`, `UNet`.
 - **Language** (`models_lm.blood`): `CausalLM` (`.llama`, `.qwen3`, `.gemma`, optional `tied_lm_head`) and `MoELM` (returns `(logits, aux_loss)`).
-- **Multimodal** (`vlm.blood`): `VisionEncoderConfig`, `VlmConfig`, `MultimodalProjector`, `VisionLanguageModel`.
+- **Multimodal** (`models_vlm.blood`): `VisionEncoderConfig`, `VlmConfig`, `MultimodalProjector`, `VisionLanguageModel`.
 - **Tensor/Model Parallel & DDP** (`parallel.blood`): `ColumnParallelLinear`, `RowParallelLinear`, `ddp_sync_grads`, and `plan_layer_offload`.
 
 ## 3. Training Primitives (All GPU-Safe)

@@ -260,7 +260,7 @@ fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { st
             }
         }
         let hdr = match hdr_res { .Ok(h) => move h, .Err(_) => return .Err("failed reading GGUF header") }
-        let gm = marrow_io.read_gguf_metadata(hdr.view_of()) catch { _ => return .Err("failed parsing GGUF") }
+        let gm = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), gsz) catch { _ => return .Err("failed parsing GGUF") }
         if McpGpuSys.has_packed_gguf() != 0i32 {
             let (wb, ws) = marrow_io.packed_gguf_storage(hdr.view_of(), gsz, gm.tied_lm_head)
             weights = wb
@@ -293,6 +293,7 @@ fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { st
 
 fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, McpDiskFs } {
     if ends_with_ci(model_path.clone(), ".gguf") {
+        let gsz = mcp_file_size(model_path.clone())
         let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { McpByteSource } {
             try {
                 let (h, _sz) = marrow_io.read_gguf_header_streaming(model_path.clone())?
@@ -302,7 +303,7 @@ fn tool_marrow_inspect(model_path: str) -> Result<str, str> needs { std.sys.Fs, 
             }
         }
         let hdr = match hdr_res { .Ok(h) => move h, .Err(_) => return .Err("failed reading GGUF header") }
-        let gm = marrow_io.read_gguf_metadata(hdr.view_of()) catch { _ => return .Err("failed parsing GGUF") }
+        let gm = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), gsz) catch { _ => return .Err("failed parsing GGUF") }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"status\":\"ok\",\"format\":\"gguf\",\"arch\":\"")
         marrow_core.push_json_escaped(mut out, gm.arch)

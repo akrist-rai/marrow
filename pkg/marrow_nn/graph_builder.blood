@@ -11,10 +11,17 @@ pub struct ModelCtx {
 }
 
 pub fn ModelCtx.new(seed: u64, move name: str) -> ModelCtx {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let nb = std.bytes.of_str(name)
+    for i in 0u64..nb.len() {
+        h = (h ^ nb[i].to_u64()).wrapping_mul(0x0100_0000_01b3u64)
+    }
+    let ctx = marrow_core.Context.default(seed)
+    ctx.set_ctx_id(marrow_core.mix_ctx_id(seed, h))
     let reg = ModuleRegistry.new()
     let root_id = reg.add_module(move name)
     ModelCtx {
-        ctx: marrow_core.Context.default(seed),
+        ctx: move ctx,
         tape: marrow_autograd.Tape.new(),
         reg: move reg,
         root_id: root_id,

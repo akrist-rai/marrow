@@ -453,7 +453,7 @@ pub fn marrow_tokenize_decode_json(
 /// Returns packed marrow version code `major*10000 + minor*100 + patch`.
 @export("marrow_version_code")
 pub fn marrow_version_code() -> u32 {
-    305u32
+    306u32
 }
 
 /// Estimate total decoder weight + KV memory in bytes (F32/FP16/INT8/INT4 modes).

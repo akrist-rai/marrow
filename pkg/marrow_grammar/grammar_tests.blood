@@ -262,3 +262,23 @@ test "wave2 M18b nested union inside multi-tool schema accepts string and null" 
     assert(s_null.accept_bytes(schema, std.bytes.of_str("{\"name\":\"find\",\"arguments\":{\"q\":null}}")))
     assert(s_null.is_complete(schema))
 }
+
+test "wave1 unknown JSON schema type rejected and whitespace runs bounded" {
+    let bad = try {
+        let _s = compile_json_schema_str("{\"type\":\"not_a_real_type\"}")?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(bad)
+
+    let schema = compile_json_schema_str("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}") catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_byte(schema, 32u8))
+    assert(st.accept_byte(schema, 32u8))
+    let m = compute_first_byte_mask(schema, st)
+    assert(!mask_has_byte(m, 32u8) && !mask_has_byte(m, 10u8))
+    assert(mask_has_byte(m, 123u8))
+    assert(!st.accept_byte(schema, 32u8))
+}

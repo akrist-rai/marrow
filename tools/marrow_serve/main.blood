@@ -861,9 +861,17 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         } else if arg == "--lora" && idx + 1u64 < args.len() {
             let spec = args[idx + 1u64].clone()
             let sp_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(spec, "=")?) } catch { _ => .None }
-            if sp_opt is .Some(pair) {
-                lora_reg.register(pair.before.clone(), pair.after.clone())
+            let .Some(pair) = sp_opt else {
+                std.sys.Stdio.write_err_bytes("marrow_serve: invalid --lora '${spec}' (expected name=path)\n") catch { _ => {} }
+                return 2u8
             }
+            let _st = std.sys.Fs.stat(pair.after.clone()) catch {
+                _ => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: --lora adapter path not found: ${pair.after}\n") catch { _ => {} }
+                    return 2u8
+                }
+            }
+            lora_reg.register(pair.before.clone(), pair.after.clone())
             idx += 2u64
         } else if arg == "--help" || arg == "-h" {
             std.sys.Stdio.write_out("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--tokenizer PATH] [--max-seq 2048] [--max-batch 8] [--quant f32|fp16|int8|int4] [--kv-dtype fp16|f32|int8|q4_0] [--kv-quant-start N] [--reasoning-budget N] [--lora name=path] [--api-key KEY] [--max-requests N]\n") catch { _ => {} }

@@ -32,6 +32,33 @@ fn tensor_summary(
     std.bytes.Bytes.into_str_lossy(move json)
 }
 
+fn is_gguf_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    if b.len() < 5u64 { return false }
+    let n = b.len()
+    let c0 = b[n - 5u64]
+    let c1 = b[n - 4u64]
+    let c2 = b[n - 3u64]
+    let c3 = b[n - 2u64]
+    let c4 = b[n - 1u64]
+    c0 == 46u8 &&
+        (c1 == 103u8 || c1 == 71u8) &&
+        (c2 == 103u8 || c2 == 71u8) &&
+        (c3 == 117u8 || c3 == 85u8) &&
+        (c4 == 102u8 || c4 == 70u8)
+}
+
+fn gguf_summary(path: str, bytes: [u8]) -> str fails { marrow_core.MarrowError } {
+    let gm = marrow_io.read_gguf_metadata_with_size(bytes, bytes.len())?
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"status\":\"ok\",\"format\":\"gguf\",\"path\":\"")
+    marrow_core.push_json_escaped(mut json, path)
+    json.push_str("\",\"bytes\":${bytes.len()},\"arch\":\"")
+    marrow_core.push_json_escaped(mut json, gm.arch)
+    json.push_str("\",\"depth\":${gm.depth},\"dim\":${gm.dim},\"hidden\":${gm.hidden},\"heads\":${gm.heads},\"kv_heads\":${gm.kv_heads},\"vocab\":${gm.vocab}}\n")
+    std.bytes.Bytes.into_str_lossy(move json)
+}
+
 fn inspect(
     path: str,
 ) -> str needs { std.sys.Fs } fails { marrow_core.MarrowError } {
@@ -42,5 +69,9 @@ fn inspect(
     defer {
         std.ReadMap.close(move file) catch { _ => {} }
     }
-    tensor_summary(path, file.view_of())?
+    let view_b = file.view_of()
+    if is_gguf_path(path.clone()) || (view_b.len() >= 4u64 && view_b[0u64] == 0x47u8 && view_b[1u64] == 0x47u8 && view_b[2u64] == 0x55u8 && view_b[3u64] == 0x46u8) {
+        return gguf_summary(path, view_b)?
+    }
+    tensor_summary(path, view_b)?
 }

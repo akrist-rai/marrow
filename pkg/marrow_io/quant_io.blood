@@ -780,6 +780,7 @@ pub struct GgufKvTyped {
     pub s_val: str = ""
     pub u64_val: u64 = 0u64
     pub f32_val: f32 = 0.0f32
+    pub str_arr: Vec<str> = Vec.new<str>()
 }
 
 pub fn hf_to_gguf_name(hf_name: str) -> str {
@@ -870,6 +871,15 @@ pub fn write_gguf_v3_typed(kv_entries: [GgufKvTyped], tensors: [GgufTensorOut]) 
             let vb = std.bytes.of_str(kv_entries[ki].s_val)
             push_u64_le(mut out, vb.len())
             for j in 0u64..vb.len() { out.push(vb[j]) }
+        } else if vt == 9u32 {
+            push_u32_le(mut out, 8u32)
+            let arr = kv_entries[ki].str_arr.view_of()
+            push_u64_le(mut out, arr.len())
+            for ai in 0u64..arr.len() {
+                let sb = std.bytes.of_str(arr[ai])
+                push_u64_le(mut out, sb.len())
+                for j in 0u64..sb.len() { out.push(sb[j]) }
+            }
         } else if vt == 4u32 {
             push_u32_le(mut out, kv_entries[ki].u64_val.to_u32())
         } else if vt == 6u32 {

@@ -6,7 +6,7 @@
 //   Metal GPU: provide { marrow_metal.MetalDevice } { ... }     // Device.Metal { index: 0u8 }
 
 // marrow_core (caps: [], 0 unsafe)
-enum DType { F32, F64, F16, Bf16, I64, I32, I16, I8, U8, U16, U32, U64, Bool, C64, F8E4M3 }
+enum DType { F32, F64, F16, Bf16, I64, I32, I16, I8, U8, U16, U32, U64, Bool, C64, F8E4M3, F8E5M2 }
 enum Device { Cpu, Cuda { index: u8 }, Metal { index: u8 }, Meta }
 service Backend { add_f32, rmsnorm_f32, layernorm_f32, softmax_f32, gemm_f32, sdpa_f32, conv2d_f32, dev_alloc, dev_free, dev_transfer, dev_exec, dev_sync }
 fn Context.default(seed: u64) -> Context
@@ -29,7 +29,7 @@ fn Context.sdpa_window(mut ctx, q: Tensor, k: Tensor, v: Tensor, attn_mask: Opti
 // GPU-native elementwise & compare ops (all needs { Backend }):
 //   neg, abs, exp, expm1, log, log1p, sqrt, rsqrt, reciprocal, sin, cos, erf, tanh, sigmoid, relu, silu, gelu, sign
 //   add, sub, mul, div, pow_tensor, maximum, minimum, eq_tensor, lt_tensor, gt_tensor, where_self, clamp, dropout
-//   mm, bmm, matmul, linear, softmax, log_softmax, rmsnorm, layernorm, sum_dim, mean_dim, argmax, argmin, topk, cat
+//   mm, bmm, matmul, linear, softmax, log_softmax, rms_norm, layer_norm, sum_dim, mean_dim, argmax, argmin, topk, cat
 
 // marrow_autograd (caps: [], 0 unsafe)
 linear struct NoGradGuard { pub prev_enabled: bool }
@@ -52,7 +52,7 @@ fn ag_custom_v2(mut ctx, mut tape, op_id: u32, payload_id: u64, inputs: [Tensor]
 //   ag_neg, ag_abs, ag_exp, ag_expm1, ag_log, ag_log1p, ag_sqrt, ag_rsqrt, ag_reciprocal, ag_sin, ag_cos, ag_erf
 //   ag_tanh, ag_sigmoid, ag_relu, ag_relu6, ag_silu, ag_gelu, ag_leaky_relu, ag_elu, ag_hardtanh, ag_hardswish, ag_hardsigmoid, ag_mish, ag_softplus, ag_pow_scalar
 //   ag_add, ag_sub, ag_mul, ag_div, ag_mul_scalar, ag_add_scalar, ag_where, ag_dropout
-//   ag_mm, ag_addmm, ag_bmm, ag_matmul, ag_linear, ag_embedding, ag_rmsnorm, ag_rms_norm, ag_layernorm, ag_layer_norm, ag_softmax, ag_log_softmax, ag_sdpa, ag_rope, ag_rope_offset
+//   ag_mm, ag_addmm, ag_bmm, ag_matmul, ag_linear, ag_embedding, ag_rms_norm, ag_layer_norm, ag_softmax, ag_log_softmax, ag_sdpa, ag_rope, ag_rope_offset
 //   ag_conv1d, ag_conv2d, ag_conv3d, ag_conv_transpose2d, ag_conv_transpose2d_padded, ag_pad_2d, ag_batch_norm, ag_group_norm, ag_instance_norm2d, ag_max_pool2d, ag_avg_pool2d
 //   ag_adaptive_avg_pool2d, ag_upsample_nearest2d, ag_upsample_bilinear2d, ag_view, ag_reshape, ag_contiguous, ag_permute, ag_transpose, ag_cat
 //   ag_squeeze, ag_unsqueeze, ag_expand, ag_slice_dim, ag_slice_dim_step, ag_select, ag_gather, ag_index_select, ag_scatter_add, ag_topk, ag_clamp
@@ -110,7 +110,7 @@ fn ViT.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fa
 struct UNetConfig { in_channels, base_channels, out_channels }
 fn UNet.new(mut ctx, mut reg, move name: str, cfg: UNetConfig) -> UNet needs { Backend } fails { MarrowError }
 fn UNet.forward(net, mut ctx, mut tape, x: Tensor) -> Tensor needs { Backend } fails { MarrowError }
-struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head, unit_offset_norm }
+struct CausalLMConfig { vocab, dim, hidden, depth, heads, kv_heads, head_dim, eps, theta, qkv_bias, qk_norm, use_gelu, tied_lm_head, unit_offset_norm, scale_embeddings, attn_logit_softcap, final_logit_softcap }
 fn CausalLMConfig.{llama, qwen3, gemma}(...) -> CausalLMConfig
 fn CausalLM.new(mut ctx, mut reg, move name: str, cfg: CausalLMConfig) -> CausalLM needs { Backend } fails { MarrowError }
 fn CausalLM.forward(lm, mut ctx, mut tape, input_ids: Tensor) -> Tensor needs { Backend } fails { MarrowError }
@@ -141,7 +141,7 @@ fn CudaTrainGraph.{new, begin_capture, end_capture, replay, destroy}  // guards 
 
 // marrow_nn Decoder Inference
 enum DecodeMode { F32, Fp16, Int8, Int4 }
-enum KvDType { F32, Fp16, Int8 }
+enum KvDType { F32, Fp16, Int8, Q4 }
 service DecoderInferBackend { device, session_create, session_set_weight_{f32,bf16,i8,i4}, session_set_layer_aux, session_set_rope_scaling, session_set_tied_lm_head, session_set_kv_dtype, session_finalize, session_reset, session_truncate_kv, session_forward_logits, session_forward_greedy, session_verify_greedy, session_decode_greedy_steps, session_pos, session_weight_bytes, session_kv_bytes, session_close }
 fn load_hf_generator(model_dir: str, cfg_bytes: [u8], idx_bytes: Option<[u8]>, max_seq: u64, mode: DecodeMode, group_size: u64, kv_dtype: KvDType) -> (DecoderGenerator, LoadedModelMeta)
 fn load_gguf_generator_bytes(gguf_bytes: [u8], max_seq: u64, mode: DecodeMode, prefer_bf16: bool, kv_dtype: KvDType) -> (DecoderGenerator, LoadedModelMeta)
@@ -269,7 +269,7 @@ package marrow_io // (caps: [], 0 unsafe)
 fn run_onnx_device(prog: view OnnxProgram, inputs: [OnnxTensor], target_dev: Device) -> Vec<OnnxTensor> needs { Backend } fails { MarrowError }
 
 package marrow_py // (caps: [] FFI, 0 unsafe, dlpack_bridge.c)
-service DlpackSys { live_handles, tensor_create_f32, tensor_matmul, tensor_copy_f32, tensor_free, to_dlpack, from_dlpack }
+service DlpackSys { live_handles, create_f32, free_handle, ndim, add, matmul, copy_f32, to_dlpack, from_dlpack }
 
 // CLI & AOT v3:
 //   marrow_run generate <dir> --gpu-layers <N|auto>

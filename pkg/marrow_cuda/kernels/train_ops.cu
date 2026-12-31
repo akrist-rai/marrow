@@ -3574,6 +3574,324 @@ __global__ void t_kv_rope_append_freq_i8(
     }
 }
 
+__device__ __forceinline__ void kv_quant_q4_pack_row(
+    const float* vals, uint8_t* dst_bytes, float* dst_scales, uint64_t head_dim, uint32_t lane
+) {
+    uint64_t n_blocks = head_dim / 32u;
+    for (uint64_t b = 0u; b < n_blocks; ++b) {
+        float x = vals[b * 32u + lane];
+        float amax = kv_warp_max_abs(fabsf(x));
+        float sc = (amax > 0.0f) ? (amax / 7.0f) : 1.0f;
+        float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+        if (lane == 0u) dst_scales[b] = sc;
+        int q = __float2int_rn(x * inv);
+        if (q < -8) q = -8;
+        if (q > 7) q = 7;
+        uint32_t u = (uint32_t)(q + 8);
+        uint32_t hi_u = __shfl_down_sync(0xffffffffu, u, 16);
+        if (lane < 16u) {
+            dst_bytes[b * 16u + lane] = (uint8_t)((u & 0xFu) | ((hi_u & 0xFu) << 4));
+        }
+    }
+}
+
+__global__ void t_kv_rope_append_freq_q4_sym(
+    const float* q_in, const float* k_in, const float* v_in,
+    float* q_out, uint8_t* k_cache, uint8_t* v_cache,
+    float* k_scale, float* v_scale,
+    uint64_t seq_q, uint64_t heads, uint64_t kv_heads,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq,
+    const float* inv_freq, float mscale
+) {
+    uint64_t gid = (uint64_t)blockIdx.x;
+    uint32_t lane = threadIdx.x & 31u;
+    if (gid >= seq_q * heads || head_dim > 512u || (head_dim & 31u) != 0u) return;
+    __shared__ float sm_k[512];
+    __shared__ float sm_v[512];
+    uint64_t h = gid % heads;
+    uint64_t s = gid / heads;
+    uint64_t pos = pos_offset + s;
+    uint64_t half = head_dim / 2u;
+
+    uint64_t q_in_base = (s * heads + h) * head_dim;
+    uint64_t q_out_base = (h * seq_q + s) * head_dim;
+    for (uint64_t d = lane; d < half; d += 32u) {
+        float angle = (float)pos * inv_freq[d];
+        float cs = cosf(angle) * mscale;
+        float sn = sinf(angle) * mscale;
+        float x0 = q_in[q_in_base + d];
+        float x1 = q_in[q_in_base + d + half];
+        q_out[q_out_base + d] = x0 * cs - x1 * sn;
+        q_out[q_out_base + d + half] = x0 * sn + x1 * cs;
+    }
+    if (h < kv_heads) {
+        uint64_t in_base = (s * kv_heads + h) * head_dim;
+        uint64_t cache_base = ((h * max_seq + pos) * head_dim) / 2u;
+        uint64_t sc_base = (h * max_seq + pos) * (head_dim / 32u);
+        for (uint64_t d = lane; d < half; d += 32u) {
+            float angle = (float)pos * inv_freq[d];
+            float cs = cosf(angle) * mscale;
+            float sn = sinf(angle) * mscale;
+            float k0 = k_in[in_base + d];
+            float k1 = k_in[in_base + d + half];
+            sm_k[d] = k0 * cs - k1 * sn;
+            sm_k[d + half] = k0 * sn + k1 * cs;
+            sm_v[d] = v_in[in_base + d];
+            sm_v[d + half] = v_in[in_base + d + half];
+        }
+        __syncwarp();
+        kv_quant_q4_pack_row(sm_k, k_cache + cache_base, k_scale + sc_base, head_dim, lane);
+        kv_quant_q4_pack_row(sm_v, v_cache + cache_base, v_scale + sc_base, head_dim, lane);
+    }
+}
+
+__global__ void t_kv_rope_append_devpos_freq_q4_sym(
+    const float* q_in, const float* k_in, const float* v_in,
+    float* q_out, uint8_t* k_cache, uint8_t* v_cache,
+    float* k_scale, float* v_scale,
+    uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+    const uint64_t* d_pos, uint64_t max_seq,
+    const float* inv_freq, float mscale
+) {
+    uint64_t h = (uint64_t)blockIdx.x;
+    uint32_t lane = threadIdx.x & 31u;
+    if (h >= heads || head_dim > 512u || (head_dim & 31u) != 0u) return;
+    __shared__ float sm_k[512];
+    __shared__ float sm_v[512];
+    uint64_t pos = d_pos[0];
+    uint64_t half = head_dim / 2u;
+    uint64_t base = h * head_dim;
+    for (uint64_t d = lane; d < half; d += 32u) {
+        float angle = (float)pos * inv_freq[d];
+        float cs = cosf(angle) * mscale;
+        float sn = sinf(angle) * mscale;
+        float x0 = q_in[base + d];
+        float x1 = q_in[base + d + half];
+        q_out[base + d] = x0 * cs - x1 * sn;
+        q_out[base + d + half] = x0 * sn + x1 * cs;
+    }
+    if (h < kv_heads) {
+        uint64_t cache_base = ((h * max_seq + pos) * head_dim) / 2u;
+        uint64_t sc_base = (h * max_seq + pos) * (head_dim / 32u);
+        for (uint64_t d = lane; d < half; d += 32u) {
+            float angle = (float)pos * inv_freq[d];
+            float cs = cosf(angle) * mscale;
+            float sn = sinf(angle) * mscale;
+            float k0 = k_in[base + d];
+            float k1 = k_in[base + d + half];
+            sm_k[d] = k0 * cs - k1 * sn;
+            sm_k[d + half] = k0 * sn + k1 * cs;
+            sm_v[d] = v_in[base + d];
+            sm_v[d + half] = v_in[base + d + half];
+        }
+        __syncwarp();
+        kv_quant_q4_pack_row(sm_k, k_cache + cache_base, k_scale + sc_base, head_dim, lane);
+        kv_quant_q4_pack_row(sm_v, v_cache + cache_base, v_scale + sc_base, head_dim, lane);
+    }
+}
+
+__device__ __forceinline__ float kv_deq_q4_elem(const uint8_t* row_bytes, const float* row_scales, uint64_t d) {
+    uint64_t b = d >> 5;
+    uint64_t r = d & 31u;
+    uint8_t packed = row_bytes[b * 16u + (r & 15u)];
+    int q = (int)((r < 16u) ? (packed & 0xFu) : (packed >> 4)) - 8;
+    return (float)q * row_scales[b];
+}
+
+__global__ void t_kv_gqa_sdpa_q4_sym(
+    const float* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scale, const float* v_scale, float* out,
+    uint64_t heads, uint64_t kv_heads, uint64_t seq_q,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq, float scale
+) {
+    uint64_t gid = (uint64_t)blockIdx.x;
+    uint64_t total = heads * seq_q;
+    if (gid >= total || kv_heads == 0u || head_dim == 0u) return;
+    __shared__ float sm_max[4];
+    __shared__ float sm_den[4];
+    __shared__ float sm_o[4][256];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    uint64_t sq = gid % seq_q;
+    uint64_t h = gid / seq_q;
+    uint64_t group = heads / kv_heads;
+    uint64_t kv_h = h / group;
+    uint64_t q_base = (h * seq_q + sq) * head_dim;
+    uint64_t out_base = (sq * heads + h) * head_dim;
+    uint64_t n_blocks = head_dim / 32u;
+    uint64_t kv_byte_base = (kv_h * max_seq * head_dim) / 2u;
+    uint64_t sc_base = kv_h * max_seq * n_blocks;
+    uint64_t valid_len = pos_offset + sq + 1u;
+
+    if (head_dim <= 256u) {
+        float o_reg[8];
+        for (int i = 0; i < 8; ++i) o_reg[i] = 0.0f;
+        float row_max = -3.4028235e38f;
+        float denom = 0.0f;
+        for (uint64_t sk = warp; sk < valid_len; sk += 4u) {
+            const uint8_t* kr = k_cache + kv_byte_base + (sk * head_dim) / 2u;
+            const uint8_t* vr = v_cache + kv_byte_base + (sk * head_dim) / 2u;
+            const float* ks = k_scale + sc_base + sk * n_blocks;
+            const float* vs = v_scale + sc_base + sk * n_blocks;
+            float dot = 0.0f;
+            for (uint64_t b = 0u; b < n_blocks; ++b) {
+                uint64_t d = b * 32u + lane;
+                dot += q[q_base + d] * kv_deq_q4_elem(kr, ks, d);
+            }
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            float new_max = (score > row_max) ? score : row_max;
+            float corr = expf(row_max - new_max);
+            float prob = expf(score - new_max);
+            denom = denom * corr + prob;
+            for (uint64_t b = 0u; b < n_blocks; ++b) {
+                uint64_t d = b * 32u + lane;
+                o_reg[b] = o_reg[b] * corr + prob * kv_deq_q4_elem(vr, vs, d);
+            }
+            row_max = new_max;
+        }
+        if (lane == 0u) { sm_max[warp] = row_max; sm_den[warp] = denom; }
+        for (uint64_t b = 0u; b < n_blocks; ++b) sm_o[warp][b * 32u + lane] = o_reg[b];
+        __syncthreads();
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) {
+            float g_max = sm_max[0];
+            if (sm_den[1] > 0.0f && sm_max[1] > g_max) g_max = sm_max[1];
+            if (sm_den[2] > 0.0f && sm_max[2] > g_max) g_max = sm_max[2];
+            if (sm_den[3] > 0.0f && sm_max[3] > g_max) g_max = sm_max[3];
+            float c0 = (sm_den[0] > 0.0f) ? expf(sm_max[0] - g_max) : 0.0f;
+            float c1 = (sm_den[1] > 0.0f) ? expf(sm_max[1] - g_max) : 0.0f;
+            float c2 = (sm_den[2] > 0.0f) ? expf(sm_max[2] - g_max) : 0.0f;
+            float c3 = (sm_den[3] > 0.0f) ? expf(sm_max[3] - g_max) : 0.0f;
+            float g_den = sm_den[0] * c0 + sm_den[1] * c1 + sm_den[2] * c2 + sm_den[3] * c3;
+            float inv = (g_den > 0.0f) ? (1.0f / g_den) : 0.0f;
+            out[out_base + d] = (sm_o[0][d] * c0 + sm_o[1][d] * c1 + sm_o[2][d] * c2 + sm_o[3][d] * c3) * inv;
+        }
+        return;
+    }
+    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[out_base + d] = 0.0f;
+    float row_max = -3.4028235e38f;
+    float denom = 0.0f;
+    for (uint64_t sk = 0; sk < valid_len; ++sk) {
+        const uint8_t* kr = k_cache + kv_byte_base + (sk * head_dim) / 2u;
+        const uint8_t* vr = v_cache + kv_byte_base + (sk * head_dim) / 2u;
+        const float* ks = k_scale + sc_base + sk * n_blocks;
+        const float* vs = v_scale + sc_base + sk * n_blocks;
+        float dot = 0.0f;
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) dot += q[q_base + d] * kv_deq_q4_elem(kr, ks, d);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0u) sm_max[warp] = dot;
+        __syncthreads();
+        float score = (sm_max[0] + sm_max[1] + sm_max[2] + sm_max[3]) * scale;
+        __syncthreads();
+        float new_max = (score > row_max) ? score : row_max;
+        float corr = expf(row_max - new_max);
+        float prob = expf(score - new_max);
+        denom = denom * corr + prob;
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) {
+            out[out_base + d] = out[out_base + d] * corr + prob * kv_deq_q4_elem(vr, vs, d);
+        }
+        row_max = new_max;
+    }
+    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[out_base + d] *= inv;
+}
+
+__global__ void t_kv_gqa_sdpa_devpos_q4_sym(
+    const float* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scale, const float* v_scale, float* out,
+    uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+    const uint64_t* d_pos, uint64_t max_seq, float scale
+) {
+    uint64_t h = (uint64_t)blockIdx.x;
+    if (h >= heads || kv_heads == 0u || head_dim == 0u) return;
+    __shared__ float sm_max[4];
+    __shared__ float sm_den[4];
+    __shared__ float sm_o[4][256];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    uint64_t group = heads / kv_heads;
+    uint64_t kv_h = h / group;
+    uint64_t q_base = h * head_dim;
+    uint64_t n_blocks = head_dim / 32u;
+    uint64_t kv_byte_base = (kv_h * max_seq * head_dim) / 2u;
+    uint64_t sc_base = kv_h * max_seq * n_blocks;
+    uint64_t valid_len = d_pos[0] + 1u;
+
+    if (head_dim <= 256u) {
+        float o_reg[8];
+        for (int i = 0; i < 8; ++i) o_reg[i] = 0.0f;
+        float row_max = -3.4028235e38f;
+        float denom = 0.0f;
+        for (uint64_t sk = warp; sk < valid_len; sk += 4u) {
+            const uint8_t* kr = k_cache + kv_byte_base + (sk * head_dim) / 2u;
+            const uint8_t* vr = v_cache + kv_byte_base + (sk * head_dim) / 2u;
+            const float* ks = k_scale + sc_base + sk * n_blocks;
+            const float* vs = v_scale + sc_base + sk * n_blocks;
+            float dot = 0.0f;
+            for (uint64_t b = 0u; b < n_blocks; ++b) {
+                uint64_t d = b * 32u + lane;
+                dot += q[q_base + d] * kv_deq_q4_elem(kr, ks, d);
+            }
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            float new_max = (score > row_max) ? score : row_max;
+            float corr = expf(row_max - new_max);
+            float prob = expf(score - new_max);
+            denom = denom * corr + prob;
+            for (uint64_t b = 0u; b < n_blocks; ++b) {
+                uint64_t d = b * 32u + lane;
+                o_reg[b] = o_reg[b] * corr + prob * kv_deq_q4_elem(vr, vs, d);
+            }
+            row_max = new_max;
+        }
+        if (lane == 0u) { sm_max[warp] = row_max; sm_den[warp] = denom; }
+        for (uint64_t b = 0u; b < n_blocks; ++b) sm_o[warp][b * 32u + lane] = o_reg[b];
+        __syncthreads();
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) {
+            float g_max = sm_max[0];
+            if (sm_den[1] > 0.0f && sm_max[1] > g_max) g_max = sm_max[1];
+            if (sm_den[2] > 0.0f && sm_max[2] > g_max) g_max = sm_max[2];
+            if (sm_den[3] > 0.0f && sm_max[3] > g_max) g_max = sm_max[3];
+            float c0 = (sm_den[0] > 0.0f) ? expf(sm_max[0] - g_max) : 0.0f;
+            float c1 = (sm_den[1] > 0.0f) ? expf(sm_max[1] - g_max) : 0.0f;
+            float c2 = (sm_den[2] > 0.0f) ? expf(sm_max[2] - g_max) : 0.0f;
+            float c3 = (sm_den[3] > 0.0f) ? expf(sm_max[3] - g_max) : 0.0f;
+            float g_den = sm_den[0] * c0 + sm_den[1] * c1 + sm_den[2] * c2 + sm_den[3] * c3;
+            float inv = (g_den > 0.0f) ? (1.0f / g_den) : 0.0f;
+            out[q_base + d] = (sm_o[0][d] * c0 + sm_o[1][d] * c1 + sm_o[2][d] * c2 + sm_o[3][d] * c3) * inv;
+        }
+        return;
+    }
+    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[q_base + d] = 0.0f;
+    float row_max = -3.4028235e38f;
+    float denom = 0.0f;
+    for (uint64_t sk = 0; sk < valid_len; ++sk) {
+        const uint8_t* kr = k_cache + kv_byte_base + (sk * head_dim) / 2u;
+        const uint8_t* vr = v_cache + kv_byte_base + (sk * head_dim) / 2u;
+        const float* ks = k_scale + sc_base + sk * n_blocks;
+        const float* vs = v_scale + sc_base + sk * n_blocks;
+        float dot = 0.0f;
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) dot += q[q_base + d] * kv_deq_q4_elem(kr, ks, d);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0u) sm_max[warp] = dot;
+        __syncthreads();
+        float score = (sm_max[0] + sm_max[1] + sm_max[2] + sm_max[3]) * scale;
+        __syncthreads();
+        float new_max = (score > row_max) ? score : row_max;
+        float corr = expf(row_max - new_max);
+        float prob = expf(score - new_max);
+        denom = denom * corr + prob;
+        for (uint64_t d = tid; d < head_dim; d += blockDim.x) {
+            out[q_base + d] = out[q_base + d] * corr + prob * kv_deq_q4_elem(vr, vs, d);
+        }
+        row_max = new_max;
+    }
+    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[q_base + d] *= inv;
+}
+
 __global__ void t_kv_rope_append_devpos_freq_i8(
     const float* q_in, const float* k_in, const float* v_in,
     float* q_out, int8_t* k_cache, int8_t* v_cache,

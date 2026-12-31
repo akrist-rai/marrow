@@ -165,7 +165,8 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     /* Select KV dtype matching session when E4 kernels are available. */
     int32_t eff_dt = 0;
     if (s->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
-    else if (s->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
+    else if ((s->kv_dtype == 2 || s->kv_dtype == 3) && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
+    else if (s->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
     p->kv_dtype = eff_dt;
 
     p->k_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
@@ -952,6 +953,9 @@ static int32_t kv_can_prefill_raw_hidden(const CudaKvSession* s) {
     }
     if (s->kv_dtype == 2) {
         return s->d_inv_freq && g_train.fn_kv_rope_append_freq_i8 && g_train.fn_kv_gqa_sdpa_i8;
+    }
+    if (s->kv_dtype == 3) {
+        return s->d_inv_freq && g_train.fn_kv_rope_append_freq_q4 && g_train.fn_kv_gqa_sdpa_q4;
     }
     return s->kv_dtype == 0;
 }

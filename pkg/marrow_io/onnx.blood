@@ -10,6 +10,7 @@ pub struct OnnxAttr {
     pub has_i: bool
     pub has_f: bool
     pub t_val: Option<OnnxTensor> = .None
+    pub t_i64: Vec<i64> = Vec.new<i64>()
 }
 
 pub struct OnnxNode {
@@ -229,8 +230,9 @@ fn parse_onnx_attr(data: [u8], start: u64, end: u64) -> OnnxAttr fails { marrow_
             a.s_val = pb_slice_str(data, s, e)
         } else if field == 5u64 && wire == 2u64 {
             let (s, e) = pb_read_len_span(mut c)?
-            let (ten, _iv) = parse_onnx_tensor(data, s, e)?
+            let (ten, iv) = parse_onnx_tensor(data, s, e)?
             a.t_val = .Some(move ten)
+            a.t_i64 = move iv
         } else if field == 8u64 && wire == 0u64 {
             a.ints.push(pb_read_varint(mut c)?.to_i64())
         } else if field == 8u64 && wire == 2u64 {
@@ -448,6 +450,38 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
             }
         } else {
             pb_skip(mut c, wire)?
+        }
+    }
+    // Fold Constant nodes into initializers so shape/slice/reshape consumers resolve them directly.
+    for ni in 0u64..prog.nodes.len() {
+        if prog.nodes[ni].op_type == "Constant" && !prog.nodes[ni].outputs.is_empty() {
+            let out_name = prog.nodes[ni].outputs[0u64].clone()
+            if out_name.is_empty() { continue }
+            for ai in 0u64..prog.nodes[ni].attrs.len() {
+                let aname = prog.nodes[ni].attrs[ai].name.clone()
+                if aname == "value" {
+                    if prog.nodes[ni].attrs[ai].t_val is .Some(tv) {
+                        let iv_ref = prog.nodes[ni].attrs[ai].t_i64.view_of()
+                        if !iv_ref.is_empty() {
+                            let iv_copy = Vec.with_capacity<i64>(iv_ref.len())
+                            for j in 0u64..iv_ref.len() { iv_copy.push(iv_ref[j]) }
+                            prog.i64_initializers.insert(out_name.clone(), move iv_copy)
+                        }
+                        let data_copy = Vec.with_capacity<f32>(tv.data.len())
+                        for j in 0u64..tv.data.len() { data_copy.push(tv.data[j]) }
+                        let dims_copy = Vec.with_capacity<u64>(tv.dims.len())
+                        for j in 0u64..tv.dims.len() { dims_copy.push(tv.dims[j]) }
+                        prog.initializers.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move dims_copy, data: move data_copy })
+                    }
+                } else if aname == "value_int" && prog.nodes[ni].attrs[ai].has_i {
+                    prog.i64_initializers.insert(out_name.clone(), [prog.nodes[ni].attrs[ai].i_val])
+                } else if aname == "value_ints" && !prog.nodes[ni].attrs[ai].ints.is_empty() {
+                    let iv_src = prog.nodes[ni].attrs[ai].ints.view_of()
+                    let iv_copy = Vec.with_capacity<i64>(iv_src.len())
+                    for j in 0u64..iv_src.len() { iv_copy.push(iv_src[j]) }
+                    prog.i64_initializers.insert(out_name.clone(), move iv_copy)
+                }
+            }
         }
     }
     prog

@@ -68,7 +68,7 @@ Pick the recipe for my task and verify a small example before scaling up.
 ```
 
 <details>
-<summary>Five MCP tools and a Qwen3 quantization example</summary>
+<summary>Seven MCP tools and a Qwen3 quantization example</summary>
 
 ![A single marrow_quantize call converted 197 Qwen3-0.6B tensors to INT4. The file shrank from 1.50 GB to 995 MB.](assets/mcp-tools.svg)
 
@@ -190,7 +190,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On NVIDIA machines, you can skip CUDA compilation with `-CpuOnly` on Windows or `MARROW_CPU_ONLY=1 ./scripts/install.sh` on Linux. The PATH change lasts for this shell. Keep the checkout for the Python project launcher.
 
-The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `455` passing tests. Check for `failed=0` and `refused=0`.
+The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `457` passing tests. Check for `failed=0` and `refused=0`.
 
 ### Train a text model
 

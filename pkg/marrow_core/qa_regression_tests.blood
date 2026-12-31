@@ -467,3 +467,20 @@ test "wave1 M8 sdpa_window CPU preserves 3D rank" {
         assert(om.rank == 3u8 && om.shape[0u64] == 2u64 && om.shape[1u64] == 3u64 && om.shape[2u64] == 4u64)
     }
 }
+
+test "wave1 cross-context Tensor handle raises StaleHandle instead of aliasing" {
+    let c1 = Context.default(11u64)
+    let c2 = Context.default(22u64)
+    assert(c1.ctx_id != 0u64 && c2.ctx_id != 0u64 && c1.ctx_id != c2.ctx_id)
+    let t1 = c1.from_f32_slice([1.0f32, 2.0f32], [2u64], true) catch { _ => { assert(false); return } }
+    let _t2 = c2.from_f32_slice([9.0f32, 8.0f32], [2u64], true) catch { _ => { assert(false); return } }
+    let rejected = try {
+        let _m = c2.resolve_meta(t1)?
+        false
+    } catch {
+        MarrowError.StaleHandle { .. } => true
+        _ => false
+    }
+    assert(rejected)
+    let _ok = c1.resolve_meta(t1) catch { _ => { assert(false); return } }
+}

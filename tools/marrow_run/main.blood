@@ -476,17 +476,61 @@ fn run_onnx_cli(
         return 2u8
     }
     let inputs = Vec.new<marrow_io.OnnxTensor>()
+    let in_ctx = marrow_core.Context.default(0u64)
     for i in 0u64..input_paths.len() {
         let nb = std.sys.Fs.read(input_paths[i].clone()) catch {
             err => { emit_error(json_mode, 5u8, "failed reading ONNX input npy: ${std.text.show(err)}"); return 5u8 }
         }
-        let arr = marrow_io.read_npy_f32(nb.view_of()) catch {
+        let ten = marrow_io.read_npy_tensor(mut in_ctx, nb.view_of(), false) catch {
             err => { emit_error(json_mode, 6u8, "failed parsing ONNX input npy: ${std.text.show(err)}"); return 6u8 }
         }
-        let name = if i < prog.input_names.len() { prog.input_names[i].clone() } else { "x" }
+        let tm = in_ctx.resolve_meta(ten) catch {
+            err => { emit_error(json_mode, 6u8, "failed inspecting ONNX input tensor: ${std.text.show(err)}"); return 6u8 }
+        }
         let dims = Vec.new<u64>()
-        for ri in 0u64..arr.shape.len() { dims.push(arr.shape[ri]) }
-        inputs.push(marrow_io.OnnxTensor { name: name, dims: move dims, data: move arr.data })
+        for ri in 0u64..tm.rank.to_u64() { dims.push(tm.shape[ri]) }
+        let fdata = if tm.dtype == marrow_core.DType.F32 {
+            in_ctx.to_f32_vec(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX f32 input: ${std.text.show(err)}"); return 6u8 }
+            }
+        } else if tm.dtype == marrow_core.DType.I64 {
+            let iv = in_ctx.to_i64_vec(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX i64 input: ${std.text.show(err)}"); return 6u8 }
+            }
+            let fv = Vec.with_capacity<f32>(iv.len())
+            for j in 0u64..iv.len() { fv.push(iv[j].to_f32()) }
+            fv
+        } else {
+            let rb = in_ctx.to_raw_bytes(ten) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading ONNX raw input: ${std.text.show(err)}"); return 6u8 }
+            }
+            let numel = marrow_core.compute_numel(tm.shape, tm.rank)
+            let fv = Vec.with_capacity<f32>(numel)
+            if tm.dtype == marrow_core.DType.I32 {
+                for j in 0u64..numel {
+                    let u = std.bytes.load_u32_le(rb.view_of(), j * 4u64)
+                    fv.push(u.to_i32().to_f32())
+                }
+            } else if tm.dtype == marrow_core.DType.U8 {
+                for j in 0u64..numel { fv.push(rb[j].to_f32()) }
+            } else if tm.dtype == marrow_core.DType.F16 {
+                for j in 0u64..numel {
+                    let h = std.bytes.load_u16_le(rb.view_of(), j * 2u64)
+                    fv.push(std.f16.to_f32(std.f16.from_bits(h)))
+                }
+            } else if tm.dtype == marrow_core.DType.Bf16 {
+                for j in 0u64..numel {
+                    let b = std.bytes.load_u16_le(rb.view_of(), j * 2u64)
+                    fv.push(std.f32.from_bits(b.to_u32() << 16u32))
+                }
+            } else {
+                emit_error(json_mode, 6u8, "unsupported ONNX input dtype: ${std.text.show(tm.dtype)}")
+                return 6u8
+            }
+            fv
+        }
+        let name = if i < prog.input_names.len() { prog.input_names[i].clone() } else { "x" }
+        inputs.push(marrow_io.OnnxTensor { name: name, dims: move dims, data: move fdata })
     }
     marrow_io.check_onnx_inputs(raw.view_of(), inputs.view_of()) catch {
         err => { emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }

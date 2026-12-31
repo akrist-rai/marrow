@@ -10,7 +10,7 @@ fn build_gqa_lm(
     heads: u64,
     kv_heads: u64,
     vocab: u64,
-) -> marrow_nn.Sequential fails { marrow_core.MarrowError } {
+) -> marrow_nn.Sequential needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let model = marrow_nn.Sequential.build(mut ctx, mut reg, "decoder", dim, [
         .Embedding { vocab: vocab },
         .CausalStack { depth: depth, hidden: hidden, heads: heads, kv_heads: kv_heads },

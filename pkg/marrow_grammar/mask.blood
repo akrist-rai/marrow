@@ -56,6 +56,7 @@ pub struct GrammarState {
     pub first_byte_mask: [u64; 4]
     pub union_active: bool
     pub branches: Vec<SingleBranch>
+    pub ws_run: u8 = 0u8
 }
 
 pub struct ProbeScratch {
@@ -64,6 +65,7 @@ pub struct ProbeScratch {
     pub failed: bool
     pub union_active: bool
     pub branches: Vec<SingleBranch>
+    pub ws_run: u8 = 0u8
 }
 
 pub fn ProbeScratch.new() -> ProbeScratch {
@@ -105,6 +107,40 @@ fn mask_add_ws(mut m: [u64; 4]) {
     mask_set_byte(mut m, 9u8)
     mask_set_byte(mut m, 10u8)
     mask_set_byte(mut m, 13u8)
+}
+
+fn mask_clear_byte(mut m: [u64; 4], b: u8) {
+    let idx = (b / 64u8).to_u64()
+    let bit = (b % 64u8).to_u64()
+    m[idx] = m[idx] & ~(1u64 << bit)
+}
+
+fn mask_strip_ws(mut m: [u64; 4]) {
+    mask_clear_byte(mut m, 32u8)
+    mask_clear_byte(mut m, 9u8)
+    mask_clear_byte(mut m, 10u8)
+    mask_clear_byte(mut m, 13u8)
+}
+
+fn frame_is_literal_text(k: FrameKind) -> bool {
+    k == FrameKind.InString || k == FrameKind.InStringEscape || k == FrameKind.InStringUnicode ||
+    k == FrameKind.InEnumString || k == FrameKind.InObjectKey || k == FrameKind.InObjectKeyEscape ||
+    k == FrameKind.InObjectKeyUnicode
+}
+
+fn state_in_literal_text(st: view GrammarState) -> bool {
+    if st.union_active {
+        for bi in 0u64..st.branches.len() {
+            if st.branches[bi].alive && !st.branches[bi].stack.is_empty() {
+                if frame_is_literal_text(st.branches[bi].stack[st.branches[bi].stack.len() - 1u64].kind) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if st.stack.is_empty() { return false }
+    frame_is_literal_text(st.stack[st.stack.len() - 1u64].kind)
 }
 
 fn mask_add_digits(mut m: [u64; 4]) {
@@ -570,16 +606,21 @@ fn compute_first_byte_mask_raw(schema: view GrammarSchema, stack: [GrammarFrame]
 
 pub fn compute_first_byte_mask(schema: view GrammarSchema, st: view GrammarState) -> [u64; 4] {
     if st.failed { return mask_clear() }
-    if st.union_active {
-        let m = mask_clear()
+    let m = if st.union_active {
+        let um = mask_clear()
         for bi in 0u64..st.branches.len() {
             if st.branches[bi].alive {
-                m = mask_or(mut m, compute_first_byte_mask_raw(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of()))
+                um = mask_or(mut um, compute_first_byte_mask_raw(schema, st.branches[bi].stack.view_of(), st.branches[bi].key_buf.view_of()))
             }
         }
-        return m
+        um
+    } else {
+        compute_first_byte_mask_raw(schema, st.stack.view_of(), st.key_buf.view_of())
     }
-    compute_first_byte_mask_raw(schema, st.stack.view_of(), st.key_buf.view_of())
+    if st.ws_run >= 2u8 && !state_in_literal_text(st) {
+        mask_strip_ws(mut m)
+    }
+    m
 }
 
 pub fn GrammarState.new(schema: view GrammarSchema) -> GrammarState {
@@ -626,6 +667,7 @@ pub fn GrammarState.clone_state(st: view GrammarState) -> GrammarState {
         first_byte_mask: st.first_byte_mask,
         union_active: st.union_active,
         branches: move nb,
+        ws_run: st.ws_run,
     }
 }
 
@@ -1222,8 +1264,19 @@ fn step_byte_internal(schema: view GrammarSchema, mut st: GrammarState, b: u8) -
 }
 
 pub fn GrammarState.accept_byte(mut st: GrammarState, schema: view GrammarSchema, b: u8) -> bool {
+    let was_text = state_in_literal_text(st)
+    if !was_text && is_ws(b) && st.ws_run >= 2u8 {
+        st.failed = true
+        st.first_byte_mask = mask_clear()
+        return false
+    }
     let ok = step_byte_internal(schema, mut st, b)
     if ok {
+        if !was_text && !state_in_literal_text(st) && is_ws(b) {
+            if st.ws_run < 255u8 { st.ws_run += 1u8 }
+        } else {
+            st.ws_run = 0u8
+        }
         st.first_byte_mask = compute_first_byte_mask(schema, st)
     } else {
         st.first_byte_mask = mask_clear()

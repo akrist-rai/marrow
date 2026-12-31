@@ -983,6 +983,25 @@ fn run_quantize_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio,
                         kvs.push(marrow_io.GgufKvTyped { key: "${arch}.rope.freq_base", vtype: 6u32, s_val: "", u64_val: 0u64, f32_val: hcfg.rope_theta })
                         if hcfg.max_pos_emb > 0u64 { kvs.push(marrow_io.GgufKvTyped { key: "${arch}.context_length", vtype: 4u32, s_val: "", u64_val: hcfg.max_pos_emb, f32_val: 0.0f32 }) }
                         if hcfg.vocab > 0u64 { kvs.push(marrow_io.GgufKvTyped { key: "${arch}.vocab_size", vtype: 4u32, s_val: "", u64_val: hcfg.vocab, f32_val: 0.0f32 }) }
+                        let tok_bytes = std.sys.Fs.read("${metadata_dir}/tokenizer.json") catch { _ => Vec.new<u8>() }
+                        if !tok_bytes.is_empty() {
+                            let tok_opt: Option<marrow_tokenizer.Tokenizer> = try { Option.Some(marrow_tokenizer.Tokenizer.from_json_bytes(tok_bytes.view_of())?) } catch { _ => Option.None }
+                            if tok_opt is .Some(tok) {
+                                let vlen = tok.id_to_token_vec.len()
+                                if vlen > 0u64 {
+                                    let tok_arr = Vec.with_capacity<str>(vlen)
+                                    for ti in 0u64..vlen { tok_arr.push(tok.id_to_token_vec[ti].clone()) }
+                                    kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.model", vtype: 8u32, s_val: "gpt2", u64_val: 0u64, f32_val: 0.0f32 })
+                                    kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.tokens", vtype: 9u32, s_val: "", u64_val: 0u64, f32_val: 0.0f32, str_arr: move tok_arr })
+                                    if hcfg.bos_token_id >= 0i64 {
+                                        kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.bos_token_id", vtype: 4u32, s_val: "", u64_val: hcfg.bos_token_id.to_u64(), f32_val: 0.0f32 })
+                                    }
+                                    if hcfg.eos_token_id >= 0i64 {
+                                        kvs.push(marrow_io.GgufKvTyped { key: "tokenizer.ggml.eos_token_id", vtype: 4u32, s_val: "", u64_val: hcfg.eos_token_id.to_u64(), f32_val: 0.0f32 })
+                                    }
+                                }
+                            }
+                        }
                         marrow_io.write_gguf_v3_typed(kvs.view_of(), out_tensors.view_of())
                     }
                     .None => marrow_io.write_gguf_v3_bytes([marrow_io.GgufKvStr { key: "general.architecture", value: model_arch(metadata_dir.clone()) }], out_tensors.view_of())

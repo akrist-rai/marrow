@@ -245,7 +245,7 @@ fn skip_json_value(mut c: JsonCursor) fails { marrow_core.MarrowError } {
     }
 }
 
-fn kind_from_type_name(name: str) -> SchemaKind {
+fn kind_from_type_name(name: str) -> SchemaKind fails { marrow_core.MarrowError } {
     if name == "object" { return SchemaKind.Object }
     if name == "array" { return SchemaKind.Array }
     if name == "string" { return SchemaKind.String }
@@ -253,7 +253,7 @@ fn kind_from_type_name(name: str) -> SchemaKind {
     if name == "number" { return SchemaKind.Number }
     if name == "boolean" { return SchemaKind.Bool }
     if name == "null" { return SchemaKind.Null }
-    SchemaKind.Any
+    fail marrow_core.MarrowError.InvalidArchive { detail: "unknown JSON schema type: ${name}" }
 }
 
 fn collect_defs_object(mut c: JsonCursor, mut defs: Vec<DefEntry>) fails { marrow_core.MarrowError } {
@@ -378,7 +378,7 @@ fn parse_schema_node_ext(
                         while true {
                             let tname = parse_json_string(mut c)?
                             let bi = nodes.len()
-                            nodes.push(SchemaNode.empty(kind_from_type_name(tname)))
+                            nodes.push(SchemaNode.empty(kind_from_type_name(tname)?))
                             union_branches.push(bi)
                             skip_ws(mut c)
                             if expect_byte(mut c, 44u8) { continue }
@@ -388,7 +388,7 @@ fn parse_schema_node_ext(
                     }
                 } else {
                     let tname = parse_json_string(mut c)?
-                    parsed_kind = kind_from_type_name(tname)
+                    parsed_kind = kind_from_type_name(tname)?
                     has_type = true
                 }
             } else if key == "properties" {

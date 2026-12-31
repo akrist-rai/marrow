@@ -3459,9 +3459,11 @@ typedef struct {
     CUfunction fn_kv_rope_append_freq;
     CUfunction fn_kv_rope_append_freq_f16;
     CUfunction fn_kv_rope_append_freq_i8;
+    CUfunction fn_kv_rope_append_freq_q4;
     CUfunction fn_kv_gqa_sdpa;
     CUfunction fn_kv_gqa_sdpa_f16;
     CUfunction fn_kv_gqa_sdpa_i8;
+    CUfunction fn_kv_gqa_sdpa_q4;
     CUfunction fn_kv_paged_rope_append;
     CUfunction fn_kv_paged_gqa_sdpa;
     CUmodule e4_mod;
@@ -3525,11 +3527,13 @@ typedef struct {
     CUfunction fn_kv_rope_devpos_freq;
     CUfunction fn_kv_rope_devpos_freq_f16;
     CUfunction fn_kv_rope_devpos_freq_i8;
+    CUfunction fn_kv_rope_devpos_freq_q4;
     CUfunction fn_kv_sdpa_devpos;
     CUfunction fn_kv_sdpa_devpos_f16;
     CUfunction fn_kv_decode128_f16;
     CUfunction fn_kv_merge128_f16;
     CUfunction fn_kv_sdpa_devpos_i8;
+    CUfunction fn_kv_sdpa_devpos_q4;
     CUfunction fn_qkv_f32;
     CUfunction fn_qkv_f16w;
     CUfunction fn_qkv_q8;
@@ -3771,11 +3775,14 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq_f16, g_train.mod, "t_kv_rope_append_devpos_freq_f16") != 0) g_train.fn_kv_rope_devpos_freq_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_rope_append_freq_i8, g_train.mod, "t_kv_rope_append_freq_i8") != 0) g_train.fn_kv_rope_append_freq_i8 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq_i8, g_train.mod, "t_kv_rope_append_devpos_freq_i8") != 0) g_train.fn_kv_rope_devpos_freq_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_append_freq_q4, g_train.mod, "t_kv_rope_append_freq_q4_sym") != 0) g_train.fn_kv_rope_append_freq_q4 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_rope_devpos_freq_q4, g_train.mod, "t_kv_rope_append_devpos_freq_q4_sym") != 0) g_train.fn_kv_rope_devpos_freq_q4 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_gqa_sdpa_f16, g_train.mod, "t_kv_gqa_sdpa_f16") != 0) g_train.fn_kv_gqa_sdpa_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_sdpa_devpos_f16, g_train.mod, "t_kv_gqa_sdpa_devpos_f16") != 0) g_train.fn_kv_sdpa_devpos_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_decode128_f16, g_train.mod, "t_kv_decode128_f16") != 0) g_train.fn_kv_decode128_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_merge128_f16, g_train.mod, "t_kv_merge128_f16") != 0) g_train.fn_kv_merge128_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_gqa_sdpa_i8, g_train.mod, "t_kv_gqa_sdpa_i8") != 0) g_train.fn_kv_gqa_sdpa_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_gqa_sdpa_q4, g_train.mod, "t_kv_gqa_sdpa_q4_sym") != 0) g_train.fn_kv_gqa_sdpa_q4 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_paged_rope_append, g_train.mod, "t_kv_paged_rope_append_f32") != 0) g_train.fn_kv_paged_rope_append = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_paged_gqa_sdpa, g_train.mod, "t_kv_paged_gqa_sdpa_f32") != 0) g_train.fn_kv_paged_gqa_sdpa = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_geglu_fwd, g_train.mod, "t_geglu_fwd_f32") != 0) g_train.fn_geglu_fwd = NULL;
@@ -3785,6 +3792,7 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     if (p_cuModuleGetFunction(&g_train.fn_deq_fp8_f16, g_train.mod, "t_deq_fp8_f16") != 0) g_train.fn_deq_fp8_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_gemv_fp8_f32, g_train.mod, "t_gemv_fp8_f32") != 0) g_train.fn_gemv_fp8_f32 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_sdpa_devpos_i8, g_train.mod, "t_kv_gqa_sdpa_devpos_i8") != 0) g_train.fn_kv_sdpa_devpos_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_kv_sdpa_devpos_q4, g_train.mod, "t_kv_gqa_sdpa_devpos_q4_sym") != 0) g_train.fn_kv_sdpa_devpos_q4 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_flash_attn2, g_train.mod, "t_kv_flash_attn2_f32") != 0) g_train.fn_kv_flash_attn2 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_flash_attn2_f16, g_train.mod, "t_kv_flash_attn2_f16") != 0) g_train.fn_kv_flash_attn2_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_kv_flash_attn2_halfout, g_train.mod, "t_kv_flash_attn2_halfout") != 0) g_train.fn_kv_flash_attn2_halfout = NULL;
