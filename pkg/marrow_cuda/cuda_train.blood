@@ -530,7 +530,7 @@ fn decoder_step(
     check_inf_nan: bool,
     grad_checkpoint: bool,
     mut ev0: u64,
-) -> (f32, f32, bool, f64) needs { CudaTrainSys } fails { marrow_core.MarrowError } {
+) -> (f32, f32, bool, f64) needs { CudaTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
     let cfg = model.cfg
     let bsz = cfg.batch
     let seq = cfg.seq_len

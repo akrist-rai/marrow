@@ -304,7 +304,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
 
 
 def build_kv_runner(workspace: Path) -> Path:
-    packages = ["marrow_core", "marrow_autograd", "marrow_nn", "marrow_io", "marrow_metal", "marrow_metal_nn"]
+    packages = ["marrow_core", "marrow_autograd", "marrow_optim", "marrow_nn", "marrow_io", "marrow_metal", "marrow_metal_nn"]
     for package in packages:
         shutil.copytree(
             REPO_ROOT / "pkg" / package,

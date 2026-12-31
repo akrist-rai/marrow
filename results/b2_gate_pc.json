@@ -114,11 +114,11 @@
   "configs": {
     "bge_small_en_v1_5": {
       "fp16": {
-        "marrow_dev_ms": 0.8206,
-        "marrow_host_ms": 0.8302,
+        "marrow_dev_ms": 0.9032,
+        "marrow_host_ms": 1.0595,
         "used_graph": true,
-        "cos": 0.9999998459984177,
-        "max_diff_f32_ref": 9.841471910476685e-05,
+        "cos": 0.9999998610674266,
+        "max_diff_f32_ref": 0.00010912865400314331,
         "weight_half_bytes": 66385920,
         "live_vram_bytes": 66631680,
         "packed_bytes": 10644480,
@@ -126,15 +126,15 @@
         "vram_vs_fp16_ratio": 1.003,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 0.7823,
-        "speedup_vs_pt": 0.953
+        "pytorch_cg_ms": 0.9139,
+        "speedup_vs_pt": 1.012
       },
       "bf16": {
-        "marrow_dev_ms": 0.7859,
-        "marrow_host_ms": 0.7952,
+        "marrow_dev_ms": 0.9032,
+        "marrow_host_ms": 1.0599,
         "used_graph": true,
-        "cos": 0.9999809659589621,
-        "max_diff_f32_ref": 0.000996515154838562,
+        "cos": 0.9999814167165662,
+        "max_diff_f32_ref": 0.0008151382207870483,
         "weight_half_bytes": 66385920,
         "live_vram_bytes": 66631680,
         "packed_bytes": 10644480,
@@ -142,17 +142,17 @@
         "vram_vs_fp16_ratio": 1.003,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 2.1258,
-        "speedup_vs_pt": 2.705
+        "pytorch_cg_ms": 2.6624,
+        "speedup_vs_pt": 2.948
       }
     },
     "llama_85m_prefill": {
       "fp16": {
-        "marrow_dev_ms": 1.7347,
-        "marrow_host_ms": 1.7545,
+        "marrow_dev_ms": 2.6122,
+        "marrow_host_ms": 2.7759,
         "used_graph": true,
-        "cos": 0.9999998904006389,
-        "max_diff_f32_ref": 0.0016925930976867676,
+        "cos": 0.9999998911569817,
+        "max_diff_f32_ref": 0.001438826322555542,
         "weight_half_bytes": 249298944,
         "live_vram_bytes": 249409536,
         "packed_bytes": 99090432,
@@ -160,12 +160,12 @@
         "vram_vs_fp16_ratio": 1.0,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 2.3544,
-        "speedup_vs_pt": 1.357
+        "pytorch_cg_ms": 3.2742,
+        "speedup_vs_pt": 1.253
       },
       "bf16": {
-        "marrow_dev_ms": 1.7876,
-        "marrow_host_ms": 1.7962,
+        "marrow_dev_ms": 1.7769,
+        "marrow_host_ms": 1.7917,
         "used_graph": true,
         "cos": 0.9999931026906219,
         "max_diff_f32_ref": 0.011676371097564697,
@@ -176,14 +176,14 @@
         "vram_vs_fp16_ratio": 1.0,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 5.9242,
-        "speedup_vs_pt": 3.314
+        "pytorch_cg_ms": 6.1122,
+        "speedup_vs_pt": 3.44
       }
     },
     "resnet18_224": {
       "fp16": {
-        "marrow_dev_ms": 0.6154,
-        "marrow_host_ms": 0.6282,
+        "marrow_dev_ms": 0.6121,
+        "marrow_host_ms": 0.6222,
         "used_graph": true,
         "cos": 0.9999996617864173,
         "max_diff_f32_ref": 0.00023035705089569092,
@@ -194,12 +194,12 @@
         "vram_vs_fp16_ratio": 1.028,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 0.9358,
-        "speedup_vs_pt": 1.521
+        "pytorch_cg_ms": 0.9288,
+        "speedup_vs_pt": 1.517
       },
       "bf16": {
-        "marrow_dev_ms": 0.6134,
-        "marrow_host_ms": 0.6218,
+        "marrow_dev_ms": 0.6154,
+        "marrow_host_ms": 0.6257,
         "used_graph": true,
         "cos": 0.9999959965653248,
         "max_diff_f32_ref": 0.0005218982696533203,
@@ -210,14 +210,14 @@
         "vram_vs_fp16_ratio": 1.028,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 1.4807,
-        "speedup_vs_pt": 2.414
+        "pytorch_cg_ms": 1.4749,
+        "speedup_vs_pt": 2.397
       }
     },
     "long_seq_decoder": {
       "fp16": {
-        "marrow_dev_ms": 5.845,
-        "marrow_host_ms": 5.8716,
+        "marrow_dev_ms": 5.8394,
+        "marrow_host_ms": 5.8605,
         "used_graph": true,
         "cos": 0.99999996749832,
         "max_diff_f32_ref": 0.0019183158874511719,
@@ -228,17 +228,17 @@
         "vram_vs_fp16_ratio": 1.003,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 5.9094,
-        "speedup_vs_pt": 1.011,
+        "pytorch_cg_ms": 5.6392,
+        "speedup_vs_pt": 0.966,
         "cos_vs_pt": 0.9999997851417525,
         "diff_vs_pt": 0.0059185028076171875
       },
       "bf16": {
-        "marrow_dev_ms": 5.8844,
-        "marrow_host_ms": 5.9016,
+        "marrow_dev_ms": 6.0906,
+        "marrow_host_ms": 6.11,
         "used_graph": true,
-        "cos": 0.9999979772080996,
-        "max_diff_f32_ref": 0.017082691192626953,
+        "cos": 0.9999979789812409,
+        "max_diff_f32_ref": 0.017005205154418945,
         "weight_half_bytes": 226512896,
         "live_vram_bytes": 227661824,
         "packed_bytes": 132141056,
@@ -246,16 +246,16 @@
         "vram_vs_fp16_ratio": 1.003,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 6.1331,
+        "pytorch_cg_ms": 6.3485,
         "speedup_vs_pt": 1.042,
-        "cos_vs_pt": 0.999985009291677,
-        "diff_vs_pt": 0.06389284133911133
+        "cos_vs_pt": 0.9999850095361451,
+        "diff_vs_pt": 0.0643305778503418
       }
     },
     "mha_rotary_256": {
       "fp16": {
-        "marrow_dev_ms": 1.7254,
-        "marrow_host_ms": 1.7446,
+        "marrow_dev_ms": 1.7224,
+        "marrow_host_ms": 1.7289,
         "used_graph": true,
         "cos": 0.9999999681595684,
         "max_diff_f32_ref": 0.0018773078918457031,
@@ -266,14 +266,14 @@
         "vram_vs_fp16_ratio": 1.002,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 1.8684,
-        "speedup_vs_pt": 1.083,
+        "pytorch_cg_ms": 1.8736,
+        "speedup_vs_pt": 1.088,
         "cos_vs_pt": 0.9999997859722087,
         "diff_vs_pt": 0.006527423858642578
       },
       "bf16": {
-        "marrow_dev_ms": 1.7321,
-        "marrow_host_ms": 1.7575,
+        "marrow_dev_ms": 1.7295,
+        "marrow_host_ms": 1.7422,
         "used_graph": true,
         "cos": 0.999997964233631,
         "max_diff_f32_ref": 0.014226436614990234,
@@ -284,8 +284,8 @@
         "vram_vs_fp16_ratio": 1.002,
         "parity_ok": true,
         "vram_ok": true,
-        "pytorch_cg_ms": 1.964,
-        "speedup_vs_pt": 1.134,
+        "pytorch_cg_ms": 1.9588,
+        "speedup_vs_pt": 1.133,
         "cos_vs_pt": 0.999985149961332,
         "diff_vs_pt": 0.05564403533935547
       }
