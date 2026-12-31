@@ -4781,6 +4781,126 @@ __device__ __forceinline__ void kv_fa2_mma_f16(float4 &o, unsigned a0, unsigned 
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ void t_unpack_i8x4_to_f16x2(uint32_t w4, uint32_t& h01, uint32_t& h23) {
+    uint32_t u = w4 ^ 0x80808080u;
+    uint32_t lo = __byte_perm(u, 0x64646464u, 0x4140u);
+    uint32_t hi = __byte_perm(u, 0x64646464u, 0x4342u);
+    const uint32_t bias_bits = 0x64806480u; /* 1152.0h */
+    __half2 sub = *reinterpret_cast<const __half2*>(&bias_bits);
+    __half2 r01 = __hsub2(*reinterpret_cast<const __half2*>(&lo), sub);
+    __half2 r23 = __hsub2(*reinterpret_cast<const __half2*>(&hi), sub);
+    h01 = *reinterpret_cast<const uint32_t*>(&r01);
+    h23 = *reinterpret_cast<const uint32_t*>(&r23);
+}
+
+/* Fused W8A16 Tensor Core GEMM for small batches (seq_q = 2..32) on per-channel INT8 weights.
+ * Reads INT8 weights once (1 B/param instead of 5 B/param dequant+re-read). Requires k % 32 == 0.
+ * Grid: ((n + 63)/64, (seq_q + 15)/16, 1), Block: (128, 1, 1).
+ */
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_gemm_q8_w8a16_f32(
+    const __half* __restrict__ a16,
+    const int8_t* __restrict__ qdata,
+    const float* __restrict__ scales,
+    float* __restrict__ y,
+    uint32_t seq_q,
+    uint32_t n,
+    uint32_t k,
+    int32_t add_to_out
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t r = lane >> 2;
+    uint32_t h = lane & 3u;
+    uint32_t row0 = (uint32_t)blockIdx.y * 16u;
+    uint32_t col0 = (uint32_t)blockIdx.x * 64u;
+    if (row0 >= seq_q || col0 >= n) return;
+
+    __shared__ __align__(16) uint16_t sm_a[16][40];
+    __shared__ __align__(16) int8_t sm_b[64][32];
+
+    float4 c0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    uint32_t a_r = tid >> 3;
+    uint32_t a_c = (tid & 7u) << 2;
+    uint32_t ga_r = row0 + a_r;
+    uint32_t b_r = tid >> 1;
+    uint32_t b_c = (tid & 1u) << 4;
+    uint32_t gb_r = col0 + b_r;
+    uint32_t br0 = wid * 16u + r;
+    uint32_t br1 = br0 + 8u;
+
+    for (uint32_t kb = 0u; kb < k; kb += 32u) {
+        if (ga_r < seq_q) {
+            *reinterpret_cast<uint2*>(&sm_a[a_r][a_c]) =
+                *reinterpret_cast<const uint2*>(a16 + (uint64_t)ga_r * k + kb + a_c);
+        } else {
+            *reinterpret_cast<uint2*>(&sm_a[a_r][a_c]) = make_uint2(0u, 0u);
+        }
+        if (gb_r < n) {
+            *reinterpret_cast<uint4*>(&sm_b[b_r][b_c]) =
+                *reinterpret_cast<const uint4*>(qdata + (uint64_t)gb_r * k + kb + b_c);
+        } else {
+            *reinterpret_cast<uint4*>(&sm_b[b_r][b_c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ksub = 0u; ksub < 32u; ksub += 16u) {
+            uint32_t k_lo = ksub + (h << 1);
+            uint32_t k_hi = k_lo + 8u;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_a[r][k_lo]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_a[r + 8u][k_lo]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_a[r][k_hi]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_a[r + 8u][k_hi]);
+
+            uint16_t v0 = *reinterpret_cast<const uint16_t*>(&sm_b[br0][k_lo]);
+            uint16_t v1 = *reinterpret_cast<const uint16_t*>(&sm_b[br0][k_hi]);
+            uint32_t b0, b1;
+            t_unpack_i8x4_to_f16x2((uint32_t)v0 | ((uint32_t)v1 << 16), b0, b1);
+            kv_fa2_mma_f16(c0, a0, a1, a2, a3, b0, b1);
+
+            uint16_t u0 = *reinterpret_cast<const uint16_t*>(&sm_b[br1][k_lo]);
+            uint16_t u1 = *reinterpret_cast<const uint16_t*>(&sm_b[br1][k_hi]);
+            uint32_t b2, b3;
+            t_unpack_i8x4_to_f16x2((uint32_t)u0 | ((uint32_t)u1 << 16), b2, b3);
+            kv_fa2_mma_f16(c1, a0, a1, a2, a3, b2, b3);
+        }
+        __syncthreads();
+    }
+
+    uint32_t wc = col0 + wid * 16u;
+    uint32_t c_idx0 = wc + (h << 1);
+    uint32_t c_idx1 = c_idx0 + 1u;
+    uint32_t c_idx2 = wc + 8u + (h << 1);
+    uint32_t c_idx3 = c_idx2 + 1u;
+    float s0 = (c_idx0 < n) ? scales[c_idx0] : 0.0f;
+    float s1 = (c_idx1 < n) ? scales[c_idx1] : 0.0f;
+    float s2 = (c_idx2 < n) ? scales[c_idx2] : 0.0f;
+    float s3 = (c_idx3 < n) ? scales[c_idx3] : 0.0f;
+
+    uint32_t y0 = row0 + r;
+    if (y0 < seq_q) {
+        uint64_t rb = (uint64_t)y0 * n;
+        if (c_idx0 < n) y[rb + c_idx0] = add_to_out ? (y[rb + c_idx0] + c0.x * s0) : (c0.x * s0);
+        if (c_idx1 < n) y[rb + c_idx1] = add_to_out ? (y[rb + c_idx1] + c0.y * s1) : (c0.y * s1);
+        if (c_idx2 < n) y[rb + c_idx2] = add_to_out ? (y[rb + c_idx2] + c1.x * s2) : (c1.x * s2);
+        if (c_idx3 < n) y[rb + c_idx3] = add_to_out ? (y[rb + c_idx3] + c1.y * s3) : (c1.y * s3);
+    }
+    uint32_t y1 = row0 + r + 8u;
+    if (y1 < seq_q) {
+        uint64_t rb = (uint64_t)y1 * n;
+        if (c_idx0 < n) y[rb + c_idx0] = add_to_out ? (y[rb + c_idx0] + c0.z * s0) : (c0.z * s0);
+        if (c_idx1 < n) y[rb + c_idx1] = add_to_out ? (y[rb + c_idx1] + c0.w * s1) : (c0.w * s1);
+        if (c_idx2 < n) y[rb + c_idx2] = add_to_out ? (y[rb + c_idx2] + c1.z * s2) : (c1.z * s2);
+        if (c_idx3 < n) y[rb + c_idx3] = add_to_out ? (y[rb + c_idx3] + c1.w * s3) : (c1.w * s3);
+    }
+}
+#endif
+
 #if __CUDA_ARCH__ >= 800
 /* Each warp handles a 16x16 tile. Inputs are adjacent pairs of half values.
  * Accumulate the entire K dimension in FP32 before adding the residual. */
@@ -6709,15 +6829,15 @@ t_marlin_w4a16_prefill(
 ) {
     uint64_t row = (uint64_t)blockIdx.y * 16u + (uint64_t)(threadIdx.x >> 3);
     uint64_t col = (uint64_t)blockIdx.x * 8u + (uint64_t)(threadIdx.x & 7u);
-    if (col >= n) return;
+    int valid_col = (col < n);
     __shared__ float sm_x[16][32];
     uint64_t tx = threadIdx.x & 31u;
     uint64_t ty = threadIdx.x >> 5;
     uint64_t k_half = k >> 1;
     uint64_t n_grp = k / group_size;
-    const uint8_t* w_row = packed + col * k_half;
-    const float* s_row = scales + col * n_grp;
-    const float* z_row = zeros + col * n_grp;
+    const uint8_t* w_row = valid_col ? (packed + col * k_half) : NULL;
+    const float* s_row = valid_col ? (scales + col * n_grp) : NULL;
+    const float* z_row = valid_col ? (zeros + col * n_grp) : NULL;
     float acc = 0.0f;
     for (uint64_t kb = 0; kb < k; kb += 32u) {
         for (uint64_t r = ty; r < 16u; r += 4u) {
@@ -6725,7 +6845,7 @@ t_marlin_w4a16_prefill(
             sm_x[r][tx] = (gr < seq_q && kb + tx < k) ? x[gr * k + kb + tx] : 0.0f;
         }
         __syncthreads();
-        if (row < seq_q) {
+        if (row < seq_q && valid_col) {
             uint64_t lr = threadIdx.x >> 3;
             for (uint64_t kk = 0; kk < 32u; kk += 2u) {
                 uint64_t gk = kb + kk;
@@ -6743,7 +6863,7 @@ t_marlin_w4a16_prefill(
         }
         __syncthreads();
     }
-    if (row < seq_q) {
+    if (row < seq_q && valid_col) {
         uint64_t out_i = row * n + col;
         y[out_i] = add_to_out ? (y[out_i] + acc) : acc;
     }

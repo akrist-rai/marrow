@@ -899,7 +899,7 @@ fn build_cuda_graph_handle(
                 skip_node[i + 1u64] = true
                 fuse_product[i + 3u64] = true
             }
-            if nd.op_id == 1u8 && nd.in_slot2 != marrow_io.PT2_NO_SLOT && use_counts[nd.out_slot0] == 1u64 {
+            if nd.op_id == 1u8 && use_counts[nd.out_slot0] == 1u64 {
                 if (i + 1u64) < node_count {
                     if prog.compiled_nodes.get_view(i + 1u64) is .Some(nx) {
                         if !skip_node[i + 1u64] && nx.in_slot0 == nd.out_slot0 {

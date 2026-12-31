@@ -1049,7 +1049,9 @@ int32_t marrow_metal_kv_batch_create(
         MetalKvPagedPool *p = &g_mt_kv_paged[idx];
         memset(p, 0, sizeof(MetalKvPagedPool));
         p->active = 1;
-        p->kv_dtype = s->kv_dtype;
+        /* Paged pool supports F32 (0), FP16 (1), and INT8 (2), mapping Q4_0 (3) to INT8 like CUDA. */
+        int32_t eff_dt = (s->kv_dtype == 1) ? 1 : ((s->kv_dtype == 2 || s->kv_dtype == 3) ? 2 : 0);
+        p->kv_dtype = eff_dt;
         p->session_handle = session_handle;
         p->max_batch = max_batch;
         p->max_seq = max_seq;
@@ -1070,7 +1072,8 @@ int32_t marrow_metal_kv_batch_create(
         p->h_page_refcount = (uint32_t *)calloc((size_t)total_pages, sizeof(uint32_t));
         p->h_tbl_tmp = (int32_t *)malloc((size_t)(max_batch * max_blocks) * sizeof(int32_t));
         p->h_pos_tmp = (uint32_t *)calloc((size_t)max_batch, sizeof(uint32_t));
-        if (!p->k_pool || !p->v_pool || !p->h_block_table || !p->h_slot_pos || !p->h_page_refcount || !p->h_tbl_tmp || !p->h_pos_tmp) {
+        if (!p->k_pool || !p->v_pool || !p->h_block_table || !p->h_slot_pos || !p->h_page_refcount || !p->h_tbl_tmp || !p->h_pos_tmp ||
+            (p->kv_dtype == 2 && (!p->k_scale_pool || !p->v_scale_pool))) {
             marrow_metal_kv_batch_close((uint64_t)(idx + 1));
             return -4;
         }
@@ -1372,6 +1375,47 @@ static int32_t mp_encode_batch_body(
     return 0;
 }
 
+/* Pre-validate every slot and check page capacity before mutating h_block_table / h_page_refcount. */
+static int32_t mp_prevalidate_batch_pages(const MetalKvPagedPool *p, const uint64_t *slots, uint64_t batch_n) {
+    uint64_t need_pages = 0u;
+    int32_t cow_pages[METAL_KV_MAX_BATCH];
+    uint64_t cow_count = 0u;
+    for (uint64_t b = 0u; b < batch_n; ++b) {
+        uint64_t sl = slots[b];
+        if (sl >= p->max_batch) return -4;
+        uint32_t pos = p->h_slot_pos[sl];
+        if ((uint64_t)pos >= p->max_seq) return -5;
+        uint64_t lblk = (uint64_t)(pos / METAL_KV_PAGE_TOKENS);
+        if (lblk >= p->max_blocks_per_seq) return -5;
+        int32_t cur_p = p->h_block_table[sl * p->max_blocks_per_seq + lblk];
+        if (cur_p < 0) {
+            int dup_alloc = 0;
+            for (uint64_t k = 0u; k < b; ++k) {
+                if (slots[k] == sl) { dup_alloc = 1; break; }
+            }
+            if (!dup_alloc) need_pages += 1u;
+        } else if ((uint64_t)cur_p < p->total_pages && p->h_page_refcount[cur_p] > 1u) {
+            int dup_slot = 0;
+            for (uint64_t k = 0u; k < b; ++k) {
+                if (slots[k] == sl) { dup_slot = 1; break; }
+            }
+            if (!dup_slot) {
+                uint32_t prior_splits = 0u;
+                for (uint64_t c = 0u; c < cow_count; ++c) {
+                    if (cow_pages[c] == cur_p) prior_splits += 1u;
+                }
+                if (p->h_page_refcount[cur_p] > prior_splits + 1u) {
+                    cow_pages[cow_count++] = cur_p;
+                    need_pages += 1u;
+                }
+            }
+        }
+    }
+    uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
+    if (need_pages > free_pages) return -6;
+    return 0;
+}
+
 int32_t marrow_metal_kv_batch_decode_step(
     uint64_t pool_handle, const uint32_t *tokens, const uint64_t *slots, uint64_t batch_n, float *logits_out
 ) {
@@ -1380,14 +1424,14 @@ int32_t marrow_metal_kv_batch_decode_step(
         if (!p || !tokens || !slots || !logits_out || batch_n == 0u || batch_n > p->max_batch) return -1;
         MetalKvSession *s = mt_kv_get(p->session_handle);
         if (!s || !s->finalized) return -2;
+        int32_t vrc = mp_prevalidate_batch_pages(p, slots, batch_n);
+        if (vrc != 0) return vrc;
         uint64_t eb = mp_elem_bytes(p->kv_dtype);
         id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
         id<MTLBlitCommandEncoder> cow_blit = nil;
         for (uint64_t b = 0u; b < batch_n; ++b) {
             uint64_t sl = slots[b];
-            if (sl >= p->max_batch) { if (cow_blit) [cow_blit endEncoding]; return -4; }
             uint32_t pos = p->h_slot_pos[sl];
-            if ((uint64_t)pos >= p->max_seq) { if (cow_blit) [cow_blit endEncoding]; return -5; }
             uint64_t lblk = (uint64_t)(pos / METAL_KV_PAGE_TOKENS);
             int32_t *row = &p->h_block_table[sl * p->max_blocks_per_seq];
             if (row[lblk] < 0) {
@@ -1682,12 +1726,12 @@ int32_t marrow_metal_kv_batch_step_no_logits(
         if (!p || !tokens || !slots || batch_n == 0u || batch_n > p->max_batch) return -1;
         MetalKvSession *s = mt_kv_get(p->session_handle);
         if (!s || !s->finalized) return -2;
+        int32_t vrc = mp_prevalidate_batch_pages(p, slots, batch_n);
+        if (vrc != 0) return vrc;
         uint64_t eb = mp_elem_bytes(p->kv_dtype);
         for (uint64_t b = 0u; b < batch_n; ++b) {
             uint64_t sl = slots[b];
-            if (sl >= p->max_batch) return -4;
             uint32_t pos = p->h_slot_pos[sl];
-            if ((uint64_t)pos >= p->max_seq) return -5;
             uint64_t lblk = (uint64_t)(pos / METAL_KV_PAGE_TOKENS);
             int32_t *row = &p->h_block_table[sl * p->max_blocks_per_seq];
             if (row[lblk] < 0) {
@@ -1982,6 +2026,17 @@ int32_t marrow_metal_kv_batch_prefill_slot(
         if (crc != 0) return crc;
         uint64_t eb = mp_elem_bytes(p->kv_dtype);
         int32_t *row = &p->h_block_table[slot * p->max_blocks_per_seq];
+        /* Pre-validate page capacity for the entire prefill range before any mutation. */
+        uint64_t p_start = (uint64_t)p->h_slot_pos[slot];
+        uint64_t first_blk = p_start / METAL_KV_PAGE_TOKENS;
+        uint64_t last_blk = (p_start + seq_q - 1u) / METAL_KV_PAGE_TOKENS;
+        if (last_blk >= p->max_blocks_per_seq) return -5;
+        uint64_t need_pages = 0u;
+        for (uint64_t lblk = first_blk; lblk <= last_blk; ++lblk) {
+            if (row[lblk] < 0 || p->h_page_refcount[row[lblk]] > 1u) need_pages += 1u;
+        }
+        uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
+        if (need_pages > free_pages) return -6;
         uint64_t off = 0u;
         while (off < seq_q) {
             uint64_t c = seq_q - off;

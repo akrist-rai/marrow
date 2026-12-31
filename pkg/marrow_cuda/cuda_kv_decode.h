@@ -28,6 +28,7 @@ typedef struct {
     int32_t finalized;
     int32_t single_prompt;
     int32_t paged_only;
+    uint64_t act_seq;
     CUfunction prompt_projection;
     uint64_t depth;
     uint64_t dim;
@@ -116,8 +117,18 @@ typedef struct {
     /* Captured CUDA Graphs for single-token decode */
     CUgraphExec graph_greedy;
     CUgraphExec graph_logits;
+    int32_t graph_greedy_warmed;
+    int32_t graph_logits_warmed;
     int32_t graph_greedy_failed;
     int32_t graph_logits_failed;
+    uint64_t graph_greedy_a16;
+    uint64_t graph_greedy_b16;
+    uint64_t graph_greedy_q8;
+    uint64_t graph_greedy_row;
+    uint64_t graph_logits_a16;
+    uint64_t graph_logits_b16;
+    uint64_t graph_logits_q8;
+    uint64_t graph_logits_row;
     /* Bounded cache for recurring prompt shapes. No input IDs or KV entries
      * are shared across requests. */
     CUgraphExec prompt_graph[CUDA_KV_PROMPT_SLOTS];
@@ -207,6 +218,7 @@ static void kv_launch_1d_s(CUfunction fn, uint64_t n, void** params, CUstream st
 static int32_t kv_ensure_tmp_s(CUdeviceptr* ptr, size_t* cap, size_t need) {
     if (need == 0) return 0;
     if (*cap >= need && *ptr != 0) return 0;
+    if (g_train.graph_capturing) return -20;
     if (*ptr != 0) {
         p_cuMemFree_v2(*ptr);
         *ptr = 0;
@@ -269,9 +281,10 @@ static void kv_launch_argmax_s(const CudaKvSession* s) {
 static CUdeviceptr kv_cast_scratch(const CudaKvSession* s, uint64_t x, uint64_t count) {
     if (!s || !s->stream) return 0;
     uint64_t qd = s->q_dim ? s->q_dim : s->dim;
-    int attention = x >= s->d_attn_out && x - s->d_attn_out < s->max_seq * qd * sizeof(float);
-    if ((x == s->d_h || attention) && count <= 2u * s->max_seq * qd) return s->d_q_rot;
-    if (x == s->d_gate && count <= 2u * s->max_seq * s->hidden) return s->d_up;
+    uint64_t act_seq = (s->act_seq > 0u) ? s->act_seq : s->max_seq;
+    int attention = x >= s->d_attn_out && x - s->d_attn_out < act_seq * qd * sizeof(float);
+    if ((x == s->d_h || attention) && count <= 2u * act_seq * qd) return s->d_q_rot;
+    if (x == s->d_gate && count <= 2u * act_seq * s->hidden) return s->d_up;
     return 0;
 }
 
@@ -601,6 +614,30 @@ static int32_t kv_linear_dispatch_s(
         return -29;
     }
     if (w->kind == 2 && w->d_q != 0u && w->d_scales != 0u) {
+        /* Fused small-batch W8A16 Tensor Core GEMM (seq_q = 2..32): reads INT8 weights once (1 B/param). */
+        if (seq_q >= 2u && seq_q <= 32u && ((k & 31u) == 0u) && g_train.fn_gemm_q8_w8a16 &&
+            n <= 0xFFFFFFFFu && k <= 0xFFFFFFFFu) {
+            uint64_t na = seq_q * k;
+            if (reuse_a16 || scratch || kv_ensure_tmp_s(a16_slot, a16_cap, (size_t)na * 2u) == 0) {
+                if (!reuse_a16) {
+                    if (s && s->stream) kv_launch_cast_a16_s(s, d_x, na, *a16_slot);
+                    else { void* pa[3] = { &d_x, a16_slot, &na }; kv_launch_1d_s(g_train.fn_f32_to_f16, na, pa, st); }
+                }
+                uint64_t a16_ptr = (uint64_t)(*a16_slot);
+                uint64_t q_ptr = w->d_q;
+                uint64_t s_ptr = w->d_scales;
+                uint32_t m32 = (uint32_t)seq_q;
+                uint32_t n32 = (uint32_t)n;
+                uint32_t k32 = (uint32_t)k;
+                unsigned int gx = (unsigned int)((n + 63u) / 64u);
+                unsigned int gy = (unsigned int)((seq_q + 15u) / 16u);
+                void* p[8] = { &a16_ptr, &q_ptr, &s_ptr, &d_y, &m32, &n32, &k32, &add_to_out };
+                if (p_cuLaunchKernel(g_train.fn_gemm_q8_w8a16, gx, gy, 1, 128, 1, 1, 0, st, p, NULL) == 0) {
+                    g_train.f16_hits += 1u;
+                    return 0;
+                }
+            }
+        }
         if (seq_q >= 4u && n >= 16u && k >= 16u && ((k & 3u) == 0u) && g_train.fn_deq_q8_f16_v4) {
             uint64_t na = seq_q * k;
             uint64_t nb = n * k;
@@ -1586,15 +1623,17 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
     if (marrow_cuda_train_h2d_f32(s->d_inv_freq, h_inv, half_hd) != 0) { free(h_inv); return -4; }
     free(h_inv);
 
-    if (marrow_cuda_train_alloc(s->max_seq * sizeof(uint32_t), &s->d_tokens) != 0) return -4;
+    uint64_t act_seq = (s->paged_only && s->max_seq > 512u) ? 512u : s->max_seq;
+    s->act_seq = act_seq;
+    if (marrow_cuda_train_alloc(act_seq * sizeof(uint32_t), &s->d_tokens) != 0) return -4;
     if (marrow_cuda_train_alloc(sizeof(uint64_t), &s->d_pos) != 0) return -4;
-    if (marrow_cuda_train_alloc(s->max_seq * s->dim * sizeof(float), &s->d_x) != 0) return -4;
-    if (marrow_cuda_train_alloc(s->max_seq * s->dim * sizeof(float), &s->d_h) != 0) return -4;
-    if (marrow_cuda_train_alloc(s->max_seq * s->heads * sizeof(float), &s->d_rstd) != 0) return -4;
-    if (marrow_cuda_train_alloc(s->max_seq * qd * sizeof(float), &s->d_q_rot) != 0) return -4;
-    if (s->hidden > UINT64_MAX / (2u * sizeof(float)) / s->max_seq) return -4;
-    uint64_t branch_bytes = s->max_seq * s->hidden * sizeof(float);
-    if (s->mode == 1 && s->max_seq >= 16u && !(branch_bytes & 255u) &&
+    if (marrow_cuda_train_alloc(act_seq * s->dim * sizeof(float), &s->d_x) != 0) return -4;
+    if (marrow_cuda_train_alloc(act_seq * s->dim * sizeof(float), &s->d_h) != 0) return -4;
+    if (marrow_cuda_train_alloc(act_seq * s->heads * sizeof(float), &s->d_rstd) != 0) return -4;
+    if (marrow_cuda_train_alloc(act_seq * qd * sizeof(float), &s->d_q_rot) != 0) return -4;
+    if (s->hidden > UINT64_MAX / (2u * sizeof(float)) / act_seq) return -4;
+    uint64_t branch_bytes = act_seq * s->hidden * sizeof(float);
+    if (s->mode == 1 && act_seq >= 16u && !(branch_bytes & 255u) &&
         (g_train.fn_kv_packed_norm_rope || g_train.fn_kv_packed_swiglu) &&
         branch_bytes <= UINT64_MAX / 2u &&
         marrow_cuda_train_alloc(2u * branch_bytes, &s->d_gate) == 0) {
@@ -1611,18 +1650,18 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
         !(qd & 63u) && !(s->kv_dim & 63u)) {
         s->shared_qkv = 1;
         s->d_q_in = s->d_gate;
-        s->d_k_in = s->d_q_in + s->max_seq * qd * sizeof(float);
-        s->d_v_in = s->d_k_in + s->max_seq * s->kv_dim * sizeof(float);
+        s->d_k_in = s->d_q_in + act_seq * qd * sizeof(float);
+        s->d_v_in = s->d_k_in + act_seq * s->kv_dim * sizeof(float);
         s->d_attn_out = s->d_up;
     } else {
-        if (marrow_cuda_train_alloc(s->max_seq * qd * sizeof(float), &s->d_q_in) != 0) return -4;
-        if (marrow_cuda_train_alloc(s->max_seq * s->kv_dim * sizeof(float), &s->d_k_in) != 0) return -4;
-        if (marrow_cuda_train_alloc(s->max_seq * s->kv_dim * sizeof(float), &s->d_v_in) != 0) return -4;
-        if (marrow_cuda_train_alloc(s->max_seq * qd * sizeof(float), &s->d_attn_out) != 0) return -4;
+        if (marrow_cuda_train_alloc(act_seq * qd * sizeof(float), &s->d_q_in) != 0) return -4;
+        if (marrow_cuda_train_alloc(act_seq * s->kv_dim * sizeof(float), &s->d_k_in) != 0) return -4;
+        if (marrow_cuda_train_alloc(act_seq * s->kv_dim * sizeof(float), &s->d_v_in) != 0) return -4;
+        if (marrow_cuda_train_alloc(act_seq * qd * sizeof(float), &s->d_attn_out) != 0) return -4;
     }
     if (marrow_cuda_train_alloc(s->vocab * sizeof(float), &s->d_logits) != 0) return -4;
     if (marrow_cuda_train_alloc(sizeof(uint32_t), &s->d_argmax) != 0) return -4;
-    if (marrow_cuda_train_alloc(s->max_seq * sizeof(uint32_t), &s->d_out_tokens) != 0) return -4;
+    if (marrow_cuda_train_alloc(act_seq * sizeof(uint32_t), &s->d_out_tokens) != 0) return -4;
     if (marrow_cuda_train_alloc((uint64_t)CUDA_KV_ARGMAX_BLOCKS * sizeof(float), &s->d_argmax_vals) != 0) return -4;
     if (marrow_cuda_train_alloc((uint64_t)CUDA_KV_ARGMAX_BLOCKS * sizeof(uint32_t), &s->d_argmax_idxs) != 0) return -4;
     if (p_cuStreamCreate(&s->stream, CU_STREAM_NON_BLOCKING) != 0) {
@@ -1881,25 +1920,50 @@ static int32_t kv_enqueue_decode_step(CudaKvSession* s, int32_t with_argmax) {
 static void kv_ensure_decode_graph(CudaKvSession* s, int32_t with_argmax) {
     CUstream st = kv_stream(s);
     CUgraphExec* exec_slot = with_argmax ? &s->graph_greedy : &s->graph_logits;
+    int32_t* warm_slot = with_argmax ? &s->graph_greedy_warmed : &s->graph_logits_warmed;
     int32_t* fail_slot = with_argmax ? &s->graph_greedy_failed : &s->graph_logits_failed;
+    uint64_t* p_a16 = with_argmax ? &s->graph_greedy_a16 : &s->graph_logits_a16;
+    uint64_t* p_b16 = with_argmax ? &s->graph_greedy_b16 : &s->graph_logits_b16;
+    uint64_t* p_q8 = with_argmax ? &s->graph_greedy_q8 : &s->graph_logits_q8;
+    uint64_t* p_row = with_argmax ? &s->graph_greedy_row : &s->graph_logits_row;
 
-    if (!(*exec_slot) && !(*fail_slot) &&
+    if (*exec_slot) {
+        if (*p_a16 != (uint64_t)s->d_a16 || *p_b16 != (uint64_t)s->d_b16 ||
+            *p_q8 != (uint64_t)s->d_q8_1 || *p_row != (uint64_t)s->d_row_tmp) {
+            if (p_cuGraphExecDestroy) p_cuGraphExecDestroy(*exec_slot);
+            *exec_slot = NULL;
+            *warm_slot = 1;
+        }
+    }
+
+    if (!(*exec_slot) && !(*fail_slot) && (*warm_slot) &&
         p_cuStreamBeginCapture_v2 && p_cuStreamEndCapture && p_cuGraphInstantiateWithFlags && p_cuGraphLaunch) {
         p_cuStreamSynchronize(st);
+        g_train.graph_capturing = 1;
         CUresult beg = p_cuStreamBeginCapture_v2(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
         if (beg == 0) {
             int32_t erc = kv_enqueue_decode_step(s, with_argmax);
             CUgraph graph = NULL;
             CUresult end = p_cuStreamEndCapture(st, &graph);
+            g_train.graph_capturing = 0;
             if (erc == 0 && end == 0 && graph) {
                 CUresult inst = p_cuGraphInstantiateWithFlags(exec_slot, graph, 0);
                 p_cuGraphDestroy(graph);
-                if (inst != 0) { *exec_slot = NULL; *fail_slot = 1; }
+                if (inst == 0 && *exec_slot) {
+                    *p_a16 = (uint64_t)s->d_a16;
+                    *p_b16 = (uint64_t)s->d_b16;
+                    *p_q8 = (uint64_t)s->d_q8_1;
+                    *p_row = (uint64_t)s->d_row_tmp;
+                } else {
+                    *exec_slot = NULL;
+                    *fail_slot = 1;
+                }
             } else {
                 if (graph) p_cuGraphDestroy(graph);
                 *fail_slot = 1;
             }
         } else {
+            g_train.graph_capturing = 0;
             *fail_slot = 1;
         }
     }
@@ -1915,6 +1979,16 @@ static int32_t kv_run_decode_1(CudaKvSession* s, uint32_t token, int32_t with_ar
     }
     CUresult tr = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, &token, sizeof(uint32_t), st);
     if (tr != 0) return (int32_t)tr;
+
+    int32_t* warm_slot = with_argmax ? &s->graph_greedy_warmed : &s->graph_logits_warmed;
+    if (!(*warm_slot)) {
+        /* Run 1 eager warmup step to size scratch buffers and warm cuBLASLt caches before capture. */
+        int32_t erc = kv_enqueue_decode_step(s, with_argmax);
+        if (erc != 0) return erc;
+        *warm_slot = 1;
+        s->pos += 1u;
+        return 0;
+    }
 
     kv_ensure_decode_graph(s, with_argmax);
     CUgraphExec exec_slot = with_argmax ? s->graph_greedy : s->graph_logits;
@@ -2564,7 +2638,7 @@ MARROW_API int32_t marrow_cuda_kv_forward_sample(
     uint32_t* out_token
 ) {
     CudaKvSession* s = kv_get_session(handle);
-    if (!s || !out_token || !tokens || seq_q == 0u || !g_train.fn_sample_top_kp) return -1;
+    if (!s || s->paged_only || !out_token || !tokens || seq_q == 0u || !g_train.fn_sample_top_kp) return -1;
     CUstream st = kv_stream(s);
     int32_t rc = (seq_q == 1u) ? kv_run_decode_1(s, tokens[0], 0) : kv_run_prefill(s, tokens, seq_q);
     if (rc != 0) return rc;
@@ -2578,7 +2652,7 @@ MARROW_API int32_t marrow_cuda_kv_decode_greedy_steps(
     uint64_t handle, uint32_t first_token, uint64_t n_steps, uint32_t* out_tokens
 ) {
     CudaKvSession* s = kv_get_session(handle);
-    if (!s || !s->finalized || !out_tokens || s->pos + n_steps > s->max_seq) return -1;
+    if (!s || s->paged_only || !s->finalized || !out_tokens || s->pos + n_steps > s->max_seq) return -1;
     if (n_steps == 0u) return 0;
     CUstream st = kv_stream(s);
     if (s->d_pos_dirty) {
@@ -2589,14 +2663,20 @@ MARROW_API int32_t marrow_cuda_kv_decode_greedy_steps(
     CUresult tr = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, &first_token, sizeof(uint32_t), st);
     if (tr != 0) return (int32_t)tr;
     marrow_nvtx_push("marrow.decode_step");
-    kv_ensure_decode_graph(s, 1);
     for (uint64_t step = 0u; step < n_steps; ++step) {
-        if (s->graph_greedy) {
-            CUresult lrc = p_cuGraphLaunch(s->graph_greedy, st);
-            if (lrc != 0) { marrow_nvtx_pop(); return (int32_t)lrc; }
-        } else {
+        if (!s->graph_greedy_warmed) {
             int32_t erc = kv_enqueue_decode_step(s, 1);
             if (erc != 0) { marrow_nvtx_pop(); return erc; }
+            s->graph_greedy_warmed = 1;
+        } else {
+            kv_ensure_decode_graph(s, 1);
+            if (s->graph_greedy) {
+                CUresult lrc = p_cuGraphLaunch(s->graph_greedy, st);
+                if (lrc != 0) { marrow_nvtx_pop(); return (int32_t)lrc; }
+            } else {
+                int32_t erc = kv_enqueue_decode_step(s, 1);
+                if (erc != 0) { marrow_nvtx_pop(); return erc; }
+            }
         }
         void* cp[4] = { &s->d_argmax, &s->d_tokens, &s->d_out_tokens, &step };
         CUresult crc = p_cuLaunchKernel(g_train.fn_kv_step_chain, 1, 1, 1, 1, 1, 1, 0, st, cp, NULL);

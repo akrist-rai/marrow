@@ -5423,6 +5423,8 @@ typedef struct {
 typedef struct {
     int32_t active;
     int32_t finalized;
+    int32_t paged_only;
+    uint64_t act_seq;
     uint64_t depth;
     uint64_t dim;
     uint64_t hidden;
@@ -5498,6 +5500,11 @@ typedef struct {
 
 #define METAL_KV_MAX_SESSIONS 32
 static MetalKvSession g_mt_kv_sessions[METAL_KV_MAX_SESSIONS];
+static int32_t g_mt_kv_default_paged_only = 0;
+
+void marrow_metal_kv_set_default_paged_only(int32_t on) {
+    g_mt_kv_default_paged_only = on ? 1 : 0;
+}
 
 static id<MTLCommandQueue> mt_kv_queue(const MetalKvSession *s) {
     return (s && s->queue_obj) ? (__bridge id<MTLCommandQueue>)s->queue_obj : g_queue;
@@ -5667,6 +5674,7 @@ int32_t marrow_metal_kv_create(
         MetalKvSession *s = &g_mt_kv_sessions[slot];
         memset(s, 0, sizeof(MetalKvSession));
         s->active = 1;
+        s->paged_only = g_mt_kv_default_paged_only;
         id<MTLCommandQueue> sess_q = [g_device newCommandQueue];
         if (sess_q) {
             s->queue_obj = (void *)CFBridgingRetain(sess_q);
@@ -6066,19 +6074,23 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
         kv_layer_bytes = s->kv_heads * s->max_seq * s->head_dim * kv_elem_bytes;
         scale_layer_bytes = (s->kv_dtype == 2) ? (s->kv_heads * s->max_seq * sizeof(float)) : 0u;
     }
-    for (uint64_t l = 0; l < s->depth; ++l) {
-        if (marrow_metal_train_alloc(kv_layer_bytes, &s->k_cache[l]) != 0) return -3;
-        if (marrow_metal_train_alloc(kv_layer_bytes, &s->v_cache[l]) != 0) return -3;
-        if (scale_layer_bytes > 0u) {
-            if (marrow_metal_train_alloc(scale_layer_bytes, &s->k_scale[l]) != 0) return -3;
-            if (marrow_metal_train_alloc(scale_layer_bytes, &s->v_scale[l]) != 0) return -3;
+    if (s->paged_only) {
+        s->kv_bytes = 0u;
+    } else {
+        for (uint64_t l = 0; l < s->depth; ++l) {
+            if (marrow_metal_train_alloc(kv_layer_bytes, &s->k_cache[l]) != 0) return -3;
+            if (marrow_metal_train_alloc(kv_layer_bytes, &s->v_cache[l]) != 0) return -3;
+            if (scale_layer_bytes > 0u) {
+                if (marrow_metal_train_alloc(scale_layer_bytes, &s->k_scale[l]) != 0) return -3;
+                if (marrow_metal_train_alloc(scale_layer_bytes, &s->v_scale[l]) != 0) return -3;
+            }
+            if (sink_layer_bytes > 0u) {
+                if (marrow_metal_train_alloc(sink_layer_bytes, &s->k_sink[l]) != 0) return -3;
+                if (marrow_metal_train_alloc(sink_layer_bytes, &s->v_sink[l]) != 0) return -3;
+            }
         }
-        if (sink_layer_bytes > 0u) {
-            if (marrow_metal_train_alloc(sink_layer_bytes, &s->k_sink[l]) != 0) return -3;
-            if (marrow_metal_train_alloc(sink_layer_bytes, &s->v_sink[l]) != 0) return -3;
-        }
+        s->kv_bytes = s->depth * 2u * (kv_layer_bytes + scale_layer_bytes + sink_layer_bytes);
     }
-    s->kv_bytes = s->depth * 2u * (kv_layer_bytes + scale_layer_bytes + sink_layer_bytes);
 
     uint64_t half_hd = s->head_dim / 2u;
     float *h_inv = (float *)malloc((size_t)(half_hd * sizeof(float)));
@@ -6124,7 +6136,7 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
     }
     if (marrow_metal_train_alloc(half_hd * sizeof(float), &s->d_inv_freq) != 0) { free(h_inv); return -4; }
     if (marrow_metal_train_h2d_f32(s->d_inv_freq, h_inv, half_hd) != 0) { free(h_inv); return -4; }
-    if (s->max_seq <= 16384u && half_hd > 0u) {
+    if (!s->paged_only && s->max_seq <= 16384u && half_hd > 0u) {
         uint64_t tab_n = s->max_seq * half_hd;
         float *h_cos = (float *)malloc((size_t)(tab_n * sizeof(float)));
         float *h_sin = (float *)malloc((size_t)(tab_n * sizeof(float)));
@@ -6154,23 +6166,25 @@ int32_t marrow_metal_kv_finalize(uint64_t handle) {
     }
     free(h_inv);
 
-    if (marrow_metal_train_alloc(s->max_seq * sizeof(uint32_t), &s->d_tokens) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->dim * sizeof(float), &s->d_x) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->dim * sizeof(float), &s->d_h) != 0) return -4;
+    uint64_t act_seq = (s->paged_only && s->max_seq > 512u) ? 512u : s->max_seq;
+    s->act_seq = act_seq;
+    if (marrow_metal_train_alloc(act_seq * sizeof(uint32_t), &s->d_tokens) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->dim * sizeof(float), &s->d_x) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->dim * sizeof(float), &s->d_h) != 0) return -4;
     uint64_t max_k = s->dim;
     if (s->hidden > max_k) max_k = s->hidden;
     if (qd > max_k) max_k = qd;
-    if (marrow_metal_train_alloc(s->max_seq * max_k * sizeof(uint16_t), &s->d_x_f16) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * qd * sizeof(float), &s->d_q_in) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->kv_dim * sizeof(float), &s->d_k_in) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->kv_dim * sizeof(float), &s->d_v_in) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * qd * sizeof(float), &s->d_q_rot) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * qd * sizeof(float), &s->d_attn_out) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->hidden * sizeof(float), &s->d_gate) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * s->hidden * sizeof(float), &s->d_up) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * max_k * sizeof(uint16_t), &s->d_x_f16) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * qd * sizeof(float), &s->d_q_in) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->kv_dim * sizeof(float), &s->d_k_in) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->kv_dim * sizeof(float), &s->d_v_in) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * qd * sizeof(float), &s->d_q_rot) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * qd * sizeof(float), &s->d_attn_out) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->hidden * sizeof(float), &s->d_gate) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * s->hidden * sizeof(float), &s->d_up) != 0) return -4;
     if (marrow_metal_train_alloc(s->vocab * sizeof(float), &s->d_logits) != 0) return -4;
     if (marrow_metal_train_alloc(sizeof(uint32_t), &s->d_argmax) != 0) return -4;
-    if (marrow_metal_train_alloc(s->max_seq * sizeof(uint32_t), &s->d_out_tokens) != 0) return -4;
+    if (marrow_metal_train_alloc(act_seq * sizeof(uint32_t), &s->d_out_tokens) != 0) return -4;
 
     s->pos = 0u;
     s->finalized = 1;
@@ -7385,7 +7399,7 @@ int32_t marrow_metal_kv_decode_greedy_steps(
 ) {
     @autoreleasepool {
         MetalKvSession *s = mt_kv_get(handle);
-        if (!s || !s->finalized || !out_tokens || n_steps == 0u || s->pos + n_steps > s->max_seq) return -1;
+        if (!s || s->paged_only || !s->finalized || !out_tokens || n_steps == 0u || s->pos + n_steps > s->max_seq) return -1;
         if (mt_kv_has_arch_overrides(s)) {
             uint32_t cur = first_token;
             for (uint64_t step = 0; step < n_steps; ++step) {
@@ -7421,7 +7435,7 @@ int32_t marrow_metal_kv_verify_greedy(
 ) {
     @autoreleasepool {
         MetalKvSession *s = mt_kv_get(handle);
-        if (!s || !s->finalized || !tokens || !out_tokens || seq_q == 0u || s->pos + seq_q > s->max_seq) return -1;
+        if (!s || s->paged_only || !s->finalized || !tokens || !out_tokens || seq_q == 0u || s->pos + seq_q > s->max_seq) return -1;
         memcpy([mt_buf(s->d_tokens) contents], tokens, (size_t)seq_q * sizeof(uint32_t));
         const MetalKvWeight *w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
             ? &s->weights[0]
@@ -7462,7 +7476,7 @@ int32_t marrow_metal_kv_verify_greedy(
 
 int32_t marrow_metal_kv_forward_logits(uint64_t handle, const uint32_t *tokens, uint64_t seq_q, float *logits_out) {
     MetalKvSession *s = mt_kv_get(handle);
-    if (!s || !logits_out) return -1;
+    if (!s || s->paged_only || !logits_out) return -1;
     int32_t rc = mt_kv_run_forward(s, tokens, seq_q, 0);
     if (rc != 0) return rc;
     memcpy(logits_out, [mt_buf(s->d_logits) contents], (size_t)s->vocab * sizeof(float));
@@ -7471,7 +7485,7 @@ int32_t marrow_metal_kv_forward_logits(uint64_t handle, const uint32_t *tokens, 
 
 int32_t marrow_metal_kv_forward_greedy(uint64_t handle, const uint32_t *tokens, uint64_t seq_q, uint32_t *out_token) {
     MetalKvSession *s = mt_kv_get(handle);
-    if (!s || !out_token) return -1;
+    if (!s || s->paged_only || !out_token) return -1;
     int32_t rc = mt_kv_run_forward(s, tokens, seq_q, 1);
     if (rc != 0) return rc;
     memcpy(out_token, [mt_buf(s->d_argmax) contents], sizeof(uint32_t));

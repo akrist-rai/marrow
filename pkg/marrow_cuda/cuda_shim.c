@@ -79,8 +79,11 @@ typedef struct {
 #define CUBLASLT_MATMUL_DESC_EPILOGUE 7
 #define CUBLASLT_MATMUL_DESC_BIAS_POINTER 8
 #define CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE 26
+#define CUBLASLT_EPILOGUE_DEFAULT 1
+#define CUBLASLT_EPILOGUE_RELU 2
 #define CUBLASLT_EPILOGUE_BIAS 4
 #define CUBLASLT_EPILOGUE_RELU_BIAS 6
+#define CUBLASLT_EPILOGUE_GELU 32
 #define CUBLASLT_EPILOGUE_GELU_BIAS 36
 #define CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES 1
 #define CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT 5
@@ -497,6 +500,11 @@ MARROW_API int32_t marrow_cuda_event_query(uint64_t ev) {
     if (!ev || !is_live_event(ev)) return 0;
     CUresult cr = p_cuEventQuery((CUevent)(uintptr_t)ev);
     return (cr == 0) ? 0 : 1;
+}
+
+MARROW_API int32_t marrow_cuda_event_sync(uint64_t ev) {
+    if (!ev || !is_live_event(ev)) return 0;
+    return (int32_t)p_cuEventSynchronize((CUevent)(uintptr_t)ev);
 }
 
 MARROW_API int32_t marrow_cuda_h2d_async(uint64_t dst_dev, const float* src_host, uint64_t bytes, uint64_t stream) {
@@ -1628,7 +1636,7 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     if (p_cublasLtMatmulDescCreate(&desc, compute_type, CUDA_R_32F) != 0) return -1;
     if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_left, sizeof(op_left))) goto fail;
     if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_right, sizeof(op_right))) goto fail;
-    int32_t epi_used = CUBLASLT_EPILOGUE_BIAS;
+    int32_t epi_used = CUBLASLT_EPILOGUE_DEFAULT;
     if (use_bias) {
         int32_t bdt = (out_dt == CUDA_R_32F) ? CUDA_R_32F : dt;
         void* bp = (out_dt == CUDA_R_32F) ? (void*)(uintptr_t)op->p4 : (void*)(uintptr_t)op->p3;
@@ -1647,6 +1655,14 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
             use_bias = 0;
         }
     }
+    if (!use_bias && op->epilogue_act != 0) {
+        epi_used = (op->epilogue_act == 2) ? CUBLASLT_EPILOGUE_GELU : CUBLASLT_EPILOGUE_RELU;
+        if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) {
+            epi_used = CUBLASLT_EPILOGUE_DEFAULT;
+            op->epilogue_act = 0;
+            if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) goto fail;
+        }
+    }
     if (p_cublasLtMatrixLayoutCreate(&lb, dt, b_rows, b_cols, ldb)) goto fail;
     if (p_cublasLtMatrixLayoutCreate(&la, dt, a_rows, a_cols, lda)) goto fail;
     if (p_cublasLtMatrixLayoutCreate(&lc, out_dt, (uint64_t)n, (uint64_t)m, ldc)) goto fail;
@@ -1656,8 +1672,9 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     cublasLtMatmulHeuristicResult_t hres;
     int returned = 0;
     cublasStatus_t st = p_cublasLtMatmulAlgoGetHeuristic(g_lt, desc, lb, la, lc, lc, pref, 1, &hres, &returned);
-    if ((st || returned <= 0 || hres.state) && use_bias && epi_used != CUBLASLT_EPILOGUE_BIAS) {
-        epi_used = CUBLASLT_EPILOGUE_BIAS;
+    int32_t base_epi = use_bias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
+    if ((st || returned <= 0 || hres.state) && epi_used != base_epi) {
+        epi_used = base_epi;
         op->epilogue_act = 0;
         if (p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi_used, sizeof(epi_used))) goto fail;
         returned = 0;
@@ -2015,6 +2032,50 @@ MARROW_API int32_t marrow_cg_set_last_gemm_act(uint64_t handle, int32_t act_kind
     MgOp* op = &g->ops[g->op_count - 1];
     if (op->kind != MG_OP_GEMM) return -2;
     op->i[1] = act_kind;
+    /* Rebuild cuBLASLt descriptor with fused RELU/GELU epilogue when supported.
+     * Keep exact erf GELU separate in strict F32 mode (dtype_mode == 0). */
+    int32_t want_epi = 0;
+    if (act_kind == 1) want_epi = 1;
+    else if (act_kind == 3 || (act_kind == 2 && g->dtype_mode >= 1)) want_epi = 2;
+    if (want_epi != 0 && op->has_lt && op->i[2] == 0 && (op->fused_bias || op->p4 == 0)) {
+        cublasLtMatmulDesc_t old_desc = op->lt_desc;
+        cublasLtMatrixLayout_t old_lb = op->lay_b;
+        cublasLtMatrixLayout_t old_la = op->lay_a;
+        cublasLtMatrixLayout_t old_lc = op->lay_c;
+        cublasLtMatmulAlgo_t old_algo = op->algo;
+        size_t old_ws = op->ws_size;
+        int32_t old_fb = op->fused_bias;
+        int32_t old_f32 = op->out_is_f32;
+        int32_t old_ct = op->compute_type;
+        int32_t dt = (op->i[0] == 1 || op->i[0] == 2) ? mg_low_dt(g) : CUDA_R_32F;
+        int32_t out_dt = old_f32 ? CUDA_R_32F : mg_low_dt(g);
+        op->epilogue_act = want_epi;
+        int32_t brc = mg_build_lt_gemm(g, op, dt, out_dt, old_ct, old_fb);
+        if (brc == 0 && op->epilogue_act == want_epi) {
+            if (old_lc) p_cublasLtMatrixLayoutDestroy(old_lc);
+            if (old_la) p_cublasLtMatrixLayoutDestroy(old_la);
+            if (old_lb) p_cublasLtMatrixLayoutDestroy(old_lb);
+            if (old_desc) p_cublasLtMatmulDescDestroy(old_desc);
+        } else {
+            if (brc == 0) {
+                if (op->lay_c) p_cublasLtMatrixLayoutDestroy(op->lay_c);
+                if (op->lay_a) p_cublasLtMatrixLayoutDestroy(op->lay_a);
+                if (op->lay_b) p_cublasLtMatrixLayoutDestroy(op->lay_b);
+                if (op->lt_desc) p_cublasLtMatmulDescDestroy(op->lt_desc);
+            }
+            op->lt_desc = old_desc;
+            op->lay_b = old_lb;
+            op->lay_a = old_la;
+            op->lay_c = old_lc;
+            op->algo = old_algo;
+            op->ws_size = old_ws;
+            op->fused_bias = old_fb;
+            op->out_is_f32 = old_f32;
+            op->compute_type = old_ct;
+            op->has_lt = 1;
+            op->epilogue_act = 0;
+        }
+    }
     return 0;
 }
 
@@ -2361,7 +2422,7 @@ static int mg_norm_cast(const MarrowCudaGraph *g, size_t idx) {
 // Tune before capture. The actual GEMM overwrites its destination with beta=0.
 static int mg_same_projection(const MgOp *a, const MgOp *b) {
     return b->kind == MG_OP_GEMM && a->i[0] == b->i[0] && a->compute_type == b->compute_type && a->trans_a == b->trans_a &&
-           a->trans_b == b->trans_b && a->fused_bias == b->fused_bias &&
+           a->trans_b == b->trans_b && a->fused_bias == b->fused_bias && a->epilogue_act == b->epilogue_act &&
            a->out_is_f32 == b->out_is_f32 && a->u[0] == b->u[0] && a->u[1] == b->u[1] &&
            a->u[2] == b->u[2] && (((b->i[0] ? 0 : b->p0) | b->p1 | b->p2 | b->p3 | b->p4) & 255u) == 0;
 }
@@ -2592,7 +2653,7 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                       : g->fn_add_bias;
                         rc = mg_launch_1d(bf, st, m * n, bp);
                         if (rc != 0) return rc;
-                    } else if (op->i[1] == 2 && ((g->dtype_mode == 3) ? g->fn_gelu_erf_cast_bf16 : g->fn_gelu_erf_cast) && mg_cast_for_next(g, idx, op->p2, m*n)) {
+                    } else if (!op->epilogue_act && op->i[1] == 2 && ((g->dtype_mode == 3) ? g->fn_gelu_erf_cast_bf16 : g->fn_gelu_erf_cast) && mg_cast_for_next(g, idx, op->p2, m*n)) {
                         if (g->report_paths) fprintf(stderr, "marrow_cuda_cast=gelu\n");
                         uint64_t mn = m * n;
                         void* args[] = { &op->p2, &g->d_tmp_input, &mn };
@@ -2601,7 +2662,7 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                         if (rc != 0) return rc;
                         cast_src = op->p2;
                         cast_size = mn * 4;
-                    } else if (op->i[1] != 0) {
+                    } else if (!op->epilogue_act && op->i[1] != 0) {
                         uint64_t mn = m * n;
                         void* ap[3] = { &op->p2, &op->p2, &mn };
                         CUfunction af = (op->i[1] == 1) ? g->fn_relu
@@ -2648,7 +2709,7 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                       : g->fn_add_bias;
                         rc = mg_launch_1d(bf, st, m * n, bp);
                         if (rc != 0) return rc;
-                    } else if (op->i[1] != 0) {
+                    } else if (!op->epilogue_act && op->i[1] != 0) {
                         uint64_t mn = m * n;
                         void* ap[3] = { &op->p2, &op->p2, &mn };
                         CUfunction af = (op->i[1] == 1) ? g->fn_relu
@@ -2683,7 +2744,7 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                   : g->fn_add_bias;
                     rc = mg_launch_1d(bf, st, m * n, bp);
                     if (rc != 0) return rc;
-                } else if (op->i[1] != 0) {
+                } else if (!op->epilogue_act && op->i[1] != 0) {
                     uint64_t mn = op->u[0] * op->u[1];
                     void* ap[3] = { &op->p2, &op->p2, &mn };
                     CUfunction af = (op->i[1] == 1) ? g->fn_relu
@@ -3524,6 +3585,8 @@ typedef struct {
     CUfunction fn_e4_kv_paged_flash_prefill_f32;
     CUfunction fn_e4_kv_paged_flash_prefill_f16;
     CUfunction fn_e4_kv_paged_flash_prefill_i8;
+    CUfunction fn_e4_kv_paged_flash_tc_f16;
+    CUfunction fn_e4_kv_paged_flash_tc_i8;
     CUfunction fn_e4_batched_argmax;
     CUfunction fn_e4_moe_topk_router;
     CUfunction fn_e4_fp8_gemv;
@@ -3563,6 +3626,7 @@ typedef struct {
     CUfunction fn_deq_q8_f16_v16;
     CUfunction fn_deq_q4_f16_v32;
     CUfunction fn_gemm_q8;
+    CUfunction fn_gemm_q8_w8a16;
     CUfunction fn_gemm_q4;
     CUfunction fn_deq_q8;
     CUfunction fn_deq_q4;
@@ -3631,6 +3695,8 @@ static int e4_try_load_cubin(const char* path) {
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_flash_prefill_f32, g_train.e4_mod, "e4_kv_paged_flash_prefill_f32") != 0) g_train.fn_e4_kv_paged_flash_prefill_f32 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_flash_prefill_f16, g_train.e4_mod, "e4_kv_paged_flash_prefill_f16") != 0) g_train.fn_e4_kv_paged_flash_prefill_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_flash_prefill_i8, g_train.e4_mod, "e4_kv_paged_flash_prefill_i8") != 0) g_train.fn_e4_kv_paged_flash_prefill_i8 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_flash_tc_f16, g_train.e4_mod, "e4_kv_paged_flash_tc_f16") != 0) g_train.fn_e4_kv_paged_flash_tc_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_flash_tc_i8, g_train.e4_mod, "e4_kv_paged_flash_tc_i8") != 0) g_train.fn_e4_kv_paged_flash_tc_i8 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_batched_argmax, g_train.e4_mod, "e4_batched_argmax_f32") != 0) g_train.fn_e4_batched_argmax = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_moe_topk_router, g_train.e4_mod, "e4_moe_topk_router_f32") != 0) g_train.fn_e4_moe_topk_router = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_fp8_gemv, g_train.e4_mod, "e4_fp8_e4m3_gemv_f32") != 0) g_train.fn_e4_fp8_gemv = NULL;
@@ -3813,6 +3879,7 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     lr |= tr_load_fn(&g_train.fn_deq_q8_f16_v16, "t_deq_q8_to_f16_v16");
     lr |= tr_load_fn(&g_train.fn_deq_q4_f16_v32, "t_deq_q4_to_f16_v32");
     lr |= tr_load_fn(&g_train.fn_gemm_q8, "t_gemm_q8_f32");
+    if (p_cuModuleGetFunction(&g_train.fn_gemm_q8_w8a16, g_train.mod, "t_gemm_q8_w8a16_f32") != 0) g_train.fn_gemm_q8_w8a16 = NULL;
     lr |= tr_load_fn(&g_train.fn_gemm_q4, "t_gemm_q4_f32");
     lr |= tr_load_fn(&g_train.fn_deq_q8, "t_deq_q8_to_f32");
     lr |= tr_load_fn(&g_train.fn_deq_q4, "t_deq_q4_to_f32");

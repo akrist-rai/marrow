@@ -218,7 +218,7 @@ pub fn CachingAllocator.record_stream(mut allocator: CachingAllocator, ptr: u64,
         if allocator.small_blocks[i].ptr == ptr {
             let b = allocator.small_blocks[i]
             if b.stream_event != 0u64 && b.stream_event != event {
-                while CudaSys.event_query(b.stream_event) != 0i32 {}
+                let _es = CudaSys.event_sync(b.stream_event)
                 let _ed = CudaSys.event_destroy(b.stream_event)
             }
             allocator.small_blocks[i] = CachedBlock {
@@ -236,7 +236,7 @@ pub fn CachingAllocator.record_stream(mut allocator: CachingAllocator, ptr: u64,
         if allocator.large_blocks[i].ptr == ptr {
             let b = allocator.large_blocks[i]
             if b.stream_event != 0u64 && b.stream_event != event {
-                while CudaSys.event_query(b.stream_event) != 0i32 {}
+                let _es = CudaSys.event_sync(b.stream_event)
                 let _ed = CudaSys.event_destroy(b.stream_event)
             }
             allocator.large_blocks[i] = CachedBlock {

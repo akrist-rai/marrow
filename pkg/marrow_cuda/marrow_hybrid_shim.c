@@ -1197,6 +1197,7 @@ static int mh_restore_state(MhSession* s) {
     }
     if (mp_cuDtoD(s->d_last_hidden, s->d_last_hidden_snap, (size_t)s->hidden * sizeof(float)) != 0) return -4;
     s->kv_len = s->snap_kv_len;
+    s->d_pos_dirty = 1;
     return 0;
 }
 
@@ -1716,8 +1717,12 @@ MH_API int32_t marrow_hybrid_verify_greedy(
     *out_accepted = accepted;
     if (accepted < count - 1) {
         if (mh_restore_state(s) != 0) return -3;
-        if (mh_forward(s, tokens, accepted + 1) != 0) return -2;
-        if (mh_launch_argmax(s, s->d_logits, &out_tokens[accepted]) != 0) return -3;
+        if (mh_forward(s, tokens, accepted + 1) != 0) { s->d_pos_dirty = 1; return -2; }
+        if (mh_launch_argmax(s, s->d_logits, &out_tokens[accepted]) != 0) { s->d_pos_dirty = 1; return -3; }
+    }
+    s->d_pos_dirty = 1;
+    if (s->graph_decode && (s->graph_a16 != s->d_a16 || s->graph_b16 != s->d_b16)) {
+        mh_invalidate_graph(s);
     }
     return 0;
 }

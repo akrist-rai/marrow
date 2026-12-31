@@ -31,9 +31,18 @@
 #ifndef MCM_WINCALL
 #define MCM_WINCALL __stdcall
 #endif
+#if defined(INIT_ONCE_STATIC_INIT)
+typedef SRWLOCK McmSrwLock;
+typedef CONDITION_VARIABLE McmCondVar;
+typedef INIT_ONCE McmInitOnce;
+typedef PINIT_ONCE McmInitOncePtr;
+#else
 typedef struct { void* ptr; } McmSrwLock;
 typedef struct { void* ptr; } McmCondVar;
+typedef struct { void* ptr; } McmInitOnce;
+typedef McmInitOnce* McmInitOncePtr;
 typedef uint32_t (MCM_WINCALL *mcm_thread_fn_t)(void*);
+typedef int (MCM_WINCALL *mcm_init_once_fn_t)(McmInitOncePtr once, void* param, void** ctx);
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,8 +53,10 @@ extern void MCM_WINCALL ReleaseSRWLockExclusive(McmSrwLock* lock);
 extern int MCM_WINCALL SleepConditionVariableSRW(McmCondVar* cv, McmSrwLock* lock, uint32_t ms, uint32_t flags);
 extern void MCM_WINCALL WakeConditionVariable(McmCondVar* cv);
 extern void MCM_WINCALL WakeAllConditionVariable(McmCondVar* cv);
+extern int MCM_WINCALL InitOnceExecuteOnce(McmInitOncePtr once, mcm_init_once_fn_t fn, void* param, void** ctx);
 #ifdef __cplusplus
 }
+#endif
 #endif
 #else
 #include <pthread.h>
@@ -911,7 +922,11 @@ static int mcm_detect_workers(void) {
 }
 
 #ifdef _WIN32
+#if defined(INIT_ONCE_STATIC_INIT)
+static unsigned long MCM_WINCALL mcm_pool_worker(void* unused) {
+#else
 static uint32_t MCM_WINCALL mcm_pool_worker(void* unused) {
+#endif
     (void)unused;
     McmMoePool* pool = &g_mcm_moe_pool;
     uint64_t seen_gen = 0;
@@ -976,19 +991,20 @@ static void* mcm_pool_worker(void* unused) {
 }
 #endif
 
-static inline int mcm_pool_ensure(void) {
+#ifdef _WIN32
+static McmInitOnce g_mcm_moe_pool_once = { NULL };
+static int MCM_WINCALL mcm_pool_init_once_win(McmInitOncePtr once, void* param, void** ctx) {
+    (void)once; (void)param; (void)ctx;
     McmMoePool* pool = &g_mcm_moe_pool;
-    if (pool->initialized) return pool->num_workers;
     int target = mcm_detect_workers();
     if (target <= 1) {
-        pool->initialized = 1;
         pool->num_workers = 0;
-        return 0;
+        pool->initialized = 1;
+        return 1;
     }
-#ifdef _WIN32
-    pool->mutex.ptr = NULL;
-    pool->cv_start.ptr = NULL;
-    pool->cv_done.ptr = NULL;
+    memset(&pool->mutex, 0, sizeof(pool->mutex));
+    memset(&pool->cv_start, 0, sizeof(pool->cv_start));
+    memset(&pool->cv_done, 0, sizeof(pool->cv_done));
     int spawned = 0;
     for (int i = 0; i < target - 1; ++i) {
         void* th = CreateThread(NULL, 0, mcm_pool_worker, NULL, 0u, NULL);
@@ -997,7 +1013,18 @@ static inline int mcm_pool_ensure(void) {
     }
     pool->num_workers = spawned;
     pool->initialized = 1;
+    return 1;
+}
 #else
+static pthread_once_t g_mcm_moe_pool_once = PTHREAD_ONCE_INIT;
+static void mcm_pool_init_once_posix(void) {
+    McmMoePool* pool = &g_mcm_moe_pool;
+    int target = mcm_detect_workers();
+    if (target <= 1) {
+        pool->num_workers = 0;
+        pool->initialized = 1;
+        return;
+    }
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->cv_start, NULL);
     pthread_cond_init(&pool->cv_done, NULL);
@@ -1008,8 +1035,16 @@ static inline int mcm_pool_ensure(void) {
     }
     pool->num_workers = spawned;
     pool->initialized = 1;
+}
 #endif
-    return pool->num_workers;
+
+static inline int mcm_pool_ensure(void) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_mcm_moe_pool_once, mcm_pool_init_once_win, NULL, NULL);
+#else
+    pthread_once(&g_mcm_moe_pool_once, mcm_pool_init_once_posix);
+#endif
+    return g_mcm_moe_pool.num_workers;
 }
 
 static inline int32_t mcm_pool_run_job(McmMoeJob* job) {

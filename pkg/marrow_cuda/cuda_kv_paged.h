@@ -329,6 +329,72 @@ static int32_t kv_paged_residual_proj(
     return kv_linear_dispatch_s(s, w, d_in, d_x, rows, n, k, 1, 0);
 }
 
+/* Return 1 when weight kind k0 guaranteed populated the same activation cache (a16 or q8_1)
+ * that weight kind k1 consumes for (seq_q, k_dim). Supports kinds 1..7 and 9. */
+static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, uint64_t k_dim) {
+    if (k0 >= 4 && k0 <= 7 && k1 >= 4 && k1 <= 7) {
+        if (seq_q <= 8u) return 1;
+        return (k_dim >= 16u);
+    }
+    int32_t p0 = 0;
+    if (k0 == 1) p0 = (seq_q >= 4u && k_dim >= 16u);
+    else if (k0 == 2) p0 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
+                            (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
+    else if (k0 == 3) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
+    else if (k0 >= 4 && k0 <= 7) p0 = (seq_q >= 9u && k_dim >= 16u);
+    else if (k0 == 9) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
+    if (!p0) return 0;
+    int32_t p1 = 0;
+    if (k1 == 1) p1 = (seq_q >= 4u && k_dim >= 16u);
+    else if (k1 == 2) p1 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
+                            (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
+    else if (k1 == 3) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
+    else if (k1 >= 4 && k1 <= 7) p1 = (seq_q >= 9u && k_dim >= 16u);
+    else if (k1 == 9) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
+    return p1;
+}
+
+/* Pre-validate every batch slot and page capacity before mutating h_block_table / h_page_refcount. */
+static int32_t kv_paged_prevalidate_batch_pages(const CudaKvPagedPool* p, const uint64_t* slots, uint64_t batch_n) {
+    uint64_t need_pages = 0u;
+    int32_t cow_pages[CUDA_KV_MAX_BATCH];
+    uint64_t cow_count = 0u;
+    for (uint64_t b = 0u; b < batch_n; ++b) {
+        uint64_t sl = slots[b];
+        if (sl >= p->max_batch) return -4;
+        uint32_t pos = p->h_slot_pos[sl];
+        if ((uint64_t)pos >= p->max_seq) return -5;
+        uint64_t lblk = (uint64_t)(pos / CUDA_KV_PAGE_TOKENS);
+        if (lblk >= p->max_blocks_per_seq) return -5;
+        int32_t cur_p = p->h_block_table[sl * p->max_blocks_per_seq + lblk];
+        if (cur_p < 0) {
+            int dup_slot = 0;
+            for (uint64_t k = 0u; k < b; ++k) {
+                if (slots[k] == sl) { dup_slot = 1; break; }
+            }
+            if (!dup_slot) need_pages += 1u;
+        } else if ((uint64_t)cur_p < p->total_pages && p->h_page_refcount[cur_p] > 1u) {
+            int dup_slot = 0;
+            for (uint64_t k = 0u; k < b; ++k) {
+                if (slots[k] == sl) { dup_slot = 1; break; }
+            }
+            if (!dup_slot) {
+                uint32_t prior_splits = 0u;
+                for (uint64_t c = 0u; c < cow_count; ++c) {
+                    if (cow_pages[c] == cur_p) prior_splits += 1u;
+                }
+                if (p->h_page_refcount[cur_p] > prior_splits + 1u) {
+                    cow_pages[cow_count++] = cur_p;
+                    need_pages += 1u;
+                }
+            }
+        }
+    }
+    uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
+    if (need_pages > free_pages) return -6;
+    return 0;
+}
+
 static int32_t kv_paged_launch_forward(
     CudaKvPagedPool* p, CudaKvSession* s, uint64_t batch_n, int32_t want_logits, int32_t want_argmax, CUstream st
 ) {
@@ -343,10 +409,11 @@ static int32_t kv_paged_launch_forward(
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
-        int32_t q_f16 = (batch_n >= 4u && s->weights[base_w + 1u].kind == 1);
+        int32_t qk_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 2u].kind, batch_n, s->dim);
+        int32_t qv_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 3u].kind, batch_n, s->dim);
         int32_t rc = kv_linear_dispatch_s(s, &s->weights[base_w + 1u], p->d_h, p->d_q_in, batch_n, qd, s->dim, 0, 0);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 2u], p->d_h, p->d_k_in, batch_n, s->kv_dim, s->dim, 0, q_f16 && s->weights[base_w + 2u].kind == 1);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 3u], p->d_h, p->d_v_in, batch_n, s->kv_dim, s->dim, 0, q_f16 && s->weights[base_w + 3u].kind == 1);
+        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 2u], p->d_h, p->d_k_in, batch_n, s->kv_dim, s->dim, 0, qk_reuse);
+        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 3u], p->d_h, p->d_v_in, batch_n, s->kv_dim, s->dim, 0, qv_reuse);
         if (rc != 0) return rc;
 
         if (s->d_q_bias[l]) {
@@ -436,9 +503,9 @@ static int32_t kv_paged_launch_forward(
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w + 5u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
-        int32_t g_f16 = (batch_n >= 4u && s->weights[base_w + 6u].kind == 1);
+        int32_t gu_reuse = kv_paged_can_reuse_act(s->weights[base_w + 6u].kind, s->weights[base_w + 7u].kind, batch_n, s->dim);
         rc = kv_linear_dispatch_s(s, &s->weights[base_w + 6u], p->d_h, p->d_gate, batch_n, s->hidden, s->dim, 0, 0);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 7u], p->d_h, p->d_up, batch_n, s->hidden, s->dim, 0, g_f16 && s->weights[base_w + 7u].kind == 1);
+        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 7u], p->d_h, p->d_up, batch_n, s->hidden, s->dim, 0, gu_reuse);
         if (rc != 0) return rc;
         uint64_t sw_n = batch_n * s->hidden;
         void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
@@ -490,11 +557,12 @@ static int32_t kv_paged_decode_step_impl(
     int32_t want_logits = (logits_out != NULL) ? 1 : 0;
     int32_t want_argmax = (out_tokens != NULL && logits_out == NULL) ? 1 : 0;
 
+    int32_t vrc = kv_paged_prevalidate_batch_pages(p, slots, batch_n);
+    if (vrc != 0) return vrc;
+
     for (uint64_t b = 0u; b < batch_n; ++b) {
         uint64_t sl = slots[b];
-        if (sl >= p->max_batch) return -4;
         uint32_t pos = p->h_slot_pos[sl];
-        if ((uint64_t)pos >= p->max_seq) return -5;
         uint64_t lblk = (uint64_t)(pos / CUDA_KV_PAGE_TOKENS);
         int32_t* row = &p->h_block_table[sl * p->max_blocks_per_seq];
         if (row[lblk] < 0) {
@@ -652,11 +720,20 @@ MARROW_API int32_t marrow_cuda_kv_batch_step_no_logits(
 }
 
 static int32_t kv_paged_ensure_slot_pages(CudaKvPagedPool* p, CudaKvSession* s, uint64_t slot, uint64_t start_pos, uint64_t count) {
+    if (slot >= p->max_batch || count == 0u) return -1;
+    if (start_pos + count > p->max_seq) return -5;
     uint64_t eb = kv_paged_elem_bytes(p->kv_dtype);
     CUstream st = kv_stream(s);
     int32_t* row = &p->h_block_table[slot * p->max_blocks_per_seq];
     uint64_t first_blk = start_pos / CUDA_KV_PAGE_TOKENS;
     uint64_t last_blk = (start_pos + count - 1u) / CUDA_KV_PAGE_TOKENS;
+    if (last_blk >= p->max_blocks_per_seq) return -5;
+    uint64_t need_pages = 0u;
+    for (uint64_t lblk = first_blk; lblk <= last_blk; ++lblk) {
+        if (row[lblk] < 0 || p->h_page_refcount[row[lblk]] > 1u) need_pages += 1u;
+    }
+    uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
+    if (need_pages > free_pages) return -6;
     for (uint64_t lblk = first_blk; lblk <= last_blk; ++lblk) {
         if (row[lblk] < 0) {
             int32_t np = kv_paged_alloc_page(p);
@@ -700,11 +777,12 @@ static int32_t kv_paged_prefill_chunk_internal(
     int32_t can_f32 = (p->kv_dtype == 0 && g_train.fn_e4_kv_paged_rope_chunk_f32 && g_train.fn_e4_kv_paged_causal_sdpa_f32);
     if (!can_f16 && !can_i8 && !can_f32) return -99;
 
+    uint64_t max_chunk = (s->act_seq > 0u) ? s->act_seq : s->max_seq;
+    if (max_chunk > 512u) max_chunk = 512u;
     uint64_t done = 0u;
     while (done < seq_q) {
         uint64_t chunk = seq_q - done;
-        if (chunk > 512u) chunk = 512u;
-        if (chunk > s->max_seq) chunk = s->max_seq;
+        if (chunk > max_chunk) chunk = max_chunk;
         uint64_t start_pos = (uint64_t)p->h_slot_pos[slot];
         int32_t prc = kv_paged_ensure_slot_pages(p, s, slot, start_pos, chunk);
         if (prc != 0) return prc;
@@ -718,10 +796,11 @@ static int32_t kv_paged_prefill_chunk_internal(
             uint64_t bw = 1u + l * 9u;
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              s->d_x, s->weights[bw].d_f32, s->d_h, s->d_rstd, chunk, s->dim, s->eps, 256, st);
-            int32_t q_f16 = (chunk >= 4u && s->weights[bw + 1u].kind == 1);
+            int32_t qk_reuse = kv_paged_can_reuse_act(s->weights[bw + 1u].kind, s->weights[bw + 2u].kind, chunk, s->dim);
+            int32_t qv_reuse = kv_paged_can_reuse_act(s->weights[bw + 1u].kind, s->weights[bw + 3u].kind, chunk, s->dim);
             int32_t rc = kv_linear_dispatch_s(s, &s->weights[bw + 1u], s->d_h, s->d_q_in, chunk, qd, s->dim, 0, 0);
-            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 2u], s->d_h, s->d_k_in, chunk, s->kv_dim, s->dim, 0, q_f16 && s->weights[bw + 2u].kind == 1);
-            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 3u], s->d_h, s->d_v_in, chunk, s->kv_dim, s->dim, 0, q_f16 && s->weights[bw + 3u].kind == 1);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 2u], s->d_h, s->d_k_in, chunk, s->kv_dim, s->dim, 0, qk_reuse);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 3u], s->d_h, s->d_v_in, chunk, s->kv_dim, s->dim, 0, qv_reuse);
             if (rc != 0) return rc;
             if (s->d_q_bias[l]) { void* bp[4] = { &s->d_q_in, &s->d_q_bias[l], &chunk, &qd }; kv_launch_1d_s(g_train.fn_add_row_bias, chunk * qd, bp, st); }
             if (s->d_k_bias[l]) { void* bp[4] = { &s->d_k_in, &s->d_k_bias[l], &chunk, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, chunk * s->kv_dim, bp, st); }
@@ -746,7 +825,9 @@ static int32_t kv_paged_prefill_chunk_internal(
                     &s->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &start_pos, &s->d_attn_out,
                     &chunk, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
                 };
-                if (g_train.fn_e4_kv_paged_flash_prefill_f16 && s->head_dim <= 256u) {
+                if (g_train.fn_e4_kv_paged_flash_tc_f16 && (s->head_dim == 64u || s->head_dim == 128u)) {
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_tc_f16, (unsigned int)((chunk + 63u) / 64u), (unsigned int)s->heads, 1, 128, 1, 1, 0, st, ap, NULL);
+                } else if (g_train.fn_e4_kv_paged_flash_prefill_f16 && s->head_dim <= 256u) {
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_prefill_f16, (unsigned int)((chunk + 15u) / 16u), (unsigned int)s->heads, 1, 512, 1, 1, 0, st, ap, NULL);
                 } else {
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_causal_sdpa_f16, (unsigned int)chunk, (unsigned int)s->heads, 1, 256, 1, 1, 0, st, ap, NULL);
@@ -765,7 +846,9 @@ static int32_t kv_paged_prefill_chunk_internal(
                     &p->d_block_table, &start_pos, &s->d_attn_out,
                     &chunk, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
                 };
-                if (g_train.fn_e4_kv_paged_flash_prefill_i8 && s->head_dim <= 256u) {
+                if (g_train.fn_e4_kv_paged_flash_tc_i8 && (s->head_dim == 64u || s->head_dim == 128u)) {
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_tc_i8, (unsigned int)((chunk + 63u) / 64u), (unsigned int)s->heads, 1, 128, 1, 1, 0, st, ap, NULL);
+                } else if (g_train.fn_e4_kv_paged_flash_prefill_i8 && s->head_dim <= 256u) {
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_prefill_i8, (unsigned int)((chunk + 15u) / 16u), (unsigned int)s->heads, 1, 512, 1, 1, 0, st, ap, NULL);
                 } else {
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_causal_sdpa_i8, (unsigned int)chunk, (unsigned int)s->heads, 1, 256, 1, 1, 0, st, ap, NULL);
@@ -792,9 +875,9 @@ static int32_t kv_paged_prefill_chunk_internal(
             if (rc != 0) return rc;
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              s->d_x, s->weights[bw + 5u].d_f32, s->d_h, s->d_rstd, chunk, s->dim, s->eps, 256, st);
-            int32_t g_f16 = (chunk >= 4u && s->weights[bw + 6u].kind == 1);
+            int32_t gu_reuse = kv_paged_can_reuse_act(s->weights[bw + 6u].kind, s->weights[bw + 7u].kind, chunk, s->dim);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], s->d_h, s->d_gate, chunk, s->hidden, s->dim, 0, 0);
-            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 7u], s->d_h, s->d_up, chunk, s->hidden, s->dim, 0, g_f16 && s->weights[bw + 7u].kind == 1);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 7u], s->d_h, s->d_up, chunk, s->hidden, s->dim, 0, gu_reuse);
             if (rc != 0) return rc;
             uint64_t sw_n = chunk * s->hidden;
             void* swp[4] = { &s->d_gate, &s->d_up, &s->d_gate, &sw_n };

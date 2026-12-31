@@ -182,7 +182,7 @@ void marrow_run_kv_set_default_quant_start(uint64_t quant_start) {
 }
 
 void marrow_run_kv_set_default_paged_only(int32_t on) {
-    (void)on;
+    marrow_metal_kv_set_default_paged_only(on);
 }
 
 int32_t marrow_run_kv_set_kv_dtype(uint64_t handle, int32_t kv_dtype) {
